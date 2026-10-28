@@ -58,6 +58,22 @@ on:
         type: boolean
         default: false
         description: Analyse this run's UT failures. Evidence only - an on-demand run files no issues
+      microbench_base:
+        type: string
+        default: 'nightly'
+        description: "Microbench (ut=microbench). 'nightly': simulate a nightly (state not published, no issues); a commit/branch: A/B of the B wheel against it; 'none': A/A with the B wheel"
+      microbench_cases:
+        type: string
+        default: ''
+        description: "Microbench cases: core, all, pr (PR-tier), or comma separated op names. Empty: all for 'nightly', core otherwise"
+      microbench_reference_run:
+        type: string
+        default: ''
+        description: "Microbench: read the reference state of this run id (test states of on-demand runs)"
+      microbench_prev_run:
+        type: string
+        default: ''
+        description: "Microbench nightly: use the wheel of this run id as the previous nightly P (default: the latest scheduled main run)"
 
 permissions: read-all
 
@@ -83,6 +99,9 @@ jobs:
       run_e2e: ${{ steps.scope.outputs.run_e2e }}
       run_microbench: ${{ steps.scope.outputs.run_microbench }}
       run_windows: ${{ steps.scope.outputs.run_windows }}
+      microbench_flow: ${{ steps.scope.outputs.microbench_flow }}
+      microbench_pytorch_sha: ${{ steps.microbench-sha.outputs.pytorch_sha }}
+      microbench_xpu_ops_sha: ${{ steps.microbench-sha.outputs.xpu_ops_sha }}
       runner_ut: ${{ steps.ci-config.outputs.ut }}
       image_ut: ${{ steps.ci-config.outputs.ut_image }}
       runner_accuracy: ${{ steps.ci-config.outputs.accuracy }}
@@ -114,6 +133,7 @@ jobs:
           IN_UT: ${{ inputs.ut }}
           IN_SUITE: ${{ inputs.suite }}
           IN_SCENARIO: ${{ inputs.scenario }}
+          MICROBENCH_BASE: ${{ github.event_name == 'schedule' && 'nightly' || inputs.microbench_base }}
         run: |
           # comma list -> JSON array, dropping empty and the given non-matrix entries
           to_json() { tr ',' '\n' <<< "$1" | { grep -vxE "${2:-}|" || true; } | jq -Rnc '[inputs]'; }
@@ -140,7 +160,9 @@ jobs:
             suite="$(to_json huggingface,timm_models,torchbench)"
             scenario="$(to_json accuracy,performance)"
             triton=""; python=""
-            run_microbench=false; run_windows=true
+            # microbench needs a source build (previous nightly wheel vs this one)
+            run_microbench=$([[ "${test_type}" == build-* ]] && echo true || echo false)
+            run_windows=true
           else
             pytorch="${IN_PYTORCH}"
             torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
@@ -149,9 +171,15 @@ jobs:
             suite="$(to_json "${IN_SUITE}")"
             scenario="$(to_json "${IN_SCENARIO:-accuracy,performance}")"
             triton="${IN_TRITON}"; python="${IN_PYTHON}"
-            run_microbench="$(has "${IN_UT}" microbench)"
+            run_microbench=$([[ "$(has "${IN_UT}" microbench)" == true && "${pytorch}" != *_wheel ]] && echo true || echo false)
             run_windows="$(has "${IN_UT}" windows)"
           fi
+          # microbench flow: nightly | ab | aa
+          case "${MICROBENCH_BASE}" in
+            nightly|"") microbench_flow=nightly ;;
+            none) microbench_flow=aa ;;
+            *) microbench_flow=ab ;;
+          esac
           {
             echo "test_type=${test_type}"
             echo "pytorch=${pytorch}"
@@ -165,7 +193,28 @@ jobs:
             echo "run_e2e=$([ "${suite}" != "[]" ] && echo true || echo false)"
             echo "run_microbench=${run_microbench}"
             echo "run_windows=${run_windows}"
+            echo "microbench_flow=${microbench_flow}"
           } | tee -a "${GITHUB_OUTPUT}"
+      - name: Resolve PyTorch and xpu-ops commits for microbench
+        id: microbench-sha
+        if: ${{ steps.scope.outputs.run_microbench == 'true' }}
+        run: |
+          # Resolved once: linux-build and microbench-build-base (the
+          # on-demand base, or P') build the same PyTorch commit, and the
+          # nightly records the exact xpu-ops commit it measured.
+          resolve() {  # ref, default repo
+            local REF="$1" REPO="$2"
+            if [[ "$REF" == *"https://"* ]]; then REPO="${REF%@*}"; REF="${REF##*@}"; fi
+            if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then echo "$REF"; return; fi
+            git ls-remote "$REPO" "refs/heads/$REF" "refs/tags/$REF" | head -n 1 | cut -f1
+          }
+          SHA=$(resolve "${{ steps.scope.outputs.pytorch }}" https://github.com/pytorch/pytorch.git)
+          if [ -z "$SHA" ]; then echo "::error::cannot resolve pytorch ${{ steps.scope.outputs.pytorch }}"; exit 1; fi
+          echo "pytorch_sha=$SHA" >> "${GITHUB_OUTPUT}"
+          XPU="${{ steps.scope.outputs.torch_xpu_ops }}"
+          if [ "$XPU" != "pinned" ]; then
+            echo "xpu_ops_sha=$(resolve "$XPU" https://github.com/${{ github.repository }}.git)" >> "${GITHUB_OUTPUT}"
+          fi
 
   linux-build:
     name: linux-build
@@ -183,7 +232,8 @@ jobs:
     with:
       runner: build
       pytorch: ${{ needs.config.outputs.pytorch }}
-      torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
+      pytorch_sha: ${{ needs.config.outputs.microbench_pytorch_sha }}
+      torch_xpu_ops: ${{ needs.config.outputs.microbench_xpu_ops_sha || needs.config.outputs.torch_xpu_ops }}
       triton: ${{ needs.config.outputs.triton }}
       python: ${{ needs.config.outputs.python }}
 
@@ -236,24 +286,223 @@ jobs:
       mode: ${{ inputs.mode }}
       model: ${{ inputs.model }}
 
-  linux-microbench:
-    name: linux-microbench
-    needs: [config, linux-build]
-    # Temporarily disabled; re-enable with: needs.config.outputs.run_microbench == 'true'
-    if: false
+  # Microbench. Nightly: every case of this
+  # nightly wheel N (sharded), compared with the reference data of earlier
+  # nightlies; suspects are rechecked against the previous nightly wheel P;
+  # confirmed regressions with candidate commits are attributed with P'
+  # (P's xpu-ops built with N's PyTorch); the check job appends the night to
+  # the reference state and the auto-issue job files issues. On demand: a
+  # nightly simulation, an A/B against a commit or an A/A (microbench_base).
+  linux-microbench-select:
+    name: microbench-select
+    needs: [config]
+    if: ${{ needs.config.outputs.run_microbench == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      need_run: ${{ steps.select.outputs.need_run }}
+      path: ${{ steps.select.outputs.path }}
+      base_sha: ${{ steps.refs.outputs.base_sha }}
+      b_sha: ${{ steps.refs.outputs.b_sha }}
+      mode_label: ${{ steps.select.outputs.mode_label }}
+      shards: ${{ steps.select.outputs.shards }}
+      n_shards: ${{ steps.select.outputs.n_shards }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FLOW: ${{ needs.config.outputs.microbench_flow }}
+    steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+      - name: Setup python
+        uses: ./.github/actions/setup-python
+        with:
+          python: ${{ needs.config.outputs.python }}
+      - name: Install dependencies
+        run: uv pip install pyyaml numpy
+      - name: Resolve A and B commits
+        id: refs
+        run: |
+          B_SHA="${{ needs.config.outputs.microbench_xpu_ops_sha }}"
+          BASE_SHA=""
+          if [ "$FLOW" == "ab" ]; then
+            git fetch --no-tags origin "${{ inputs.microbench_base }}" && BASE_SHA=$(git rev-parse FETCH_HEAD)
+          fi
+          echo "b_sha=${B_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "base_sha=${BASE_SHA}" >> "${GITHUB_OUTPUT}"
+      - name: Select cases
+        id: select
+        run: |
+          cd test
+          SPEC="${{ github.event_name == 'schedule' && 'all' || inputs.microbench_cases }}"
+          [ -z "$SPEC" ] && SPEC=$([ "$FLOW" == "nightly" ] && echo all || echo core)
+          BASE_SHA="${{ steps.refs.outputs.base_sha }}"
+          B_SHA="${{ steps.refs.outputs.b_sha }}"
+          ARGS=(--flow "$FLOW" --spec "$SPEC" --out ../selection.json --summary "${GITHUB_STEP_SUMMARY}"
+                --pytorch-sha "${{ needs.config.outputs.microbench_pytorch_sha }}" --head "${B_SHA:-HEAD}")
+          [ -n "$BASE_SHA" ] && ARGS+=(--base "$BASE_SHA")
+          python -m microbench select "${ARGS[@]}"
+          N=${{ vars.MICROBENCH_NIGHTLY_SHARDS || 4 }}
+          if [ "$FLOW" == "nightly" ]; then
+            echo "shards=$(python -c "import json; print(json.dumps(list(range($N))))")" >> "${GITHUB_OUTPUT}"
+            echo "n_shards=$N" >> "${GITHUB_OUTPUT}"
+          else
+            echo "shards=[0]" >> "${GITHUB_OUTPUT}"
+            echo "n_shards=1" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ "${{ github.event_name }}" == "schedule" ]; then
+            LABEL=""
+          else
+            LABEL="ondemand ${FLOW}: B=${{ needs.config.outputs.torch_xpu_ops }} (${B_SHA:0:12})"
+            [ -n "$BASE_SHA" ] && LABEL="$LABEL, base=${{ inputs.microbench_base }} (${BASE_SHA:0:12})"
+            LABEL="$LABEL, cases=${SPEC}"
+          fi
+          echo "mode_label=${LABEL}" >> "${GITHUB_OUTPUT}"
+      - name: Upload selection
+        uses: actions/upload-artifact@v7
+        with:
+          name: microbench-selection-${{ github.run_id }}
+          path: selection.json
+          overwrite: true
+          retention-days: 90
+
+  # microbench / microbench-run (nightly-vs-reference), one job per shard
+  linux-microbench-run-reference:
+    name: microbench
+    needs: [config, linux-build, linux-microbench-select]
+    if: >-
+      ${{ !cancelled() &&
+      needs.linux-build.result == 'success' &&
+      needs.linux-microbench-select.outputs.need_run == 'true' &&
+      needs.linux-microbench-select.outputs.path == 'nightly' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.linux-microbench-select.outputs.shards) }}
+    permissions:
+      actions: read
+      contents: read
+    secrets: inherit
+    uses: ./.github/workflows/_linux_microbench.yml
+    with:
+      scope: nightly-vs-reference
+      runner: bmg-test
+      python: ${{ needs.config.outputs.python }}
+      selection_artifact: microbench-selection-${{ github.run_id }}
+      artifact_id: ${{ github.run_id }}
+      pytorch_sha: ${{ needs.config.outputs.microbench_pytorch_sha }}
+      head_sha: ${{ needs.linux-microbench-select.outputs.b_sha }}
+      shard: ${{ matrix.shard }}
+      shards: ${{ needs.linux-microbench-select.outputs.n_shards }}
+      reference_run: ${{ github.event_name == 'schedule' && '' || inputs.microbench_reference_run }}
+      prev_run_id: ${{ github.event_name == 'schedule' && '' || inputs.microbench_prev_run }}
+      coverage: true
+      # measurement must end by ~07:00 Beijing time
+      budget_min: '540'
+
+  # Base wheel, torch only: the on-demand base or P' (the previous nightly's
+  # xpu-ops with this nightly's PyTorch)
+  linux-microbench-build-base:
+    name: microbench-build-base
+    needs: [config, linux-build, linux-microbench-select, linux-microbench-run-reference]
+    if: >-
+      ${{ !cancelled() &&
+      needs.linux-build.result == 'success' &&
+      needs.linux-microbench-select.outputs.need_run == 'true' &&
+      (needs.linux-microbench-select.outputs.path == 'vs-base' ||
+       (needs.linux-microbench-select.outputs.path == 'nightly' &&
+        needs.linux-microbench-run-reference.outputs.need_attribution == 'true')) }}
+    secrets: inherit
+    uses: ./.github/workflows/_linux_build.yml
+    with:
+      runner: build
+      pytorch: ${{ needs.config.outputs.pytorch }}
+      pytorch_sha: ${{ needs.config.outputs.microbench_pytorch_sha }}
+      torch_xpu_ops: ${{ needs.linux-microbench-select.outputs.path == 'nightly' && needs.linux-microbench-run-reference.outputs.prev_xpu_ops_sha || needs.linux-microbench-select.outputs.base_sha }}
+      triton: ${{ needs.config.outputs.triton }}
+      python: ${{ needs.config.outputs.python }}
+      torch_only: true
+      category: baseline
+
+  # microbench / microbench-run (pr-vs-base | ondemand | nightly-xpu-ops-vs-pytorch)
+  linux-microbench-run-ab:
+    name: microbench
+    needs: [config, linux-build, linux-microbench-select, linux-microbench-run-reference, linux-microbench-build-base]
+    if: >-
+      ${{ !cancelled() &&
+      needs.linux-build.result == 'success' &&
+      needs.linux-microbench-select.outputs.need_run == 'true' &&
+      (needs.linux-microbench-build-base.result == 'success' ||
+       needs.linux-microbench-select.outputs.path == 'aa') }}
+    permissions:
+      actions: read
+      contents: read
+    secrets: inherit
+    uses: ./.github/workflows/_linux_microbench.yml
+    with:
+      scope: ${{ needs.linux-microbench-select.outputs.path == 'nightly' && 'nightly-xpu-ops-vs-pytorch' || (needs.linux-microbench-select.outputs.path == 'aa' && 'ondemand' || 'pr-vs-base') }}
+      runner: bmg-test
+      python: ${{ needs.config.outputs.python }}
+      selection_artifact: microbench-selection-${{ github.run_id }}
+      artifact_id: ${{ github.run_id }}
+      pytorch_sha: ${{ needs.config.outputs.microbench_pytorch_sha }}
+      head_sha: ${{ needs.linux-microbench-select.outputs.b_sha }}
+      base_sha: ${{ needs.linux-microbench-select.outputs.base_sha }}
+      prev_run_id: ${{ needs.linux-microbench-run-reference.outputs.prev_run_id }}
+      budget_min: '120'
+
+  # microbench / microbench-check (nightly | ondemand)
+  linux-microbench-check:
+    name: microbench
+    needs: [config, linux-microbench-select, linux-microbench-run-reference, linux-microbench-build-base, linux-microbench-run-ab]
+    # nightly: merge whatever shards finished (a failed shard only loses its
+    # cases for tonight), with or without attribution
+    if: >-
+      ${{ !cancelled() &&
+      needs.linux-microbench-select.outputs.need_run == 'true' &&
+      ((needs.linux-microbench-select.outputs.path == 'nightly' &&
+        (needs.linux-microbench-run-reference.result == 'success' ||
+         needs.linux-microbench-run-reference.result == 'failure')) ||
+       needs.linux-microbench-run-ab.result == 'success') }}
+    permissions:
+      actions: read
+      contents: read
+    secrets: inherit
+    uses: ./.github/workflows/_linux_microbench_check.yml
+    with:
+      scope: ${{ needs.linux-microbench-select.outputs.path == 'nightly' && 'nightly' || 'ondemand' }}
+      artifact_id: ${{ github.run_id }}
+      python: ${{ needs.config.outputs.python }}
+      head_sha: ${{ needs.linux-microbench-select.outputs.b_sha }}
+      base_sha: ${{ needs.linux-microbench-select.outputs.base_sha }}
+      mode_label: ${{ needs.linux-microbench-select.outputs.mode_label }}
+      test_type: ${{ needs.config.outputs.test_type }}
+      # only scheduled main runs, or a maintainer's rebuild dispatch
+      # on main (MICROBENCH_REFERENCE_WRITE_DISPATCH), publish the state
+      write_state: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (vars.MICROBENCH_REFERENCE_WRITE_DISPATCH == 'true' && (inputs.microbench_base || 'nightly') == 'nightly')) }}
+      reference_run: ${{ github.event_name == 'schedule' && '' || inputs.microbench_reference_run }}
+
+  # Issues for confirmed nightly regressions
+  linux-microbench-auto-issue:
+    name: microbench-auto-issue
+    needs: [linux-microbench-select, linux-microbench-check]
+    if: >-
+      ${{ !cancelled() &&
+      needs.linux-microbench-select.outputs.path == 'nightly' &&
+      needs.linux-microbench-check.outputs.has_regressions == 'true' }}
     secrets: inherit
     permissions:
       actions: read
       contents: read
       issues: write
-    uses: ./.github/workflows/_linux_op_benchmark.yml
+      pull-requests: read
+    uses: ./.github/workflows/_microbench_auto_issue.yml
     with:
-      runner: ${{ needs.config.outputs.runner_performance }}
-      image: ${{ needs.config.outputs.image_performance }}
-      container_options: ${{ needs.config.outputs.container_options_sysfs }}
-      pytorch: ${{ needs.config.outputs.pytorch }}
-      torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
-      python: ${{ needs.config.outputs.python }}
+      run_id: ${{ github.run_id }}
+      # Off unless the repo variable is 'true'; never for on-demand runs
+      create_issues: ${{ github.event_name == 'schedule' && vars.MICROBENCH_AUTO_ISSUE_ENABLED == 'true' }}
 
   windows-build:
     name: windows-build
