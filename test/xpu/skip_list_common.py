@@ -400,6 +400,7 @@ skip_dict = {
         # upstream and fails in our CI with "Unexpected success".
         "test_multiprocessing_iterdatapipe_with_dill",
     ),
+    f"{PYTORCH_TEST_DIR}/distributions/test_distributions.py": None,
     f"{PYTORCH_TEST_DIR}/test_dlpack.py": None,
     f"{PYTORCH_TEST_DIR}/test_dynamic_shapes.py": None,
     f"{PYTORCH_TEST_DIR}/test_expanded_weights.py": None,
