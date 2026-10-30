@@ -75,7 +75,7 @@ jobs:
         - /opt/xpu-test/_dataset:/opt/_dataset/:rw
         - /etc/hostname:/host/etc/hostname:ro
         - /etc/os-release:/host/etc/os-release:ro
-      options: --device=/dev/mem --device=/dev/dri
+      options: ${{ contains(inputs.runner, 'bmg') && '--entrypoint= ' || '' }}--device=/dev/mem --device=/dev/dri
               --security-opt seccomp=unconfined --cap-add=SYS_ADMIN --shm-size=8g --privileged
               -e ZE_AFFINITY_MASK
       env:
