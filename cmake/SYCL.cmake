@@ -17,4 +17,79 @@ if(NOT SYCLTOOLKIT_FOUND)
   endif()
 endif()
 
-find_package(SYCL REQUIRED)
+# SYCL kernels are compiled with the native CMake SYCL language (experimental
+# in CMake 4.5). PyTorch enables it from its top-level directory, so that
+# targets linking torch-xpu-ops libraries see the SYCL toolchain.
+get_property(_torch_xpu_ops_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+if(NOT "SYCL" IN_LIST _torch_xpu_ops_languages)
+  message(FATAL_ERROR
+    "torch-xpu-ops requires the SYCL language to be enabled by the parent "
+    "project (PyTorch, with CMake >= 4.5).")
+endif()
+unset(_torch_xpu_ops_languages)
+
+if(NOT CMAKE_SYCL_COMPILER_ID MATCHES "^(IntelLLVM|DPClang)$")
+  message(FATAL_ERROR
+    "torch-xpu-ops requires the DPC++ SYCL compiler (icpx/icx or dpclang++), "
+    "found ${CMAKE_SYCL_COMPILER_ID} (${CMAKE_SYCL_COMPILER}).")
+endif()
+
+# CMake workaround: the default device link rules append <LINK_LIBRARIES>
+# (including the SYCL runtime libraries CMake adds implicitly) to the
+# "icpx -fsycl-link" command. icpx rejects any library input in this mode with
+# "cannot specify -o when generating multiple output files". Device code of
+# torch-xpu-ops comes only from the target's own objects, so drop the libraries
+# from the rules CMake defined.
+foreach(_sycl_device_link_rule
+    CMAKE_SYCL_DEVICE_LINK_LIBRARY CMAKE_SYCL_DEVICE_LINK_EXECUTABLE)
+  if(NOT ${_sycl_device_link_rule} MATCHES "-fsycl-link")
+    message(FATAL_ERROR "Unexpected ${_sycl_device_link_rule}: "
+      "'${${_sycl_device_link_rule}}'. Expected a \"-fsycl-link\" rule.")
+  endif()
+  string(REPLACE "<LINK_LIBRARIES>" "" ${_sycl_device_link_rule}
+    "${${_sycl_device_link_rule}}")
+endforeach()
+unset(_sycl_device_link_rule)
+
+# ccache versions before 4.11 do not support DPC++ (icx) compiler. Additionally,
+# versions before 4.12.1 do not correctly pass -Xarch_host flags (used for
+# per-config host flags, see BuildFlags.cmake) to LLVM compilers family in
+# general: they can strip "-Xarch_host <flag>". ccache 4.12.1 includes the fix
+# for that, see:
+#
+# * https://github.com/ccache/ccache/issues/1632
+#
+# The launcher applies to both SYCL object compilation and SYCL device link,
+# so disable it for SYCL entirely if ccache is too old.
+if(CMAKE_SYCL_COMPILER_LAUNCHER)
+  list(GET CMAKE_SYCL_COMPILER_LAUNCHER 0 _sycl_launcher)
+  get_filename_component(_sycl_launcher_name "${_sycl_launcher}" NAME)
+  if(_sycl_launcher_name MATCHES "^[Cc][Cc]ache")
+    execute_process(
+      COMMAND ${_sycl_launcher} --version
+      OUTPUT_VARIABLE _sycl_launcher_version
+      ERROR_QUIET
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      TIMEOUT 5
+    )
+    if(_sycl_launcher_version MATCHES "ccache version ([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+      set(_sycl_ccache_version "${CMAKE_MATCH_1}")
+      if(_sycl_ccache_version VERSION_GREATER_EQUAL "4.12.1")
+        message(STATUS "Found compatible ccache ${_sycl_ccache_version} for SYCL compilation")
+      else()
+        message(WARNING
+          "ccache launcher '${CMAKE_SYCL_COMPILER_LAUNCHER}' has version "
+          "'${_sycl_ccache_version}' which is older than 4.12.1; "
+          "disabling it for SYCL compilation. Upgrade to ccache >= 4.12.1.")
+        # Shadows the cache entry for torch-xpu-ops targets only.
+        set(CMAKE_SYCL_COMPILER_LAUNCHER "")
+      endif()
+    else()
+      message(WARNING "Found ccache but could not parse its version string.")
+    endif()
+  endif()
+  unset(_sycl_launcher)
+  unset(_sycl_launcher_name)
+  unset(_sycl_launcher_version)
+  unset(_sycl_ccache_version)
+endif()
