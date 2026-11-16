@@ -1247,8 +1247,8 @@ struct IndexInRangeCheckFunctor {
   int64_t self_dim_size_;
 };
 
-// For paths that hand the index to an op accepting negative indices
-// (index_put_) before any kernel enforces [0, size).
+// For paths where no kernel enforces [0, size): index_put_ accepts negative
+// indices, and an empty slice launches no reduction kernel.
 static void check_index_in_range(const Tensor& index, int64_t self_dim_size) {
   if (index.numel() == 0) {
     return;
@@ -1613,6 +1613,9 @@ void index_reduce_func_xpu_template(
   uint64_t numIndex = index.numel();
   uint64_t selfNumel = self_.numel();
   if (sliceSize == 0) {
+    if (!include_self) {
+      check_index_in_range(index.to(at::kLong), self_.size(dim));
+    }
     return;
   }
   bool indContig = index.is_contiguous();
