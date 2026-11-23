@@ -48,6 +48,17 @@ def test_classify_against_nightly():
     assert got == {A: "broken_trunk", B: "flaky", C: "unknown"}
 
 
+def test_distributed_runner_artifact_scopes():
+    assert p.ut_artifact_scopes("xpu_distributed", "distributed") == (
+        "xpu_distributed",
+        "xpu_distributed",
+    )
+    assert p.ut_artifact_scopes("xpu_distributed", "bmg-test") == (
+        "xpu_distributed-bmg-test",
+        "xpu_distributed_bmg",
+    )
+
+
 def test_ut_group_tolerates_flaky(tmp_path):
     root = ut_check(tmp_path, [("op_extended", False)], new=[A, B])
     assert p.ut_group_blockers(root, set(), {A, B}, flaky={B})[1] == [f"{B} (flaky)"]
@@ -129,8 +140,8 @@ def test_ci_failed_build_or_lint_blocks():
 def test_ci_failed_ut_check_is_classified():
     seen = []
 
-    def ut_group(platform, ut):
-        seen.append((platform, ut))
+    def ut_group(platform, ut, runner):
+        seen.append((platform, ut, runner))
         return [], [A]
 
     jobs = [job("linux-ut (op_ut) / test-in-container", "failure"),
@@ -138,7 +149,26 @@ def test_ci_failed_ut_check_is_classified():
             job("linux-distributed (xpu_distributed) / check", "success"),
             job("ut-report", "failure")]
     assert p.ci_verdict(jobs, ut_group, no_call) == (False, [], [A])
-    assert seen == [("linux", "op_ut")]
+    assert seen == [("linux", "op_ut", "")]
+
+
+def test_ci_distributed_matrix_runner_is_parsed_and_checked_separately():
+    seen = []
+
+    def ut_group(platform, ut, runner):
+        seen.append((platform, ut, runner))
+        return [], [runner]
+
+    jobs = [
+        job("linux-distributed (xpu_distributed, distributed) / check", "success"),
+        job("linux-distributed (xpu_distributed, bmg-test) / check", "failure"),
+    ]
+    assert p.ci_verdict(jobs, ut_group, no_call) == (
+        False,
+        [],
+        ["bmg-test"],
+    )
+    assert seen == [("linux", "xpu_distributed", "bmg-test")]
 
 
 def test_ci_ut_group_without_check_blocks():

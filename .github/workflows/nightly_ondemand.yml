@@ -106,8 +106,11 @@ jobs:
             if [[ "${test_type}" == *"-weekly" ]];then
               ut='["basic","op_ut","skipped_ut","xpu_profiling","xpu_distributed","upstream_distributed","upstream_inductor","upstream_default"]'
             fi
+            if [[ "${test_type}" == "build-nightly" ]];then
+              ut='["basic","op_ut","skipped_ut","xpu_profiling","xpu_distributed","xpu_distributed_bmg"]'
+            fi
             if [[ "${test_type}" == "wheel-weekly" ]];then
-              ut="${ut/xpu_distributed/xpu_distributed_weekly}"
+              ut='["basic","op_ut","skipped_ut","xpu_profiling","xpu_distributed","xpu_distributed_weekly","upstream_distributed","upstream_inductor","upstream_default"]'
             fi
             scenario='["accuracy","performance"]'
             triton=''

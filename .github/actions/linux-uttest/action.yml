@@ -165,7 +165,7 @@ runs:
 
     - name: xpu_distributed
       shell: timeout 36000 bash -xeu -o pipefail {0}
-      if: ${{ inputs.ut_name == 'xpu_distributed' || inputs.ut_name == 'xpu_distributed_weekly' }}
+      if: ${{ inputs.ut_name == 'xpu_distributed' || inputs.ut_name == 'xpu_distributed_bmg' || inputs.ut_name == 'xpu_distributed_weekly' }}
       run: |
         test_scope="${{ inputs.ut_name }}"
         xpu-smi topology -m
@@ -194,7 +194,7 @@ runs:
           cp "${torch_distributed_test}" "${torch_distributed_test_backup}"
           restore_torch_distributed_test() {
             local test_status=$?
-            trap - EXIT
+            trap - EXIT TERM INT HUP
             if ! cp "${torch_distributed_test_backup}" "${torch_distributed_test}"; then
               echo "::error::Failed to restore ${torch_distributed_test}"
               exit 1
@@ -202,6 +202,9 @@ runs:
             exit "${test_status}"
           }
           trap restore_torch_distributed_test EXIT
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+          trap 'exit 129' HUP
           cp distributed/distributed_test.py "${torch_distributed_test}"
           python run_distributed_local.py \
             2>&1 | tee "${UT_LOG_DIR}/${test_scope}_test.log"

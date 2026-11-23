@@ -113,6 +113,13 @@ def ut_baseline(root):
     return failed, passed
 
 
+def ut_artifact_scopes(ut, runner):
+    """Artifact scopes for one PR runner and its nightly baseline."""
+    if ut == "xpu_distributed" and runner == "bmg-test":
+        return "xpu_distributed-bmg-test", "xpu_distributed_bmg"
+    return ut, ut
+
+
 def ut_group_blockers(check_root, nightly_failed, nightly_passed, name="UT", flaky=frozenset()):
     """Why one UT check artifact blocks; also the broken-trunk lines it tolerated."""
     blockers, tolerated = [], []
@@ -181,7 +188,7 @@ def e2e_blockers(pr_acc, nightly_acc, flaky=frozenset()):
 def ci_verdict(jobs, ut_group, e2e):
     """Decide from the `pull` run's jobs.
 
-    `ut_group(platform, ut)` and `e2e()` return (blockers, tolerated) and are
+    `ut_group(platform, ut, runner)` and `e2e()` return (blockers, tolerated) and are
     only called for a failed check / summary. Returns (pending, blockers, tolerated).
     """
     pending, blockers, tolerated = False, [], []
@@ -193,23 +200,28 @@ def ci_verdict(jobs, ut_group, e2e):
             continue
         m = UT_JOB.match(job["name"])
         if m:
-            groups[m.group(1), m.group(2)].append((m.group(3), job["conclusion"]))
+            matrix = [value.strip() for value in m.group(2).split(",")]
+            ut = matrix[0]
+            runner = matrix[1] if len(matrix) > 1 else ""
+            groups[m.group(1), ut, runner].append((m.group(3), job["conclusion"]))
         elif job["name"].startswith(E2E_SUMMARY):
             summary = job["conclusion"]
         elif job["name"] not in DERIVED and job["conclusion"] not in OK:
             blockers.append(f"job `{job['name']}` {job['conclusion']}")
     if pending:
         return True, [], []
-    for (platform, ut), members in sorted(groups.items()):
-        check = dict(members).get("check")
-        if check == "success":
+    for (platform, ut, runner), members in sorted(groups.items()):
+        check_results = [conclusion for stage, conclusion in members if stage == "check"]
+        if check_results and all(result == "success" for result in check_results):
             continue  # the check already judged the test jobs' results
-        if check == "failure":
-            b, t = ut_group(platform, ut)
+        if "failure" in check_results:
+            b, t = ut_group(platform, ut, runner)
             blockers += b
             tolerated += t
         elif any(c not in OK for _, c in members):
-            blockers.append(f"UT `{platform}-{ut}` did not finish")
+            blockers.append(f"UT `{platform}-{ut}` ({runner or 'default'}) did not finish")
+        elif not check_results and any(c == "success" for _, c in members):
+            blockers.append(f"UT `{platform}-{ut}` ({runner or 'default'}) check results are missing")
     if summary == "failure":
         b, t = e2e()
         blockers += b
@@ -373,12 +385,17 @@ def evaluate_ci(repo, sha, base_ref, workdir):
             nightly[pattern] = dirs or [Path(workdir, "nightly", "none")]
         return nightly[pattern]
 
-    def ut_group(platform, ut):
-        pr_dir = repo.download(run["id"], f"UT-Check-{platform}-{ut}-*", Path(workdir, "pr", platform, ut))
-        base, *others = nightly_dirs(f"UT-Check-{platform}-{ut}-*")
+    def ut_group(platform, ut, runner):
+        pr_scope, baseline_scope = ut_artifact_scopes(ut, runner)
+        group_name = f"{ut} ({runner})" if runner else ut
+        pr_dir = repo.download(
+            run["id"], f"UT-Check-{platform}-{pr_scope}-*",
+            Path(workdir, "pr", platform, group_name),
+        )
+        base, *others = nightly_dirs(f"UT-Check-{platform}-{baseline_scope}-*")
         failed, passed = ut_baseline(base)
         flaky = set().union(*(ut_baseline(d)[0] for d in others))
-        return ut_group_blockers(pr_dir, failed, passed, f"UT `{platform}-{ut}`", flaky)
+        return ut_group_blockers(pr_dir, failed, passed, f"UT `{platform}-{group_name}`", flaky)
 
     def e2e():
         pr_dir = repo.download(run["id"], "Inductor-*-XPU-E2E-Data-*-accuracy-*", Path(workdir, "pr", "e2e"))
