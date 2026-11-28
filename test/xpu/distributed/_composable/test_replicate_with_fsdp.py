@@ -50,18 +50,18 @@ class ReplicateTest(MultiProcContinuousTest):
     world_size = 4
 
     @classmethod
-    def backend_str(cls) -> str:
-        return "xccl"
+    def backend_str(cls, device) -> str:
+        return dist.get_default_backend_for_device(device)
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "xpu"
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         if torch.accelerator.is_available():
             if torch.accelerator.device_count() < world_size:
-                sys.exit(TEST_SKIPS[f"multi-gpu-{world_size}"].exit_code)
+                sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
             torch.accelerator.set_device_index(rank)
         super()._init_pg(rank, world_size, rdvz_file)
 

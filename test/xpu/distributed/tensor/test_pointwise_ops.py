@@ -650,9 +650,9 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     @parametrize("op,reduce_op", [(torch.maximum, "max"), (torch.minimum, "min")])
-    def test_partial_propagation(self, op, reduce_op):
-        # Test that torch.maximum/minimum preserves Partial("max"/"min") placements
-        # since max(max(a), max(b)) == max(a, b) and min(min(a), min(b)) == min(a, b)
+    def test_two_partial_inputs_reduce_one(self, op, reduce_op):
+        # Reduce one input first: passing both partials through can hide values
+        # when the MAX/MIN collective ignores a NaN in one input.
         device_mesh = self.build_device_mesh()
         comm_mode = CommDebugMode()
 
@@ -665,10 +665,12 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         with comm_mode:
             result = op(d_input1, d_input2)
 
-        # Should not require any communication
-        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(comm_mode.get_total_counts(), 1)
         # Result should still be Partial with the same reduce_op
         self.assertEqual(result.placements, (Partial(reduce_op),))
+        self.assertEqual(
+            result.full_tensor(), op(d_input1.full_tensor(), d_input2.full_tensor())
+        )
 
     @with_comms
     def test_neg_partial(self):
@@ -749,8 +751,8 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
     @with_comms
     def test_add_partial_with_replicate_rules(self):
-        # P(x) + R -> P(x) for x in {avg, max, min}: adding a replicated constant
-        # preserves the partial reduce type (constant is the same on all ranks)
+        # P(avg) + R preserves avg; P(max/min) + R reduces the input first
+        # because inf - inf can create a NaN on only one rank.
         device_mesh = self.build_device_mesh()
         comm_mode = CommDebugMode()
 
@@ -776,8 +778,11 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             with comm_mode:
                 result = d_input + d_other
 
-            self.assertEqual(comm_mode.get_total_counts(), 0)
-            self.assertEqual(result.placements, (Partial(reduce_op),))
+            if reduce_op == "avg":
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(result.placements, (Partial(reduce_op),))
+            else:
+                self.assertEqual(comm_mode.get_total_counts(), 1)
             self.assertEqual(
                 result.full_tensor(),
                 torch.full((8, 8), expected_full[reduce_op], device=self.device_type),
@@ -1394,14 +1399,12 @@ class TestPointwiseRuleValidation(TestCase):
 
         representative_ops = [
             # (op_name, category, expected_true_positives)
-            ("add", "binary_additive", 81),
+            ("add", "binary_additive", 61),
             ("mul", "binary_mul", 49),
             ("div", "binary_div", 67),
             ("sigmoid", "non_decreasing_unary", 5),
             ("erfc", "non_increasing_unary", 5),
             ("neg", "neg", 6),
-            ("maximum", "monotonic_max_preserving", 57),
-            ("minimum", "monotonic_min_preserving", 57),
             ("logaddexp", "monotonic_binary", 49),
             ("abs", "pointwise_generic", 2),
         ]
