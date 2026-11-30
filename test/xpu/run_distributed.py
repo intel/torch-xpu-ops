@@ -19,7 +19,9 @@ res = 0
 res2 = 0
 fail_test = []
 
-# xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS
+# xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS.
+# Keep XDIST_*, strip_xdist, and 4-GPU group selection synchronized with
+# .github/scripts/run_upstream_ut.py.
 XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
 XDIST_FLAG_OPTS = (
     "-d",
@@ -74,9 +76,15 @@ def distributed_group(mask):
     return [str(base + k) for k in range(4)]
 
 
-# -rA prints PASSED lines when PYTEST_ADDOPTS is not set; always run in one xdist worker (-n 1).
+# Above MultiProcessTestCase's own timeouts, so pytest-timeout doesn't orphan ranks.
+DISTRIBUTED_TIMEOUT = 1800
+
+# -rA prints PASSED lines when PYTEST_ADDOPTS is not set; always run in one
+# xdist worker (-n 1).
 rest = strip_xdist(os.environ.get("PYTEST_ADDOPTS"))
-os.environ["PYTEST_ADDOPTS"] = shlex.join([*(rest or ["-rA"]), "-n", "1"])
+os.environ["PYTEST_ADDOPTS"] = shlex.join(
+    [*(rest or ["-rA"]), "-n", "1", f"--timeout={DISTRIBUTED_TIMEOUT}"]
+)
 
 pipelining = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "../../../../test/distributed/pipelining")

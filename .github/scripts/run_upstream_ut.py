@@ -65,7 +65,8 @@ COMMON_ENV = {
 # detect-devices.sh's defaults; command-line options override PYTEST_ADDOPTS
 XDIST_ARGS = ["--timeout_method=thread", "--max-worker-restart=1000000"]
 
-# xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS
+# xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS.
+# Keep XDIST_* and strip_xdist synchronized with test/xpu/run_distributed.py.
 XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
 XDIST_FLAG_OPTS = (
     "-d",
@@ -208,6 +209,19 @@ def file_jobs(args, env, files, extra):
     return jobs
 
 
+SIGINT_GRACE_SECONDS = 15
+
+
+def interrupt_process_group(proc):
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.terminate()
+
+
 def kill_process_group(proc):
     if os.name != "nt":
         try:
@@ -216,6 +230,10 @@ def kill_process_group(proc):
             pass
     else:
         proc.kill()
+
+
+def _raise_signal_exit(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def tee_stdout(pipe, out):
@@ -272,55 +290,85 @@ def run_jobs(args, jobs):
     start_all = time.monotonic()
     failed = 0
     job_timeout = args.job_timeout or None
-    for i, job in enumerate(jobs, 1):
-        err_log = args.log_dir / f"{args.ut_name}_test_error_{job.name}.log"
-        start = time.monotonic()
-        timed_out = False
-        print(f"::group::{job.label}", flush=True)
-        with (
-            open(args.log_dir / f"{args.ut_name}_test_{job.name}.log", "w") as out,
-            open(err_log, "w") as err,
-        ):
-            # Avoid `with Popen` and read stdout on a daemon thread so a child
-            # stuck in the GPU driver or holding stdout open never hangs the suite.
-            proc = subprocess.Popen(
-                job.cmd,
-                stdout=subprocess.PIPE,
-                stderr=err,
-                env=job.env,
-                cwd=job.cwd,
-                text=True,
-                start_new_session=(os.name != "nt"),
-            )
-            reader = threading.Thread(
-                target=tee_stdout, args=(proc.stdout, out), daemon=True
-            )
-            reader.start()
-            try:
-                rc = proc.wait(timeout=job_timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                kill_process_group(proc)
+    handled_signals = [
+        sig
+        for name in ("SIGTERM", "SIGHUP")
+        if (sig := getattr(signal, name, None)) is not None
+    ]
+    prev_handlers = {
+        sig: signal.signal(sig, _raise_signal_exit) for sig in handled_signals
+    }
+    try:
+        for i, job in enumerate(jobs, 1):
+            err_log = args.log_dir / f"{args.ut_name}_test_error_{job.name}.log"
+            start = time.monotonic()
+            timed_out = False
+            print(f"::group::{job.label}", flush=True)
+            with (
+                open(
+                    args.log_dir / f"{args.ut_name}_test_{job.name}.log", "w"
+                ) as out,
+                open(err_log, "w") as err,
+            ):
+                # Avoid `with Popen` and read stdout on a daemon thread so a child
+                # stuck in the GPU driver or holding stdout open never hangs the suite.
+                proc = subprocess.Popen(
+                    job.cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=err,
+                    env=job.env,
+                    cwd=job.cwd,
+                    text=True,
+                    start_new_session=(os.name != "nt"),
+                )
+                reader = threading.Thread(
+                    target=tee_stdout, args=(proc.stdout, out), daemon=True
+                )
+                reader.start()
                 try:
-                    rc = proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    err.write(
-                        f"\nERROR: pid {proc.pid} did not exit after SIGKILL (uninterruptible); abandoned\n"
-                    )
-                    rc = -signal.SIGKILL
-                err.write(f"\nERROR: killed after --job-timeout {args.job_timeout}s\n")
-            else:
-                kill_process_group(proc)
-            reader.join(timeout=5)
-            if rc == 5 and job.allow_empty and not timed_out:
-                rc = 0
-            if rc != 0:
-                err.write(job.label + "\n")
-                ensure_error_xml(job, rc, timed_out, args.job_timeout)
-        print("::endgroup::", flush=True)
-        failed += rc != 0
-        status = "TIMEOUT" if timed_out else ("PASS" if rc == 0 else "FAIL")
-        log(f"[{i}/{len(jobs)}] [{status}] {job.label} ({elapsed(start)})")
+                    try:
+                        rc = proc.wait(timeout=job_timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        # Send SIGINT first so pytest can flush partial JUnit XML.
+                        interrupt_process_group(proc)
+                        try:
+                            rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
+                        except subprocess.TimeoutExpired:
+                            kill_process_group(proc)
+                            try:
+                                rc = proc.wait(timeout=60)
+                            except subprocess.TimeoutExpired:
+                                err.write(
+                                    f"\nERROR: pid {proc.pid} did not exit after "
+                                    "SIGKILL (uninterruptible); abandoned\n"
+                                )
+                                rc = -getattr(signal, "SIGKILL", 9)
+                        err.write(
+                            "\nERROR: killed after --job-timeout "
+                            f"{args.job_timeout}s\n"
+                        )
+                finally:
+                    kill_process_group(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                reader.join(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if rc == 5 and job.allow_empty and not timed_out:
+                    rc = 0
+                if timed_out or rc != 0:
+                    err.write(job.label + "\n")
+                    ensure_error_xml(job, rc, timed_out, args.job_timeout)
+            print("::endgroup::", flush=True)
+            failed += bool(timed_out or rc != 0)
+            status = "TIMEOUT" if timed_out else ("PASS" if rc == 0 else "FAIL")
+            log(f"[{i}/{len(jobs)}] [{status}] {job.label} ({elapsed(start)})")
+    finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
     log(
         f"[SUMMARY] {args.ut_name}: {len(jobs)} runs, {len(jobs) - failed} passed, "
         f"{failed} failed in {elapsed(start_all)}"
@@ -413,6 +461,7 @@ def distributed_files(args):
     return args.files or get_issue_files(args, "distributed")
 
 
+# Keep 4-GPU group selection synchronized with test/xpu/run_distributed.py.
 def distributed_gpus(gpus):
     """The largest contiguous run of complete 4-GPU groups (0-3, 4-7, ...) in gpus,
     cut to a power-of-two number of groups."""
@@ -437,12 +486,18 @@ def distributed_jobs(args, env, files):
     gpus = distributed_gpus(args.gpus)
     if not gpus:
         raise RuntimeError(
-            f"distributed needs a complete 4-GPU group (0-3, 4-7, ...), got {','.join(args.gpus)}"
+            "distributed needs a complete 4-GPU group (0-3, 4-7, ...), "
+            f"got {','.join(args.gpus)}"
         )
-    print(f"Distributed GPUs: {','.join(gpus)} (from {','.join(args.gpus)})", file=sys.stderr)
+    print(
+        f"Distributed GPUs: {','.join(gpus)} (from {','.join(args.gpus)})",
+        file=sys.stderr,
+    )
     # Each test spawns WORLD_SIZE ranks over all GPUs
     env, extra = single_worker(
-        {**env, **DISTRIBUTED_ENV, "WORLD_SIZE": str(len(gpus))}, gpus, DISTRIBUTED_TIMEOUT
+        {**env, **DISTRIBUTED_ENV, "WORLD_SIZE": str(len(gpus))},
+        gpus,
+        DISTRIBUTED_TIMEOUT,
     )
     pipelining = (args.pytorch_dir / "test" / "distributed" / "pipelining").resolve()
     env["PYTHONPATH"] = os.pathsep.join(
@@ -515,7 +570,10 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--gpus",
-        help="comma-separated GPU ids (default: $ZE_AFFINITY_MASK, else 0; distributed: else 0-7)",
+        help=(
+            "comma-separated GPU ids (default: $ZE_AFFINITY_MASK, else 0; "
+            "distributed: else 0-7)"
+        ),
     )
     parser.add_argument(
         "--files",
@@ -526,7 +584,10 @@ def parse_args(argv=None):
         "--job-timeout",
         type=int,
         default=int(os.environ.get("UPSTREAM_UT_JOB_TIMEOUT", "14400")),
-        help="seconds before one pytest run is killed and the suite moves on (0 disables; default: 14400)",
+        help=(
+            "seconds before one pytest run is killed and the suite moves on "
+            "(0 disables; default: 14400)"
+        ),
     )
     parser.add_argument(
         "--repo", default="intel/torch-xpu-ops", help="owner/repo of the tracking issue"
