@@ -251,6 +251,7 @@ jobs:
             sleep 1
             if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
+          bash "${{ github.workspace }}/torch-xpu-ops/.github/scripts/setup-container-user.sh"
       - name: Setup python
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
@@ -299,6 +300,7 @@ jobs:
           uv pip show torchvision | grep Version | grep xpu
           python -c 'import torch; exit(not torch.xpu.is_available())'
       - name: Run tests
+        shell: ci-as-user bash -xe {0}
         run: |
           cd transformers
           python -m pytest --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \

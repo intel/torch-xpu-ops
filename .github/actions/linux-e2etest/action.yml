@@ -27,12 +27,13 @@ runs:
   using: composite
   steps:
     - name: Check Python
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
+        id
         which python && python -V
         uv pip list
     - name: E2E Test (${{ inputs.suite }} ${{ inputs.dt }} ${{ inputs.mode }} ${{ inputs.scenario }})
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
         set -o pipefail
         cd ./pytorch
