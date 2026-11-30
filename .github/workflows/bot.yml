@@ -1317,26 +1317,10 @@ jobs:
     if: >-
       needs.parse-command.outputs.command == 'ut-check'
       && needs.parse-command.outputs.authorized == 'true'
-    permissions:
-      contents: read
-      pull-requests: read
-      issues: read
-      actions: read
-    outputs:
-      has_data: ${{ steps.collect.outputs.has_data }}
-      head_sha: ${{ steps.head.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # bot_ut_check.py reads the `pull` run of this commit.
-      - name: Record PR head
-        id: head
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "sha=$(gh api repos/${{ github.repository }}/pulls/${{ needs.parse-command.outputs.pr_number }} --jq .head.sha)" >> "$GITHUB_OUTPUT"
-
-      # Before the model runs; it comments itself when CI is not ready yet.
       - name: Collect UT data
         id: collect
         env:
@@ -1358,7 +1342,7 @@ jobs:
           # base branch, so opting in does not run fork code; the action's
           # restrict_untrusted_prs default still applies to untrusted authors.
           allow_fork_prs: "true"
-          github_token: ${{ github.token }}
+          github_token: ${{ secrets.MERGE_TOKEN }}
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_UT_CHECK || env.AWS_BEDROCK_MODEL }} --max-turns 40 --allowedTools ${{ env.CLAUDE_ALLOWED_TOOLS }}"
           prompt: |
@@ -1374,57 +1358,15 @@ jobs:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
 
-      # Same hand-off as `review`: only the final result, secrets redacted.
-      - name: Save analysis output
-        id: save
-        if: always() && steps.ai-analysis.outputs.execution_file
-        env:
-          TRANSCRIPT: ${{ steps.ai-analysis.outputs.execution_file }}
-          SECRETS: |
-            ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
-            ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p ut-check-output
-          out=ut-check-output/execution.json
-          jq '[.[] | select(.type == "result")] | .[-1:] | map({type, subtype, is_error, result, total_cost_usd, modelUsage})' "$TRANSCRIPT" > "$out"
-          while IFS= read -r secret; do
-            [ -n "$secret" ] || continue
-            b64="$(printf 'x-access-token:%s' "$secret" | base64 -w0)"
-            SECRET="$secret" perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' "$out"
-            SECRET="$b64"    perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' "$out"
-          done <<< "$SECRETS"
-      - name: Upload analysis output
-        if: always() && steps.save.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ut-check-output
-          path: ut-check-output/execution.json
-          retention-days: 7
-
-  ut-check-post:
-    needs: [parse-command, ut-check]
-    if: always() && needs.ut-check.outputs.has_data == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Download analysis output
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: ut-check-output
-          path: ut-check-output
-
       - name: Post analysis comment
+        if: steps.collect.outputs.has_data == 'true' && steps.ai-analysis.outputs.execution_file
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = 'ut-check-output/execution.json';
-            if (!fs.existsSync(file)) return;
+            const file = '${{ steps.ai-analysis.outputs.execution_file }}';
+            if (!file || !fs.existsSync(file)) return;
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
             const result = data.filter(e => e.type === 'result').pop();
             if (!result || result.is_error || !result.result) return;
@@ -1453,25 +1395,26 @@ jobs:
               issue_number: ${{ needs.parse-command.outputs.pr_number }},
               body: header + foldDetails(result.result, core.warning) + footer
             });
-            // Read by bot_review_promote.py: `unrelated` lets new UT failures
-            // stop blocking `ready for review`. Only success is written, so it
-            // never blocks merging.
-            const gate = parseGate(result.result);
-            const sha = '${{ needs.ut-check.outputs.head_sha }}';
-            if (gate === 'unrelated' && /^[0-9a-f]{40}$/.test(sha)) {
+            // Read by bot_review_promote.py: `unrelated` lets new UT failures stop
+            // blocking `ready for review`. Only success is written, so it never
+            // blocks merging.
+            const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} })).data;
+            if (parseGate(result.result) === 'unrelated') {
               await github.rest.repos.createCommitStatus({
-                ...context.repo, sha, context: 'bot-ut-check', target_url: jobUrl,
+                ...context.repo, sha: pr.head.sha, context: 'bot-ut-check', target_url: jobUrl,
                 state: 'success', description: 'New UT failures judged unrelated to the PR'
               });
             }
 
       - name: Promote to ready for review
+        if: steps.collect.outputs.has_data == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
       - name: "Verify: AI analysis succeeded"
+        if: steps.collect.outputs.has_data == 'true'
         uses: actions/github-script@v9
         env:
           BOT_ESCALATION_USERS: ${{ secrets.BOT_ESCALATION_USERS }}
@@ -1479,9 +1422,9 @@ jobs:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = 'ut-check-output/execution.json';
+            const file = '${{ steps.ai-analysis.outputs.execution_file }}';
             let ok = false;
-            if (fs.existsSync(file)) {
+            if (file && fs.existsSync(file)) {
               const data = JSON.parse(fs.readFileSync(file, 'utf8'));
               const result = data.filter(e => e.type === 'result').pop();
               console.log('Result:', JSON.stringify(result, null, 2));
@@ -1498,7 +1441,7 @@ jobs:
             }
 
       - name: Report usage cost
-        if: always()
+        if: always() && steps.collect.outputs.has_data == 'true'
         uses: actions/github-script@v9
         env:
           COST_TRACKING_TOKEN: ${{ secrets.COST_TRACKING_TOKEN }}
@@ -1506,8 +1449,8 @@ jobs:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = 'ut-check-output/execution.json';
-            if (!fs.existsSync(file)) return;
+            const file = '${{ steps.ai-analysis.outputs.execution_file }}';
+            if (!file || !fs.existsSync(file)) return;
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
             const result = data.filter(e => e.type === 'result').pop();
             if (!result) return;
@@ -1541,7 +1484,7 @@ jobs:
             });
 
       - name: Deterministic fallback
-        if: failure()
+        if: steps.collect.outputs.has_data == 'true' && failure()
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
