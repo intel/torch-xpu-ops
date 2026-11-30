@@ -154,6 +154,10 @@ runs:
           # chdir avoids importing the checkout instead of the installed package
           PINNED_VERSIONS="$(python -c 'import os; os.chdir("/tmp"); import transformers, timm; print(transformers.__version__, timm.__version__)')"
           echo "Pinned by pytorch: transformers/timm ${PINNED_VERSIONS}"
+          # newer PyTorch drops torch.jit.script; fall back to a no-op decorator in pinned transformers (<5.23)
+          TRANSFORMERS_DIR="$(python -c 'import os; os.chdir("/tmp"); import pathlib, transformers; print(pathlib.Path(transformers.__file__).parent)')"
+          grep -rlE '^\s*@torch\.jit\.script\s*$' "${TRANSFORMERS_DIR}/models" | xargs -r sed -i -E \
+            's/^(\s*)@torch\.jit\.script\s*$/\1@getattr(torch.jit, "script", lambda f: f)/'
         fi
         if [[ "${{ inputs.suite }}" == *"torchbench"* ]];then
           TORCHBENCH_COMMIT_ID="$(cat .ci/docker/ci_commit_pins/torchbench.txt)"
