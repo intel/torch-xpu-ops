@@ -1057,13 +1057,11 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
           }
         }
         if constexpr (have_beta && !rms_norm) {
-          db_data_[tile_id_m * N_ + actual_column] =
-              static_cast<weight_t>(output_sum_beta);
+          db_data_[tile_id_m * N_ + actual_column] = output_sum_beta;
         }
 
         if constexpr (have_gamma) {
-          dg_data_[tile_id_m * N_ + actual_column] =
-              static_cast<weight_t>(output_sum_gamma);
+          dg_data_[tile_id_m * N_ + actual_column] = output_sum_gamma;
         }
       }
     }
@@ -1083,8 +1081,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       const mean_t* var_data,
       const scalar_t* dY_data,
       const scalar_t* X_data,
-      weight_t* dg_block_data,
-      weight_t* db_block_data,
+      accscalar_t* dg_block_data,
+      accscalar_t* db_block_data,
       int64_t num_tile_m,
       int64_t num_tile_n,
       int64_t tile_size_m,
@@ -1115,8 +1113,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   const mean_t* var_data_;
   const scalar_t* dY_data_;
   const scalar_t* X_data_;
-  weight_t* dg_data_;
-  weight_t* db_data_;
+  accscalar_t* dg_data_;
+  accscalar_t* db_data_;
   int64_t num_tile_m_;
   int64_t num_tile_n_;
   int64_t tile_size_m_;
@@ -1536,19 +1534,21 @@ void layer_norm_backward_kernel_impl(
     const scalar_t* X_data = X.const_data_ptr<scalar_t>();
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
-    weight_t* dgamma_blocks_ptr = nullptr;
-    weight_t* dbeta_blocks_ptr = nullptr;
+    accscalar_t* dgamma_blocks_ptr = nullptr;
+    accscalar_t* dbeta_blocks_ptr = nullptr;
+    // Keep per-tile partials in accscalar_t; rounding them to a low-precision
+    // weight_t before the final sum loses accuracy.
+    constexpr auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
     if (dgamma->defined()) {
-      auto options = dgamma->options();
-      // TODO: how to set dgamma_blocks dtype = float32?
-      dgamma_blocks = at::empty({num_tile_m, N}, options);
-      dgamma_blocks_ptr = dgamma_blocks.data_ptr<weight_t>();
+      dgamma_blocks =
+          at::empty({num_tile_m, N}, dgamma->options().dtype(acc_dtype));
+      dgamma_blocks_ptr = dgamma_blocks.data_ptr<accscalar_t>();
     }
     if (dbeta->defined()) {
       if constexpr (!rms_norm) {
-        auto options = dbeta->options();
-        dbeta_blocks = at::empty({num_tile_m, N}, options);
-        dbeta_blocks_ptr = dbeta_blocks.data_ptr<weight_t>();
+        dbeta_blocks =
+            at::empty({num_tile_m, N}, dbeta->options().dtype(acc_dtype));
+        dbeta_blocks_ptr = dbeta_blocks.data_ptr<accscalar_t>();
       }
     }
 
@@ -1595,9 +1595,9 @@ void layer_norm_backward_kernel_impl(
           getCurrentSYCLQueue(),
           kfn);
       // sum(0) is flat {N}; the gradient may be multi-dimensional.
-      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma);
+      dgamma->copy_(dgamma_blocks.sum(0).view_as(*dgamma));
       if constexpr (!rms_norm) {
-        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta);
+        dbeta->copy_(dbeta_blocks.sum(0).view_as(*dbeta));
       }
     } else if (dgamma->defined() && !dbeta->defined()) {
       GammaBetaReduceFunctor<
@@ -1641,7 +1641,7 @@ void layer_norm_backward_kernel_impl(
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
           getCurrentSYCLQueue(),
           kfn);
-      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma);
+      dgamma->copy_(dgamma_blocks.sum(0).view_as(*dgamma));
     } else if (!dgamma->defined() && dbeta->defined()) {
       GammaBetaReduceFunctor<
           scalar_t,
@@ -1685,7 +1685,7 @@ void layer_norm_backward_kernel_impl(
           getCurrentSYCLQueue(),
           kfn);
       if constexpr (!rms_norm) {
-        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta);
+        dbeta->copy_(dbeta_blocks.sum(0).view_as(*dbeta));
       }
     } else {
       return;
