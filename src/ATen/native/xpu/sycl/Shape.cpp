@@ -717,6 +717,8 @@ struct alignas(N) OpaqueType {
 
 namespace {
 
+// TODO: refine the kCatMaxDims and kCatMaxInputs limits. Cases exceeding them
+// fall back to the existing cat kernels.
 constexpr int kCatMaxDims = 6;
 constexpr int kCatMaxInputs = 32;
 constexpr int kCatGroupSize = 256;
