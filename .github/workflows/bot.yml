@@ -1211,7 +1211,8 @@ jobs:
             const banner = !gate
               ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
               : !ready
-              ? '**Bot review: blocking issues found.** Fix them and push; the review re-runs while the PR is `in progress`. If a finding does not apply, the PR author can comment `@torchxpubot dispute <reason>`: the findings stop blocking, and human reviewers judge the reason.\n\n'
+              ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
+                `If you disagree with a finding, comment \`@torchxpubot dispute <reason>\`: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
               : !inGate
               ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
               : pr.head.sha !== sha
