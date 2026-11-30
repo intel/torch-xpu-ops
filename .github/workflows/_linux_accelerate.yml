@@ -79,7 +79,9 @@ jobs:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
       - name: Detect devices
-        run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
+        run: |
+          ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
+          bash "${{ github.workspace }}/.github/scripts/setup-container-user.sh"
       - name: Checkout Accelerate
         uses: actions/checkout@v7
         with:
@@ -125,6 +127,7 @@ jobs:
           python -c 'import torch; exit(not torch.xpu.is_available())'
           printenv
       - name: Run tests
+        shell: ci-as-user bash -xe {0}
         run: |
           cd $WORK_DIR && rm -rf reports && mkdir -p reports
           # Excluding tests due to:

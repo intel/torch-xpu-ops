@@ -59,6 +59,7 @@ jobs:
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh lock
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh status
       - name: Run Torch XPU Op Benchmark
+        shell: ci-as-user bash -xe {0}
         run: |
           mkdir -p ${{ github.workspace }}/op_benchmark
           cd test/microbench
