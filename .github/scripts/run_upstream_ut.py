@@ -41,10 +41,13 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +57,7 @@ ISSUE_API = "https://api.github.com/repos/{repo}/issues/{number}"
 DISTRIBUTED_PREFIX = "test/distributed/"
 
 COMMON_ENV = {
+    "PYTHONUNBUFFERED": "1",
     "PYTORCH_TEST_WITH_SLOW": "1",
     "PYTORCH_TESTING_DEVICE_ONLY_FOR": "xpu",
 }
@@ -63,6 +67,19 @@ XDIST_ARGS = ["--timeout_method=thread", "--max-worker-restart=1000000"]
 
 # xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS
 XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+XDIST_FLAG_OPTS = (
+    "-d",
+    "--distload",
+    "--disteach",
+    "--distno",
+    "--loadscope",
+    "--loadfile",
+    "--loadgroup",
+    "--worksteal",
+)
+XDIST_EQ_PREFIXES = tuple(f"{o}=" for o in XDIST_VALUE_OPTS)
+XDIST_WORKER_OPTS = ("-n", "--numprocesses", "--tx")
+XDIST_WORKER_EQ_PREFIXES = tuple(f"{o}=" for o in XDIST_WORKER_OPTS)
 
 
 def log(msg):
@@ -122,6 +139,16 @@ class Job:
     env: dict
     cwd: Path | None = None
     allow_empty: bool = False  # pytest exit code 5: nothing selected
+    xml: Path | None = None
+
+
+def has_xdist_workers(tokens):
+    return any(
+        tok in XDIST_WORKER_OPTS
+        or tok.startswith(XDIST_WORKER_EQ_PREFIXES)
+        or re.fullmatch(r"-n\S+", tok)
+        for tok in tokens
+    )
 
 
 def strip_xdist(addopts):
@@ -133,7 +160,7 @@ def strip_xdist(addopts):
         if tok in XDIST_VALUE_OPTS:
             i += 2
             continue
-        if tok == "-d" or tok.startswith(tuple(f"{o}=" for o in XDIST_VALUE_OPTS)):
+        if tok in XDIST_FLAG_OPTS or tok.startswith(XDIST_EQ_PREFIXES):
             i += 1
             continue
         if re.fullmatch(r"-n\S+", tok):
@@ -155,10 +182,9 @@ def worker_per_card(args, env, gpus):
     """(env, pytest args) for one xdist worker per GPU."""
     env = {**env, "ZE_AFFINITY_MASK": ",".join(gpus)}
     caller = shlex.split(env.get("PYTEST_ADDOPTS") or "")
-    rest = strip_xdist(env.get("PYTEST_ADDOPTS"))
-    if not args.gpus_given and rest != caller:
+    if not args.gpus_given and has_xdist_workers(caller):
         return env, []
-    env["PYTEST_ADDOPTS"] = shlex.join(rest)
+    env["PYTEST_ADDOPTS"] = shlex.join(strip_xdist(env.get("PYTEST_ADDOPTS")))
     tx = [f"--tx=popen//env:ZE_AFFINITY_MASK={g}" for g in gpus]
     return env, ["--timeout=600", *XDIST_ARGS, "--dist=worksteal", *tx]
 
@@ -168,6 +194,7 @@ def file_jobs(args, env, files, extra):
     jobs = []
     for test_file in files:
         name = test_file.replace("/", "_")
+        xml = args.xml_dir / f"{args.ut_name}_{name}.xml"
         cmd = [
             sys.executable,
             "-m",
@@ -175,10 +202,64 @@ def file_jobs(args, env, files, extra):
             "-v",
             str(args.pytorch_dir / test_file),
             *extra,
-            f"--junit-xml={args.xml_dir / f'{args.ut_name}_{name}.xml'}",
+            f"--junit-xml={xml}",
         ]
-        jobs.append(Job(name, test_file, cmd, env))
+        jobs.append(Job(name, test_file, cmd, env, xml=xml))
     return jobs
+
+
+def kill_process_group(proc):
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.kill()
+
+
+def tee_stdout(pipe, out):
+    try:
+        for line in pipe:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            out.write(line)
+            out.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def ensure_error_xml(job, rc, timed_out, timeout):
+    """Record a run that failed without any failing <testcase> in its JUnit XML."""
+    if job.xml is None:
+        return
+    target = job.xml
+    if target.is_file():
+        try:
+            root = ET.parse(target).getroot()
+            if any(
+                case.find("failure") is not None or case.find("error") is not None
+                for case in root.iter("testcase")
+            ):
+                return
+            target = target.with_name(f"{target.stem}_runner.xml")
+        except (OSError, ET.ParseError):
+            pass
+    reason = (
+        f"pytest timed out after {timeout}s" if timed_out else f"pytest exited {rc}"
+    )
+    suite = ET.Element(
+        "testsuite",
+        name="upstream-ut-runner",
+        tests="1",
+        errors="1",
+        failures="0",
+        skipped="0",
+    )
+    case = ET.SubElement(suite, "testcase", classname=job.name, name="runner")
+    msg = f"RuntimeError: {reason} ({job.label})"
+    ET.SubElement(case, "error", message=msg).text = msg
+    ET.ElementTree(suite).write(target, encoding="utf-8", xml_declaration=True)
 
 
 def run_jobs(args, jobs):
@@ -190,15 +271,18 @@ def run_jobs(args, jobs):
 
     start_all = time.monotonic()
     failed = 0
+    job_timeout = args.job_timeout or None
     for i, job in enumerate(jobs, 1):
         err_log = args.log_dir / f"{args.ut_name}_test_error_{job.name}.log"
         start = time.monotonic()
+        timed_out = False
         print(f"::group::{job.label}", flush=True)
         with (
             open(args.log_dir / f"{args.ut_name}_test_{job.name}.log", "w") as out,
             open(err_log, "w") as err,
         ):
-            # Tee stdout to the console and the log
+            # Avoid `with Popen` and read stdout on a daemon thread so a child
+            # stuck in the GPU driver or holding stdout open never hangs the suite.
             proc = subprocess.Popen(
                 job.cmd,
                 stdout=subprocess.PIPE,
@@ -206,20 +290,37 @@ def run_jobs(args, jobs):
                 env=job.env,
                 cwd=job.cwd,
                 text=True,
+                start_new_session=(os.name != "nt"),
             )
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                out.write(line)
-            rc = proc.wait()
-            if rc == 5 and job.allow_empty:
+            reader = threading.Thread(
+                target=tee_stdout, args=(proc.stdout, out), daemon=True
+            )
+            reader.start()
+            try:
+                rc = proc.wait(timeout=job_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_group(proc)
+                try:
+                    rc = proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    err.write(
+                        f"\nERROR: pid {proc.pid} did not exit after SIGKILL (uninterruptible); abandoned\n"
+                    )
+                    rc = -signal.SIGKILL
+                err.write(f"\nERROR: killed after --job-timeout {args.job_timeout}s\n")
+            else:
+                kill_process_group(proc)
+            reader.join(timeout=5)
+            if rc == 5 and job.allow_empty and not timed_out:
                 rc = 0
             if rc != 0:
                 err.write(job.label + "\n")
+                ensure_error_xml(job, rc, timed_out, args.job_timeout)
         print("::endgroup::", flush=True)
         failed += rc != 0
-        log(
-            f"[{i}/{len(jobs)}] [{'PASS' if rc == 0 else 'FAIL'}] {job.label} ({elapsed(start)})"
-        )
+        status = "TIMEOUT" if timed_out else ("PASS" if rc == 0 else "FAIL")
+        log(f"[{i}/{len(jobs)}] [{status}] {job.label} ({elapsed(start)})")
     log(
         f"[SUMMARY] {args.ut_name}: {len(jobs)} runs, {len(jobs) - failed} passed, "
         f"{failed} failed in {elapsed(start_all)}"
@@ -279,6 +380,7 @@ def inductor_jobs(args, env, files):
                 job_env, extra = single_worker(file_env, args.gpus[:1])
             else:
                 job_env, extra = worker_per_card(args, file_env, args.gpus)
+            xml = xml_dir / f"{args.ut_name}_{name}.xml"
             cmd = [
                 sys.executable,
                 "-m",
@@ -288,9 +390,11 @@ def inductor_jobs(args, env, files):
                 marker,
                 *INDUCTOR_PYTEST_ARGS,
                 *extra,
-                f"--junit-xml-reruns={xml_dir / f'{args.ut_name}_{name}.xml'}",
+                f"--junit-xml-reruns={xml}",
             ]
-            jobs.append(Job(name, label, cmd, job_env, test_dir, allow_empty=True))
+            jobs.append(
+                Job(name, label, cmd, job_env, test_dir, allow_empty=True, xml=xml)
+            )
     return jobs
 
 
@@ -312,11 +416,13 @@ def distributed_files(args):
 def distributed_gpus(gpus):
     """The largest contiguous run of complete 4-GPU groups (0-3, 4-7, ...) in gpus,
     cut to a power-of-two number of groups."""
-    bad = [g for g in gpus if not g.isdigit()]
+    bad = [g for g in gpus if not (g.isascii() and g.isdigit())]
     if bad:
         raise RuntimeError(f"distributed needs integer GPU ids, got {','.join(bad)}")
     ids = {int(g) for g in gpus}
-    groups = sorted({i // 4 for i in ids if all(i // 4 * 4 + k in ids for k in range(4))})
+    groups = sorted(
+        {i // 4 for i in ids if all(i // 4 * 4 + k in ids for k in range(4))}
+    )
     best, run = [], []
     for group in groups:
         run = run + [group] if run and group == run[-1] + 1 else [group]
@@ -382,7 +488,11 @@ CATEGORIES = {
 }
 
 
-def parse_args():
+def split_gpus(spec):
+    return list(dict.fromkeys(g.strip() for g in (spec or "").split(",") if g.strip()))
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -413,6 +523,12 @@ def parse_args():
         help="default/distributed: test files instead of the issue list",
     )
     parser.add_argument(
+        "--job-timeout",
+        type=int,
+        default=int(os.environ.get("UPSTREAM_UT_JOB_TIMEOUT", "14400")),
+        help="seconds before one pytest run is killed and the suite moves on (0 disables; default: 14400)",
+    )
+    parser.add_argument(
         "--repo", default="intel/torch-xpu-ops", help="owner/repo of the tracking issue"
     )
     parser.add_argument("--issue", type=int, default=5205, help="tracking issue number")
@@ -422,22 +538,23 @@ def parse_args():
     parser.add_argument(
         "--dry-run", action="store_true", help="print what would run and exit"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
+    if args.job_timeout < 0:
+        parser.error("--job-timeout must be >= 0")
     args.ut_name = args.ut_name or f"upstream_{args.category}"
     args.log_dir = args.log_dir or Path("ut_log") / args.ut_name
     args.gpus_given = args.gpus is not None
-    default_gpus = os.environ.get("ZE_AFFINITY_MASK") or (
-        "0,1,2,3,4,5,6,7" if args.category == "distributed" else "0"
-    )
-    # Dedupe so each GPU gets exactly one worker
-    args.gpus = list(
-        dict.fromkeys(
-            g.strip() for g in (args.gpus or default_gpus).split(",") if g.strip()
+    if args.gpus_given:
+        # Dedupe so each GPU gets exactly one worker
+        args.gpus = split_gpus(args.gpus)
+        if not args.gpus:
+            parser.error("--gpus has no GPU ids")
+    else:
+        default_gpus = "0,1,2,3,4,5,6,7" if args.category == "distributed" else "0"
+        args.gpus = split_gpus(os.environ.get("ZE_AFFINITY_MASK")) or split_gpus(
+            default_gpus
         )
-    )
-    if not args.gpus:
-        parser.error("--gpus has no GPU ids")
     return args
 
 

@@ -21,6 +21,17 @@ fail_test = []
 
 # xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS
 XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+XDIST_FLAG_OPTS = (
+    "-d",
+    "--distload",
+    "--disteach",
+    "--distno",
+    "--loadscope",
+    "--loadfile",
+    "--loadgroup",
+    "--worksteal",
+)
+XDIST_EQ_PREFIXES = tuple(f"{o}=" for o in XDIST_VALUE_OPTS)
 
 
 def strip_xdist(addopts):
@@ -32,7 +43,7 @@ def strip_xdist(addopts):
         if tok in XDIST_VALUE_OPTS:
             i += 2
             continue
-        if tok == "-d" or tok.startswith(tuple(f"{o}=" for o in XDIST_VALUE_OPTS)):
+        if tok in XDIST_FLAG_OPTS or tok.startswith(XDIST_EQ_PREFIXES):
             i += 1
             continue
         if re.fullmatch(r"-n\S+", tok):
@@ -45,12 +56,9 @@ def strip_xdist(addopts):
 
 def distributed_group(mask):
     """First complete 4-GPU group (0-3, 4-7, ...) in mask."""
-    gpus = list(
-        dict.fromkeys(
-            g.strip() for g in (mask or "0,1,2,3,4,5,6,7").split(",") if g.strip()
-        )
-    )
-    bad = [g for g in gpus if not g.isdigit()]
+    raw = mask if mask and mask.strip() else "0,1,2,3,4,5,6,7"
+    gpus = list(dict.fromkeys(g.strip() for g in raw.split(",") if g.strip()))
+    bad = [g for g in gpus if not (g.isascii() and g.isdigit())]
     if bad:
         raise RuntimeError(f"distributed needs integer GPU ids, got {','.join(bad)}")
     ids = {int(g) for g in gpus}
@@ -58,16 +66,17 @@ def distributed_group(mask):
         {i // 4 for i in ids if all(i // 4 * 4 + k in ids for k in range(4))}
     )
     if not groups:
+        got = ",".join(gpus) or raw.strip()
         raise RuntimeError(
-            f"distributed needs a complete 4-GPU group (0-3, 4-7, ...), got {','.join(gpus)}"
+            f"distributed needs a complete 4-GPU group (0-3, 4-7, ...), got {got}"
         )
     base = groups[0] * 4
     return [str(base + k) for k in range(4)]
 
 
 # -rA prints PASSED lines when PYTEST_ADDOPTS is not set; always run in one xdist worker (-n 1).
-addopts = os.environ.get("PYTEST_ADDOPTS") or "-rA"
-os.environ["PYTEST_ADDOPTS"] = shlex.join([*strip_xdist(addopts), "-n", "1"])
+rest = strip_xdist(os.environ.get("PYTEST_ADDOPTS"))
+os.environ["PYTEST_ADDOPTS"] = shlex.join([*(rest or ["-rA"]), "-n", "1"])
 
 pipelining = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "../../../../test/distributed/pipelining")
