@@ -60,6 +60,11 @@ gpu_memory_monitor_enabled: bool = True
 # monitor kills it. Mutable at runtime via the --task-timeout CLI arg.
 task_timeout_seconds: int = 10800
 
+# Cooldown (seconds) after killing a faulted/OOM/timed-out benchmark subprocess so
+# the kernel xe/i915 driver finishes async DRM fd close and BCS VRAM teardown
+# before the replacement worker initializes the same GPU.
+worker_restart_cooldown_seconds: float = 2.0
+
 # Patterns that trigger process kill when detected in output or GPU metrics.
 # Text patterns are matched case-insensitively; "Memory>N" triggers GPU memory
 # utilisation polling with threshold N.
