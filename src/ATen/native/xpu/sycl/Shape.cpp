@@ -717,8 +717,11 @@ struct alignas(N) OpaqueType {
 
 namespace {
 
-// TODO: refine the kCatMaxDims and kCatMaxInputs limits. Cases exceeding them
-// fall back to the existing cat kernels.
+// kCatMaxInputs: each input adds 48 B to CatParams; 32 inputs take 1624 B,
+// within the 2 KB kernel-argument limit (max 25 inputs in tested models).
+// kCatMaxDims: max rank after merging contiguous dims is 5 in tested models.
+// TODO: refine these two limits. Cases exceeding them fall back to the
+// existing cat kernels.
 constexpr int kCatMaxDims = 6;
 constexpr int kCatMaxInputs = 32;
 constexpr int kCatGroupSize = 256;
