@@ -240,9 +240,6 @@ def test_ut_case_blockers_ask_ut_check(monkeypatch):
     # anything besides UT cases blocks without asking ut-check
     calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW, "job `lint` failure"], []))
     assert len(calls) == 1 and "`ut-check` judges" not in calls[0][-1]
-    # ut-check found them related: blocked, not asked again
-    calls = run_promote(monkeypatch, ["in progress"], PASSED + ut_status("failure"), (False, [UT_NEW], []))
-    assert len(calls) == 1 and "CI blocks" in calls[0][-1]
 
 
 def test_ut_check_unrelated_promotes_and_flags_reviewers(monkeypatch):
@@ -253,9 +250,9 @@ def test_ut_check_unrelated_promotes_and_flags_reviewers(monkeypatch):
 
 def test_disputed_review_promotes_and_flags_reviewers(monkeypatch):
     disputed = [{"context": "bot-review", "state": "success",
-                 "description": "No blocking issues; author disputed findings (review started 2026-11-20T07:00:00Z)"}]
+                 "description": "Author disputed findings (review started 2026-11-20T07:00:00Z)"}]
     calls = run_promote(monkeypatch, ["in progress"], disputed, (False, [], []))
-    assert "**Disputed**" in calls[-1][-1] and "Reviewers, please check" in calls[-1][-1]
+    assert "dispute" in calls[-1][-1] and "Reviewers, please check" in calls[-1][-1]
     assert "Reviewers, please check" not in run_promote(monkeypatch, ["in progress"], PASSED, (False, [], []))[-1][-1]
 
 

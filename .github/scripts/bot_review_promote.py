@@ -20,7 +20,8 @@ Like pytorch's Dr.CI promotion, all of these must hold on the PR's head commit:
 Like Dr.CI's AI_NOT_RELATED, when the only blockers are individual UT cases,
 `@torchxpubot ut-check` is asked to judge them; if it finds them all unrelated
 to the PR (`bot-ut-check` status success), they do not block, and the
-promotion comment lists them for the human reviewers to confirm.
+promotion comment lists them for the human reviewers to confirm. Likewise a
+review the author disputed (`@torchxpubot dispute`) passes, flagged for them.
 
 Run when the review is posted and when `pull` completes; whichever comes last
 decides. Usage:
@@ -47,6 +48,7 @@ from pathlib import Path
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
 UT_CHECK_CONTEXT = "bot-ut-check"
+DISPUTED = "Author disputed"  # `bot-review` description set by `@torchxpubot dispute`
 # One failing UT case (`category,class,test`), as written by ut_group_blockers;
 # the only kind of blocker ut-check may judge unrelated.
 UT_CASE_BLOCKER = re.compile(r"^UT `[^`]*,[^`]*`: ")
@@ -452,23 +454,20 @@ def promote(repo, pr_number):
     if pending:
         print("CI has not finished; promotion waits for it")
         return
-    unrelated = []
+    unrelated, ut_note = [], ""
     if blockers and all(UT_CASE_BLOCKER.match(b) for b in blockers):
-        ut_check = statuses.get(UT_CHECK_CONTEXT)
-        if ut_check and ut_check["state"] == "success":
+        if statuses.get(UT_CHECK_CONTEXT, {}).get("state") == "success":
             unrelated, blockers = blockers, []
-        elif not ut_check:
-            # Its post job sets `bot-ut-check` and runs this script again.
+        else:
+            # Once per commit; its post job sets `bot-ut-check` (only if
+            # unrelated) and runs this script again.
             comment_once(repo, pr_number, sha, "ut-check",
-                         f"{BOT_COMMAND} ut-check\n\n_Automated: judging whether the new UT failures "
-                         "below are related to this PR._")
+                         f"{BOT_COMMAND} ut-check\n\n_Automated: are the new UT failures related to this PR?_")
+            ut_note = " If `ut-check` judges all of these unrelated to this PR, they stop blocking."
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])
         more = f"\n- ... and {len(blockers) - 30} more" if len(blockers) > 30 else ""
-        ut_note = (" Only UT cases block: `ut-check` judges whether they are related to this PR; "
-                   "if it finds none related, the PR still moves to `ready for review`."
-                   if all(UT_CASE_BLOCKER.match(b) for b in blockers) else "")
         # Keyed by the reasons too, so a rerun that changes them is reported again.
         digest = hashlib.sha1("\n".join(blockers).encode()).hexdigest()[:8]
         comment_once(repo, pr_number, sha, f"ci:{digest}",
@@ -492,10 +491,9 @@ def promote(repo, pr_number):
                          "to this PR; confirm that before approving:\n"
                          + "\n".join(f"  - {u}" for u in unrelated[:10])
                          + ("\n  - ..." if len(unrelated) > 10 else ""))
-    if "disputed" in (status.get("description") or ""):
-        attention.append("The author disputed blocking findings of the bot review, and the review could not "
-                         "refute them, so they did not block. They are listed under **Disputed** in the "
-                         "latest bot review; decide whether the author's reasoning holds.")
+    if (status.get("description") or "").startswith(DISPUTED):
+        attention.append("The author disputed the bot review's blocking findings (`@torchxpubot dispute`); "
+                         "the bot did not judge the reason. Decide whether it holds.")
     if attention:
         note += "\n\n**Reviewers, please check:**\n" + "\n".join(f"- {a}" for a in attention)
     comment_once(repo, pr_number, sha, "promoted",
