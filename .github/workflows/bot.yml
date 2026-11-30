@@ -1307,9 +1307,6 @@ jobs:
               body: `\`${date}\` [\`review\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${{ needs.parse-command.outputs.pr_number }} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
             });
 
-  # Like `review`: the model reads test output that PR code produced, so it
-  # gets a read-only token; the comment, the `bot-ut-check` status read by
-  # bot_review_promote.py, and promotion are in `ut-check-post`.
   ut-check:
     needs: parse-command
     runs-on: ubuntu-latest
@@ -1395,11 +1392,9 @@ jobs:
               issue_number: ${{ needs.parse-command.outputs.pr_number }},
               body: header + foldDetails(result.result, core.warning) + footer
             });
-            // Read by bot_review_promote.py: `unrelated` lets new UT failures stop
-            // blocking `ready for review`. Only success is written, so it never
-            // blocks merging.
-            const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} })).data;
+            // Read by bot_review_promote.py; only success is written, so it never blocks merging.
             if (parseGate(result.result) === 'unrelated') {
+              const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} })).data;
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: pr.head.sha, context: 'bot-ut-check', target_url: jobUrl,
                 state: 'success', description: 'New UT failures judged unrelated to the PR'

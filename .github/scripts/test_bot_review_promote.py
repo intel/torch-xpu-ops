@@ -236,10 +236,10 @@ def test_ut_case_blockers_ask_ut_check(monkeypatch):
     calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW], []))
     bodies = [c[-1] for c in calls]
     assert bodies[0].startswith("body=@torchxpubot ut-check\n")         # a bot command starts the comment
-    assert "CI blocks" in bodies[1] and "`ut-check` judges" in bodies[1]
+    assert "CI blocks" in bodies[1]
     # anything besides UT cases blocks without asking ut-check
     calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW, "job `lint` failure"], []))
-    assert len(calls) == 1 and "`ut-check` judges" not in calls[0][-1]
+    assert len(calls) == 1 and "CI blocks" in calls[0][-1]
 
 
 def test_ut_check_unrelated_promotes_and_flags_reviewers(monkeypatch):

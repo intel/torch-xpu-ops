@@ -17,11 +17,8 @@ Like pytorch's Dr.CI promotion, all of these must hold on the PR's head commit:
     nightly ran is UNKNOWN; both block, as does any other failed job (lint,
     build, a crashed or cancelled test job -- rerun those).
 
-Like Dr.CI's AI_NOT_RELATED, when the only blockers are individual UT cases,
-`@torchxpubot ut-check` is asked to judge them; if it finds them all unrelated
-to the PR (`bot-ut-check` status success), they do not block, and the
-promotion comment lists them for the human reviewers to confirm. Likewise a
-review the author disputed (`@torchxpubot dispute`) passes, flagged for them.
+UT cases that `@torchxpubot ut-check` judged unrelated, and a bot review the
+author disputed, do not block; the promotion comment flags them to reviewers.
 
 Run when the review is posted and when `pull` completes; whichever comes last
 decides. Usage:
@@ -452,16 +449,14 @@ def promote(repo, pr_number):
     if pending:
         print("CI has not finished; promotion waits for it")
         return
-    unrelated, ut_note = [], ""
+    unrelated = []
     if blockers and all(UT_CASE_BLOCKER.match(b) for b in blockers):
         if statuses.get(UT_CHECK_CONTEXT, {}).get("state") == "success":
             unrelated, blockers = blockers, []
         else:
-            # Once per commit; its post job sets `bot-ut-check` (only if
-            # unrelated) and runs this script again.
+            # Once per commit; ut-check sets `bot-ut-check` if unrelated and reruns this.
             comment_once(repo, pr_number, sha, "ut-check",
-                         f"{BOT_COMMAND} ut-check\n\n_Automated: are the new UT failures related to this PR?_")
-            ut_note = " If `ut-check` judges all of these unrelated to this PR, they stop blocking."
+                         f"{BOT_COMMAND} ut-check\n\n_Automated: if these UT failures are unrelated, they stop blocking._")
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])
@@ -473,7 +468,7 @@ def promote(repo, pr_number):
                      f"{shown}{more}\n\n\"On main\" means the build-from-source nightly closest to your "
                      "merge-base. Fix new failures and push; failures that also fail in a recent "
                      "nightly are not counted. Rerun jobs that failed "
-                     f"for infrastructure reasons (`@torchxpubot rerun failed`).{ut_note}")
+                     "for infrastructure reasons (`@torchxpubot rerun failed`).")
         return
     gh("api", f"repos/{repo.name}/issues/{pr_number}/labels", "-f", f"labels[]={READY}")
     gh("api", "-X", "DELETE",
