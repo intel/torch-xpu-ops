@@ -778,17 +778,13 @@ inline void cat_next_row(const CatParams<N>& p, uint32_t e, uint32_t* c) {
   }
 }
 
-// Output-driven cat: each work-item writes V consecutive output units of U
-// bytes as one aligned store and gathers them from the input holding them,
-// so sub-group stores cover whole cache lines whatever the inputs' widths
-// (the input-driven kernels below write per-input stripes, which turn into
-// partial-line writes for narrow slices, e.g. channels-last cat along C).
-// kRegInputs > 0: up to kRegInputs inputs, whose metadata is selected from
-// the kernel parameters by a branch-free blend (a dynamic index would move
-// them to private memory). kRegInputs == 0: up to kCatMaxInputs inputs, whose
-// metadata is staged in SLM.
-// kWrap: a vector may run past the end of an output row.
-// CatGather holds the per-work-item gather; cat_gather_kernel is the kernel.
+// Output-driven cat gathers V units of U bytes per vector and
+// writes them with an aligned store, avoiding partial cache-line
+// writes caused by narrow input slices.
+// kRegInputs > 0: branch-free register metadata selection,
+// avoiding private memory from dynamic indexing.
+// kRegInputs == 0: metadata staged in SLM.
+// kWrap: allow output vectors to cross row boundaries.
 template <int U, int V, bool kWrap, int kRegInputs>
 struct CatGather {
   using T = OpaqueType<U>;
