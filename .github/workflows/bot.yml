@@ -1212,7 +1212,7 @@ jobs:
               ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
               : !ready
               ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
-                `If you disagree with a finding, comment \`@torchxpubot dispute <reason>\`: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
+                `If, after careful consideration, you are confident a finding is wrong, comment \`@torchxpubot dispute <reason>\` with a concrete technical reason: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
               : !inGate
               ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
               : pr.head.sha !== sha
