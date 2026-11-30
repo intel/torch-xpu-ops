@@ -42,6 +42,7 @@ from pathlib import Path
 import pytest
 
 _WORKER_RESTART_CODE = 101
+_DEFAULT_COOLDOWN_SEC = 2.0
 
 _worker_id = None
 _diag_dir = None
@@ -75,6 +76,16 @@ patterns = [
     re.compile(r"failed on setup with.*crashed while running"),
     re.compile(r"out.*of.*memory"),
 ]
+
+
+def _restart_cooldown_sec():
+    raw = os.environ.get("XPU_WORKER_RESTART_COOLDOWN_SEC")
+    if raw is None:
+        return _DEFAULT_COOLDOWN_SEC
+    try:
+        return max(0.0, min(30.0, float(raw)))
+    except ValueError:
+        return _DEFAULT_COOLDOWN_SEC
 
 _PY_FRAME_RE = re.compile(
     r'File "([^"]+)", line (\d+), in ([^\n]+)'
@@ -414,6 +425,10 @@ def pytest_configure(config):
     env_dir = (
         workerinput.get("xpu_diag_dir") if isinstance(workerinput, dict) else None
     ) or os.environ.get("PYTEST_XPU_DIAG_DIR")
+    # A pytest launched by a test inside a worker must not adopt the parent's diag
+    # dir: its unconfigure cleanup would SIGKILL every sibling xdist worker.
+    if not _worker_id and os.environ.get("PYTEST_XPU_WORKER_PID"):
+        env_dir = None
     if env_dir:
         _diag_dir = Path(env_dir)
         _diag_dir.mkdir(parents=True, exist_ok=True)
@@ -669,6 +684,11 @@ class _WorkerExitPlugin:
             kill_worker_descendants(os.getpid())
             sys.stderr.write(f"\n!RESTART {_worker_id} {report.nodeid}\n")
             sys.stderr.flush()
+            # Let the xe driver finish async DRM fd close / VRAM page-table
+            # teardown before xdist respawns a worker on the same card.
+            cooldown = _restart_cooldown_sec()
+            if cooldown > 0:
+                time.sleep(cooldown)
             os._exit(_WORKER_RESTART_CODE)
 
 

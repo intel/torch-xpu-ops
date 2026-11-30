@@ -4,6 +4,8 @@ import csv
 import os
 import queue
 import shlex
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -20,6 +22,70 @@ from .monitor import (
     get_host_memory_utilization,
     parse_memory_threshold,
 )
+
+
+def _terminate_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> None:
+    """Terminate *proc* and its entire process group cleanly (SIGTERM then SIGKILL).
+
+    Benchmark tasks run through ``numactl ... python`` and spawn Triton/Inductor/DataLoader
+    child processes that inherit ``/dev/dri/renderD*`` FDs. Killing only ``proc.pid`` leaves
+    children holding GPU contexts open while SIGKILL without SIGTERM forces abrupt kernel
+    BCS page-table teardown.
+    """
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        with suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                proc.kill()
+            return
+
+    pgid = None
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(proc.pid)
+
+    if pgid is not None and pgid > 1:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGTERM)
+    else:
+        with suppress(OSError):
+            proc.terminate()
+
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    if proc.poll() is None:
+        if pgid is not None and pgid > 1:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        with suppress(OSError):
+            proc.kill()
+
+
+def _is_gpu_card_healthy(card: int, device: str) -> bool:
+    """Verify *card* is still enumerated by OpenCL/Level Zero after a fatal task kill."""
+    if IS_WINDOWS or device == "cpu" or shutil.which("clinfo") is None:
+        return True
+    env = {**os.environ, "ZE_AFFINITY_MASK": str(card)}
+    try:
+        res = subprocess.run(
+            ["clinfo", "--list"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if res.returncode != 0:
+        return False
+    return any("Graphics" in line and " UHD " not in line for line in res.stdout.splitlines())
 
 
 def _build_cmd_list(cmd: str, cmd_prefix: str) -> tuple[list[str], str]:
@@ -128,6 +194,8 @@ def run_single(
     }
     if IS_WINDOWS:
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
 
     log_f = None
     try:
@@ -171,10 +239,10 @@ def run_single(
                     if pattern.startswith("Memory>"):
                         continue
                     if pattern.lower() in content:
-                        log(f"Detected '{pattern}' — killing process", level="WARN", worker=worker_id)
+                        log(f"Detected '{pattern}' — terminating process tree", level="WARN", worker=worker_id)
                         with kill_reason_lock:
                             kill_reason[0] = pattern
-                        proc.kill()
+                        _terminate_process_tree(proc)
                         return
 
             if memory_threshold is not None:
@@ -189,21 +257,21 @@ def run_single(
                 if mem_util is not None and mem_util >= memory_threshold:
                     mem_kind = "Host" if device == "cpu" else "GPU"
                     log(
-                        f"{mem_kind} memory {mem_util:.2%} >= threshold {memory_threshold:.0%} — killing process",
+                        f"{mem_kind} memory {mem_util:.2%} >= threshold {memory_threshold:.0%} — terminating process tree",
                         level="WARN", worker=worker_id,
                     )
                     with kill_reason_lock:
                         kill_reason[0] = f"Memory>{memory_threshold}"
-                    proc.kill()
+                    _terminate_process_tree(proc)
                     return
 
             time.sleep(3)
 
         if proc.poll() is None:
-            log("Monitor deadline reached — killing process", level="WARN", worker=worker_id)
+            log("Monitor deadline reached — terminating process tree", level="WARN", worker=worker_id)
             with kill_reason_lock:
                 kill_reason[0] = "timeout"
-            proc.kill()
+            _terminate_process_tree(proc)
 
     reader_thread = threading.Thread(target=_output_reader, daemon=True)
     monitor_thread = threading.Thread(target=_error_monitor, daemon=True)
@@ -317,9 +385,26 @@ def run_all(
             results.put((task, success, test_result, kill_reason))
 
             # A kill (error pattern / OOM / timeout) may leave this worker's
-            # device or process state dirty. Retire this worker and start a
-            # fresh replacement with the same id/card to drain remaining tasks.
+            # device or process state dirty. Give the kernel driver time to
+            # complete async BCS VRAM page-table cleanup, verify the GPU did not
+            # wedge, and only respawn on this card if it is still responsive
+            # (unless this is the last surviving worker).
             if kill_reason:
+                cooldown = getattr(config, "worker_restart_cooldown_seconds", 2.0)
+                if cooldown > 0:
+                    time.sleep(cooldown)
+                if not _is_gpu_card_healthy(card, device):
+                    with threads_lock:
+                        other_alive = sum(
+                            1 for t in all_threads if t is not threading.current_thread() and t.is_alive()
+                        )
+                    if other_alive > 0:
+                        log(
+                            f"GPU {card} unresponsive after '{kill_reason}' — retiring worker so healthy GPUs drain remaining tasks",
+                            level="ERROR",
+                            worker=worker_id,
+                        )
+                        return
                 log(
                     f"Worker killed on '{kill_reason}' — starting replacement worker",
                     level="WARN", worker=worker_id,
