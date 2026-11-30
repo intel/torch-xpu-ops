@@ -89,8 +89,8 @@ RUN echo "ALL ALL=(ALL:ALL) NOPASSWD: ALL" |tee /etc/sudoers.d/nopasswd && \
 # Verify sudoers syntax (important for safety)
 RUN sudo visudo -c
 
-# Create necessary directories with proper permissions
-RUN mkdir -p /workspace && chmod 777 -R /opt /workspace
+# Create necessary directories with proper permissions for non-root CI users (UID 1000/1001)
+RUN mkdir -p /workspace /github/home && chmod 777 -R /opt /workspace /github
 # Set working directory
 WORKDIR /workspace
 

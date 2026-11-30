@@ -63,8 +63,8 @@ jobs:
       image: intelgpu/ubuntu-24.04-lts2:2523.40
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
               -e ZE_AFFINITY_MASK
       env:
         WORK_DIR: 'accelerate'
@@ -171,4 +171,4 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown 1000:1000 /__w /github ./ -R
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./

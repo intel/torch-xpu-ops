@@ -41,8 +41,9 @@ jobs:
       image: intelgpu/ubuntu-24.04-lts2:2523.40
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_ADMIN --shm-size=8g --privileged
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
+              -v /sys/devices:/sys/devices:rw
               -e ZE_AFFINITY_MASK
     steps:
       - name: Checkout torch-xpu-ops
@@ -75,7 +76,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          chown 1000:1000 /__w /github ./ -R
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
       - name: Upload Inductor XPU OP benchmark Log
         if: always()
         uses: actions/upload-artifact@v7
