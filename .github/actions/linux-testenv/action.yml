@@ -34,14 +34,12 @@ runs:
         INSTALL_BASE: ${{ github.action_path }}/../../../.ci/docker/common/install_base.sh
       run: |
         if [ ! -f /.dockerenv ]; then
-          bash "${{ github.action_path }}/../../scripts/setup-container-user.sh"
           echo "Not in a container, keeping the host packages"
           exit 0
         fi
         SUDO=""
         [ "$(id -u)" -eq 0 ] || SUDO="sudo -E"
         ${SUDO} bash "${INSTALL_BASE}"
-        ${SUDO} bash "${{ github.action_path }}/../../scripts/setup-container-user.sh"
     - name: Check runner
       shell: bash -xe {0}
       run: |
