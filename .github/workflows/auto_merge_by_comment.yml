@@ -157,8 +157,8 @@ jobs:
             const acceptableConclusions = new Set(['success', 'skipped', 'neutral']);
             const failedChecks = latestChecks
               .filter(c => !acceptableConclusions.has(c.conclusion));
-            // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-            const blockingStatuses = statuses.data.statuses.filter(s => s.context !== 'bot-review');
+            // `bot-review` and `bot-ut-check` record the bot review gate for promotion only; they never block merging.
+            const blockingStatuses = statuses.data.statuses.filter(s => !['bot-review', 'bot-ut-check'].includes(s.context));
             const statusFailed = blockingStatuses.some(s => s.state !== 'success');
 
             if (failedChecks.length > 0 || statusFailed) {

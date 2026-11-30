@@ -151,7 +151,12 @@ A `role_name` of `triage`, `write`, `maintain` or `admin` means a maintainer. If
 
 The review re-runs on every push, and the author is fixing what the last review asked for, so each round should leave fewer blocking findings, not new ones. When the PR already has an automated review:
 
-1. **Settle the earlier blocking findings first.** The earlier review is a single comment, so objections to a finding come as PR comments that name it. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD: drop the finding only if the claim holds, otherwise report it again and address the reply.
+1. **Settle the earlier blocking findings first.** The earlier review is a single comment, so objections to a finding come as PR comments that name it. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD:
+   - the claim holds: drop the finding;
+   - the code at HEAD refutes it (a concrete counterexample, a misread line, a fix that is not there): report the finding again, still blocking, and say what refutes the reply;
+   - you cannot refute it (a specific, technical reason: a design trade-off, upstream parity, a constraint you cannot verify from the code): list the finding under **Disputed**. It no longer blocks. A bare disagreement or a promise to fix later is not a reason: keep that finding blocking.
+
+   An unaddressed maintainer comment never moves to Disputed.
 2. **Review what changed since the last review in full**, with the same scrutiny as a first review.
 3. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break); say why it was not raised before. Any other new point there is non-blocking, except an unaddressed maintainer comment, which always blocks (see "Maintainer Comments") whatever code it is on.
 4. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse.
@@ -234,6 +239,9 @@ What the PR does (1 sentence), then the overall verdict.
 
 ### Performance
 [Problems only]
+
+### Disputed
+[Only on a re-review, per "Re-reviews converge". For each: the finding, the author's reason (link the comment), and what still worries you. Human reviewers decide; these do not count as blocking.]
 
 ### Recommendation
 **Approve** / **Request Changes** / **Needs Discussion**

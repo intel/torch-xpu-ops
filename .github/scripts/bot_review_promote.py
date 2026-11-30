@@ -17,6 +17,11 @@ Like pytorch's Dr.CI promotion, all of these must hold on the PR's head commit:
     nightly ran is UNKNOWN; both block, as does any other failed job (lint,
     build, a crashed or cancelled test job -- rerun those).
 
+Like Dr.CI's AI_NOT_RELATED, when the only blockers are individual UT cases,
+`@torchxpubot ut-check` is asked to judge them; if it finds them all unrelated
+to the PR (`bot-ut-check` status success), they do not block, and the
+promotion comment lists them for the human reviewers to confirm.
+
 Run when the review is posted and when `pull` completes; whichever comes last
 decides. Usage:
 
@@ -41,6 +46,10 @@ from pathlib import Path
 
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
+UT_CHECK_CONTEXT = "bot-ut-check"
+# One failing UT case (`category,class,test`), as written by ut_group_blockers;
+# the only kind of blocker ut-check may judge unrelated.
+UT_CASE_BLOCKER = re.compile(r"^UT `[^`]*,[^`]*`: ")
 MAINTAINER_ROLES = {"triage", "write", "maintain", "admin"}
 UNKNOWN_ROLE = "unknown"  # permission lookup failed
 BOT_LOGINS = {"torchxpubot"}
@@ -404,11 +413,12 @@ def request_reviewers(repo, pr):
 
 
 def comment_once(repo, pr, sha, kind, body):
+    # Marker last: a bot command in `body` must start the comment.
     marker = f"<!-- bot-review-promote:{kind}:{sha} -->"
     existing = api_items(f"repos/{repo.name}/issues/{pr}/comments?per_page=100")
     if any(marker in (c.get("body") or "") for c in existing):
         return
-    gh("api", f"repos/{repo.name}/issues/{pr}/comments", "-f", f"body={marker}\n{body}")
+    gh("api", f"repos/{repo.name}/issues/{pr}/comments", "-f", f"body={body}\n{marker}")
 
 
 def promote(repo, pr_number):
@@ -418,8 +428,11 @@ def promote(repo, pr_number):
         print("not an `in progress` PR in the gate; nothing to do")
         return
     sha = pr["head"]["sha"]
-    status = next((s for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]
-                   if s["context"] == STATUS_CONTEXT), None)
+    # Newest first, so the first status per context is the current one.
+    statuses = {}
+    for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]:
+        statuses.setdefault(s["context"], s)
+    status = statuses.get(STATUS_CONTEXT)
     if not status or status["state"] != "success":
         print(f"bot review has not passed on {sha}")
         return
@@ -439,10 +452,23 @@ def promote(repo, pr_number):
     if pending:
         print("CI has not finished; promotion waits for it")
         return
+    unrelated = []
+    if blockers and all(UT_CASE_BLOCKER.match(b) for b in blockers):
+        ut_check = statuses.get(UT_CHECK_CONTEXT)
+        if ut_check and ut_check["state"] == "success":
+            unrelated, blockers = blockers, []
+        elif not ut_check:
+            # Its post job sets `bot-ut-check` and runs this script again.
+            comment_once(repo, pr_number, sha, "ut-check",
+                         f"{BOT_COMMAND} ut-check\n\n_Automated: judging whether the new UT failures "
+                         "below are related to this PR._")
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])
         more = f"\n- ... and {len(blockers) - 30} more" if len(blockers) > 30 else ""
+        ut_note = (" Only UT cases block: `ut-check` judges whether they are related to this PR; "
+                   "if it finds none related, the PR still moves to `ready for review`."
+                   if all(UT_CASE_BLOCKER.match(b) for b in blockers) else "")
         # Keyed by the reasons too, so a rerun that changes them is reported again.
         digest = hashlib.sha1("\n".join(blockers).encode()).hexdigest()[:8]
         comment_once(repo, pr_number, sha, f"ci:{digest}",
@@ -450,7 +476,7 @@ def promote(repo, pr_number):
                      f"{shown}{more}\n\n\"On main\" means the build-from-source nightly closest to your "
                      "merge-base. Fix new failures and push; failures that also fail in a recent "
                      "nightly are not counted. Rerun jobs that failed "
-                     "for infrastructure reasons (`@torchxpubot rerun failed`).")
+                     f"for infrastructure reasons (`@torchxpubot rerun failed`).{ut_note}")
         return
     gh("api", f"repos/{repo.name}/issues/{pr_number}/labels", "-f", f"labels[]={READY}")
     gh("api", "-X", "DELETE",
@@ -460,6 +486,18 @@ def promote(repo, pr_number):
     if tolerated:
         note += (f" {len(tolerated)} CI failure(s) also fail on main or are flaky there and were not counted: "
                 + ", ".join(f"`{t}`" for t in tolerated[:10]) + (" ..." if len(tolerated) > 10 else ""))
+    attention = []
+    if unrelated:
+        attention.append(f"{len(unrelated)} UT failure(s) pass on main but `ut-check` judged them unrelated "
+                         "to this PR; confirm that before approving:\n"
+                         + "\n".join(f"  - {u}" for u in unrelated[:10])
+                         + ("\n  - ..." if len(unrelated) > 10 else ""))
+    if "disputed" in (status.get("description") or ""):
+        attention.append("The author disputed blocking findings of the bot review, and the review could not "
+                         "refute them, so they did not block. They are listed under **Disputed** in the "
+                         "latest bot review; decide whether the author's reasoning holds.")
+    if attention:
+        note += "\n\n**Reviewers, please check:**\n" + "\n".join(f"- {a}" for a in attention)
     comment_once(repo, pr_number, sha, "promoted",
                  f"Bot review passed and CI is clean: moved to `{READY}` for maintainers.{note}")
     print("promoted")
