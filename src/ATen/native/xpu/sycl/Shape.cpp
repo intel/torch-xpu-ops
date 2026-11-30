@@ -1062,9 +1062,13 @@ bool cat_merge_dims(const Tensor& out, int64_t dim, CatLayout& layout) {
   return true;
 }
 
-// Unit: the largest power of two (<= 16 bytes) dividing every byte offset
-// the kernel forms, so it moves U-byte units instead of elements. Needs
-// contiguous inner dims. Rescales the layout to units.
+// U is the largest power of two (up to 16 bytes) that divides all byte
+// offsets used by the kernel. Larger units require contiguous inner dims.
+// The layout is rescaled to U-byte units.
+// Each output vector is written with a single aligned U * V-byte store,
+// where V is selected by cat_pick_vector. Input data is loaded as a single
+// U * V-byte vector when contiguous, aligned, and within one input row;
+// otherwise, it is gathered using V individual U-byte loads.
 void cat_to_units(const Tensor& out, CatLayout& layout) {
   const int nin = layout.nin;
   const int nd = layout.nd;
