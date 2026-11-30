@@ -1045,7 +1045,11 @@ bool cat_merge_dims(const Tensor& out, int64_t dim, CatLayout& layout) {
     layout.cat_dim = d == dim ? nd : layout.cat_dim;
     size[nd] = n;
     for (int k = 0; k < layout.nin; ++k) {
-      stride[k][nd] = in[k]->stride(d);
+      // A size-1 input's cat-dim stride is arbitrary and never read (its
+      // coordinate is 0): 1 keeps an innermost cat dim contiguous, 0 adds no
+      // unit or vector constraint.
+      stride[k][nd] = d == dim && in[k]->size(d) == 1 ? (nd == 0 ? 1 : 0)
+                                                      : in[k]->stride(d);
     }
     ++nd;
   }
