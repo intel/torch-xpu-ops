@@ -105,9 +105,7 @@ jobs:
           python: ${{ inputs.python }}
           setup_gcc: 'true'
       - name: Detect devices
-        run: |
-          ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
-          bash "${{ github.workspace }}/.github/scripts/setup-container-user.sh"
+        run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
       - name: Checkout Accelerate
         uses: actions/checkout@v7
         with:
