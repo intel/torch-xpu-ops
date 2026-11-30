@@ -3,6 +3,7 @@
 
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
+#include <torch/csrc/distributed/c10d/Utils.hpp>
 
 #include <xccl/ProcessGroupXCCL.hpp>
 
@@ -12,6 +13,7 @@
 #include <c10/util/error.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -31,6 +33,50 @@ thread_local StoreExchange storeExchange = []() {
   return StoreExchange("XPUSymmetricMemory_" + std::to_string(nonce));
 }();
 
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+// Reserves the address range in the driver's GPU-only heap, where USM device
+// memory lives. Without a hint, Level Zero backs the range with a CPU mapping,
+// and oneCCL, which treats any address msync() accepts as host memory, then
+// runs XCCL collectives on these buffers from the CPU and faults. A hint
+// inside that heap, taken once per process from a small USM device
+// allocation, makes the driver reserve there; only the heap matters, since
+// the address itself is not honored.
+// TODO: Remove the hint and cpu_mapped() once the oneCCL that PyTorch XPU
+// uses classifies buffers with sycl::get_pointer_type (MLSL-5257, fixed in
+// oneCCL master but not in 2022.2.0).
+uintptr_t reserve_device_va(
+    size_t size,
+    const sycl::device& dev,
+    const sycl::context& ctx) {
+  namespace syclexp = sycl::ext::oneapi::experimental;
+  static const uintptr_t hint = [&] {
+    void* probe = sycl::malloc_device(1, dev, ctx);
+    TORCH_CHECK(probe, "XPUSymmetricMemory: failed to allocate a USM probe");
+    auto addr = reinterpret_cast<uintptr_t>(probe);
+    sycl::free(probe, ctx);
+    return addr & ~(uintptr_t(syclexp::get_mem_granularity(dev, ctx)) - 1);
+  }();
+  return syclexp::reserve_virtual_mem(hint, size, ctx);
+}
+
+// The test oneCCL 2022.2.0 uses to classify a buffer: an address that msync()
+// accepts is host memory to it (MLSL-5257).
+bool cpu_mapped(uintptr_t va) {
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  return msync(reinterpret_cast<void*>(va & ~(page - 1)), page, MS_ASYNC) == 0;
+}
+
+// Physical memory IPC is experimental and opt-in: set
+// TORCH_XPU_SYMM_MEM_PHYSICAL_IPC=1 on every rank. XCCL collectives on these
+// buffers can still fail with UR_RESULT_ERROR_OUT_OF_RESOURCES in oneCCL's
+// large all_gather kernel after enough earlier collectives in the process.
+bool physical_ipc_enabled() {
+  static const bool enabled =
+      getCvarBool({"TORCH_XPU_SYMM_MEM_PHYSICAL_IPC"}, false);
+  return enabled;
+}
+#endif
+
 } // namespace
 
 AllocationRef::AllocationRef(
@@ -45,10 +91,39 @@ AllocationRef::AllocationRef(
       device_idx(device_idx),
       local_allocation(local_allocation) {}
 
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+AllocationRef::AllocationRef(
+    void* ptr,
+    size_t block_size,
+    int device_idx,
+    bool local_allocation,
+    sycl::ext::oneapi::experimental::physical_mem physmem)
+    : ptr(ptr),
+      handle(ptr),
+      block_size(block_size),
+      device_idx(device_idx),
+      local_allocation(local_allocation),
+      physmem(std::move(physmem)) {}
+#endif
+
 AllocationRef::~AllocationRef() {
   if (is_finalizing()) {
     return;
   }
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+  if (physmem) {
+    // This process owns the mapping, whether the memory is local or imported.
+    namespace syclexp = sycl::ext::oneapi::experimental;
+    c10::Device local_device(c10::DeviceType::XPU, device_idx);
+    c10::DeviceGuard guard(local_device);
+    c10::xpu::syncStreamsOnDevice();
+    sycl::context ctx = physmem->get_context();
+    syclexp::unmap(ptr, block_size, ctx);
+    syclexp::free_virtual_mem(
+        reinterpret_cast<uintptr_t>(ptr), block_size, ctx);
+    return;
+  }
+#endif
   // Currently, we cannot free virtual memory exchanged from other device.
   // (SYCL `ipc_memory::close` is available but calling it during teardown
   // has been observed to hang on this stack; match the original L0 path
@@ -244,6 +319,20 @@ Block::Block(
       signal_pad_offset(signal_pad_offset),
       default_group_name(std::move(group_name)) {}
 
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+Block::~Block() {
+  // The only release of the exported handle: rendezvous() reuses it in every
+  // group, since the block cannot be exported again after a put. The spec
+  // says destroying the physical_mem releases the handle, but the runtime
+  // leaks its file descriptor without a put (Unified Runtime Level Zero
+  // adapter bug, URLZA-790).
+  if (exported_handle && !is_finalizing()) {
+    sycl::ext::oneapi::experimental::ipc::physical_memory::put(
+        *exported_handle, alloc_ref->physmem->get_context());
+  }
+}
+#endif
+
 void* XPUSymmetricMemoryAllocator::alloc(
     size_t size,
     int device_idx,
@@ -259,10 +348,60 @@ void* XPUSymmetricMemoryAllocator::alloc(
   //    exchanged IPC handles/addresses;
   // 3) preserve flexibility for future handle-based features (for example,
   //    reconstructing multicast objects from physical/shared handles).
-  void* ptr = sycl::malloc_device(block_size, current_queue);
+  void* ptr = nullptr;
+  c10::intrusive_ptr<AllocationRef> alloc_ref;
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+  // Each block is its own physical memory object, which peers import and map
+  // themselves, as the CUDA backend does with cuMemCreate. Unlike USM shared
+  // through ipc_memory, the importer's mapping survives the signal kernels'
+  // pattern: an L1-uncached store into a peer's memory while that GPU polls
+  // it with uncached loads loses the device on a USM import (CMPLRLLVM-80666).
+  sycl::device dev = current_queue.get_device();
+  if (physical_ipc_enabled() &&
+      dev.has(sycl::aspect::ext_oneapi_ipc_physical_memory)) {
+    namespace syclexp = sycl::ext::oneapi::experimental;
+    sycl::context ctx = current_queue.get_context();
+    const size_t usm_block_size = block_size;
+    // Work around a SYCL runtime bug (GSD-14390):
+    // sycl_ext_oneapi_virtual_mem allows any multiple of get_mem_granularity,
+    // but on Level Zero, sizes of 2 MiB and more must also be a multiple of
+    // 2 MiB, the page size Level Zero uses for them.
+    constexpr size_t kLargePageSize = 2 * 1024 * 1024;
+    block_size =
+        at::round_up(block_size, syclexp::get_mem_granularity(dev, ctx));
+    if (block_size >= kLargePageSize) {
+      block_size = at::round_up(block_size, kLargePageSize);
+    }
+    uintptr_t va = reserve_device_va(block_size, dev, ctx);
+    if (cpu_mapped(va)) {
+      syclexp::free_virtual_mem(va, block_size, ctx);
+      block_size = usm_block_size;
+      TORCH_WARN_ONCE(
+          "XPUSymmetricMemory: physical memory IPC is disabled because the "
+          "driver reserved its address range at a CPU-mapped address, which "
+          "oneCCL treats as host memory; falling back to USM.");
+    } else {
+      std::optional<syclexp::physical_mem> physmem;
+      try {
+        physmem.emplace(
+            dev, ctx, block_size, syclexp::properties{syclexp::enable_ipc{}});
+        ptr = physmem->map(
+            va, block_size, syclexp::address_access_mode::read_write);
+      } catch (...) {
+        syclexp::free_virtual_mem(va, block_size, ctx);
+        throw;
+      }
+      alloc_ref = c10::make_intrusive<AllocationRef>(
+          ptr, block_size, device_idx, true, std::move(*physmem));
+    }
+  }
+#endif
+  if (!ptr) {
+    ptr = sycl::malloc_device(block_size, current_queue);
+    alloc_ref = c10::make_intrusive<AllocationRef>(
+        ptr, ptr, block_size, device_idx, true);
+  }
   current_queue.memset(ptr, 0, block_size).wait();
-  auto alloc_ref = c10::make_intrusive<AllocationRef>(
-      ptr, ptr, block_size, device_idx, true);
   auto block = c10::make_intrusive<Block>(
       std::move(alloc_ref),
       device_idx,
@@ -299,6 +438,7 @@ struct RendezvousRequest {
   size_t buffer_size;
   size_t signal_pad_offset;
   bool has_multicast_support;
+  bool physical_ipc;
 };
 
 void validate_rendezvous_requests(
@@ -313,6 +453,18 @@ void validate_rendezvous_requests(
   }
 
   for (int r = 1; r < world_size; ++r) {
+    TORCH_CHECK(
+        reqs[r].physical_ipc == reqs[0].physical_ipc,
+        "XPUSymmetricMemory::rendezvous: rank 0 shares its block as ",
+        reqs[0].physical_ipc ? "physical memory" : "USM",
+        " but rank ",
+        r,
+        " as ",
+        reqs[r].physical_ipc ? "physical memory" : "USM",
+        ". Set TORCH_XPU_SYMM_MEM_PHYSICAL_IPC=1 on all ranks or on none, "
+        "and use devices that all support ext_oneapi_ipc_physical_memory. "
+        "A rank also falls back to USM, with a warning, if its reserved "
+        "address range is CPU-mapped.");
     TORCH_CHECK(reqs[r].block_size == reqs[0].block_size);
     TORCH_CHECK(reqs[r].buffer_size == reqs[0].buffer_size);
     TORCH_CHECK(reqs[r].signal_pad_offset == reqs[0].signal_pad_offset);
@@ -387,13 +539,21 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
     (void)::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
   });
 
+  // Blocks allocated as physical memory are shared as physical memory objects;
+  // each peer imports and maps them itself (see alloc()).
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+  const bool physical_ipc = block->alloc_ref->physmem.has_value();
+#else
+  const bool physical_ipc = false;
+#endif
   auto local_req = RendezvousRequest{
       .device_idx = block->device_idx,
       .pid = getpid(),
       .block_size = block->block_size,
       .buffer_size = block->buffer_size,
       .signal_pad_offset = block->signal_pad_offset,
-      .has_multicast_support = false};
+      .has_multicast_support = false,
+      .physical_ipc = physical_ipc};
   auto reqs = storeExchange.all_gather(store, rank, world_size, local_req);
   validate_rendezvous_requests(reqs, world_size);
 
@@ -409,9 +569,26 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   // which older toolchains lack; keep ipc_memory until 2026.1 is dropped.
   C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
   namespace syclexp = sycl::ext::oneapi::experimental;
-  syclexp::ipc_memory::handle local_handle =
-      syclexp::ipc_memory::get(base_ptr, ctx);
-  syclexp::ipc_memory::handle_data_t local_handle_bytes = local_handle.data();
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+  std::vector<c10::intrusive_ptr<AllocationRef>> peer_refs(world_size);
+#endif
+  std::vector<std::byte> local_handle_bytes;
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+  if (physical_ipc) {
+    // Export once per block and reuse the handle in every group. Releasing it
+    // after a rendezvous and exporting again would give a peer that imports
+    // this block for the first time, in a later group, a handle it cannot
+    // open. The handle is released in ~Block().
+    if (!block->exported_handle) {
+      block->exported_handle =
+          syclexp::ipc::physical_memory::get(*block->alloc_ref->physmem);
+    }
+    local_handle_bytes = block->exported_handle->data();
+  }
+#endif
+  if (!physical_ipc) {
+    local_handle_bytes = syclexp::ipc_memory::get(base_ptr, ctx).data();
+  }
   std::vector<uint8_t> local_payload(
       reinterpret_cast<const uint8_t*>(local_handle_bytes.data()),
       reinterpret_cast<const uint8_t*>(local_handle_bytes.data()) +
@@ -438,7 +615,43 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
     syclexp::ipc_memory::handle_data_t peer_bytes(
         reinterpret_cast<const std::byte*>(payload.data()),
         reinterpret_cast<const std::byte*>(payload.data()) + payload.size());
-    void* remote_base = syclexp::ipc_memory::open(peer_bytes, ctx, dev);
+    void* remote_base = nullptr;
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+    if (physical_ipc) {
+      // Import for the local device: imports for the exporting device are not
+      // reliably visible to kernels on the local device with current drivers.
+      syclexp::physical_mem physmem =
+          syclexp::ipc::physical_memory::open(peer_bytes, ctx, dev);
+      uintptr_t va = reserve_device_va(block->block_size, dev, ctx);
+      if (cpu_mapped(va)) {
+        TORCH_WARN_ONCE(
+            "XPUSymmetricMemory: a peer's block is mapped at a CPU-mapped "
+            "address, which oneCCL treats as host memory; XCCL collectives on "
+            "views of peer buffers will fail.");
+      }
+      try {
+        remote_base = physmem.map(
+            va, block->block_size, syclexp::address_access_mode::read_write);
+      } catch (...) {
+        syclexp::free_virtual_mem(va, block->block_size, ctx);
+        throw;
+      }
+      peer_refs[r] = c10::make_intrusive<AllocationRef>(
+          remote_base,
+          block->block_size,
+          block->device_idx,
+          false,
+          std::move(physmem));
+      handles[r] = remote_base;
+      buffers[r] = remote_base;
+      signal_pads[r] =
+          static_cast<char*>(remote_base) + block->signal_pad_offset;
+      continue;
+    }
+#endif
+    // Across separate cards, the signal kernels can lose the device on this
+    // import (CMPLRLLVM-80666).
+    remote_base = syclexp::ipc_memory::open(peer_bytes, ctx, dev);
 
     handles[r] = remote_base;
     buffers[r] = remote_base;
@@ -453,6 +666,12 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
       alloc_refs.emplace_back(block->alloc_ref);
       continue;
     }
+#if XPU_SYMM_MEM_PHYSICAL_IPC
+    if (peer_refs[r]) {
+      alloc_refs.push_back(peer_refs[r]);
+      continue;
+    }
+#endif
     alloc_refs.push_back(c10::make_intrusive<AllocationRef>(
         buffers[r], handles[r], block->block_size, block->device_idx, false));
   }
