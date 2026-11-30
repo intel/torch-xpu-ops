@@ -84,8 +84,8 @@ jobs:
       image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
               -e ZE_AFFINITY_MASK
       env:
         WORK_DIR: 'accelerate'
@@ -199,7 +199,4 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
-          if [ -e /__e ]; then
-            chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
-          fi
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./

@@ -54,8 +54,9 @@ jobs:
       image: ${{ contains(inputs.runner, 'pvc') && 'intelgpu/ubuntu-24.04-lts2:2523.40' || 'intel/omix:0.5.0-devel-ubuntu26.04' }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --cap-add=SYS_ADMIN --shm-size=8g --privileged
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
+              -v /sys/devices:/sys/devices:rw
               -e ZE_AFFINITY_MASK
       env:
         SEARCH_COMMITS: ${{ inputs.search_commits }}
@@ -213,8 +214,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh unlock
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
-          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
       - name: Upload Logs
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7

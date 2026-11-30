@@ -1514,9 +1514,9 @@ jobs:
       image: ${{ needs.parse-command.outputs.fix_image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_ADMIN
-              --shm-size=8g --privileged -e ZE_AFFINITY_MASK
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
+              -e ZE_AFFINITY_MASK
     env:
       ISSUE_NUMBER: ${{ needs.parse-command.outputs.issue_number }}
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
@@ -2059,8 +2059,7 @@ jobs:
       # form used by the repo's other container jobs (e.g. _linux_ut.yml).
       - name: Cleanup workspace
         if: ${{ always() }}
-        # Runner user's uid differs per node; /__e is its read-only externals mount.
-        run: chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+        run: chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
 
   label:
     needs: parse-command
