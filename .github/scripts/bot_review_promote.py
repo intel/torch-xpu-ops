@@ -430,10 +430,8 @@ def promote(repo, pr_number):
         print("not an `in progress` PR in the gate; nothing to do")
         return
     sha = pr["head"]["sha"]
-    # Newest first, so the first status per context is the current one.
-    statuses = {}
-    for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]:
-        statuses.setdefault(s["context"], s)
+    # The combined status holds the latest status per context.
+    statuses = {s["context"]: s for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]}
     status = statuses.get(STATUS_CONTEXT)
     if not status or status["state"] != "success":
         print(f"bot review has not passed on {sha}")
@@ -485,17 +483,12 @@ def promote(repo, pr_number):
     if tolerated:
         note += (f" {len(tolerated)} CI failure(s) also fail on main or are flaky there and were not counted: "
                 + ", ".join(f"`{t}`" for t in tolerated[:10]) + (" ..." if len(tolerated) > 10 else ""))
-    attention = []
     if unrelated:
-        attention.append(f"{len(unrelated)} UT failure(s) pass on main but `ut-check` judged them unrelated "
-                         "to this PR; confirm that before approving:\n"
-                         + "\n".join(f"  - {u}" for u in unrelated[:10])
-                         + ("\n  - ..." if len(unrelated) > 10 else ""))
+        note += ("\n\n**Reviewers, please check:** `ut-check` judged these UT failures unrelated to this PR:\n"
+                 + "\n".join(f"- {u}" for u in unrelated[:30]))
     if (status.get("description") or "").startswith(DISPUTED):
-        attention.append("The author disputed the bot review's blocking findings (`@torchxpubot dispute`); "
-                         "the bot did not judge the reason. Decide whether it holds.")
-    if attention:
-        note += "\n\n**Reviewers, please check:**\n" + "\n".join(f"- {a}" for a in attention)
+        note += ("\n\n**Reviewers, please check:** the author disputed the bot review's blocking findings "
+                 "(`@torchxpubot dispute`); the bot did not judge the reason.")
     comment_once(repo, pr_number, sha, "promoted",
                  f"Bot review passed and CI is clean: moved to `{READY}` for maintainers.{note}")
     print("promoted")
