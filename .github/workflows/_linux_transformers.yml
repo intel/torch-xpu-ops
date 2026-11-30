@@ -251,7 +251,6 @@ jobs:
             sleep 1
             if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
-          bash "${{ github.workspace }}/torch-xpu-ops/.github/scripts/setup-container-user.sh"
       - name: Setup python
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
