@@ -79,8 +79,9 @@ jobs:
         - /opt/xpu-test/_dataset:/opt/_dataset/:rw
         - /etc/hostname:/host/etc/hostname:ro
         - /etc/os-release:/host/etc/os-release:ro
-      options: --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_ADMIN --shm-size=8g --privileged
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
+              -v /sys/devices:/sys/devices:rw
               -e ZE_AFFINITY_MASK
       env:
         MODEL_ONLY_NAME: ${{ inputs.model }}
@@ -204,8 +205,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
-          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
       - name: Upload Inductor XPU E2E Data
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
