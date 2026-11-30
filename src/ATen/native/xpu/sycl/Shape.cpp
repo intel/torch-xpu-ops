@@ -725,8 +725,8 @@ constexpr int kCatMaxInputs = 32;
 constexpr int kCatGroupSize = 256;
 // Output vectors per work-item of the SLM kernel (amortizes its setup).
 constexpr int kCatChunk = 2;
-// Below this output size, the SLM setup outweighs the register metadata
-// blend also for element gathers (measured with cold caches).
+// Below this output size, register-based metadata selection
+// is faster than SLM staging
 constexpr int64_t kCatSmallBytes = int64_t(12) << 20;
 
 struct CatInputMeta {
