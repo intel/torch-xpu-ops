@@ -872,7 +872,7 @@ void batch_norm_stats_channels_last_template(
   // Try row-outer kernel first (n_chunks == 2 only)
   using RowOuterKernel =
       WelfordBatchNormStatChannelsLastVecRowOuterKernelFunctor<
-          VarTransform,
+          VarTransformFunctor,
           scalar_t,
           accscalar_t,
           PREFERRED_VEC_SIZE>;
