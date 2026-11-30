@@ -72,6 +72,7 @@ jobs:
         id: reproducer-files
         if: ${{ steps.changed-repro.outputs.files != '' }}
         continue-on-error: true
+        shell: ci-as-user bash -xe {0}
         run: |
           set -o pipefail
           cd pytorch
@@ -88,6 +89,7 @@ jobs:
         id: reproducer-cmd
         if: ${{ inputs.pr_body_cmd != '' }}
         continue-on-error: true
+        shell: ci-as-user bash -xe {0}
         env:
           PR_BODY_CMD: ${{ inputs.pr_body_cmd }}
         run: |
