@@ -10,18 +10,19 @@ runs:
   using: composite
   steps:
     - name: Check Python
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
+        id
         which python && python -V
         uv pip list
     - name: Install pytest XPU custom plugin
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
         # Global pytest plugin: auto-registered via pytest11 entry point,
         # restarts an xdist worker on fatal XPU failures (crash/OOM/segfault).
         uv pip install ${{ github.workspace }}/.github/scripts/pytest_custom_config
     - name: Prepare UT log layout
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
         # ut_log/ is the UT-Data artifact:
         #   ut_meta.env  env/  junit/*.xml  logs/<ut_name>/ (console logs, reproduce_*.log)
@@ -31,7 +32,7 @@ runs:
         } >> "${GITHUB_ENV}"
         mkdir -p "${GITHUB_WORKSPACE}/ut_log/junit" "${GITHUB_WORKSPACE}/ut_log/logs/${{ inputs.ut_name }}"
     - name: op_regression
-      shell: timeout 7200 bash -xe {0}
+      shell: ci-as-user timeout 7200 bash -xe {0}
       if: ${{ inputs.ut_name == 'op_regression' || inputs.ut_name == 'basic' }}
       run: |
         cd pytorch/third_party/torch-xpu-ops/test/regressions
@@ -40,7 +41,7 @@ runs:
         echo -e "File Path: cd pytorch/third_party/torch-xpu-ops/test/regressions" | tee -a ${UT_LOG_DIR}/reproduce_op_regression.log
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_op_regression.log
     - name: op_regression_dev1
-      shell: timeout 300 bash -xe {0}
+      shell: ci-as-user timeout 300 bash -xe {0}
       if: ${{ inputs.ut_name == 'op_regression_dev1' || inputs.ut_name == 'basic' }}
       run: |
         cd pytorch/third_party/torch-xpu-ops/test/regressions
@@ -50,7 +51,7 @@ runs:
         echo -e "File Path: cd pytorch/third_party/torch-xpu-ops/test/regressions" | tee -a ${UT_LOG_DIR}/reproduce_op_regression_dev1.log
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_op_regression_dev1.log
     - name: op_extended
-      shell: timeout 7200 bash -xe {0}
+      shell: ci-as-user timeout 7200 bash -xe {0}
       if: ${{ inputs.ut_name == 'op_extended' || inputs.ut_name == 'basic' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
@@ -62,7 +63,7 @@ runs:
         echo -e "File Path: cd pytorch/third_party/torch-xpu-ops/test/xpu/extended" | tee -a ${UT_LOG_DIR}/reproduce_op_extended.log
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_op_extended.log
     - name: op_ut
-      shell: timeout 72000 bash -xe {0}
+      shell: ci-as-user timeout 72000 bash -xe {0}
       if: ${{ inputs.ut_name == 'op_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
@@ -74,7 +75,7 @@ runs:
         echo -e "File Path: cd pytorch/third_party/torch-xpu-ops/test/xpu" | tee -a ${UT_LOG_DIR}/reproduce_op_ut.log
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_op_ut.log
     - name: skipped_ut
-      shell: timeout 72000 bash -xe {0}
+      shell: ci-as-user timeout 72000 bash -xe {0}
       if: ${{ inputs.ut_name == 'skipped_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
@@ -87,7 +88,7 @@ runs:
         echo -e "File Path: cd pytorch/third_party/torch-xpu-ops/test/xpu" | tee -a ${UT_LOG_DIR}/reproduce_skipped_ut.log
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_skipped_ut.log
     - name: torch_xpu
-      shell: timeout 72000 bash -xe {0}
+      shell: ci-as-user timeout 72000 bash -xe {0}
       if: ${{ inputs.ut_name == 'torch_xpu' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
@@ -100,7 +101,7 @@ runs:
         eval $test_cmd 2>&1 | \
           tee ${UT_LOG_DIR}/torch_xpu_test.log
     - name: xpu_profiling
-      shell: timeout 7200 bash -xe {0}
+      shell: ci-as-user timeout 7200 bash -xe {0}
       if: ${{ inputs.ut_name == 'xpu_profiling' }}
       run: |
         mkdir -p ${UT_LOG_DIR}/issue_reproduce
@@ -164,7 +165,7 @@ runs:
         find ${UT_LOG_DIR} -type f -name "*.xml" -exec mv {} ${UT_JUNIT_DIR}/ \; || true
 
     - name: xpu_distributed
-      shell: timeout 36000 bash -xeu -o pipefail {0}
+      shell: ci-as-user timeout 36000 bash -xeu -o pipefail {0}
       if: ${{ inputs.ut_name == 'xpu_distributed' }}
       run: |
         xpu-smi topology -m
@@ -182,7 +183,7 @@ runs:
         echo -e "Reproduce Command: pytest -sv failed_case" | tee -a ${UT_LOG_DIR}/reproduce_xpu_distributed.log
 
     - name: xpu_p0
-      shell: timeout 72000 bash -xe -o pipefail {0}
+      shell: ci-as-user timeout 72000 bash -xe -o pipefail {0}
       if: ${{ inputs.ut_name == 'xpu_p0' }}
       env:
         PYTORCH_TEST_WITH_SLOW: 1
@@ -203,7 +204,7 @@ runs:
         fi
 
     - name: xpu_p0_distributed
-      shell: timeout 72000 bash -xe -o pipefail {0}
+      shell: ci-as-user timeout 72000 bash -xe -o pipefail {0}
       if: ${{ inputs.ut_name == 'xpu_p0_distributed' }}
       env:
         PYTORCH_TEST_WITH_SLOW: 1
@@ -225,7 +226,7 @@ runs:
         fi
 
     - name: upstream_ut
-      shell: timeout 172800 bash -e -o pipefail {0}
+      shell: ci-as-user timeout 172800 bash -e -o pipefail {0}
       if: ${{ contains(inputs.ut_name, 'upstream_') }}
       run: |
         ut_name="${{ inputs.ut_name }}"

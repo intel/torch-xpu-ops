@@ -221,9 +221,9 @@ jobs:
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: >-
-        --device=/dev/mem --device=/dev/dri
+        --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
         --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
-        --cap-add=NET_ADMIN --shm-size=8g
+        --cap-add=NET_ADMIN
         -e ZE_AFFINITY_MASK
     steps:
       - name: Checkout deterministic runner

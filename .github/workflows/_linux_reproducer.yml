@@ -42,8 +42,8 @@ jobs:
       image: intelgpu/ubuntu-24.04-lts2:2523.40
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
+              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
               -e ZE_AFFINITY_MASK
     steps:
       - name: Checkout torch-xpu-ops
@@ -72,6 +72,7 @@ jobs:
         id: reproducer-files
         if: ${{ steps.changed-repro.outputs.files != '' }}
         continue-on-error: true
+        shell: ci-as-user bash -xe {0}
         run: |
           set -o pipefail
           cd pytorch
@@ -88,6 +89,7 @@ jobs:
         id: reproducer-cmd
         if: ${{ inputs.pr_body_cmd != '' }}
         continue-on-error: true
+        shell: ci-as-user bash -xe {0}
         env:
           PR_BODY_CMD: ${{ inputs.pr_body_cmd }}
         run: |
@@ -112,7 +114,7 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown 1000:1000 /__w /github ./ -R
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
       - name: Write summary
         if: ${{ steps.reproducer-files.outcome != 'failure' && steps.reproducer-cmd.outcome != 'failure' }}
         run: echo "✅ Reproducer test passed. All reproducer tests executed successfully." >> $GITHUB_STEP_SUMMARY

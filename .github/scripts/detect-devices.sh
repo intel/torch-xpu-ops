@@ -41,18 +41,154 @@ Outputs:
   XPU_CPU_COUNT
   XPU_TOTAL_COUNT
   NUM_GPUS
+  RUNNER_USER
+  RUNNER_UID
+  RUNNER_GID
 EOF
 }
 
 require_command() {
   local cmd="$1"
   local package="$2"
-  sudo -E apt-get update -qq
-  sudo -E apt-get install -y -qq "${package}"
+  if command -v "$cmd" >/dev/null 2>&1; then
+    return 0
+  fi
+  local sudo_prefix=()
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo_prefix=(sudo -E)
+  fi
+  "${sudo_prefix[@]}" apt-get update -qq
+  "${sudo_prefix[@]}" apt-get install -y -qq "${package}"
   if ! command -v "$cmd" >/dev/null 2>&1; then
     log "[Error] Missing required command: ${cmd}"
     exit 1
   fi
+}
+
+setup_container_user() {
+  local bin_dir="${RUNNER_TEMP:-/tmp}/ci-bin"
+  local path_file="${GITHUB_PATH:-}"
+  local owner=""
+  local cand=""
+  local ref
+  local ci_uid
+  local ci_gid
+  local ci_user
+  local wanted_name
+  local shared_dir
+
+  mkdir -p "${bin_dir}"
+  if [ -n "${path_file}" ]; then
+    printf '%s\n' "${bin_dir}" >> "${path_file}"
+  fi
+
+  # Baremetal or already non-root: install a zero-overhead pass-through wrapper.
+  if [ ! -f /.dockerenv ] || [ "$(id -u)" -ne 0 ]; then
+    cat > "${bin_dir}/ci-as-user" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+    chmod 0755 "${bin_dir}/ci-as-user"
+    ci_uid="$(id -u)"
+    ci_gid="$(id -g)"
+    ci_user="$(id -un)"
+    emit_var RUNNER_USER "${ci_user}"
+    emit_var RUNNER_UID "${ci_uid}"
+    emit_var RUNNER_GID "${ci_gid}"
+    printf '%s (%s:%s)' "${ci_user}" "${ci_uid}" "${ci_gid}"
+    return 0
+  fi
+
+  if [[ "${RUNNER_UID:-}" =~ ^[0-9]+$ ]] && (( RUNNER_UID > 0 )) &&
+     [[ "${RUNNER_GID:-}" =~ ^[0-9]+$ ]] && (( RUNNER_GID > 0 )); then
+    owner="${RUNNER_UID}:${RUNNER_GID}"
+  else
+    for ref in /__e "${GITHUB_WORKSPACE:-}"; do
+      if [ -n "${ref}" ] && [ -e "${ref}" ]; then
+        cand="$(stat -c '%u:%g' "${ref}" 2>/dev/null || true)"
+        if [ -n "${cand}" ] && [ "${cand}" != "0:0" ]; then
+          owner="${cand}"
+          break
+        fi
+      fi
+    done
+  fi
+  owner="${owner:-1000:1000}"
+
+  ci_uid="${owner%%:*}"
+  ci_gid="${owner##*:}"
+  if [[ ! "${ci_uid}" =~ ^[0-9]+$ ]] || (( ci_uid == 0 )); then ci_uid=1000; fi
+  if [[ ! "${ci_gid}" =~ ^[0-9]+$ ]] || (( ci_gid == 0 )); then ci_gid=1000; fi
+
+  wanted_name="${RUNNER_USER:-ciuser}"
+  if ! [[ "${wanted_name}" =~ ^[a-z_][a-z0-9_-]*$ ]] || [ "${wanted_name}" = "root" ]; then
+    wanted_name="ciuser"
+  fi
+
+  if ! getent group "${ci_gid}" >/dev/null 2>&1; then
+    if getent group "${wanted_name}" >/dev/null 2>&1; then
+      groupadd -g "${ci_gid}" ciuser
+    else
+      groupadd -g "${ci_gid}" "${wanted_name}"
+    fi
+  fi
+  if ! getent passwd "${ci_uid}" >/dev/null 2>&1; then
+    if getent passwd "${wanted_name}" >/dev/null 2>&1; then
+      useradd -M -d /github/home -u "${ci_uid}" -g "${ci_gid}" -s /bin/bash ciuser
+    else
+      useradd -M -d /github/home -u "${ci_uid}" -g "${ci_gid}" -s /bin/bash "${wanted_name}"
+    fi
+  fi
+  ci_user="$(id -nu "${ci_uid}")"
+
+  mkdir -p /etc/sudoers.d
+  printf 'ALL ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ci-nopasswd
+  chmod 0440 /etc/sudoers.d/ci-nopasswd
+
+  mkdir -p /github/home
+  chown "${ci_uid}:${ci_gid}" /github /github/home 2>/dev/null || true
+  for shared_dir in /github/home/.cache /opt/_dataset; do
+    if [ -d "${shared_dir}" ]; then
+      chmod a+rwX "${shared_dir}" 2>/dev/null || true
+      find "${shared_dir}" -maxdepth 2 -type d -exec chmod a+rwX {} + 2>/dev/null || true
+    fi
+  done
+
+  cat > /etc/ci-runner-user.env <<EOF
+CI_UID=${ci_uid}
+CI_GID=${ci_gid}
+CI_USER=${ci_user}
+EOF
+  chmod 0644 /etc/ci-runner-user.env
+
+  cat > /usr/local/bin/ci-as-user <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -f /.dockerenv ] || [ "$(id -u)" -ne 0 ]; then
+  exec "$@"
+fi
+
+# shellcheck disable=SC1091
+source /etc/ci-runner-user.env
+
+for dir in "${GITHUB_WORKSPACE:-}" /__w/_temp /__w/_tool /github/home "${VENV_ROOT:-}"; do
+  if [ -n "${dir}" ] && [ -d "${dir}" ]; then
+    find "${dir}" -xdev -user 0 -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
+  fi
+done
+
+exec setpriv --reuid="${CI_UID}" --regid="${CI_GID}" --init-groups \
+  env USER="${CI_USER}" LOGNAME="${CI_USER}" HOME="${HOME:-/github/home}" "$@"
+EOF
+
+  chmod 0755 /usr/local/bin/ci-as-user
+  cp -f /usr/local/bin/ci-as-user "${bin_dir}/ci-as-user"
+
+  emit_var RUNNER_USER "${ci_user}"
+  emit_var RUNNER_UID "${ci_uid}"
+  emit_var RUNNER_GID "${ci_gid}"
+  printf '%s (%s:%s)' "${ci_user}" "${ci_uid}" "${ci_gid}"
 }
 
 parse_args() {
@@ -245,6 +381,7 @@ print_summary() {
   local ze_affinity_mask="$4"
   local cpus_per_xpu="$5"
   local device_names_str="$6"
+  local runtime_user_str="$7"
   local availability_status='OK'
   local formatted_device_names='<none>'
 
@@ -260,6 +397,7 @@ print_summary() {
   {
     printf '[Summary] Device detection completed\n'
     printf '  %-20s %s\n' 'Status:' "${availability_status}"
+    printf '  %-20s %s\n' 'Test user:' "${runtime_user_str}"
     printf '  %-20s %s\n' 'CPUs:' "${cpu_count}"
     printf '  %-20s %s\n' 'Detected GPUs:' "${total_xpu_count}"
     printf '  %-20s %s\n' 'Available GPUs:' "${online_xpu_count}"
@@ -280,6 +418,7 @@ main() {
   local pytest_addopts
   local numactl_args
   local device_names
+  local runtime_user_str
 
   parse_args "$@"
 
@@ -287,6 +426,7 @@ main() {
   require_command lspci   pciutils
   require_command numactl numactl
 
+  runtime_user_str="$(setup_container_user)"
   cpu_count="$(detect_cpu_count)"
   device_rows="$(get_device_rows)"
   detect_device_info "${device_rows}"
@@ -323,7 +463,7 @@ main() {
   emit_var XPU_TOTAL_COUNT "${total_xpu_count}"
   emit_var NUM_GPUS "${online_xpu_count}"
 
-  print_summary "${cpu_count}" "${total_xpu_count}" "${online_xpu_count}" "${ze_affinity_mask}" "${cpus_per_xpu}" "${device_names}"
+  print_summary "${cpu_count}" "${total_xpu_count}" "${online_xpu_count}" "${ze_affinity_mask}" "${cpus_per_xpu}" "${device_names}" "${runtime_user_str}"
 }
 
 main "$@"
