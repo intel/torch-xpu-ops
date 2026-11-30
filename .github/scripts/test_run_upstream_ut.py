@@ -2,24 +2,54 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Unit tests for `.github/scripts/run_upstream_ut.py`."""
+"""Unit tests for `run_upstream_ut.py` and `pytest_xpu_worker_restart`."""
 
 import importlib.util
+import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-SCRIPT_PATH = Path(__file__).resolve().parent / "run_upstream_ut.py"
+SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = SCRIPT_DIR / "run_upstream_ut.py"
 spec = importlib.util.spec_from_file_location("run_upstream_ut", SCRIPT_PATH)
 ut = importlib.util.module_from_spec(spec)
 sys.modules["run_upstream_ut"] = ut
 spec.loader.exec_module(ut)
+
+# Stub `pytest` if not installed in the host Python so plugin.py can be unit-tested.
+if "pytest" not in sys.modules:
+    fake_pytest = types.ModuleType("pytest")
+
+    def _hookimpl(**_kwargs):
+        def _dec(fn):
+            return fn
+
+        return _dec
+
+    fake_pytest.hookimpl = _hookimpl
+    sys.modules["pytest"] = fake_pytest
+
+PLUGIN_PATH = (
+    SCRIPT_DIR
+    / "pytest_custom_config"
+    / "src"
+    / "pytest_xpu_worker_restart"
+    / "plugin.py"
+)
+plugin_spec = importlib.util.spec_from_file_location(
+    "pytest_xpu_worker_restart.plugin", PLUGIN_PATH
+)
+plugin = importlib.util.module_from_spec(plugin_spec)
+sys.modules["pytest_xpu_worker_restart.plugin"] = plugin
+plugin_spec.loader.exec_module(plugin)
 
 
 class TestGpuAndXdistHelpers(unittest.TestCase):
@@ -90,6 +120,8 @@ class TestGpuAndXdistHelpers(unittest.TestCase):
         self.assertEqual(env_exp["PYTEST_ADDOPTS"], "-v")
         self.assertIn("--tx=popen//env:ZE_AFFINITY_MASK=2", extra_exp)
         self.assertIn("--tx=popen//env:ZE_AFFINITY_MASK=3", extra_exp)
+        self.assertIn("--reruns=2", extra_exp)
+        self.assertIn(f"--only-rerun={ut.ENV_RERUN_REGEX}", extra_exp)
 
         env_single, extra_single = ut.single_worker(
             caller_env, ["4", "5", "6", "7"], timeout=1800
@@ -97,6 +129,13 @@ class TestGpuAndXdistHelpers(unittest.TestCase):
         self.assertEqual(env_single["PYTEST_ADDOPTS"], "-v")
         self.assertEqual(env_single["ZE_AFFINITY_MASK"], "4,5,6,7")
         self.assertEqual(extra_single[:3], ["-n", "1", "--timeout=1800"])
+
+    def test_inductor_jobs_do_not_use_unrestricted_reruns(self):
+        args = ut.parse_args(["inductor", "--gpus", "0,1"])
+        jobs = ut.inductor_jobs(args, {}, ["test/test_ops.py"])
+        for job in jobs:
+            self.assertNotIn("--junit-xml-reruns", " ".join(job.cmd))
+            self.assertTrue(any(a.startswith("--junit-xml=") for a in job.cmd))
 
     def test_parse_args_env_defaults_and_validation(self):
         with mock.patch.dict(os.environ, {"ZE_AFFINITY_MASK": "4,5"}, clear=False):
@@ -135,11 +174,66 @@ class TestErrorXmlAndJobLifecycle(unittest.TestCase):
                 ET.tostring(ET.parse(runner_xml).getroot(), encoding="unicode"),
             )
 
+    def test_collect_hung_diags_and_ensure_error_xml_records_hung_testcase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            diag_dir = root / "diag"
+            diag_dir.mkdir()
+            header = {
+                "nodeid": "test/test_ops.py::TestMathXPU::test_hung_kernel_xpu",
+                "worker": "gw2",
+                "timeout": 600,
+                "watchdog_timeout": 630,
+                "start": 100.0,
+            }
+            trace = (
+                "Current thread 0x0001 (most recent call first):\n"
+                '  File "/pytorch/torch/xpu/__init__.py", line 210, in synchronize\n'
+                '  File "/pytorch/test/test_ops.py", line 88, in test_hung_kernel_xpu\n'
+            )
+            (diag_dir / "gw2.diag").write_text(
+                json.dumps(header) + "\n" + trace, encoding="utf-8"
+            )
+            with mock.patch.object(ut.time, "time", return_value=750.0):
+                hung = ut.collect_hung_diags(diag_dir)
+            self.assertEqual(len(hung), 1)
+            self.assertEqual(
+                hung[0]["nodeid"],
+                "test/test_ops.py::TestMathXPU::test_hung_kernel_xpu",
+            )
+            self.assertEqual(
+                hung[0]["location"],
+                "synchronize (__init__.py:210) <- "
+                "test_hung_kernel_xpu (test_ops.py:88)",
+            )
+
+            xml_path = root / "upstream_default_test_test_ops.py.xml"
+            suite = ET.Element("testsuite", name="pytest", tests="1", failures="0")
+            ET.SubElement(suite, "testcase", classname="t", name="ok")
+            ET.ElementTree(suite).write(xml_path, encoding="utf-8")
+
+            job = ut.Job(
+                "test_test_ops.py",
+                "test/test_ops.py",
+                ["true"],
+                {},
+                xml=xml_path,
+            )
+            ut.ensure_error_xml(job, -9, True, 14400, hung_cases=hung)
+            runner_xml = xml_path.with_name(f"{xml_path.stem}_runner.xml")
+            self.assertTrue(runner_xml.is_file())
+            runner_root = ET.parse(runner_xml).getroot()
+            case = runner_root.find("testcase")
+            self.assertEqual(case.attrib["classname"], "test.test_ops.TestMathXPU")
+            self.assertEqual(case.attrib["name"], "test_hung_kernel_xpu")
+            err_el = case.find("error")
+            self.assertIn("TimeoutError: Test hung for 650s", err_el.attrib["message"])
+            self.assertIn("synchronize (__init__.py:210)", err_el.attrib["message"])
+
     def test_run_jobs_timeout_sends_sigint_first_then_cleans_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             xml_path = root / "ut_job.xml"
-            # Child writes a passing XML when interrupted (or immediately) then sleeps.
             child_code = (
                 "import time, pathlib\n"
                 f"p = pathlib.Path({str(xml_path)!r})\n"
@@ -193,6 +287,132 @@ class TestErrorXmlAndJobLifecycle(unittest.TestCase):
                     ut.run_jobs(args, [job])
             self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
             mock_kill.assert_called_once_with(fake_proc)
+
+
+class TestWorkerRestartPlugin(unittest.TestCase):
+    def test_pytest_configure_restricts_reruns_to_env_errors(self):
+        cfg = types.SimpleNamespace(
+            option=types.SimpleNamespace(
+                reruns=2,
+                only_rerun=["crashed.*while.*running"],
+            ),
+            pluginmanager=mock.MagicMock(),
+        )
+        cfg.pluginmanager.hasplugin.return_value = True
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ, {"PYTEST_XPU_DIAG_DIR": tmp}, clear=False
+            ):
+                plugin.pytest_configure(cfg)
+        self.assertEqual(
+            cfg.option.only_rerun,
+            [r"failed on setup with.*crashed while running"],
+        )
+
+        cfg_no_filter = types.SimpleNamespace(
+            option=types.SimpleNamespace(reruns=2, only_rerun=None),
+            pluginmanager=mock.MagicMock(),
+        )
+        cfg_no_filter.pluginmanager.hasplugin.return_value = True
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ, {"PYTEST_XPU_DIAG_DIR": tmp}, clear=False
+            ):
+                plugin.pytest_configure(cfg_no_filter)
+        self.assertEqual(cfg_no_filter.option.only_rerun, plugin.ENV_RERUN_PATTERNS)
+
+    def test_controller_logreport_attaches_hang_and_crash_root_cause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diag_dir = Path(tmp)
+            plugin._worker_id = None
+            plugin._diag_dir = diag_dir
+
+            # 1. C++/GPU hang killed by faulthandler.dump_traceback_later
+            hang_meta = {
+                "nodeid": "test/test_nn.py::TestNN::test_hang_xpu",
+                "worker": "gw1",
+                "timeout": 600,
+                "watchdog_timeout": 630,
+                "start": 100.0,
+            }
+            hang_trace = (
+                "Timeout (0:10:30)!\n"
+                "Thread 0x00007f (most recent call first):\n"
+                '  File "/pytorch/torch/nn/modules/linear.py", line 125, in forward\n'
+                '  File "/pytorch/test/test_nn.py", line 512, in test_hang_xpu\n'
+            )
+            (diag_dir / "gw1.diag").write_text(
+                json.dumps(hang_meta) + "\n" + hang_trace, encoding="utf-8"
+            )
+            report_hang = types.SimpleNamespace(
+                failed=True,
+                nodeid="test/test_nn.py::TestNN::test_hang_xpu",
+                longrepr=(
+                    "[gw1] node down: Not properly terminated\n"
+                    "FalsifyingAffinities: worker 'gw1' crashed while running "
+                    "'test/test_nn.py::TestNN::test_hang_xpu'"
+                ),
+            )
+            plugin.pytest_runtest_logreport(report_hang)
+            self.assertIn(
+                "TimeoutError: Test hung for >630s "
+                "(uninterruptible C++/GPU hang at "
+                "forward (linear.py:125) <- test_hang_xpu (test_nn.py:512))",
+                report_hang.longrepr,
+            )
+            self.assertFalse((diag_dir / "gw1.diag").exists())
+
+            # 2. Native segfault captured by faulthandler
+            crash_meta = {
+                "nodeid": "test/test_ops.py::TestOps::test_segv_xpu",
+                "worker": "gw3",
+                "timeout": 600,
+                "watchdog_timeout": 630,
+                "start": 200.0,
+            }
+            crash_trace = (
+                "Fatal Python error: Segmentation fault\n\n"
+                "Current thread 0x00007f (most recent call first):\n"
+                '  File "/pytorch/torch/_ops.py", line 720, in __call__\n'
+                '  File "/pytorch/test/test_ops.py", line 301, in test_segv_xpu\n'
+            )
+            (diag_dir / "gw3.diag").write_text(
+                json.dumps(crash_meta) + "\n" + crash_trace, encoding="utf-8"
+            )
+            report_crash = types.SimpleNamespace(
+                failed=True,
+                nodeid="test/test_ops.py::TestOps::test_segv_xpu",
+                longrepr="worker 'gw3' crashed while running 'test_segv_xpu'",
+            )
+            plugin.pytest_runtest_logreport(report_crash)
+            self.assertIn(
+                "RuntimeError: Worker gw3 crashed "
+                "(Fatal Python error: Segmentation fault at "
+                "__call__ (_ops.py:720) <- test_segv_xpu (test_ops.py:301))",
+                report_crash.longrepr,
+            )
+
+    def test_timeout_report_enrichment_and_worker_exit_on_timeout(self):
+        plugin._worker_id = "gw0"
+        report = types.SimpleNamespace(
+            failed=True,
+            nodeid="test/test_torch.py::TestTorch::test_slow_xpu",
+            longrepr=(
+                "test/test_torch.py:99: in test_slow_xpu\n"
+                "    torch.xpu.synchronize()\n"
+                "E   Failed: Timeout >600.0s"
+            ),
+        )
+        plugin.pytest_runtest_logreport(report)
+        self.assertIn(
+            "TimeoutError: Test timed out (Timeout >600.0s) at "
+            "test_slow_xpu (test_torch.py:99)",
+            report.longrepr,
+        )
+        with mock.patch.object(os, "_exit") as mock_exit:
+            plugin.worker_exit_logreport(report)
+        mock_exit.assert_called_once_with(plugin._WORKER_RESTART_CODE)
+        plugin._worker_id = None
 
 
 if __name__ == "__main__":

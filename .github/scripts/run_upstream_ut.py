@@ -41,9 +41,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -62,8 +64,20 @@ COMMON_ENV = {
     "PYTORCH_TESTING_DEVICE_ONLY_FOR": "xpu",
 }
 
+# Only rerun setup/transport failures caused by xdist worker crashes, never real
+# test failures, flaky bugs, timeouts, or hangs.
+ENV_RERUN_REGEX = (
+    "failed on setup with.*crashed while running|"
+    "BrokenPipeError|ConnectionResetError|SocketError"
+)
+
 # detect-devices.sh's defaults; command-line options override PYTEST_ADDOPTS
-XDIST_ARGS = ["--timeout_method=thread", "--max-worker-restart=1000000"]
+XDIST_ARGS = [
+    "--timeout_method=thread",
+    "--max-worker-restart=1000000",
+    "--reruns=2",
+    f"--only-rerun={ENV_RERUN_REGEX}",
+]
 
 # xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS.
 # Keep XDIST_* and strip_xdist synchronized with test/xpu/run_distributed.py.
@@ -210,6 +224,78 @@ def file_jobs(args, env, files, extra):
 
 
 SIGINT_GRACE_SECONDS = 15
+_PY_FRAME_RE = re.compile(r'File "([^"]+)", line (\d+), in ([^\n]+)')
+
+
+def dump_worker_stacks(proc):
+    if os.name != "nt" and hasattr(signal, "SIGUSR1"):
+        try:
+            os.killpg(proc.pid, signal.SIGUSR1)
+        except ProcessLookupError:
+            return
+        time.sleep(1)
+
+
+def _extract_diag_location(trace_text):
+    frames = _PY_FRAME_RE.findall(trace_text or "")
+    if not frames:
+        return "unknown frame"
+    f0, l0, fn0 = frames[0]
+    inner = f"{fn0.strip()} ({Path(f0.strip()).name}:{l0})"
+    for fpath, lineno, func in frames:
+        base = Path(fpath.strip()).name
+        if base.startswith("test_") or func.strip().startswith("test_"):
+            test_loc = f"{func.strip()} ({base}:{lineno})"
+            if test_loc != inner:
+                return f"{inner} <- {test_loc}"
+            break
+    return inner
+
+
+def collect_hung_diags(diag_dir):
+    """Read active worker `.diag` files left by in-flight/hung tests."""
+    if diag_dir is None or not Path(diag_dir).is_dir():
+        return []
+    hung = []
+    now = time.time()
+    for path in sorted(Path(diag_dir).glob("*.diag")):
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        first, _, trace = raw.partition("\n")
+        try:
+            meta = json.loads(first)
+        except ValueError:
+            continue
+        nodeid = meta.get("nodeid")
+        if not nodeid:
+            continue
+        start = float(meta.get("start") or 0)
+        hung.append(
+            {
+                "nodeid": nodeid,
+                "worker": meta.get("worker") or path.stem,
+                "elapsed": max(0.0, now - start) if start else 0.0,
+                "location": _extract_diag_location(trace),
+                "trace": trace.strip(),
+            }
+        )
+    return hung
+
+
+def _split_nodeid(nodeid, default_cls):
+    parts = [p for p in (nodeid or "").split("::") if p]
+    if not parts:
+        return default_cls, "runner"
+    mod = parts[0].removesuffix(".py").replace("/", ".")
+    if len(parts) == 1:
+        return mod, "runner"
+    if len(parts) == 2:
+        return mod, parts[1]
+    return f"{mod}.{'.'.join(parts[1:-1])}", parts[-1]
 
 
 def interrupt_process_group(proc):
@@ -247,7 +333,7 @@ def tee_stdout(pipe, out):
         pass
 
 
-def ensure_error_xml(job, rc, timed_out, timeout):
+def ensure_error_xml(job, rc, timed_out, timeout, hung_cases=None):
     """Record a run that failed without any failing <testcase> in its JUnit XML."""
     if job.xml is None:
         return
@@ -255,7 +341,7 @@ def ensure_error_xml(job, rc, timed_out, timeout):
     if target.is_file():
         try:
             root = ET.parse(target).getroot()
-            if any(
+            if not hung_cases and any(
                 case.find("failure") is not None or case.find("error") is not None
                 for case in root.iter("testcase")
             ):
@@ -263,9 +349,33 @@ def ensure_error_xml(job, rc, timed_out, timeout):
             target = target.with_name(f"{target.stem}_runner.xml")
         except (OSError, ET.ParseError):
             pass
+    if hung_cases:
+        suite = ET.Element(
+            "testsuite",
+            name="upstream-ut-runner",
+            tests=str(len(hung_cases)),
+            errors=str(len(hung_cases)),
+            failures="0",
+            skipped="0",
+        )
+        for item in hung_cases:
+            cls_name, test_name = _split_nodeid(item["nodeid"], job.name)
+            case = ET.SubElement(
+                suite, "testcase", classname=cls_name, name=test_name
+            )
+            msg = (
+                f"TimeoutError: Test hung for {item['elapsed']:.0f}s "
+                f"until --job-timeout ({timeout}s) at {item['location']}"
+            )
+            body = f"{item['trace']}\n{msg}".strip() if item.get("trace") else msg
+            ET.SubElement(case, "error", message=msg).text = body
+        ET.ElementTree(suite).write(target, encoding="utf-8", xml_declaration=True)
+        return
+
     reason = (
         f"pytest timed out after {timeout}s" if timed_out else f"pytest exited {rc}"
     )
+    msg_prefix = "TimeoutError" if timed_out else "RuntimeError"
     suite = ET.Element(
         "testsuite",
         name="upstream-ut-runner",
@@ -275,7 +385,7 @@ def ensure_error_xml(job, rc, timed_out, timeout):
         skipped="0",
     )
     case = ET.SubElement(suite, "testcase", classname=job.name, name="runner")
-    msg = f"RuntimeError: {reason} ({job.label})"
+    msg = f"{msg_prefix}: {reason} ({job.label})"
     ET.SubElement(case, "error", message=msg).text = msg
     ET.ElementTree(suite).write(target, encoding="utf-8", xml_declaration=True)
 
@@ -303,65 +413,85 @@ def run_jobs(args, jobs):
             err_log = args.log_dir / f"{args.ut_name}_test_error_{job.name}.log"
             start = time.monotonic()
             timed_out = False
+            hung_cases = []
+            diag_dir = Path(tempfile.mkdtemp(prefix="pytest_xpu_diag_"))
+            job_env = {**job.env, "PYTEST_XPU_DIAG_DIR": str(diag_dir)}
             print(f"::group::{job.label}", flush=True)
-            with (
-                open(
-                    args.log_dir / f"{args.ut_name}_test_{job.name}.log", "w"
-                ) as out,
-                open(err_log, "w") as err,
-            ):
-                # Avoid `with Popen` and read stdout on a daemon thread so a child
-                # stuck in the GPU driver or holding stdout open never hangs the suite.
-                proc = subprocess.Popen(
-                    job.cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=err,
-                    env=job.env,
-                    cwd=job.cwd,
-                    text=True,
-                    start_new_session=(os.name != "nt"),
-                )
-                reader = threading.Thread(
-                    target=tee_stdout, args=(proc.stdout, out), daemon=True
-                )
-                reader.start()
-                try:
+            try:
+                with (
+                    open(
+                        args.log_dir / f"{args.ut_name}_test_{job.name}.log", "w"
+                    ) as out,
+                    open(err_log, "w") as err,
+                ):
+                    # Avoid `with Popen` and read stdout on a daemon thread so a
+                    # child stuck in the GPU driver or holding stdout open never
+                    # hangs the suite.
+                    proc = subprocess.Popen(
+                        job.cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=err,
+                        env=job_env,
+                        cwd=job.cwd,
+                        text=True,
+                        start_new_session=(os.name != "nt"),
+                    )
+                    reader = threading.Thread(
+                        target=tee_stdout, args=(proc.stdout, out), daemon=True
+                    )
+                    reader.start()
                     try:
-                        rc = proc.wait(timeout=job_timeout)
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
-                        # Send SIGINT first so pytest can flush partial JUnit XML.
-                        interrupt_process_group(proc)
                         try:
-                            rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
+                            rc = proc.wait(timeout=job_timeout)
                         except subprocess.TimeoutExpired:
-                            kill_process_group(proc)
+                            timed_out = True
+                            # Ask workers to dump current Python stacks to *.diag
+                            # and collect them before SIGINT unlinks active diags.
+                            dump_worker_stacks(proc)
+                            hung_cases = collect_hung_diags(diag_dir)
+                            # Send SIGINT first so pytest can flush partial JUnit XML.
+                            interrupt_process_group(proc)
                             try:
-                                rc = proc.wait(timeout=60)
+                                rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
                             except subprocess.TimeoutExpired:
+                                kill_process_group(proc)
+                                try:
+                                    rc = proc.wait(timeout=60)
+                                except subprocess.TimeoutExpired:
+                                    err.write(
+                                        f"\nERROR: pid {proc.pid} did not exit after "
+                                        "SIGKILL (uninterruptible); abandoned\n"
+                                    )
+                                    rc = -getattr(signal, "SIGKILL", 9)
+                            for item in hung_cases:
                                 err.write(
-                                    f"\nERROR: pid {proc.pid} did not exit after "
-                                    "SIGKILL (uninterruptible); abandoned\n"
+                                    f"\nHUNG CASE ({item['worker']}, "
+                                    f"{item['elapsed']:.0f}s): {item['nodeid']} "
+                                    f"at {item['location']}\n"
+                                    f"{item['trace']}\n"
                                 )
-                                rc = -getattr(signal, "SIGKILL", 9)
-                        err.write(
-                            "\nERROR: killed after --job-timeout "
-                            f"{args.job_timeout}s\n"
+                            err.write(
+                                "\nERROR: killed after --job-timeout "
+                                f"{args.job_timeout}s\n"
+                            )
+                    finally:
+                        kill_process_group(proc)
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    reader.join(timeout=5)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if rc == 5 and job.allow_empty and not timed_out:
+                        rc = 0
+                    if timed_out or rc != 0:
+                        err.write(job.label + "\n")
+                        ensure_error_xml(
+                            job, rc, timed_out, args.job_timeout, hung_cases
                         )
-                finally:
-                    kill_process_group(proc)
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
-                reader.join(timeout=5)
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if rc == 5 and job.allow_empty and not timed_out:
-                    rc = 0
-                if timed_out or rc != 0:
-                    err.write(job.label + "\n")
-                    ensure_error_xml(job, rc, timed_out, args.job_timeout)
+            finally:
+                shutil.rmtree(diag_dir, ignore_errors=True)
             print("::endgroup::", flush=True)
             failed += bool(timed_out or rc != 0)
             status = "TIMEOUT" if timed_out else ("PASS" if rc == 0 else "FAIL")
@@ -401,8 +531,9 @@ INDUCTOR_ENV = {
     "CI": "",
 }
 
-# run_test.py's pytest options, minus -x: its stop-and-retry loop isn't used here
-INDUCTOR_PYTEST_ARGS = ["-vv", "-rfEX", "--reruns=2"]
+# run_test.py's pytest options, minus -x and unrestricted --reruns so real test
+# failures and timeouts are never retried or hidden behind <rerun> XML tags.
+INDUCTOR_PYTEST_ARGS = ["-vv", "-rfEX"]
 
 
 def inductor_files(args):
@@ -438,7 +569,7 @@ def inductor_jobs(args, env, files):
                 marker,
                 *INDUCTOR_PYTEST_ARGS,
                 *extra,
-                f"--junit-xml-reruns={xml}",
+                f"--junit-xml={xml}",
             ]
             jobs.append(
                 Job(name, label, cmd, job_env, test_dir, allow_empty=True, xml=xml)
