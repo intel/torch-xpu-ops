@@ -235,7 +235,6 @@ class TestBatchNormContiguous(TestCase):
         self.assertEqual(rv_cpu, rv_xpu.cpu(), atol=1e-4, rtol=1e-4)
 
 
-<<<<<<< HEAD
 def _channels_last_with_offset(src, offset, device):
     """Copy *src* (NCHW logical) to an XPU channels-last tensor whose
     storage_offset is *offset* elements, so offset=1 breaks 2-element
@@ -405,6 +404,7 @@ class TestBatchNormBackwardElemtChannelsLast(TestCase):
 instantiate_device_type_tests(
     TestBatchNormBackwardElemtChannelsLast, globals(), only_for="xpu", allow_xpu=True
 )
+
 
 class TestBatchNormNonPow2WorkGroup(TestCase):
     # The channels-last launch config derives group_y from the kernel max

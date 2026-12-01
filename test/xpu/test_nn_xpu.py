@@ -6685,12 +6685,12 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
         cover the dispatch branches.
         """
         shapes = [
-            (2, 32, 5, 5),     # aligned C
-            (2, 24, 7, 7),     # even non-aligned C
-            (3, 27, 3, 3),     # odd C, odd total -> wrap-around + tail
-            (1, 61, 3, 3),     # odd C, odd total
-            (2, 1026, 3, 3),   # C >= 1024 -> non-SLM vec2
-            (1, 1025, 3, 3),   # odd C >= 1024 -> scalar
+            (2, 32, 5, 5),  # aligned C
+            (2, 24, 7, 7),  # even non-aligned C
+            (3, 27, 3, 3),  # odd C, odd total -> wrap-around + tail
+            (1, 61, 3, 3),  # odd C, odd total
+            (2, 1026, 3, 3),  # C >= 1024 -> non-SLM vec2
+            (1, 1025, 3, 3),  # odd C >= 1024 -> scalar
         ]
         dtypes = [torch.float32, torch.float16, torch.bfloat16]
 
@@ -6715,21 +6715,29 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                 torch.manual_seed(0)
                 x = torch.randn(shape).to(dtype)
                 go = torch.randn(shape).to(dtype)
-                w = (torch.arange(C, dtype=torch.float32) / C + 0.5)
+                w = torch.arange(C, dtype=torch.float32) / C + 0.5
                 b = torch.randn(C)
 
                 for in_off, go_off in [(0, 0), (1, 0), (0, 1)]:
                     for weight_kind in ["same", "none", "mixed"]:
                         with self.subTest(
-                            shape=shape, dtype=dtype,
-                            in_off=in_off, go_off=go_off, weight=weight_kind,
+                            shape=shape,
+                            dtype=dtype,
+                            in_off=in_off,
+                            go_off=go_off,
+                            weight=weight_kind,
                         ):
                             x_ref = x.double().requires_grad_()
                             w_ref = None if weight_kind == "none" else w.double()
                             b_ref = None if weight_kind == "none" else b.double()
                             out = F.batch_norm(
-                                x_ref, None, None, w_ref, b_ref,
-                                training=True, eps=1e-5,
+                                x_ref,
+                                None,
+                                None,
+                                w_ref,
+                                b_ref,
+                                training=True,
+                                eps=1e-5,
                             )
                             out.backward(go.double())
                             ref_grad = x_ref.grad
@@ -6747,13 +6755,21 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                                 bb = b.to(dtype).to(device_type)
 
                             out = F.batch_norm(
-                                xx, None, None, ww, bb,
-                                training=True, eps=1e-5,
+                                xx,
+                                None,
+                                None,
+                                ww,
+                                bb,
+                                training=True,
+                                eps=1e-5,
                             )
                             out.backward(gx)
                             atol, rtol = tol(dtype)
                             self.assertEqual(
-                                xx.grad.cpu().double(), ref_grad, atol=atol, rtol=rtol,
+                                xx.grad.cpu().double(),
+                                ref_grad,
+                                atol=atol,
+                                rtol=rtol,
                             )
 
     def test_pairwise_distance(self):
