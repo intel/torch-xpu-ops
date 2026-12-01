@@ -480,6 +480,9 @@ TORCH_XPU_API void my_kernel(TensorIteratorBase& iter, const Scalar& alpha);
 REGISTER_XPU_DISPATCH(my_stub, &xpu::my_kernel);
 ```
 
+#### Device Property Queries
+- Use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` or legacy `sycl*` wrappers in `src/comm/DeviceProperties.h`.
+
 #### Deprecated Macros (lint-enforced)
 - Use `[[maybe_unused]]` instead of `C10_UNUSED`
 - Use `[[nodiscard]]` instead of `C10_NODISCARD`
