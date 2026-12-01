@@ -8,7 +8,13 @@ on:
     branches:
       - main
     paths:
+      - '.github/actions/ci-config/**'
+      - '.github/actions/print-environment/**'
+      - '.github/actions/setup-python/**'
+      - '.github/ci-config/**'
       - '.github/scripts/check-transformers.py'
+      - '.github/scripts/detect-devices.sh'
+      - '.github/scripts/hf_ut_results.py'
       - '.github/scripts/spec.py'
       - '.github/workflows/_linux_transformers.yml'
   workflow_dispatch:
@@ -23,16 +29,11 @@ on:
         type: string
         default: ''
         description: Runner label. Empty uses runner_ut of .github/ci-config/defaults.yaml
-      driver:
-        required: false
-        type: string
-        default: 'lts'
-        description: Driver lts/rolling
       nightly_whl:
         required: false
         type: string
         default: ''
-        description: Pytorch nightly wheel version
+        description: PyTorch nightly wheel version to test, e.g. 2.16.0.dev20261130. Empty uses the latest
       accelerate:
         required: false
         type: string
@@ -42,7 +43,7 @@ on:
         required: false
         type: string
         default: 'v3.6.0'
-        description: Accelerate version
+        description: Datasets version
       transformers:
         required: false
         type: string
@@ -54,14 +55,16 @@ permissions: read-all
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
 env:
+  GH_TOKEN: ${{ github.token }}
   HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
   HF_HUB_ETAG_TIMEOUT: 120
   HF_HUB_DOWNLOAD_TIMEOUT: 120
-  accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0'}}
-  datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0'}}
-  transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
+  ACCELERATE_VER: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0' }}
+  DATASETS_VER: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0' }}
+  TRANSFORMERS_REF: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
   # No libav*-dev: they conflict with Intel libva2 in container images, and PyAV wheels bundle FFmpeg.
   PACKAGES: |
     espeak-ng
@@ -72,7 +75,7 @@ env:
 
 defaults:
   run:
-    shell: bash {0}
+    shell: bash -eo pipefail {0}
 
 jobs:
   config:
@@ -120,16 +123,22 @@ jobs:
         env:
           NIGHTLY_WHL: ${{ inputs.nightly_whl }}
         run: |
-          set -eo pipefail
+          # Dry-run install from the XPU nightly index so all matrix shards pin identical versions.
           torch_spec="torch${NIGHTLY_WHL:+==${NIGHTLY_WHL}}"
           # shellcheck disable=SC2086
           uv pip install --dry-run --reinstall ${TORCH_INDEX} \
             "${torch_spec}" torchvision torchaudio >_log.txt 2>&1
+
           for pkg in torch torchvision torchaudio; do
             version=$(sed -nE "s/^ \+ ${pkg}==([^ ]+)$/\1/p" _log.txt | head -n 1)
-            [ -n "${version}" ] || { cat _log.txt; exit 1; }
-            echo "${pkg}=${version}" | tee -a "$GITHUB_OUTPUT"
+            if [ -z "${version}" ]; then
+              echo "::error::Failed to resolve ${pkg} from ${TORCH_INDEX}"
+              cat _log.txt
+              exit 1
+            fi
+            echo "${pkg}=${version}" | tee -a "${GITHUB_OUTPUT}"
           done
+
           triton_spec=""
           for tpkg in triton-xpu pytorch-triton-xpu; do
             tver=$(sed -nE "s/^ \+ ${tpkg}==([^ ]+)$/\1/p" _log.txt | head -n 1)
@@ -138,8 +147,12 @@ jobs:
               break
             fi
           done
-          [ -n "${triton_spec}" ] || { cat _log.txt; exit 1; }
-          echo "triton_spec=${triton_spec}" | tee -a "$GITHUB_OUTPUT"
+          if [ -z "${triton_spec}" ]; then
+            echo "::error::Failed to resolve triton-xpu or pytorch-triton-xpu from ${TORCH_INDEX}"
+            cat _log.txt
+            exit 1
+          fi
+          echo "triton_spec=${triton_spec}" | tee -a "${GITHUB_OUTPUT}"
 
   tests:
     needs: [config, prepare]
@@ -155,84 +168,144 @@ jobs:
       env:
         PYTORCH_DEBUG_XPU_FALLBACK: '1'
         TRANSFORMERS_TEST_DEVICE_SPEC: 'spec.py'
-        # enable pytest parallel run, and continue others if meets crash case such as segmentation fault
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         test:
           # Excluding tests due to:
-          # * https://github.com/huggingface/transformers/issues/36267 (marian tests)
+          # * https://github.com/huggingface/transformers/issues/36267 (marian / test_import_utils state pollution)
+          # * kmhf/hf-moshiko repository removed on Hugging Face Hub (HTTP 404)
           - test_case: 'tests_backbone'
-            cmd: '--ignore=tests/models/marian/test_modeling_marian.py -k backbone tests'
-          - test_case: "tests_py"
-            cmd: "tests/*.py"
+            targets: 'tests'
+            ignore: 'tests/models/marian/test_modeling_marian.py tests/models/moshi/test_tokenization_moshi.py tests/utils/test_import_utils.py'
+            num_shards: 1
+            shard_id: 0
+            batch_size: 60
+            filter: 'backbone'
+          - test_case: 'tests_py'
+            targets: 'tests/*.py'
+            ignore: ''
+            num_shards: 1
+            shard_id: 0
+            batch_size: 1
+            filter: ''
           # Excluding tests due to:
-          # * torch.distributed.* not yet supported by XPU
+          # * torch.distributed.* not yet supported in single-worker FSDP generation tests
           - test_case: 'tests_generation'
-            cmd: 'tests/generation'
+            targets: 'tests/generation'
+            ignore: ''
+            num_shards: 1
+            shard_id: 0
+            batch_size: 1
             filter: 'not TestFSDPGeneration'
-          # breaking for each shard to take ~15-30 minutes to complete
-          # Excluding tests due to:
+          # Sharded across 4 deterministic file slices; excluding:
           # * https://github.com/pytorch/pytorch/issues/140965 (aten::_linalg_eigvals)
           # * https://github.com/huggingface/transformers/issues/36267 (marian tests)
+          # * kmhf/hf-moshiko deleted from Hugging Face Hub (HTTP 404)
+          # * torchscript trace tests (torch.jit.trace removed in PyTorch >=2.16)
           - test_case: 'tests_models_0'
-            cmd: 'tests/models --num-shards 4 --shard-id 0 --ignore=tests/models/marian/test_modeling_marian.py'
-            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings'
+            targets: 'tests/models'
+            ignore: 'tests/models/marian/test_modeling_marian.py tests/models/moshi/test_tokenization_moshi.py'
+            num_shards: 4
+            shard_id: 0
+            batch_size: 20
+            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings and not torchscript'
           - test_case: 'tests_models_1'
-            cmd: 'tests/models --num-shards 4 --shard-id 1 --ignore=tests/models/marian/test_modeling_marian.py'
-            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings'
+            targets: 'tests/models'
+            ignore: 'tests/models/marian/test_modeling_marian.py tests/models/moshi/test_tokenization_moshi.py'
+            num_shards: 4
+            shard_id: 1
+            batch_size: 20
+            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings and not torchscript'
           - test_case: 'tests_models_2'
-            cmd: 'tests/models --num-shards 4 --shard-id 2 --ignore=tests/models/marian/test_modeling_marian.py'
-            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings'
+            targets: 'tests/models'
+            ignore: 'tests/models/marian/test_modeling_marian.py tests/models/moshi/test_tokenization_moshi.py'
+            num_shards: 4
+            shard_id: 2
+            batch_size: 20
+            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings and not torchscript'
           - test_case: 'tests_models_3'
-            cmd: 'tests/models --num-shards 4 --shard-id 3 --ignore=tests/models/marian/test_modeling_marian.py'
-            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings'
+            targets: 'tests/models'
+            ignore: 'tests/models/marian/test_modeling_marian.py tests/models/moshi/test_tokenization_moshi.py'
+            num_shards: 4
+            shard_id: 3
+            batch_size: 20
+            filter: 'not test_resize_embeddings_untied and not test_resize_tokens_embeddings and not torchscript'
           # Excluding tests due to:
-          # * Some ray tests hang, reason unknown
-          # * torch.distributed.* not yet supported by XPU
+          # * Some ray tests hang; distributed/FSDP trainer tests require multi-rank launcher
+          # * _with_jit uses torch.jit.trace / freeze removed in PyTorch >=2.16
           - test_case: 'tests_trainer'
-            cmd: 'tests/trainer'
-            filter: 'not ray and not TestTrainerDistributed and not TestTrainerDistributedXPU and not TestFSDPTrainer'
+            targets: 'tests/trainer'
+            ignore: ''
+            num_shards: 1
+            shard_id: 0
+            batch_size: 1
+            filter: 'not ray and not TestTrainerDistributed and not TestTrainerDistributedXPU and not TestFSDPTrainer and not _with_jit'
           # Excluding tests due to:
-          # * Network proxy connection issue, reason unknown
-          # *'tests/utils/test_import_utils.py' invalidates state of the test engine causing
-          #   next tests to fail. See: https://github.com/huggingface/transformers/issues/36267
+          # * Network proxy timeout behavior in test_load_img_url_timeout
+          # * tests/utils/test_import_utils.py invalidates module state (https://github.com/huggingface/transformers/issues/36267)
+          # * torchscript trace tests removed in PyTorch >=2.16
           - test_case: 'tests_utils'
-            cmd: '--ignore=tests/utils/test_import_utils.py tests/utils'
-            filter: 'not test_load_img_url_timeout'
+            targets: 'tests/utils'
+            ignore: 'tests/utils/test_import_utils.py'
+            num_shards: 1
+            shard_id: 0
+            batch_size: 5
+            filter: 'not test_load_img_url_timeout and not torchscript'
+    env:
+      TEST_CASE: ${{ matrix.test.test_case }}
+      TEST_TARGETS: ${{ matrix.test.targets }}
+      TEST_IGNORE: ${{ matrix.test.ignore }}
+      TEST_NUM_SHARDS: ${{ matrix.test.num_shards }}
+      TEST_SHARD_ID: ${{ matrix.test.shard_id }}
+      TEST_BATCH_SIZE: ${{ matrix.test.batch_size }}
+      TEST_FILTER: ${{ matrix.test.filter }}
+      TORCH_VER: ${{ needs.prepare.outputs.torch }}
+      TORCHVISION_VER: ${{ needs.prepare.outputs.torchvision }}
+      TORCHAUDIO_VER: ${{ needs.prepare.outputs.torchaudio }}
+      TRITON_SPEC: ${{ needs.prepare.outputs.triton_spec }}
+      RUNNER_LABEL: ${{ needs.config.outputs.runner }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
         with:
           path: torch-xpu-ops
+      - name: Initialize shard metadata
+        run: |
+          rm -rf "${GITHUB_WORKSPACE}/hf_data" "${GITHUB_WORKSPACE}/hf_check"
+          mkdir -p "${GITHUB_WORKSPACE}/hf_data/logs" "${GITHUB_WORKSPACE}/hf_data/junit"
+          {
+            echo "SUITE=transformers"
+            echo "CATEGORY=${TEST_CASE}"
+            echo "RUNNER=${RUNNER_LABEL}"
+            echo "STATUS=started"
+          } > "${GITHUB_WORKSPACE}/hf_data/hf_meta.env"
       - name: Setup gcc
         uses: ./torch-xpu-ops/.github/actions/ci-config
         with:
           python: ${{ inputs.python }}
           setup_gcc: 'true'
       - name: Detect devices
-        run: ${{ github.workspace }}/torch-xpu-ops/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
+        run: '"${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/detect-devices.sh" --pytest-others-args "-rsf"'
       - name: Checkout Transformers
         uses: actions/checkout@v7
         with:
           repository: huggingface/transformers
-          ref: ${{ env.transformers }}
+          ref: ${{ env.TRANSFORMERS_REF }}
           path: transformers
       - name: Prepare test vars
         run: |
-          echo "HF_HOME=$HOME/.hf_home_of_transformers_test" >> $GITHUB_ENV
-          echo "TEST_CASE=${{matrix.test.test_case}}" >> $GITHUB_ENV
+          echo "HF_HOME=${HOME}/.hf_home_of_transformers_test" >> "${GITHUB_ENV}"
       - name: Report HF cache directory
         run: |
-          if [ -d "$HF_HOME" ]; then
-            ls -al ${{ env.HF_HOME }}
-            du -sh ${{ env.HF_HOME }}
+          if [ -n "${HF_HOME:-}" ] && [ -d "${HF_HOME}" ]; then
+            ls -al "${HF_HOME}"
+            du -sh "${HF_HOME}"
           fi
       - name: Prepare OS environment
         timeout-minutes: 10
         run: |
-          # OMIX runs as root without sudo.
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
           start_time=$SECONDS
@@ -258,211 +331,206 @@ jobs:
       - name: Prepare pytorch and deps
         run: |
           uv pip install junitparser
-          uv pip install $TORCH_INDEX \
-            torch==${{ needs.prepare.outputs.torch }} \
-            torchvision==${{ needs.prepare.outputs.torchvision }} \
-            torchaudio==${{ needs.prepare.outputs.torchaudio }} \
-            "${{ needs.prepare.outputs.triton_spec }}"
+          # shellcheck disable=SC2086
+          uv pip install ${TORCH_INDEX} \
+            "torch==${TORCH_VER}" \
+            "torchvision==${TORCHVISION_VER}" \
+            "torchaudio==${TORCHAUDIO_VER}" \
+            "${TRITON_SPEC}"
       - name: Prepare Transformers
         run: |
-          pwd
           cd transformers
+          # Pin upper bounds compatible with transformers v4.51.x (numpy<2, pandas<3, sentencepiece<=0.2.0, timm<=1.0.11).
           uv pip install \
-            accelerate==${{ env.accelerate }} \
-            datasets==${{ env.datasets }}
-          uv pip install -e .
-          uv pip install -e ".[dev-torch,testing,video]"
-          rm -rf logs && mkdir -p logs
-          rm -rf reports
-          cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
+            "accelerate==${ACCELERATE_VER}" \
+            "datasets==${DATASETS_VER}" \
+            "pyarrow<20" \
+            "pandas<3" \
+            "sentencepiece<=0.2.0" \
+            "timm<=1.0.11" \
+            -e . \
+            -e ".[dev-torch,testing,video]"
+          # PyTorch >=2.16 removes @torch.jit.script and @torch.jit.interface; patch transformers and timm to no-op decorators.
+          (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' src/transformers || true) | xargs -r sed -i -E \
+            's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
+          timm_dir="$(python -c 'import os; os.chdir("/tmp"); import pathlib, timm; print(pathlib.Path(timm.__file__).parent)')"
+          (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' "${timm_dir}" || true) | xargs -r sed -i -E \
+            's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
+          # torchvision >=0.30 removes torchvision.io.VideoReader, which datasets 3.6 imports during row formatting.
+          ds_dir="$(python -c 'import os; os.chdir("/tmp"); import pathlib, datasets; print(pathlib.Path(datasets.__file__).parent)')"
+          (grep -rlF 'from torchvision.io import VideoReader' "${ds_dir}/formatting" || true) | xargs -r sed -i \
+            's/from torchvision\.io import VideoReader/VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", ())/'
+          if [ -f "${ds_dir}/features/video.py" ]; then
+            sed -i '0,/from torchvision\.io import VideoReader/s//VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", None)/' \
+              "${ds_dir}/features/video.py"
+          fi
+          rm -rf reports && mkdir -p reports
+          cp "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/spec.py" ./
       - name: Report installed versions
         run: |
-          LOGS_DIR="${{ github.workspace }}/transformers/logs"
+          LOGS_DIR="${GITHUB_WORKSPACE}/hf_data/logs"
           echo "pip installed packages:"
-          uv pip list | tee "$LOGS_DIR/pip_list-$TEST_CASE.txt"
+          uv pip list | tee "${LOGS_DIR}/pip_list-${TEST_CASE}.txt"
           echo "lspci gpu devices:"
-          { lspci -d ::0300 || true; lspci -d ::0380 || true; } | tee "$LOGS_DIR/lspci_0380-$TEST_CASE.txt"
+          { lspci -d ::0300 || true; lspci -d ::0380 || true; } | tee "${LOGS_DIR}/lspci_0380-${TEST_CASE}.txt"
           echo "GPU render nodes:"
-          (cat /sys/class/drm/render*/device/device 2>/dev/null || true) | tee "$LOGS_DIR/device_IDs-$TEST_CASE.txt"
+          (cat /sys/class/drm/render*/device/device 2>/dev/null || true) | tee "${LOGS_DIR}/device_IDs-${TEST_CASE}.txt"
           echo "xpu-smi output:"
           if command -v xpu-smi >/dev/null 2>&1; then
-            xpu-smi discovery --json --dump -1 2>/dev/null || xpu-smi discovery -y --json --dump -1 || true
+            (xpu-smi discovery --json --dump -1 2>/dev/null || xpu-smi discovery -y --json --dump -1 || true) | tee "${LOGS_DIR}/xpu_smi-${TEST_CASE}.json"
+          else
+            echo "xpu-smi not found"
           fi
       - name: Sanity check installed packages
         run: |
-          # Use latest pytest
-          uv pip install -U pytest pytest-timeout pytest-xdist pytest-shard
-          # These checks are to exit earlier if for any reason Transformers
-          # reinstalled torch packages back to CUDA versions (not expected).
+          # Keep pytest within transformers' supported range (<8.0.0) so custom doctest/report hooks work.
+          uv pip install "pytest>=7.2.0,<8.0.0" pytest-timeout pytest-xdist pytest-rerunfailures
           uv pip show torch | grep Version | grep xpu
           uv pip show torchaudio | grep Version | grep xpu
           uv pip show torchvision | grep Version | grep xpu
-          python -c 'import torch; exit(not torch.xpu.is_available())'
+          python -c '
+          import torch, torchvision, torchaudio, timm.models.hrnet, transformers, accelerate, datasets, pyarrow, pandas
+          from transformers import AutoModel, DetrModel, DebertaV2Model, ZoeDepthForDepthEstimation
+          ds = datasets.Dataset.from_dict({"x": [[1.0, 2.0]]}).with_format("numpy")
+          _ = ds[0]
+          assert torch.xpu.is_available(), "XPU is not available"
+          '
       - name: Run tests
         run: |
-          cd transformers
-          python -m pytest --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \
-                  -k "${{ matrix.test.filter}}" ${{ matrix.test.cmd }} || true
-      - name: Check for errors in tests
-        run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml
+          # shellcheck disable=SC2206
+          targets=(${TEST_TARGETS})
+          # shellcheck disable=SC2206
+          ignores=(${TEST_IGNORE})
+          run_args=(
+            run
+            --suite transformers
+            --category "${TEST_CASE}"
+            --work-dir "${GITHUB_WORKSPACE}/transformers"
+            --data-dir "${GITHUB_WORKSPACE}/hf_data"
+            --targets "${targets[@]}"
+            --num-shards "${TEST_NUM_SHARDS}"
+            --shard-id "${TEST_SHARD_ID}"
+            --batch-size "${TEST_BATCH_SIZE}"
+            --dist-mode loadscope
+            --pytest-extra-args "${PYTEST_EXTRA_ARGS:-}"
+            --make-reports "${TEST_CASE}"
+            --runner "${RUNNER_LABEL}"
+            --summary "${GITHUB_STEP_SUMMARY}"
+            --exit-zero
+          )
+          if ((${#ignores[@]} > 0)); then
+            run_args+=(--ignore "${ignores[@]}")
+          fi
+          if [ -n "${TEST_FILTER}" ]; then
+            run_args+=(-k "${TEST_FILTER}")
+          fi
+          python "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" "${run_args[@]}"
+          if [ -d "${GITHUB_WORKSPACE}/transformers/reports/${TEST_CASE}" ]; then
+            cp -r "${GITHUB_WORKSPACE}/transformers/reports/${TEST_CASE}" "${GITHUB_WORKSPACE}/hf_data/logs/make_reports_${TEST_CASE}" || true
+          fi
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./torch-xpu-ops/.github/actions/print-environment
         with:
           pip_packages: 'accelerate datasets transformers'
-          to: 'transformers/logs/environment-$TEST_CASE.md'
+          to: 'hf_data/logs/environment-${{ matrix.test.test_case }}.md'
+      - name: Ensure shard crash report and check shard
+        if: ${{ always() }}
+        run: |
+          python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" mark-shard-crash \
+            --suite transformers \
+            --category "${TEST_CASE}" \
+            --data-dir "${GITHUB_WORKSPACE}/hf_data" \
+            --runner "${RUNNER_LABEL}"
+          python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" check \
+            --suite transformers \
+            --category "${TEST_CASE}" \
+            --data "${GITHUB_WORKSPACE}/hf_data" \
+            --out "${GITHUB_WORKSPACE}/hf_check" \
+            --expected-shards "${TEST_CASE}" \
+            --summary "${GITHUB_STEP_SUMMARY}" || echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+      - name: Upload shard UT data
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: HF-Data-transformers-${{ matrix.test.test_case }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/hf_data
+          if-no-files-found: ignore
+      - name: Upload shard UT check
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: HF-Check-transformers-${{ matrix.test.test_case }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/hf_check
+          if-no-files-found: ignore
+      - name: Fail shard on check errors
+        if: ${{ env.CHECK_FAILED == '1' }}
+        run: |
+          echo "::error::Shard ${TEST_CASE} reported failures or crashes."
+          exit 1
       - name: Clean up
         if: ${{ always() }}
         run: |
-          if [ -d "$HF_HOME" ]; then
-            ls -al ${{ env.HF_HOME }}
-            du -sh ${{ env.HF_HOME }}
-            rm -rf ${{ env.HF_HOME }}
+          if [ -n "${HF_HOME:-}" ] && [ -d "${HF_HOME}" ]; then
+            ls -al "${HF_HOME}" || true
+            du -sh "${HF_HOME}" || true
+            rm -rf "${HF_HOME}"
           fi
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
           if [ -e /__e ]; then
             chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
           fi
-      - name: Upload reports
-        if: ${{ ! cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: reports-${{ matrix.test.test_case }}-${{ github.event.pull_request.number || github.sha }}
-          path: ${{ github.workspace }}/transformers/reports
-      - name: Upload logs
-        if: ${{ ! cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: logs-${{ matrix.test.test_case }}-${{ github.event.pull_request.number || github.sha }}
-          path: ${{ github.workspace }}/transformers/logs
 
   report:
-    needs: tests
-    if: ${{ success() || failure() }}
+    needs: [config, prepare, tests]
+    if: ${{ always() && needs.config.result == 'success' && needs.prepare.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Download reports
-        uses: actions/download-artifact@v8
-        with:
-          pattern: 'reports-*'
-          path: 'transformers/reports/'
-          merge-multiple: true
-      - name: Download logs
-        if: ${{ ! cancelled() }}
-        uses: actions/download-artifact@v8
-        with:
-          pattern: 'logs-*'
-          path: 'transformers/logs/'
-          merge-multiple: true
       - name: Checkout torch-xpu-ops
-        if: ${{ ! cancelled() }}
         uses: actions/checkout@v7
         with:
           path: torch-xpu-ops
-      - name: Setup python
-        uses: ./torch-xpu-ops/.github/actions/setup-python
+          sparse-checkout: .github
+      - name: Download shard check & data artifacts
+        continue-on-error: true
+        run: |
+          mkdir -p hf-ci/checks hf-ci/data hf-ci/report
+          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
+            --dir hf-ci/checks -p "HF-Check-transformers-*" || true
+          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
+            --dir hf-ci/data -p "HF-Data-transformers-*" || true
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" > hf-ci/jobs.json || true
+      - name: Render Transformers UT report
+        id: summary
+        run: |
+          rc=0
+          python3 torch-xpu-ops/.github/scripts/hf_ut_results.py summary \
+            --suite transformers \
+            --checks hf-ci/checks \
+            --out hf-ci/report \
+            --expected-shards \
+              tests_backbone \
+              tests_py \
+              tests_generation \
+              tests_models_0 \
+              tests_models_1 \
+              tests_models_2 \
+              tests_models_3 \
+              tests_trainer \
+              tests_utils \
+            --jobs-json hf-ci/jobs.json \
+            --env-dir hf-ci/data || rc=$?
+          cat hf-ci/report/ut_report.md >> "${GITHUB_STEP_SUMMARY}"
+          echo "rc=${rc}" >> "${GITHUB_OUTPUT}"
+      - name: Upload Transformers UT report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
         with:
-          python: ${{ inputs.python }}
-      - name: Install pip deps
+          name: Transformers-UT-Report-${{ github.run_attempt }}
+          path: hf-ci/report
+          if-no-files-found: ignore
+      - name: Enforce report verdict
+        if: ${{ steps.summary.outputs.rc != '0' }}
         run: |
-          uv pip install junitparser
-      - name: Print results table
-        if: ${{ ! cancelled() }}
-        run: |
-          # Helper function to return number preceeding given pattern, i.e:
-          #   === 25 failed, 11 warnings, 0 errors ===
-          # Call as follows:
-          #   parse_stat $line "failed"
-          function parse_stat() {
-            stat=$(cat $1 | grep $2 | sed "s/.* \([0-9]*\) $2.*/\1/")
-            if [ -n "$stat" ]; then echo $stat; else echo "0"; fi
-          }
-          cd transformers
-          {
-            echo "### Results"
-            echo "| Test group | Errors | Failed | Deselected | Passed | Skipped |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-            for stat in $(find reports -name stats.txt); do
-              # Each stat.txt is located in: reports/$test_group/stats.txt
-              test_group=$(echo $stat | cut -f 2 -d/)
-              # Get failed, passed, skipped, etc. counters
-              failed=$(parse_stat $stat failed)
-              passed=$(parse_stat $stat passed)
-              deselected=$(parse_stat $stat deselected)
-              skipped=$(parse_stat $stat skipped)
-              warnings=$(parse_stat $stat warnings)
-              errors=$(parse_stat $stat errors)
-              echo "| $test_group | $errors | $failed | $deselected | $passed | $skipped |"
-            done
-          } >> $GITHUB_STEP_SUMMARY
-      - name: Print baseline difference
-        if: ${{ ! cancelled() }}
-        run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml >> $GITHUB_STEP_SUMMARY || true
-      - name: Print failure lines
-        if: ${{ ! cancelled() }}
-        run: |
-          cd transformers
-          {
-            echo "### Failure lines"
-            echo "| Test group |File | Error | Comment |"
-            echo "| --- | --- | --- | --- |"
-            rm -rf _failures.txt
-            for failure in $(find reports -name failures_line.txt); do
-              # Each failure_line.txt is located in: reports/$test_group/failure_line.txt
-              test_group=$(echo $failure | cut -f2 -d/)
-              tail -n +2 $failure | sed "s/^/$test_group /" >> _failures.txt
-            done
-            # failures_line.txt file does not have test case information,
-            # so we can just sort the output and report uniq values
-            sort _failures.txt | uniq > _failures_uniq.txt
-            while read line; do
-              test_group=$(echo $line | cut -f1 -d" ")
-              file=$(echo $line | cut -f2 -d" " | sed "s/\(.*\):$/\1/")
-              error=$(echo $line | cut -f3 -d" " | sed "s/\(.*\):$/\1/")
-              # Failure comments often contain special characters which complicate
-              # parsing failure lines. But fortunately we know for sure where comments
-              # start. So we just output all contents starting from this position and
-              # wrap everything in <pre></pre> to avoid collisions with Markdown formatting.
-              comment="<pre>$(echo $line | cut -f4- -d' ' | sed 's/\(.*\):$/\1/')</pre>"
-              echo "| $test_group | $file | $error | $comment |"
-            done <_failures_uniq.txt
-          } >> $GITHUB_STEP_SUMMARY
-      - name: Print not implemented XPU backend ops
-        if: ${{ ! cancelled() }}
-        run: |
-          cd transformers
-          {
-            echo "### Not implemented ops"
-            echo "| Test group | Operator | Status |"
-            echo "| --- | --- | --- |"
-            rm -rf _ops.txt && touch _ops.txt
-            for log in $(find reports -name failures_line.txt); do
-              # Each failure_line.txt is located in: reports/$test_group/failure_line.txt
-              test_group=$(echo $log | cut -f2 -d/)
-              ops=$(grep NotImplementedError $log | grep "for the XPU device" | sed "s/.*The operator '\(.*\)' is not.*/\1/")
-              for op in $ops; do
-                echo "| $test_group | <pre>$op</pre> | not implemented |" >> _ops.txt
-              done
-            done
-            for log in $(find reports -name warnings.txt); do
-              # Each warnings.txt is located in: reports/$test_group/warnings.txt
-              test_group=$(echo $log | cut -f2 -d/)
-              ops=$(grep UserWarning $log | grep "on the XPU backend" | sed "s/.*The operator '\(.*\) on the XPU.*/\1/")
-              for op in $ops; do
-                echo "| $test_group | <pre>$op</pre> | fallback to CPU happens |" >> _ops.txt
-              done
-            done
-            sort _ops.txt | uniq
-          } >> $GITHUB_STEP_SUMMARY
-      - name: Print environment
-        if: ${{ ! cancelled() }}
-        run: |
-          first_md=$(find transformers/logs -name "environment-*.md" | head -1)
-          cat $first_md >> $GITHUB_STEP_SUMMARY
-          # we expect environments to be identical except for the ZE_AFFINITY_MASK line
-          find transformers/logs -name "environment-*.md" | xargs sed -i '/ZE_AFFINITY_MASK/d'
-          for f in $(find transformers/logs -name "environment-*.md"); do
-             diff $f $first_md
-          done
+          echo "::error::Transformers UT Report detected shard crashes, file crashes, or new test failures."
+          exit 1
