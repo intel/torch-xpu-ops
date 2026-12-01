@@ -95,6 +95,16 @@ jobs:
             echo "e2e_result=0" >> "${GITHUB_OUTPUT}"
             echo "e2e_failed=0" >> "${GITHUB_ENV}"
           fi
+      - name: Upload E2E HTML report
+        if: ${{ ! cancelled() && steps.summary.outputs.e2e_result == 1 }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            e2e_report.html
+            e2e-test-result.html
+            e2e_verdict.json
+          retention-days: 14
       - name: Add comment for performance outliers
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && steps.summary.outputs.performance_regression == 1 }}
         uses: actions/github-script@v9

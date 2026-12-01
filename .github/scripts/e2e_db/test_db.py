@@ -714,6 +714,34 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # Target logs for root-cause Message extraction
+            acc_log_dir = (
+                target_dir / "huggingface" / "bfloat16" / "inference" / "accuracy"
+            )
+            acc_log_dir.mkdir(parents=True)
+            (acc_log_dir / "logs-m_reg_saved-worker0-card0.log").write_text(
+                "[2026-12-01 12:00:00] Starting m_reg_saved\n"
+                "RuntimeError: UR_RESULT_ERROR_DEVICE_LOST in kernel launch\n"
+                "fail_to_run\n",
+                encoding="utf-8",
+            )
+            (acc_log_dir / "logs-m_expected_fail-worker0-card0.log").write_text(
+                "[2026-12-01 12:01:00] Checking outputs\n"
+                "RMSE (res-fp64): 0.14523, (ref-fp64): 0.00120 and shape=torch.Size([4, 128])\n"
+                "fail_accuracy\n",
+                encoding="utf-8",
+            )
+
+            perf_log_dir = (
+                target_dir / "huggingface" / "bfloat16" / "inference" / "performance"
+            )
+            perf_log_dir.mkdir(parents=True)
+            (perf_log_dir / "logs-p_fail-worker0-card0.log").write_text(
+                "[2026-12-01 12:02:00] TimeoutError: benchmark timed out after 600s\n"
+                "fail_to_run\n",
+                encoding="utf-8",
+            )
+
             # Target accuracy:
             # m_pass (pass), m_reg_saved (fail_to_run -> fails 1a),
             # m_reg_db (fail_to_run -> fails 1b), m_imp (pass -> improvement),
@@ -832,7 +860,15 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             self.assertIn("🎯 Overall (Target)", report)
             self.assertIn("background-color: rgba(56, 189, 248, 0.14)", report)
             self.assertIn("<details>", report[idx_4:])
+            self.assertIn("UR_RESULT_ERROR_DEVICE_LOST", report)
+            self.assertIn("RMSE (res-fp64): 0.14523", report)
+            self.assertIn("TimeoutError: benchmark timed out after 600s", report)
             self.assertTrue((out_dir / "performance.regression.pr.html").is_file())
+            self.assertTrue((out_dir / "e2e_report.html").is_file())
+            html_report = (out_dir / "e2e_report.html").read_text(encoding="utf-8")
+            self.assertIn("Overview &amp; Priority Report", html_report)
+            self.assertIn("UR_RESULT_ERROR_DEVICE_LOST", html_report)
+            self.assertIn("TimeoutError: benchmark timed out after 600s", html_report)
 
     def test_e2e_results_check_passes_when_only_expected_failures_and_improvements(self):
         with tempfile.TemporaryDirectory() as tmp:

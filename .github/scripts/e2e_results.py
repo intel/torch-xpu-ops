@@ -19,6 +19,11 @@ Report layout (ordered by priority):
   3. Target Run Summary (highlighted Target summary + per-suite breakdown)
   4. Expected Regressions / Known Failures (collapsed by default, click to view)
   5. Others / Full Case Details (collapsed by default, click to view)
+
+Outputs:
+  - e2e_report.html: Standalone interactive dark-slate HTML report (Acceptance Report style)
+  - e2e-test-result.html: GFM-compatible Markdown/HTML step summary for GitHub Actions
+  - e2e_verdict.json: Machine-readable check verdict and metrics
 """
 
 from __future__ import annotations
@@ -46,6 +51,31 @@ SKIPPED_MODELS = (
 DTYPES = ("float32", "bfloat16", "float16", "amp_bf16", "amp_fp16")
 MODES = ("training", "inference")
 SUITES = ("huggingface", "timm_models", "torchbench")
+
+ACC_SUBS = ["pass", "not_run", "crash", "timeout", "not_pass"]
+PF_SUBS = ["pass", "not_run", "crash", "timeout", "failed"]
+E2E_NOTRUN_TOKENS = {
+    "not_run",
+    "notrun",
+    "skipped",
+    "eager_fail_to_run",
+    "fail_to_run",
+    "model_fail_to_load",
+    "eager_1st_run_OOM",
+    "eager_2nd_run_OOM",
+    "out of memory",
+    "Memory>0.9",
+    "Memory>1.0",
+}
+E2E_TIMEOUT_RE = re.compile(
+    r"\btimeout\b|timed out|TimeoutError|TimeoutExpired", re.IGNORECASE
+)
+E2E_HANG_RE = re.compile(r"\bhang(?:s|ing)?\b|\bhung\b|deadlock", re.IGNORECASE)
+E2E_CRASH_RE = re.compile(
+    r"core[ _]dump|segfault|segmentation fault|sigsegv|sigabrt|aborted|sigbus|"
+    r"ur_result_error|device_lost|\bcrash(?:ed)?\b",
+    re.IGNORECASE,
+)
 
 _FNAME_RX = re.compile(
     r"inductor(?:_|-)(?:results-)?(huggingface|timm_models|torchbench|pt2e)"
@@ -109,6 +139,124 @@ def fmt_ratio(val: float | None, is_drop_hi: bool = True) -> str:
     return f"{val:.3f}x"
 
 
+def _natural_key(path: Path) -> list[int | str]:
+    return [
+        int(tok) if tok.isdigit() else tok.lower()
+        for tok in re.split(r"(\d+)", str(path))
+    ]
+
+
+def _strip_ts(line: str) -> str:
+    return re.sub(
+        r"^\[\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\]\s*", "", line
+    ).rstrip()
+
+
+def _extract_log_msg(path: Path, limit: int = 300) -> str:
+    """Best-effort brief root-cause error message from an E2E model log."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [_strip_ts(ln) for ln in fh]
+    except OSError:
+        return ""
+    err_re = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception)\b")
+    matched_errs = [ln.strip() for ln in lines if err_re.match(ln.strip())]
+    if matched_errs:
+        first = matched_errs[0]
+        if (
+            any("the program was built for 1 devices" in ln.lower() for ln in lines)
+            and "the program was built for 1 devices" not in first.lower()
+        ):
+            return f"{first[:180]} [RuntimeError: The program was built for 1 devices]"
+        return first[:limit]
+    for ln in lines:
+        if "RMSE" in ln:
+            return ln[ln.index("RMSE") :].strip()[:limit]
+    ur_re = re.compile(
+        r"(level_zero backend failed[^\n]*|UR_RESULT_ERROR[_A-Z0-9]*[^\n]*|"
+        r"Segmentation fault[^\n]*|OutOfMemoryError[^\n]*)",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        m = ur_re.search(ln)
+        if m:
+            return m.group(1).strip()[:limit]
+    nonempty = [ln.strip() for ln in lines if ln.strip()]
+
+    def _is_noise_tail(t: str) -> bool:
+        if (
+            "%|" in t
+            or "█" in t
+            or re.search(r"\d+/\d+\s*\[\d+:\d+", t)
+            or "it/s]" in t
+            or "Ignoring this choice." in t
+            or "DeviceCopy in input program" in t
+            or t.startswith("WARNING:")
+            or t.startswith("[transformers]")
+            or re.match(r"^[WI]\d{4}\s+\d\d:\d\d:\d\d", t)
+        ):
+            return True
+        return (
+            (bool(re.fullmatch(r"[A-Za-z0-9_>.%]+", t)) and "_" in t)
+            or bool(re.fullmatch(r"-?\d+(?:\.\d+)?x?", t))
+            or bool(re.fullmatch(r"-?\d+(?:\.\d+)?\s*(?:x|ms|s|us|it/s)?", t))
+        )
+
+    while nonempty and _is_noise_tail(nonempty[-1]):
+        nonempty.pop()
+    return nonempty[-1][:limit] if nonempty else ""
+
+
+def build_log_index(
+    root: Path | None, leaf: str
+) -> dict[tuple[str, str, str, str], Path]:
+    """Map (suite, dtype, mode, model) -> logs-*.log path under */<leaf>/."""
+    idx: dict[tuple[str, str, str, str], Path] = {}
+    if not root or not root.is_dir():
+        return idx
+    for path in sorted(root.rglob("logs-*.log"), key=_natural_key):
+        parts = path.parts
+        if len(parts) < 5 or parts[-2] != leaf:
+            continue
+        suite, dtype, mode = parts[-5], parts[-4], parts[-3]
+        m = re.match(r"^logs-(.*?)-worker\d+-card\d+\.log$", parts[-1]) or re.match(
+            r"^logs-(.*?)\.log$", parts[-1]
+        )
+        model = m.group(1) if m else parts[-1]
+        idx[(suite, dtype, mode, model)] = path
+    return idx
+
+
+def classify_acc_sub(val: str | None, msg: str = "") -> str:
+    """Classify an Accuracy status into pass / not_run / crash / timeout / not_pass."""
+    v = (val or "").strip()
+    if is_pass_status(v):
+        return "pass"
+    probe = f"{v}\n{msg or ''}"
+    if E2E_TIMEOUT_RE.search(probe) or E2E_HANG_RE.search(probe):
+        return "timeout"
+    if E2E_CRASH_RE.search(probe):
+        return "crash"
+    if not v or v in E2E_NOTRUN_TOKENS or "out of memory" in v.lower():
+        return "not_run"
+    return "not_pass"
+
+
+def classify_perf_sub(t_pass: bool, raw_res: str | None, msg: str = "") -> str:
+    """Classify a Performance status into pass / not_run / crash / timeout / failed."""
+    if t_pass:
+        return "pass"
+    v = (raw_res or "").strip()
+    probe = f"{v}\n{msg or ''}"
+    if E2E_TIMEOUT_RE.search(probe) or E2E_HANG_RE.search(probe):
+        return "timeout"
+    if E2E_CRASH_RE.search(probe):
+        return "crash"
+    if not v or v in E2E_NOTRUN_TOKENS or "out of memory" in v.lower():
+        return "not_run"
+    return "failed"
+
+
 def _extract_meta(row: dict[str, str], path: Path) -> tuple[str, str, str, str, str]:
     backend = (row.get("backend") or "inductor").strip() or "inductor"
     if backend == "default":
@@ -147,7 +295,7 @@ def load_e2e_dir(root: Path) -> tuple[dict[tuple, dict], dict[tuple, dict]]:
     if not root or not root.is_dir():
         return acc_map, perf_map
 
-    for path in sorted(root.rglob("*.csv")):
+    for path in sorted(root.rglob("*.csv"), key=_natural_key):
         if not (
             path.name.endswith("-accuracy.csv")
             or path.name.endswith("_accuracy.csv")
@@ -286,6 +434,7 @@ def compare_accuracy(
     saved_acc: dict[tuple[str, str, str, str], str],
     *,
     run_type: str = "ci",
+    target_log_idx: dict[tuple[str, str, str, str], Path] | None = None,
 ) -> dict:
     """Compare target accuracy against both (a) saved reference and (b) DB reference."""
     target_cats = {(k[0], k[1], k[2], k[3]) for k in target_acc}
@@ -303,6 +452,7 @@ def compare_accuracy(
             k for k in db_acc if (k[0], k[1], k[2], k[3]) in active_cat_set
         }
 
+    log_idx = target_log_idx or {}
     rows = []
     regressions = []
     reg_saved_list = []
@@ -357,6 +507,20 @@ def compare_accuracy(
             cat = "pass"
             source = ""
 
+        msg = ""
+        if not t_pass:
+            lp = log_idx.get((suite, dtype, mode, model.replace("/", "_")))
+            if lp:
+                msg = _extract_log_msg(lp)
+            if (t_res or "").strip().lower() == "timeout" and (
+                not msg or not re.search(r"error|exception|timeout", msg, re.I)
+            ):
+                msg = "Execution timed out (killed by benchmark runner timeout)"
+
+        t_sub = classify_acc_sub(t_res, msg)
+        s_sub = classify_acc_sub(s_res, "")
+        d_sub = classify_acc_sub(d_res, "")
+
         row = {
             "key": key,
             "backend": backend,
@@ -370,10 +534,14 @@ def compare_accuracy(
             "t_pass": t_pass,
             "s_pass": s_pass,
             "d_pass": d_pass,
+            "t_sub": t_sub,
+            "s_sub": s_sub,
+            "d_sub": d_sub,
             "reg_saved": reg_a,
             "reg_db": reg_b,
             "cat": cat,
             "source": source,
+            "msg": msg,
         }
         rows.append(row)
         if cat == "regression":
@@ -406,6 +574,7 @@ def compare_performance(
     db_perf: dict[tuple, dict],
     *,
     run_type: str = "ci",
+    target_log_idx: dict[tuple[str, str, str, str], Path] | None = None,
 ) -> dict:
     """Compare target performance against DB reference:
       a. functionality: ref passed but target not pass -> 'failed'
@@ -429,6 +598,7 @@ def compare_performance(
             k for k in db_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
         }
 
+    log_idx = target_log_idx or {}
     rows = []
     failed_list = []
     drops_list = []
@@ -481,7 +651,11 @@ def compare_performance(
         trigger = ""
         if b_pass and not t_pass:
             cat = "failed"
-            trigger = "Functionality (Target null/fail)" if t_res is None else f"Functionality ({t_res})"
+            trigger = (
+                "Functionality (Target null/fail)"
+                if t_res is None
+                else f"Functionality ({t_res})"
+            )
         elif t_pass and b_pass:
             ind_drop = ind_ratio is not None and ind_ratio > PERF_DROP_RATIO
             eag_drop = eag_ratio is not None and eag_ratio > PERF_DROP_RATIO
@@ -514,6 +688,26 @@ def compare_performance(
         else:
             cat = "pass"
 
+        msg = ""
+        if not t_pass:
+            lp = log_idx.get((suite, dtype, mode, model.replace("/", "_")))
+            if lp:
+                msg = _extract_log_msg(lp)
+            if (t_res or "").strip().lower() == "timeout" and (
+                not msg or not re.search(r"error|exception|timeout", msg, re.I)
+            ):
+                msg = "Execution timed out (killed by benchmark runner timeout)"
+        elif cat in ("drops", "improves"):
+            msg = (
+                f"{trigger}: Ind T/B={fmt_num(ind_ratio, 3)}x "
+                f"({fmt_num(t_ind, 4)}s vs {fmt_num(b_ind, 4)}s), "
+                f"Eag T/B={fmt_num(eag_ratio, 3)}x "
+                f"({fmt_num(t_eag, 4)}s vs {fmt_num(b_eag, 4)}s)"
+            )
+
+        t_sub = classify_perf_sub(t_pass, t_res, msg)
+        b_sub = classify_perf_sub(b_pass, b_res, "")
+
         row = {
             "key": key,
             "backend": backend,
@@ -535,8 +729,11 @@ def compare_performance(
             "eag_ratio": eag_ratio,
             "t_pass": t_pass,
             "b_pass": b_pass,
+            "t_sub": t_sub,
+            "b_sub": b_sub,
             "cat": cat,
             "trigger": trigger,
+            "msg": msg,
         }
         rows.append(row)
         if cat == "failed":
@@ -582,8 +779,12 @@ def _acc_metrics_for_rows(rows: list[dict]) -> dict:
     t_passed = sum(1 for r in rows if r["t_pass"])
     s_passed = sum(1 for r in rows if r["s_pass"])
     d_passed = sum(1 for r in rows if r["d_pass"])
-    t_notrun = sum(1 for r in rows if r["target"] is None)
+    t_notrun = sum(1 for r in rows if r.get("t_sub") == "not_run")
     t_failed = total - t_passed - t_notrun
+    s_notrun = sum(1 for r in rows if r.get("s_sub") == "not_run")
+    s_failed = total - s_passed - s_notrun
+    d_notrun = sum(1 for r in rows if r.get("d_sub") == "not_run")
+    d_failed = total - d_passed - d_notrun
     reg = sum(1 for r in rows if r["cat"] == "regression")
     reg_s = sum(1 for r in rows if r["reg_saved"])
     reg_d = sum(1 for r in rows if r["reg_db"])
@@ -599,6 +800,10 @@ def _acc_metrics_for_rows(rows: list[dict]) -> dict:
         "d_rate": (d_passed / total * 100.0) if total else 0.0,
         "t_failed": t_failed,
         "t_notrun": t_notrun,
+        "s_failed": s_failed,
+        "s_notrun": s_notrun,
+        "d_failed": d_failed,
+        "d_notrun": d_notrun,
         "reg": reg,
         "reg_saved": reg_s,
         "reg_db": reg_d,
@@ -611,8 +816,10 @@ def _perf_metrics_for_rows(rows: list[dict]) -> dict:
     total = len(rows)
     t_passed = sum(1 for r in rows if r["t_pass"])
     b_passed = sum(1 for r in rows if r["b_pass"])
-    t_notrun = sum(1 for r in rows if r["t_res"] is None)
+    t_notrun = sum(1 for r in rows if r.get("t_sub") == "not_run")
     t_failed = total - t_passed - t_notrun
+    b_notrun = sum(1 for r in rows if r.get("b_sub") == "not_run")
+    b_failed = total - b_passed - b_notrun
     failed_cnt = sum(1 for r in rows if r["cat"] == "failed")
     drops_cnt = sum(1 for r in rows if r["cat"] == "drops")
     new_pass_cnt = sum(1 for r in rows if r["cat"] == "passed")
@@ -629,6 +836,8 @@ def _perf_metrics_for_rows(rows: list[dict]) -> dict:
         "b_rate": (b_passed / total * 100.0) if total else 0.0,
         "t_failed": t_failed,
         "t_notrun": t_notrun,
+        "b_failed": b_failed,
+        "b_notrun": b_notrun,
         "failed": failed_cnt,
         "drops": drops_cnt,
         "reg": failed_cnt + drops_cnt,
@@ -642,6 +851,15 @@ def _perf_metrics_for_rows(rows: list[dict]) -> dict:
     }
 
 
+def _md_msg(msg: str, limit: int = 120) -> str:
+    if not msg:
+        return "-"
+    clean = msg.replace("|", "\\|").replace("\n", " ").strip()
+    if len(clean) > limit:
+        clean = clean[: limit - 1] + "…"
+    return f"`{clean}`"
+
+
 def render_step_summary(
     acc_cmp: dict,
     perf_cmp: dict,
@@ -649,7 +867,7 @@ def render_step_summary(
     run_type: str,
     saved_ref_label: str,
 ) -> str:
-    """Render structured Markdown/HTML report ordered by:
+    """Render structured GFM-compatible Markdown/HTML step summary ordered by:
       1. Regressions (acc reg + perf failed & drops)
       2. Improvements (acc new pass + perf new pass & improves < 0.9)
       3. Target Run Summary (highlighted Target summary + suite/category breakdown)
@@ -690,14 +908,22 @@ def render_step_summary(
     else:
         lines.append("## ✅ E2E Check Result: PASSED")
     lines.append("")
+
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    art_name = (
+        f"e2e-report-{run_id}-{run_attempt}" if run_id else "e2e_report.html"
+    )
     lines.append(
         f"> **Run Type:** `{run_type}` &nbsp;|&nbsp; "
         f"**Saved Accuracy Ref:** `{saved_ref_label}` &nbsp;|&nbsp; "
-        f"**DB Reference:** `{ref_db_label} (latest passed cases)`  "
+        f"**DB Reference:** `{ref_db_label} (latest passed cases)` &nbsp;|&nbsp; "
+        f"**Interactive HTML Report:** `{art_name}` (`e2e_report.html`)"
     )
     lines.append(
         f"> **Target Accuracy:** **{acc_m['t_passed']}/{acc_m['total']} ({acc_m['t_rate']:.2f}%)** "
-        f"· Regressions: **{acc_reg_cnt}** · Improvements: **{acc_imp_cnt}**  "
+        f"· Failed: **{acc_m['t_failed']}** · Notrun: **{acc_m['t_notrun']}** "
+        f"· Regressions: **{acc_reg_cnt}** · Improvements: **{acc_imp_cnt}**"
     )
     lines.append(
         f"> **Target Performance:** **{perf_m['t_passed']}/{perf_m['total']} ({perf_m['t_rate']:.2f}%)** "
@@ -721,22 +947,32 @@ def render_step_summary(
         lines.append("")
     else:
         if acc_cmp["regressions"]:
+            sub_cnts = {
+                s: sum(1 for r in acc_cmp["regressions"] if r["t_sub"] == s)
+                for s in ("not_pass", "not_run", "crash", "timeout")
+            }
+            sub_str = " · ".join(
+                f"`{k}`: **{v}**" for k, v in sub_cnts.items() if v > 0
+            )
             lines.append(
                 f"#### 1.1 Accuracy Regressions ({len(acc_cmp['regressions'])} — "
                 f"vs Saved Ref: {len(acc_cmp['reg_saved'])}, vs DB Ref: {len(acc_cmp['reg_db'])})"
             )
+            if sub_str:
+                lines.append(f"> Sub-status breakdown: {sub_str}")
             lines.append("")
             lines.append(
-                "| Backend | Suite | Dtype | Mode | Model | Target | Saved Ref | DB Ref | Failed Check |"
+                "| Suite | Dtype | Mode | Model | Saved Ref | DB Ref | Target | Sub-Status | Failed Check | Message |"
             )
-            lines.append("|---|---|---|---|---|---|---|---|---|")
+            lines.append("|---|---|---|---|---|---|---|---|---|---|")
             for r in acc_cmp["regressions"]:
                 t_disp = f"🔴 `{r['target'] or 'null (not run)'}`"
                 s_disp = f"`{r['saved_ref'] or '-'}`"
                 d_disp = f"`{r['db_ref'] or '-'}`"
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
-                    f"| **{r['model']}** | {t_disp} | {s_disp} | {d_disp} | **{r['source']}** |"
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| **{r['model']}** | {s_disp} | {d_disp} | {t_disp} "
+                    f"| `{r['t_sub']}` | **{r['source']}** | {_md_msg(r['msg'])} |"
                 )
             lines.append("")
 
@@ -747,20 +983,28 @@ def render_step_summary(
             )
             lines.append("")
             lines.append(
-                "| Backend | Suite | Dtype | Mode | Model | BS (T/B) | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Regression Type |"
+                "| Suite | Dtype | Mode | Model | BS (T/B) | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Regression Type | Message |"
             )
-            lines.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+            lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
             for r in perf_cmp["regressions"]:
                 bs_str = f"{r['t_bs'] or '-'} / {r['b_bs'] or '-'}"
-                t_ind_s = fmt_num(r["t_ind"], 4) if r["t_pass"] else f"🔴 {r['t_res'] or 'null'}"
+                t_ind_s = (
+                    fmt_num(r["t_ind"], 4)
+                    if r["t_pass"]
+                    else f"🔴 {r['t_res'] or 'null'} [{r['t_sub']}]"
+                )
                 b_ind_s = fmt_num(r["b_ind"], 4)
                 t_eag_s = fmt_num(r["t_eag"], 4)
                 b_eag_s = fmt_num(r["b_eag"], 4)
-                badge = "🔴 **Failed**" if r["cat"] == "failed" else f"🔴 **Drop** ({r['trigger']})"
+                badge = (
+                    f"🔴 **Failed** (`{r['t_sub']}`)"
+                    if r["cat"] == "failed"
+                    else f"🔴 **Drop** ({r['trigger']})"
+                )
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
                     f"| **{r['model']}** | {bs_str} | {t_ind_s} | {b_ind_s} | {fmt_ratio(r['ind_ratio'])} "
-                    f"| {t_eag_s} | {b_eag_s} | {fmt_ratio(r['eag_ratio'])} | {badge} |"
+                    f"| {t_eag_s} | {b_eag_s} | {fmt_ratio(r['eag_ratio'])} | {badge} | {_md_msg(r['msg'])} |"
                 )
             lines.append("")
 
@@ -777,7 +1021,9 @@ def render_step_summary(
     else:
         if acc_cmp["improvements"]:
             shown_acc_imp = acc_cmp["improvements"][:30]
-            lines.append(f"#### 2.1 Accuracy Improvements — New Passes ({len(acc_cmp['improvements'])})")
+            lines.append(
+                f"#### 2.1 Accuracy Improvements — New Passes ({len(acc_cmp['improvements'])})"
+            )
             lines.append("")
             if len(acc_cmp["improvements"]) > 30:
                 lines.append("<details>")
@@ -787,14 +1033,14 @@ def render_step_summary(
                 lines.append("")
                 shown_acc_imp = acc_cmp["improvements"]
             lines.append(
-                "| Backend | Suite | Dtype | Mode | Model | Target | Saved Ref | DB Ref | Improved Against |"
+                "| Suite | Dtype | Mode | Model | Saved Ref | DB Ref | Target | Improved Against |"
             )
-            lines.append("|---|---|---|---|---|---|---|---|---|")
+            lines.append("|---|---|---|---|---|---|---|---|")
             for r in shown_acc_imp:
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
-                    f"| **{r['model']}** | 🟢 `{r['target']}` | `{r['saved_ref'] or '-'}` "
-                    f"| `{r['db_ref'] or '-'}` | {r['source']} |"
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| **{r['model']}** | `{r['saved_ref'] or '-'}` "
+                    f"| `{r['db_ref'] or '-'}` | 🟢 `{r['target']}` | {r['source']} |"
                 )
             if len(acc_cmp["improvements"]) > 30:
                 lines.append("")
@@ -816,14 +1062,18 @@ def render_step_summary(
                 lines.append("")
                 shown_perf_imp = perf_cmp["improvements"]
             lines.append(
-                "| Backend | Suite | Dtype | Mode | Model | BS (T/B) | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Improvement Type |"
+                "| Suite | Dtype | Mode | Model | BS (T/B) | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Improvement Type |"
             )
-            lines.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+            lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
             for r in shown_perf_imp:
                 bs_str = f"{r['t_bs'] or '-'} / {r['b_bs'] or '-'}"
-                badge = "🟢 **New Pass**" if r["cat"] == "passed" else f"🟢 **Improve** ({r['trigger']})"
+                badge = (
+                    "🟢 **New Pass**"
+                    if r["cat"] == "passed"
+                    else f"🟢 **Improve** ({r['trigger']})"
+                )
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
                     f"| **{r['model']}** | {bs_str} | {fmt_num(r['t_ind'], 4)} | {fmt_num(r['b_ind'], 4)} "
                     f"| {fmt_ratio(r['ind_ratio'])} | {fmt_num(r['t_eag'], 4)} | {fmt_num(r['b_eag'], 4)} "
                     f"| {fmt_ratio(r['eag_ratio'])} | {badge} |"
@@ -834,22 +1084,24 @@ def render_step_summary(
             lines.append("")
 
     # =========================================================================
-    # 3. TARGET RUN SUMMARY (Highlighted!)
+    # 3. TARGET RUN SUMMARY (Highlighted — Acceptance Report Status & Suite Tables)
     # =========================================================================
     lines.append("### 3. 📊 Target Run Summary")
     lines.append("")
-    lines.append("#### 3.1 Accuracy Summary (Target Highlighted vs. Saved Ref & DB Ref)")
+    lines.append(
+        "#### 3.1 Accuracy Status Summary & Suite Breakdown (Target Highlighted vs. Saved Ref & DB Ref)"
+    )
     lines.append("")
     lines.append("<table>")
     lines.append("<thead><tr>")
     for h in (
-        "Scope / Suite",
+        "Category / Suite",
+        "Side",
         "Total",
-        "🎯 Target Passed",
-        "🎯 Target Pass Rate",
-        "Saved Ref Passed",
-        "DB Ref Passed",
-        "Δ vs DB Ref",
+        "Passed",
+        "Passrate",
+        "Failed",
+        "Notrun",
         "Regressions (Saved / DB)",
         "Improvements",
         "Expected Non-Pass",
@@ -858,106 +1110,169 @@ def render_step_summary(
         lines.append(f"  <th>{esc(h)}</th>")
     lines.append("</tr></thead><tbody>")
 
+    # Overall Target / DB Ref / Saved Ref / Delta rows (Acceptance Report layout)
+    d_pass_delta = acc_m["t_passed"] - acc_m["d_passed"]
+    d_rate_delta = acc_m["t_rate"] - acc_m["d_rate"]
+    d_fail_delta = acc_m["t_failed"] - acc_m["d_failed"]
+    d_nr_delta = acc_m["t_notrun"] - acc_m["d_notrun"]
+    acc_verdict = "✅ PASS" if acc_m["reg"] == 0 else f"❌ FAIL ({acc_m['reg']})"
+    reg_cell_all = (
+        f"🔴 <b>{acc_m['reg']}</b> ({acc_m['reg_saved']} / {acc_m['reg_db']})"
+        if acc_m["reg"] > 0
+        else "0 (0 / 0)"
+    )
+    imp_cell_all = f"🟢 <b>{acc_m['imp']}</b>" if acc_m["imp"] > 0 else "0"
+    lines.append(
+        '<tr style="background-color: rgba(56, 189, 248, 0.14); font-weight: 700;">'
+        f"<td rowspan='4'><b>🎯 Overall (Target)</b></td>"
+        f"<td><b>🎯 Target ({esc(run_type)})</b></td>"
+        f"<td><b>{acc_m['total']}</b></td>"
+        f"<td><ins><b>{acc_m['t_passed']}</b></ins></td>"
+        f"<td><ins><b>{acc_m['t_rate']:.2f}%</b></ins></td>"
+        f"<td><b>{acc_m['t_failed']}</b></td>"
+        f"<td><b>{acc_m['t_notrun']}</b></td>"
+        f"<td>{reg_cell_all}</td>"
+        f"<td>{imp_cell_all}</td>"
+        f"<td>{acc_m['exp_reg']}</td>"
+        f"<td><b>{acc_verdict}</b></td></tr>"
+    )
+    lines.append(
+        f"<tr><td>DB Ref ({esc(ref_db_label)})</td>"
+        f"<td>{acc_m['total']}</td><td>{acc_m['d_passed']}</td><td>{acc_m['d_rate']:.2f}%</td>"
+        f"<td>{acc_m['d_failed']}</td><td>{acc_m['d_notrun']}</td>"
+        f"<td>/</td><td>/</td><td>/</td><td>Baseline (DB)</td></tr>"
+    )
+    lines.append(
+        f"<tr><td>Saved Ref ({esc(saved_ref_label)})</td>"
+        f"<td>{acc_m['total']}</td><td>{acc_m['s_passed']}</td><td>{acc_m['s_rate']:.2f}%</td>"
+        f"<td>{acc_m['s_failed']}</td><td>{acc_m['s_notrun']}</td>"
+        f"<td>/</td><td>/</td><td>/</td><td>Baseline (Saved)</td></tr>"
+    )
+    lines.append(
+        f"<tr><td><i>Δ Target − DB Ref</i></td>"
+        f"<td>0</td><td>{d_pass_delta:+d}</td><td>{d_rate_delta:+.2f}%</td>"
+        f"<td>{d_fail_delta:+d}</td><td>{d_nr_delta:+d}</td>"
+        f"<td>/</td><td>/</td><td>/</td><td>/</td></tr>"
+    )
+
     acc_by_suite: dict[str, list[dict]] = defaultdict(list)
     for r in acc_cmp["rows"]:
         acc_by_suite[r["suite"]].append(r)
 
-    acc_summary_rows = [("🎯 Overall (Target)", acc_cmp["rows"], True)] + [
-        (f"{s} (Target)", acc_by_suite[s], False)
-        for s in sorted(acc_by_suite)
-    ]
-    for label, srows, is_overall in acc_summary_rows:
-        m = _acc_metrics_for_rows(srows)
-        delta_db = m["t_rate"] - m["d_rate"]
-        delta_str = f"{delta_db:+.2f}%"
-        verdict = "✅ PASS" if m["reg"] == 0 else f"❌ FAIL ({m['reg']})"
-        row_style = (
-            ' style="background-color: rgba(56, 189, 248, 0.14); font-weight: 700;"'
-            if is_overall
-            else ""
-        )
-        reg_cell = (
+    for s in sorted(acc_by_suite):
+        m = _acc_metrics_for_rows(acc_by_suite[s])
+        sv = "✅ PASS" if m["reg"] == 0 else f"❌ FAIL ({m['reg']})"
+        rc = (
             f"🔴 {m['reg']} ({m['reg_saved']} / {m['reg_db']})"
             if m["reg"] > 0
             else "0 (0 / 0)"
         )
-        imp_cell = f"🟢 {m['imp']}" if m["imp"] > 0 else "0"
-        lines.append(f"<tr{row_style}>")
-        lines.append(f"  <td>{esc(label)}</td>")
-        lines.append(f"  <td>{m['total']}</td>")
-        lines.append(f"  <td><b>{m['t_passed']}</b></td>")
-        lines.append(f"  <td><b>{m['t_rate']:.2f}%</b></td>")
-        lines.append(f"  <td>{m['s_passed']} ({m['s_rate']:.2f}%)</td>")
-        lines.append(f"  <td>{m['d_passed']} ({m['d_rate']:.2f}%)</td>")
-        lines.append(f"  <td>{delta_str}</td>")
-        lines.append(f"  <td>{reg_cell}</td>")
-        lines.append(f"  <td>{imp_cell}</td>")
-        lines.append(f"  <td>{m['exp_reg']}</td>")
-        lines.append(f"  <td>{verdict}</td>")
-        lines.append("</tr>")
+        ic = f"🟢 {m['imp']}" if m["imp"] > 0 else "0"
+        lines.append(
+            f"<tr><td rowspan='2'><b>{esc(s)}</b></td>"
+            f"<td><b>🎯 Target</b></td>"
+            f"<td>{m['total']}</td><td><b>{m['t_passed']}</b></td><td><b>{m['t_rate']:.2f}%</b></td>"
+            f"<td>{m['t_failed']}</td><td>{m['t_notrun']}</td>"
+            f"<td>{rc}</td><td>{ic}</td><td>{m['exp_reg']}</td><td>{sv}</td></tr>"
+        )
+        lines.append(
+            f"<tr><td>DB Ref / Saved Ref</td>"
+            f"<td>{m['total']}</td>"
+            f"<td>{m['d_passed']} (DB) / {m['s_passed']} (Saved)</td>"
+            f"<td>{m['d_rate']:.2f}% / {m['s_rate']:.2f}%</td>"
+            f"<td>{m['d_failed']} / {m['s_failed']}</td>"
+            f"<td>{m['d_notrun']} / {m['s_notrun']}</td>"
+            f"<td>/</td><td>/</td><td>/</td><td>Baseline</td></tr>"
+        )
     lines.append("</tbody></table>")
     lines.append("")
 
-    lines.append("#### 3.2 Performance Summary (Target Highlighted vs. DB Ref · Ratio = Target / Baseline Latency)")
+    lines.append(
+        "#### 3.2 Performance Status Summary & Suite Breakdown (Target Highlighted vs. DB Ref · Ratio = Target / Baseline Latency)"
+    )
     lines.append("")
     lines.append("<table>")
     lines.append("<thead><tr>")
     for h in (
-        "Scope / Suite",
+        "Category / Suite",
+        "Side",
         "Total",
-        "🎯 Target Passed",
-        "🎯 Target Pass Rate",
-        "DB Ref Passed",
-        "Δ Pass Rate",
-        "Failed (🔴)",
+        "Passed",
+        "Passrate",
+        "Failed",
+        "Notrun",
+        "Failed Reg (🔴)",
         "Drops >1.1x (🔴)",
         "New Pass (🟢)",
         "Improves <0.9x (🟢)",
         "Inductor Geomean (T/B)",
         "Eager Geomean (T/B)",
-        "Target Speedup Geomean",
         "Verdict",
     ):
         lines.append(f"  <th>{esc(h)}</th>")
     lines.append("</tr></thead><tbody>")
 
+    p_pass_delta = perf_m["t_passed"] - perf_m["b_passed"]
+    p_rate_delta = perf_m["t_rate"] - perf_m["b_rate"]
+    p_fail_delta = perf_m["t_failed"] - perf_m["b_failed"]
+    p_nr_delta = perf_m["t_notrun"] - perf_m["b_notrun"]
+    perf_verdict = "✅ PASS" if perf_m["reg"] == 0 else f"❌ FAIL ({perf_m['reg']})"
+    lines.append(
+        '<tr style="background-color: rgba(56, 189, 248, 0.14); font-weight: 700;">'
+        f"<td rowspan='3'><b>🎯 Overall (Target)</b></td>"
+        f"<td><b>🎯 Target ({esc(run_type)})</b></td>"
+        f"<td><b>{perf_m['total']}</b></td>"
+        f"<td><ins><b>{perf_m['t_passed']}</b></ins></td>"
+        f"<td><ins><b>{perf_m['t_rate']:.2f}%</b></ins></td>"
+        f"<td><b>{perf_m['t_failed']}</b></td>"
+        f"<td><b>{perf_m['t_notrun']}</b></td>"
+        f"<td>{'🔴 ' + str(perf_m['failed']) if perf_m['failed'] else '0'}</td>"
+        f"<td>{'🔴 ' + str(perf_m['drops']) if perf_m['drops'] else '0'}</td>"
+        f"<td>{'🟢 ' + str(perf_m['new_pass']) if perf_m['new_pass'] else '0'}</td>"
+        f"<td>{'🟢 ' + str(perf_m['improves']) if perf_m['improves'] else '0'}</td>"
+        f"<td>{fmt_ratio(perf_m['ind_gm'])}</td>"
+        f"<td>{fmt_ratio(perf_m['eag_gm'])}</td>"
+        f"<td><b>{perf_verdict}</b></td></tr>"
+    )
+    lines.append(
+        f"<tr><td>DB Ref ({esc(ref_db_label)})</td>"
+        f"<td>{perf_m['total']}</td><td>{perf_m['b_passed']}</td><td>{perf_m['b_rate']:.2f}%</td>"
+        f"<td>{perf_m['b_failed']}</td><td>{perf_m['b_notrun']}</td>"
+        f"<td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>Baseline (DB)</td></tr>"
+    )
+    lines.append(
+        f"<tr><td><i>Δ Target − DB Ref</i></td>"
+        f"<td>0</td><td>{p_pass_delta:+d}</td><td>{p_rate_delta:+.2f}%</td>"
+        f"<td>{p_fail_delta:+d}</td><td>{p_nr_delta:+d}</td>"
+        f"<td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>"
+    )
+
     perf_by_suite: dict[str, list[dict]] = defaultdict(list)
     for r in perf_cmp["rows"]:
         perf_by_suite[r["suite"]].append(r)
 
-    perf_summary_rows = [("🎯 Overall (Target)", perf_cmp["rows"], True)] + [
-        (f"{s} (Target)", perf_by_suite[s], False)
-        for s in sorted(perf_by_suite)
-    ]
-    for label, srows, is_overall in perf_summary_rows:
-        m = _perf_metrics_for_rows(srows)
-        delta_db = m["t_rate"] - m["b_rate"]
-        verdict = "✅ PASS" if m["reg"] == 0 else f"❌ FAIL ({m['reg']})"
-        row_style = (
-            ' style="background-color: rgba(56, 189, 248, 0.14); font-weight: 700;"'
-            if is_overall
-            else ""
+    for s in sorted(perf_by_suite):
+        m = _perf_metrics_for_rows(perf_by_suite[s])
+        sv = "✅ PASS" if m["reg"] == 0 else f"❌ FAIL ({m['reg']})"
+        lines.append(
+            f"<tr><td rowspan='2'><b>{esc(s)}</b></td>"
+            f"<td><b>🎯 Target</b></td>"
+            f"<td>{m['total']}</td><td><b>{m['t_passed']}</b></td><td><b>{m['t_rate']:.2f}%</b></td>"
+            f"<td>{m['t_failed']}</td><td>{m['t_notrun']}</td>"
+            f"<td>{'🔴 ' + str(m['failed']) if m['failed'] else '0'}</td>"
+            f"<td>{'🔴 ' + str(m['drops']) if m['drops'] else '0'}</td>"
+            f"<td>{'🟢 ' + str(m['new_pass']) if m['new_pass'] else '0'}</td>"
+            f"<td>{'🟢 ' + str(m['improves']) if m['improves'] else '0'}</td>"
+            f"<td>{fmt_ratio(m['ind_gm'])}</td>"
+            f"<td>{fmt_ratio(m['eag_gm'])}</td>"
+            f"<td>{sv}</td></tr>"
         )
-        fail_cell = f"🔴 {m['failed']}" if m["failed"] > 0 else "0"
-        drop_cell = f"🔴 {m['drops']}" if m["drops"] > 0 else "0"
-        np_cell = f"🟢 {m['new_pass']}" if m["new_pass"] > 0 else "0"
-        imp_cell = f"🟢 {m['improves']}" if m["improves"] > 0 else "0"
-        lines.append(f"<tr{row_style}>")
-        lines.append(f"  <td>{esc(label)}</td>")
-        lines.append(f"  <td>{m['total']}</td>")
-        lines.append(f"  <td><b>{m['t_passed']}</b></td>")
-        lines.append(f"  <td><b>{m['t_rate']:.2f}%</b></td>")
-        lines.append(f"  <td>{m['b_passed']} ({m['b_rate']:.2f}%)</td>")
-        lines.append(f"  <td>{delta_db:+.2f}%</td>")
-        lines.append(f"  <td>{fail_cell}</td>")
-        lines.append(f"  <td>{drop_cell}</td>")
-        lines.append(f"  <td>{np_cell}</td>")
-        lines.append(f"  <td>{imp_cell}</td>")
-        lines.append(f"  <td>{fmt_ratio(m['ind_gm'])}</td>")
-        lines.append(f"  <td>{fmt_ratio(m['eag_gm'])}</td>")
-        lines.append(f"  <td>{fmt_num(m['t_spd_gm'])}x</td>")
-        lines.append(f"  <td>{verdict}</td>")
-        lines.append("</tr>")
+        lines.append(
+            f"<tr><td>DB Ref ({esc(ref_db_label)})</td>"
+            f"<td>{m['total']}</td><td>{m['b_passed']}</td><td>{m['b_rate']:.2f}%</td>"
+            f"<td>{m['b_failed']}</td><td>{m['b_notrun']}</td>"
+            f"<td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>Baseline</td></tr>"
+        )
     lines.append("</tbody></table>")
     lines.append("")
 
@@ -1001,7 +1316,9 @@ def render_step_summary(
     exp_acc = acc_cmp["expected_regressions"]
     exp_perf = perf_cmp["expected_regressions"]
     total_exp = len(exp_acc) + len(exp_perf)
-    lines.append(f"### 4. 🟡 Expected Regressions / Known Non-Passing Cases ({total_exp})")
+    lines.append(
+        f"### 4. 🟡 Expected Regressions / Known Non-Passing Cases ({total_exp})"
+    )
     lines.append("")
     if total_exp == 0:
         lines.append("None.")
@@ -1013,25 +1330,35 @@ def render_step_summary(
         )
         lines.append("")
         if exp_acc:
-            lines.append(f"#### 4.1 Accuracy Expected Non-Passing Cases ({len(exp_acc)})")
+            lines.append(
+                f"#### 4.1 Accuracy Expected Non-Passing Cases ({len(exp_acc)})"
+            )
             lines.append("")
-            lines.append("| Backend | Suite | Dtype | Mode | Model | Target | Saved Ref | DB Ref |")
-            lines.append("|---|---|---|---|---|---|---|---|")
+            lines.append(
+                "| Suite | Dtype | Mode | Model | Target | Sub-Status | Saved Ref | DB Ref | Message |"
+            )
+            lines.append("|---|---|---|---|---|---|---|---|---|")
             for r in exp_acc:
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
-                    f"| `{r['model']}` | 🟡 `{r['target'] or 'null'}` | `{r['saved_ref'] or '-'}` | `{r['db_ref'] or '-'}` |"
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| `{r['model']}` | 🟡 `{r['target'] or 'null'}` | `{r['t_sub']}` "
+                    f"| `{r['saved_ref'] or '-'}` | `{r['db_ref'] or '-'}` | {_md_msg(r['msg'])} |"
                 )
             lines.append("")
         if exp_perf:
-            lines.append(f"#### 4.2 Performance Expected Non-Passing Cases ({len(exp_perf)})")
+            lines.append(
+                f"#### 4.2 Performance Expected Non-Passing Cases ({len(exp_perf)})"
+            )
             lines.append("")
-            lines.append("| Backend | Suite | Dtype | Mode | Model | Target Status | DB Ref Status |")
-            lines.append("|---|---|---|---|---|---|---|")
+            lines.append(
+                "| Suite | Dtype | Mode | Model | Target Status | Sub-Status | DB Ref Status | Message |"
+            )
+            lines.append("|---|---|---|---|---|---|---|---|")
             for r in exp_perf:
                 lines.append(
-                    f"| `{r['backend']}` | `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
-                    f"| `{r['model']}` | 🟡 `{r['t_res'] or 'null'}` | `{r['b_res'] or 'null'}` |"
+                    f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` "
+                    f"| `{r['model']}` | 🟡 `{r['t_res'] or 'null'}` | `{r['t_sub']}` "
+                    f"| `{r['b_res'] or 'null'}` | {_md_msg(r['msg'])} |"
                 )
             lines.append("")
         lines.append("</details>")
@@ -1063,7 +1390,9 @@ def render_step_summary(
         )
         lines.append("</thead><tbody>")
 
-        matrix_map: dict[tuple[str, str], dict[tuple[str, str], dict]] = defaultdict(dict)
+        matrix_map: dict[tuple[str, str], dict[tuple[str, str], dict]] = (
+            defaultdict(dict)
+        )
         for r in acc_cmp["rows"]:
             matrix_map[(r["suite"], r["model"])][(r["mode"], r["dtype"])] = r
 
@@ -1128,6 +1457,1608 @@ def render_step_summary(
     return "\n".join(lines) + "\n"
 
 
+# =========================================================================== #
+# Standalone Interactive HTML Report (Acceptance Report Style)                #
+# =========================================================================== #
+def _health_bar_html(segments: list[tuple[str, int, int, str]]) -> str:
+    tot = segments[0][2] if segments else 0
+    if not tot:
+        return ""
+    bars = []
+    legs = []
+    for lbl, cnt, _t, cls in segments:
+        if cnt <= 0:
+            continue
+        pct = cnt / tot * 100.0
+        bars.append(
+            f'<div class="hb-seg {cls}" style="width:{pct:.2f}%" '
+            f'title="{esc(lbl)}: {cnt} ({pct:.2f}%)"></div>'
+        )
+        legs.append(
+            f'<span class="hb-leg"><i class="hb-dot {cls}"></i>{esc(lbl)}: '
+            f"<b>{cnt:,}</b> ({pct:.2f}%)</span>"
+        )
+    return (
+        f'<div class="hb-wrap"><div class="hb-bar">{"".join(bars)}</div>'
+        f'<div class="hb-legs">{"".join(legs)}</div></div>'
+    )
+
+
+def _gm_ratio_td(val: float | None) -> str:
+    """Color-coded <td> for Target/Baseline latency ratio (>1.10 = bad, <0.90 = good)."""
+    if val is None or val <= 0:
+        return '<td class="num">/</td>'
+    cls = (
+        "gm-bad"
+        if val > PERF_DROP_RATIO
+        else ("gm-good" if val < PERF_IMPROVE_RATIO else "gm-mid")
+    )
+    return f'<td class="num {cls}">{val:.3f}x</td>'
+
+
+def _delta_td(val: float | int, *, is_pct: bool = False, good_up: bool = True) -> str:
+    if is_pct:
+        cls = (
+            ("d-up" if good_up else "d-down")
+            if val > 0.0001
+            else (("d-down" if good_up else "d-up") if val < -0.0001 else "")
+        )
+        return f'<td class="num {cls}">{val:+.2f}%</td>'
+    cls = (
+        ("d-up" if good_up else "d-down")
+        if val > 0
+        else (("d-down" if good_up else "d-up") if val < 0 else "")
+    )
+    return f'<td class="num {cls}">{val:+d}</td>'
+
+
+def _render_card_deck(card_groups: list[dict], onclick: str, default_f: str) -> str:
+    def _is_zero(v: object) -> bool:
+        return v == 0 or str(v).strip() in ("0", "+0", "0.00%")
+
+    def _fmt_val(v: object) -> str:
+        return f"{v:,}" if isinstance(v, int) else str(v)
+
+    def _card(c: tuple) -> str:
+        label, val, cls, fid, sub = c
+        zcls = " is-zero" if _is_zero(val) else ""
+        sub_html = f'<span class="sub">{esc(sub)}</span>' if sub else ""
+        if fid:
+            sel = " sel" if fid == default_f else ""
+            return (
+                f'<div class="card {cls} clickable{sel}{zcls}" data-f="{fid}" '
+                f'onclick="{onclick}(this)"><span class="lbl">{esc(label)}</span>'
+                f'<span class="num">{esc(_fmt_val(val))}</span>{sub_html}</div>'
+            )
+        return (
+            f'<div class="card {cls} static-kpi{zcls}"><span class="lbl">{esc(label)}</span>'
+            f'<span class="num">{esc(_fmt_val(val))}</span>{sub_html}</div>'
+        )
+
+    top_groups, sub_groups = [], []
+    for g in card_groups:
+        gtone = g.get("tone", "scope")
+        compact = " cg-compact" if g.get("compact") else ""
+        gcards = "".join(_card(c) for c in g.get("cards", []))
+        blk = (
+            f'<div class="card-group cg-{esc(gtone)}{compact}">'
+            f'<div class="cg-head"><span class="cg-dot"></span>{esc(g["title"])}</div>'
+            f'<div class="cg-cards">{gcards}</div></div>'
+        )
+        if g.get("compact"):
+            sub_groups.append(blk)
+        else:
+            top_groups.append(blk)
+    out = f'<div class="card-deck">{"".join(top_groups)}</div>'
+    if sub_groups:
+        out += f'<div class="card-deck card-deck-sub">{"".join(sub_groups)}</div>'
+    return out
+
+
+def _acc_summary_brief_html(
+    acc_cmp: dict, *, run_type: str, saved_ref_label: str, ref_db_label: str
+) -> str:
+    m = _acc_metrics_for_rows(acc_cmp["rows"])
+    worse = m["t_rate"] < m["d_rate"] or m["reg"] > 0
+    pr_cls = ' class="num pr-worse"' if worse else ' class="num"'
+    bar = _health_bar_html(
+        [
+            ("Passed", m["t_passed"], m["total"], "seg-pass"),
+            ("Notrun", m["t_notrun"], m["total"], "seg-skip"),
+            ("Failed", m["t_failed"], m["total"], "seg-fail"),
+        ]
+    )
+    status_tbl = f"""
+    <div>
+      <h3 class="subh">Status summary <span class="hint">(Passrate = (Total − Failed − Notrun) / Total · Check 1a vs Saved Ref + Check 1b vs DB Ref)</span></h3>
+      {bar}
+      <div class="table-wrap small">
+        <table class="data summary-tbl">
+          <thead><tr><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Regressions (Saved / DB)</th><th>Improvements</th></tr></thead>
+          <tbody>
+            <tr class="row-target{" worse" if worse else ""}">
+              <td class="rowlbl">🎯 Target ({esc(run_type)})</td>
+              <td class="num">{m['total']}</td>
+              <td class="num"><b>{m['t_passed']}</b></td>
+              <td{pr_cls}><b>{m['t_rate']:.2f}%</b></td>
+              <td class="num">{m['t_failed']}</td>
+              <td class="num">{m['t_notrun']}</td>
+              <td class="num {"d-down" if m["reg"] else ""}">{m['reg']} ({m['reg_saved']} / {m['reg_db']})</td>
+              <td class="num {"d-up" if m["imp"] else ""}">+{m['imp']}</td>
+            </tr>
+            <tr class="row-base">
+              <td class="rowlbl">DB Ref ({esc(ref_db_label)})</td>
+              <td class="num">{m['total']}</td>
+              <td class="num">{m['d_passed']}</td>
+              <td class="num">{m['d_rate']:.2f}%</td>
+              <td class="num">{m['d_failed']}</td>
+              <td class="num">{m['d_notrun']}</td>
+              <td class="num">/</td><td class="num">/</td>
+            </tr>
+            <tr class="row-base">
+              <td class="rowlbl">Saved Ref ({esc(saved_ref_label)})</td>
+              <td class="num">{m['total']}</td>
+              <td class="num">{m['s_passed']}</td>
+              <td class="num">{m['s_rate']:.2f}%</td>
+              <td class="num">{m['s_failed']}</td>
+              <td class="num">{m['s_notrun']}</td>
+              <td class="num">/</td><td class="num">/</td>
+            </tr>
+            <tr class="row-delta">
+              <td class="rowlbl">Δ Target − DB Ref</td>
+              <td class="num">0</td>
+              {_delta_td(m['t_passed'] - m['d_passed'], good_up=True)}
+              {_delta_td(m['t_rate'] - m['d_rate'], is_pct=True, good_up=True)}
+              {_delta_td(m['t_failed'] - m['d_failed'], good_up=False)}
+              {_delta_td(m['t_notrun'] - m['d_notrun'], good_up=False)}
+              <td class="num"></td><td class="num"></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>"""
+
+    acc_by_suite: dict[str, list[dict]] = defaultdict(list)
+    for r in acc_cmp["rows"]:
+        acc_by_suite[r["suite"]].append(r)
+
+    srows = []
+    for s in sorted(acc_by_suite):
+        sm = _acc_metrics_for_rows(acc_by_suite[s])
+        sw = sm["t_rate"] < sm["d_rate"] or sm["reg"] > 0
+        spr_cls = ' class="num pr-worse"' if sw else ' class="num"'
+        srows.append(
+            f'<tr class="row-target{" worse" if sw else ""}">'
+            f'<td class="rowlbl" rowspan="3">{esc(s)}</td>'
+            f"<td><b>🎯 Target</b></td>"
+            f'<td class="num">{sm["total"]}</td>'
+            f'<td class="num"><b>{sm["t_passed"]}</b></td>'
+            f"<td{spr_cls}><b>{sm['t_rate']:.2f}%</b></td>"
+            f'<td class="num">{sm["t_failed"]}</td>'
+            f'<td class="num">{sm["t_notrun"]}</td>'
+            f'<td class="num {"d-down" if sm["reg"] else ""}">{sm["reg"]} ({sm["reg_saved"]}/{sm["reg_db"]})</td>'
+            f"</tr>"
+            f'<tr class="row-base"><td>DB Ref</td>'
+            f'<td class="num">{sm["total"]}</td><td class="num">{sm["d_passed"]}</td>'
+            f'<td class="num">{sm["d_rate"]:.2f}%</td><td class="num">{sm["d_failed"]}</td>'
+            f'<td class="num">{sm["d_notrun"]}</td><td class="num">/</td></tr>'
+            f'<tr class="row-base"><td>Saved Ref</td>'
+            f'<td class="num">{sm["total"]}</td><td class="num">{sm["s_passed"]}</td>'
+            f'<td class="num">{sm["s_rate"]:.2f}%</td><td class="num">{sm["s_failed"]}</td>'
+            f'<td class="num">{sm["s_notrun"]}</td><td class="num">/</td></tr>'
+        )
+
+    suite_tbl = f"""
+    <div>
+      <h3 class="subh">Breakdown by suite</h3>
+      <div class="table-wrap small">
+        <table class="data summary-tbl">
+          <thead><tr><th>Suite</th><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Reg (S/D)</th></tr></thead>
+          <tbody>{''.join(srows)}</tbody>
+        </table>
+      </div>
+    </div>"""
+    return f'<div class="brief-grid">{status_tbl}{suite_tbl}</div>'
+
+
+def _perf_summary_brief_html(
+    perf_cmp: dict, *, run_type: str, ref_db_label: str
+) -> str:
+    m = _perf_metrics_for_rows(perf_cmp["rows"])
+    worse = m["t_rate"] < m["b_rate"] or m["reg"] > 0
+    pr_cls = ' class="num pr-worse"' if worse else ' class="num"'
+    bar = _health_bar_html(
+        [
+            ("Passed", m["t_passed"], m["total"], "seg-pass"),
+            ("Notrun", m["t_notrun"], m["total"], "seg-skip"),
+            ("Failed", m["t_failed"], m["total"], "seg-fail"),
+        ]
+    )
+    status_tbl = f"""
+    <div>
+      <h3 class="subh">Status summary <span class="hint">(Ratio = target / baseline latency · &gt;1.10x = Drop · &lt;0.90x = Improve)</span></h3>
+      {bar}
+      <div class="table-wrap small">
+        <table class="data summary-tbl">
+          <thead><tr><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Failed Reg</th><th>Drops &gt;1.1x</th><th>Ind GM (T/B)</th><th>Eag GM (T/B)</th></tr></thead>
+          <tbody>
+            <tr class="row-target{" worse" if worse else ""}">
+              <td class="rowlbl">🎯 Target ({esc(run_type)})</td>
+              <td class="num">{m['total']}</td>
+              <td class="num"><b>{m['t_passed']}</b></td>
+              <td{pr_cls}><b>{m['t_rate']:.2f}%</b></td>
+              <td class="num">{m['t_failed']}</td>
+              <td class="num">{m['t_notrun']}</td>
+              <td class="num {"d-down" if m["failed"] else ""}">{m['failed']}</td>
+              <td class="num {"d-down" if m["drops"] else ""}">{m['drops']}</td>
+              {_gm_ratio_td(m['ind_gm'])}
+              {_gm_ratio_td(m['eag_gm'])}
+            </tr>
+            <tr class="row-base">
+              <td class="rowlbl">DB Ref ({esc(ref_db_label)})</td>
+              <td class="num">{m['total']}</td>
+              <td class="num">{m['b_passed']}</td>
+              <td class="num">{m['b_rate']:.2f}%</td>
+              <td class="num">{m['b_failed']}</td>
+              <td class="num">{m['b_notrun']}</td>
+              <td class="num">/</td><td class="num">/</td><td class="num">/</td><td class="num">/</td>
+            </tr>
+            <tr class="row-delta">
+              <td class="rowlbl">Δ Target − DB Ref</td>
+              <td class="num">0</td>
+              {_delta_td(m['t_passed'] - m['b_passed'], good_up=True)}
+              {_delta_td(m['t_rate'] - m['b_rate'], is_pct=True, good_up=True)}
+              {_delta_td(m['t_failed'] - m['b_failed'], good_up=False)}
+              {_delta_td(m['t_notrun'] - m['b_notrun'], good_up=False)}
+              <td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>"""
+
+    perf_by_suite: dict[str, list[dict]] = defaultdict(list)
+    for r in perf_cmp["rows"]:
+        perf_by_suite[r["suite"]].append(r)
+
+    srows = []
+    for s in sorted(perf_by_suite):
+        sm = _perf_metrics_for_rows(perf_by_suite[s])
+        sw = sm["t_rate"] < sm["b_rate"] or sm["reg"] > 0
+        spr_cls = ' class="num pr-worse"' if sw else ' class="num"'
+        srows.append(
+            f'<tr class="row-target{" worse" if sw else ""}">'
+            f'<td class="rowlbl" rowspan="2">{esc(s)}</td>'
+            f"<td><b>🎯 Target</b></td>"
+            f'<td class="num">{sm["total"]}</td>'
+            f'<td class="num"><b>{sm["t_passed"]}</b></td>'
+            f"<td{spr_cls}><b>{sm['t_rate']:.2f}%</b></td>"
+            f'<td class="num">{sm["t_failed"]}</td>'
+            f'<td class="num">{sm["t_notrun"]}</td>'
+            f'<td class="num {"d-down" if sm["failed"] else ""}">{sm["failed"]}</td>'
+            f'<td class="num {"d-down" if sm["drops"] else ""}">{sm["drops"]}</td>'
+            f"{_gm_ratio_td(sm['ind_gm'])}{_gm_ratio_td(sm['eag_gm'])}"
+            f"</tr>"
+            f'<tr class="row-base"><td>DB Ref</td>'
+            f'<td class="num">{sm["total"]}</td><td class="num">{sm["b_passed"]}</td>'
+            f'<td class="num">{sm["b_rate"]:.2f}%</td><td class="num">{sm["b_failed"]}</td>'
+            f'<td class="num">{sm["b_notrun"]}</td>'
+            f'<td class="num">/</td><td class="num">/</td><td class="num">/</td><td class="num">/</td></tr>'
+        )
+
+    suite_tbl = f"""
+    <div>
+      <h3 class="subh">Breakdown by suite</h3>
+      <div class="table-wrap small">
+        <table class="data summary-tbl">
+          <thead><tr><th>Suite</th><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Failed Reg</th><th>Drops</th><th>Ind GM</th><th>Eag GM</th></tr></thead>
+          <tbody>{''.join(srows)}</tbody>
+        </table>
+      </div>
+    </div>"""
+    return f'<div class="brief-grid">{status_tbl}{suite_tbl}</div>'
+
+
+def _acc_interactive_tab_html(
+    acc_cmp: dict,
+    *,
+    run_type: str,
+    saved_ref_label: str,
+    ref_db_label: str,
+) -> str:
+    rows = acc_cmp["rows"]
+    reg_rows = acc_cmp["regressions"]
+    tf_rows = [r for r in rows if not r["t_pass"]]
+    exp_rows = acc_cmp["expected_regressions"]
+
+    def _cnt(seq: list[dict], sub: str) -> int:
+        return sum(1 for r in seq if r["t_sub"] == sub)
+
+    card_groups = [
+        {
+            "title": f"Compared with Reference ({saved_ref_label} & {ref_db_label})",
+            "tone": "vs-base",
+            "cards": [
+                (
+                    "Regressions",
+                    len(reg_rows),
+                    "reg",
+                    "regression",
+                    "Failed Saved Ref or DB Ref",
+                ),
+                (
+                    "vs Saved Ref",
+                    len(acc_cmp["reg_saved"]),
+                    "reg",
+                    "reg_saved",
+                    f"Saved ({saved_ref_label}) pass → fail",
+                ),
+                (
+                    "vs DB Ref",
+                    len(acc_cmp["reg_db"]),
+                    "reg",
+                    "reg_db",
+                    f"DB ({ref_db_label}) pass → fail",
+                ),
+                (
+                    "Improvements",
+                    len(acc_cmp["improvements"]),
+                    "imp",
+                    "improvement",
+                    "Ref non-pass → Target pass",
+                ),
+            ],
+        },
+        {
+            "title": "Target Execution Scope",
+            "tone": "scope",
+            "cards": [
+                ("All Cases", len(rows), "total", "all", "Active scope"),
+                (
+                    "Target Passed",
+                    len(acc_cmp["passed"]),
+                    "pass",
+                    "pass",
+                    "Both Pass",
+                ),
+                (
+                    "Expected Non-Pass",
+                    len(exp_rows),
+                    "muted",
+                    "expected_regression",
+                    "Known non-passing in Ref & Target",
+                ),
+                (
+                    "All Target Non-Pass",
+                    len(tf_rows),
+                    "fail",
+                    "target_fail",
+                    "Regressions + Expected Non-Pass",
+                ),
+            ],
+        },
+        {
+            "title": "Regressions Breakdown by Sub-Status",
+            "tone": "vs-base",
+            "compact": True,
+            "cards": [
+                ("Not Pass", _cnt(reg_rows, "not_pass"), "reg", "reg_not_pass", "fail_accuracy / differ"),
+                ("Not Run", _cnt(reg_rows, "not_run"), "notrun", "reg_not_run", "fail_to_run / OOM / null"),
+                ("Crash", _cnt(reg_rows, "crash"), "crash", "reg_crash", "UR_RESULT_ERROR / signal"),
+                ("Timeout / Hang", _cnt(reg_rows, "timeout"), "timeout", "reg_timeout", "Timed out / hung"),
+            ],
+        },
+        {
+            "title": "Expected Non-Pass Breakdown by Sub-Status",
+            "tone": "both-fail",
+            "compact": True,
+            "cards": [
+                ("Not Pass", _cnt(exp_rows, "not_pass"), "fail", "bf_not_pass", "Known fail_accuracy"),
+                ("Not Run", _cnt(exp_rows, "not_run"), "notrun", "bf_not_run", "Known fail_to_run / OOM"),
+                ("Crash", _cnt(exp_rows, "crash"), "crash", "bf_crash", "Known crash"),
+                ("Timeout / Hang", _cnt(exp_rows, "timeout"), "timeout", "bf_timeout", "Known timeout"),
+            ],
+        },
+    ]
+
+    CATS = ["pass", "expected_regression", "regression", "improvement"]
+    cat_i = {c: i for i, c in enumerate(CATS)}
+    sub_i = {s: i for i, s in enumerate(ACC_SUBS)}
+    suites, sidx = [], {}
+    dtypes, didx = [], {}
+    modes, midx = [], {}
+    vals, vidx = [], {}
+
+    def vi(v: str | None) -> int:
+        if v is None:
+            return -1
+        if v not in vidx:
+            vidx[v] = len(vals)
+            vals.append(v)
+        return vidx[v]
+
+    data = []
+    for r in rows:
+        for lst, ix, val in (
+            (suites, sidx, r["suite"]),
+            (dtypes, didx, r["dtype"]),
+            (modes, midx, r["mode"]),
+        ):
+            if val not in ix:
+                ix[val] = len(lst)
+                lst.append(val)
+        flags = (1 if r["reg_saved"] else 0) | (2 if r["reg_db"] else 0)
+        data.append(
+            [
+                sidx[r["suite"]],
+                didx[r["dtype"]],
+                midx[r["mode"]],
+                r["model"],
+                vi(r["saved_ref"]),
+                vi(r["db_ref"]),
+                vi(r["target"]),
+                cat_i[r["cat"]],
+                r["source"],
+                r["msg"] or "",
+                sub_i[r["s_sub"]],
+                sub_i[r["d_sub"]],
+                sub_i[r["t_sub"]],
+                flags,
+            ]
+        )
+
+    blob = (
+        "const ACC_SUITE=" + json.dumps(suites) + ";"
+        "const ACC_DTYPE=" + json.dumps(dtypes) + ";"
+        "const ACC_MODE=" + json.dumps(modes) + ";"
+        "const ACC_VALS=" + json.dumps(vals) + ";"
+        "const ACC_CATS=" + json.dumps(CATS) + ";"
+        "const ACC_SUBS=" + json.dumps(ACC_SUBS) + ";"
+        "const ACC_ROWS=" + json.dumps(data, separators=(",", ":")) + ";"
+    ).replace("</", "<\\/")
+
+    cards_html = _render_card_deck(card_groups, "accCardFilter", "regression")
+    brief_html = _acc_summary_brief_html(
+        acc_cmp,
+        run_type=run_type,
+        saved_ref_label=saved_ref_label,
+        ref_db_label=ref_db_label,
+    )
+    return f"""
+    <div class="cat-brief">
+      <div class="sec-kicker">Brief Summary &amp; Filter Cards <span class="hint">(click any card to filter the case-level table below)</span></div>
+      {cards_html}
+      {brief_html}
+    </div>
+    <div class="cat-detail">
+      <div class="detail-head">
+        <h3 class="subh">Accuracy Case-Level Data <span id="accd_activef" class="active-filter-pill">Filter: Regressions</span>
+          <span class="hint">(click headers to sort · type in column headers to filter · click any message to expand)</span></h3>
+      </div>
+      <div class="toolbar">
+        <input id="accd_search" type="text" class="search" placeholder="Search suite, dtype, mode, model, status, or error message…" oninput="accSearch(this.value)">
+        <button type="button" class="exportbtn" onclick="accReset()">✕ Reset</button>
+        <button type="button" class="exportbtn" onclick="accExportCSV()">⬇ Export CSV</button>
+        <button type="button" class="exportbtn" onclick="accCopyTasks(this)">⧉ Copy tasks</button>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl_accd" class="data">
+          <thead><tr>
+            <th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th>
+            <th>Saved Ref ({esc(saved_ref_label)})</th><th>DB Ref ({esc(ref_db_label)})</th>
+            <th>🎯 Target ({esc(run_type)})</th><th class="status">Status</th>
+            <th class="status">Check Source</th><th>Message</th>
+          </tr></thead>
+          <tbody id="accd_body"></tbody>
+        </table>
+      </div>
+      <div class="pager">Showing <b id="accd_shown">0</b> of <b id="accd_match">0</b> matched
+        &nbsp;·&nbsp; <span id="accd_total"></span>
+        <button id="accd_more" type="button" class="loadmore" onclick="accMore()">Load more (+3,000)</button>
+      </div>
+    </div>
+    <script>{blob}</script>"""
+
+
+def _perf_interactive_tab_html(
+    perf_cmp: dict,
+    *,
+    run_type: str,
+    ref_db_label: str,
+) -> str:
+    rows = perf_cmp["rows"]
+    reg_rows = perf_cmp["regressions"]
+    failed_rows = perf_cmp["failed"]
+    exp_rows = perf_cmp["expected_regressions"]
+
+    def _cnt(seq: list[dict], sub: str) -> int:
+        return sum(1 for r in seq if r["t_sub"] == sub)
+
+    card_groups = [
+        {
+            "title": f"Compared with DB Reference ({ref_db_label})",
+            "tone": "vs-base",
+            "cards": [
+                (
+                    "Regressions",
+                    len(reg_rows),
+                    "reg",
+                    "regression",
+                    "Failed + Latency Drops > 1.10x",
+                ),
+                (
+                    "Functionality Failed",
+                    len(failed_rows),
+                    "reg",
+                    "failed",
+                    "DB Ref pass → Target fail/null",
+                ),
+                (
+                    "Latency Drops (>1.10x)",
+                    len(perf_cmp["drops"]),
+                    "reg",
+                    "drops",
+                    "Inductor or Eager T/B > 1.10x",
+                ),
+                (
+                    "Improvements",
+                    len(perf_cmp["improvements"]),
+                    "imp",
+                    "improvement",
+                    "New Pass + Speedups < 0.90x",
+                ),
+            ],
+        },
+        {
+            "title": "Improvements & Target Scope",
+            "tone": "scope",
+            "cards": [
+                ("All Cases", len(rows), "total", "all", "Active scope"),
+                (
+                    "New Passes",
+                    len(perf_cmp["passed"]),
+                    "imp",
+                    "passed",
+                    "DB non-pass → Target pass",
+                ),
+                (
+                    "Speedups (<0.90x)",
+                    len(perf_cmp["improves"]),
+                    "imp",
+                    "improves",
+                    "Inductor or Eager T/B < 0.90x",
+                ),
+                (
+                    "Expected Non-Pass",
+                    len(exp_rows),
+                    "muted",
+                    "expected_regression",
+                    "Known non-passing in DB & Target",
+                ),
+                (
+                    "Stable Pass",
+                    len(perf_cmp["stable"]),
+                    "pass",
+                    "pass",
+                    "0.90x ≤ Ratio ≤ 1.10x",
+                ),
+            ],
+        },
+        {
+            "title": "Functionality Regressions by Sub-Status",
+            "tone": "vs-base",
+            "compact": True,
+            "cards": [
+                ("Failed", _cnt(failed_rows, "failed"), "reg", "reg_failed", "Execution failed"),
+                ("Not Run", _cnt(failed_rows, "not_run"), "notrun", "reg_not_run", "fail_to_run / OOM / null"),
+                ("Crash", _cnt(failed_rows, "crash"), "crash", "reg_crash", "UR_RESULT_ERROR / signal"),
+                ("Timeout / Hang", _cnt(failed_rows, "timeout"), "timeout", "reg_timeout", "Timed out / hung"),
+            ],
+        },
+    ]
+
+    PF_CATS = ["pass", "expected_regression", "failed", "drops", "passed", "improves"]
+    cat_i = {c: i for i, c in enumerate(PF_CATS)}
+    sub_i = {s: i for i, s in enumerate(PF_SUBS)}
+    suites, sidx = [], {}
+    dtypes, didx = [], {}
+    modes, midx = [], {}
+
+    def num(x: float | None) -> float:
+        return round(x, 4) if x is not None and x > 0 else 0
+
+    data = []
+    for r in rows:
+        for lst, ix, val in (
+            (suites, sidx, r["suite"]),
+            (dtypes, didx, r["dtype"]),
+            (modes, midx, r["mode"]),
+        ):
+            if val not in ix:
+                ix[val] = len(lst)
+                lst.append(val)
+        data.append(
+            [
+                sidx[r["suite"]],
+                didx[r["dtype"]],
+                midx[r["mode"]],
+                r["model"],
+                str(r["t_bs"] or "-"),
+                str(r["b_bs"] or "-"),
+                num(r["t_ind"]),
+                num(r["b_ind"]),
+                num(r["t_eag"]),
+                num(r["b_eag"]),
+                cat_i[r["cat"]],
+                r["trigger"] or "",
+                r["msg"] or "",
+                sub_i[r["b_sub"]],
+                sub_i[r["t_sub"]],
+                r["t_res"] or "",
+                r["b_res"] or "",
+            ]
+        )
+
+    blob = (
+        "const PF_SUITE=" + json.dumps(suites) + ";"
+        "const PF_DTYPE=" + json.dumps(dtypes) + ";"
+        "const PF_MODE=" + json.dumps(modes) + ";"
+        "const PF_CATS=" + json.dumps(PF_CATS) + ";"
+        "const PF_SUBS=" + json.dumps(PF_SUBS) + ";"
+        f"const PF_DROP_TH={PERF_DROP_RATIO};"
+        f"const PF_IMP_TH={PERF_IMPROVE_RATIO};"
+        "const PF_ROWS=" + json.dumps(data, separators=(",", ":")) + ";"
+    ).replace("</", "<\\/")
+
+    cards_html = _render_card_deck(card_groups, "pfCardFilter", "regression")
+    brief_html = _perf_summary_brief_html(
+        perf_cmp, run_type=run_type, ref_db_label=ref_db_label
+    )
+    return f"""
+    <div class="cat-brief">
+      <div class="sec-kicker">Brief Summary &amp; Filter Cards <span class="hint">(click any card to filter the case-level table below)</span></div>
+      {cards_html}
+      {brief_html}
+    </div>
+    <div class="cat-detail">
+      <div class="detail-head">
+        <h3 class="subh">Performance Case-Level Data <span id="pfd_activef" class="active-filter-pill">Filter: Regressions</span>
+          <span class="hint">(Ratio = target / baseline latency · &gt;1.10x = Drop · &lt;0.90x = Improve · click headers to sort)</span></h3>
+      </div>
+      <div class="toolbar">
+        <input id="pfd_search" type="text" class="search" placeholder="Search suite, dtype, mode, model, status, or message…" oninput="pfSearch(this.value)">
+        <button type="button" class="exportbtn" onclick="pfReset()">✕ Reset</button>
+        <button type="button" class="exportbtn" onclick="pfExportCSV()">⬇ Export CSV</button>
+        <button type="button" class="exportbtn" onclick="pfCopyTasks(this)">⧉ Copy tasks</button>
+      </div>
+      <div class="table-wrap">
+        <table id="tbl_pfd" class="data">
+          <thead><tr>
+            <th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th>
+            <th class="num">BS(T)</th><th class="num">BS(B)</th>
+            <th class="num">Inductor(T)</th><th class="num">Inductor(B)</th><th class="num">Ind Ratio(T/B)</th>
+            <th class="num">Eager(T)</th><th class="num">Eager(B)</th><th class="num">Eager Ratio(T/B)</th>
+            <th class="status">Status</th><th class="status">Trigger</th><th>Message</th>
+          </tr></thead>
+          <tbody id="pfd_body"></tbody>
+        </table>
+      </div>
+      <div class="pager">Showing <b id="pfd_shown">0</b> of <b id="pfd_match">0</b> matched
+        &nbsp;·&nbsp; <span id="pfd_total"></span>
+        <button id="pfd_more" type="button" class="loadmore" onclick="pfMore()">Load more (+3,000)</button>
+      </div>
+    </div>
+    <script>{blob}</script>"""
+
+
+def render_html_report(
+    acc_cmp: dict,
+    perf_cmp: dict,
+    *,
+    run_type: str,
+    saved_ref_label: str,
+) -> str:
+    """Render standalone interactive dark-slate HTML report (Acceptance Report style)."""
+    ref_db_label = "weekly" if run_type == "weekly" else "nightly"
+    acc_m = _acc_metrics_for_rows(acc_cmp["rows"])
+    perf_m = _perf_metrics_for_rows(perf_cmp["rows"])
+    acc_reg_cnt = len(acc_cmp["regressions"])
+    perf_reg_cnt = len(perf_cmp["regressions"])
+    total_reg = acc_reg_cnt + perf_reg_cnt
+    acc_imp_cnt = len(acc_cmp["improvements"])
+    perf_imp_cnt = len(perf_cmp["improvements"])
+    total_imp = acc_imp_cnt + perf_imp_cnt
+    total_exp = len(acc_cmp["expected_regressions"]) + len(
+        perf_cmp["expected_regressions"]
+    )
+    ts = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .astimezone()
+        .strftime("%Y-%m-%d %H:%M %Z")
+    )
+
+    gate_cls = "gate-fail" if total_reg > 0 else "gate-pass"
+    gate_title = (
+        f"❌ E2E Check Result: FAILED ({total_reg} regression(s) detected)"
+        if total_reg > 0
+        else "✅ E2E Check Result: PASSED (0 regressions)"
+    )
+
+    # Top Overview Gap Cards (clickable to jump to Accuracy / Performance tabs)
+    acc_dp = acc_m["t_rate"] - acc_m["d_rate"]
+    acc_dp_col = "#86efac" if acc_dp > 0.0001 else ("#fca5a5" if acc_dp < -0.0001 else "#cbd5e1")
+    pf_dp = perf_m["t_rate"] - perf_m["b_rate"]
+    pf_dp_col = "#86efac" if pf_dp > 0.0001 else ("#fca5a5" if pf_dp < -0.0001 else "#cbd5e1")
+
+    ov_cards_html = f"""
+    <div class="ov-grid">
+      <div class="ov-card{" has-gap" if acc_reg_cnt > 0 else ""}">
+        <div class="ov-top">
+          <button type="button" class="ov-name-btn" onclick="jumpToCategory('acc','regression')">E2E Accuracy →</button>
+          <span class="ov-tag">{acc_m['total']} cases</span>
+          <span class="ov-spacer"></span>
+          <span class="ov-verdict {"gap" if acc_reg_cnt > 0 else "pass"}">{"GAPS" if acc_reg_cnt > 0 else "PASS"}</span>
+        </div>
+        <div class="ov-hero" onclick="jumpToCategory('acc','regression')" style="cursor:pointer">
+          <span class="ovh-v {"reg" if acc_reg_cnt > 0 else "neutral"}">{acc_reg_cnt}</span>
+          <span class="ovh-l">Regressions (vs Saved Ref &amp; DB Ref)</span>
+        </div>
+        <div class="ov-subline">Target Pass Rate: <b>{acc_m['t_rate']:.2f}%</b> ({acc_m['t_passed']}/{acc_m['total']}) vs DB {acc_m['d_rate']:.2f}% (<span style="color:{acc_dp_col};font-weight:600">{acc_dp:+.2f}%</span>)</div>
+        <div class="ov-pills">
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_saved')"><span class="ovp-v {"reg" if acc_cmp['reg_saved'] else "neutral"}">{len(acc_cmp['reg_saved'])}</span><span class="ovp-l">vs Saved Ref</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_db')"><span class="ovp-v {"reg" if acc_cmp['reg_db'] else "neutral"}">{len(acc_cmp['reg_db'])}</span><span class="ovp-l">vs DB Ref</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','expected_regression')"><span class="ovp-v {"fail" if acc_cmp['expected_regressions'] else "neutral"}">{len(acc_cmp['expected_regressions'])}</span><span class="ovp-l">Expected Non-Pass</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','improvement')"><span class="ovp-v {"imp" if acc_imp_cnt else "neutral"}">+{acc_imp_cnt}</span><span class="ovp-l">Improvements</span></button>
+        </div>
+      </div>
+
+      <div class="ov-card{" has-gap" if perf_reg_cnt > 0 else ""}">
+        <div class="ov-top">
+          <button type="button" class="ov-name-btn" onclick="jumpToCategory('perf','regression')">E2E Performance →</button>
+          <span class="ov-tag">{perf_m['total']} cases</span>
+          <span class="ov-spacer"></span>
+          <span class="ov-verdict {"gap" if perf_reg_cnt > 0 else "pass"}">{"GAPS" if perf_reg_cnt > 0 else "PASS"}</span>
+        </div>
+        <div class="ov-hero" onclick="jumpToCategory('perf','regression')" style="cursor:pointer">
+          <span class="ovh-v {"reg" if perf_reg_cnt > 0 else "neutral"}">{perf_reg_cnt}</span>
+          <span class="ovh-l">Regressions (Failed + Latency Drops &gt; 1.10x)</span>
+        </div>
+        <div class="ov-subline">Target Pass Rate: <b>{perf_m['t_rate']:.2f}%</b> (<span style="color:{pf_dp_col};font-weight:600">{pf_dp:+.2f}%</span>) · Ind T/B <b>{fmt_num(perf_m['ind_gm'])}x</b> · Eag T/B <b>{fmt_num(perf_m['eag_gm'])}x</b></div>
+        <div class="ov-pills">
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','failed')"><span class="ovp-v {"reg" if perf_cmp['failed'] else "neutral"}">{len(perf_cmp['failed'])}</span><span class="ovp-l">Failed</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','drops')"><span class="ovp-v {"reg" if perf_cmp['drops'] else "neutral"}">{len(perf_cmp['drops'])}</span><span class="ovp-l">Drops &gt;1.1x</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','expected_regression')"><span class="ovp-v {"fail" if perf_cmp['expected_regressions'] else "neutral"}">{len(perf_cmp['expected_regressions'])}</span><span class="ovp-l">Expected Non-Pass</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','improvement')"><span class="ovp-v {"imp" if perf_imp_cnt else "neutral"}">+{perf_imp_cnt}</span><span class="ovp-l">Improvements</span></button>
+        </div>
+      </div>
+    </div>"""
+
+    # Section 1: Regressions HTML
+    sec1_parts: list[str] = []
+    if total_reg == 0:
+        sec1_parts.append(
+            '<div class="empty-ok">✅ No regressions detected across Accuracy (vs. Saved Ref &amp; DB Ref) and Performance (Functionality &amp; Latency Drops &gt; 1.10x).</div>'
+        )
+    else:
+        if acc_cmp["regressions"]:
+            arows = []
+            for r in acc_cmp["regressions"]:
+                sub_cls = "crash" if r["t_sub"] == "crash" else ("timeout" if r["t_sub"] == "timeout" else ("notrun" if r["t_sub"] == "not_run" else "reg"))
+                arows.append(
+                    f'<tr class="row-reg">'
+                    f'<td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+                    f'<td><b>{esc(r["model"])}</b></td>'
+                    f'<td>{esc(r["saved_ref"] or "-")}</td>'
+                    f'<td>{esc(r["db_ref"] or "-")}</td>'
+                    f'<td><span class="badge reg">{esc(r["target"] or "null")}</span></td>'
+                    f'<td class="status"><span class="badge {sub_cls}">{esc(r["t_sub"])}</span></td>'
+                    f'<td class="status"><span class="badge reg">{esc(r["source"])}</span></td>'
+                    f'<td class="msg" onclick="this.classList.toggle(\'expanded\')" title="Click to expand / collapse">{esc(r["msg"])}</td>'
+                    f"</tr>"
+                )
+            sec1_parts.append(
+                f'<h3 class="subh">1.1 Accuracy Regressions ({len(acc_cmp["regressions"])} — vs Saved Ref: {len(acc_cmp["reg_saved"])}, vs DB Ref: {len(acc_cmp["reg_db"])}) '
+                f'<button type="button" class="mini-jump" onclick="jumpToCategory(\'acc\',\'regression\')">Open in Accuracy Tab →</button></h3>'
+                f'<div class="table-wrap"><table class="data">'
+                f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th>Saved Ref ({esc(saved_ref_label)})</th><th>DB Ref ({esc(ref_db_label)})</th><th>🎯 Target</th><th class='status'>Sub-Status</th><th class='status'>Failed Check</th><th>Message</th></tr></thead>"
+                f"<tbody>{''.join(arows)}</tbody></table></div>"
+            )
+        if perf_cmp["regressions"]:
+            prows = []
+            for r in perf_cmp["regressions"]:
+                t_ind_s = fmt_num(r["t_ind"], 4) if r["t_pass"] else f"{r['t_res'] or 'null'} [{r['t_sub']}]"
+                badge = f"Failed ({r['t_sub']})" if r["cat"] == "failed" else f"Drop ({r['trigger']})"
+                prows.append(
+                    f'<tr class="row-reg">'
+                    f'<td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+                    f'<td><b>{esc(r["model"])}</b></td>'
+                    f'<td class="num">{esc(r["t_bs"] or "-")} / {esc(r["b_bs"] or "-")}</td>'
+                    f'<td class="num">{esc(t_ind_s)}</td><td class="num">{fmt_num(r["b_ind"], 4)}</td>'
+                    f"{_gm_ratio_td(r['ind_ratio'])}"
+                    f'<td class="num">{fmt_num(r["t_eag"], 4)}</td><td class="num">{fmt_num(r["b_eag"], 4)}</td>'
+                    f"{_gm_ratio_td(r['eag_ratio'])}"
+                    f'<td class="status"><span class="badge reg">{esc(badge)}</span></td>'
+                    f'<td class="msg" onclick="this.classList.toggle(\'expanded\')" title="Click to expand / collapse">{esc(r["msg"])}</td>'
+                    f"</tr>"
+                )
+            sec1_parts.append(
+                f'<h3 class="subh">1.2 Performance Regressions ({len(perf_cmp["regressions"])} — Functionality Failed: {len(perf_cmp["failed"])}, Latency Drops &gt; 1.10x: {len(perf_cmp["drops"])}) '
+                f'<button type="button" class="mini-jump" onclick="jumpToCategory(\'perf\',\'regression\')">Open in Performance Tab →</button></h3>'
+                f'<div class="table-wrap"><table class="data">'
+                f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th class='num'>BS (T/B)</th><th class='num'>Inductor T (s)</th><th class='num'>Inductor B (s)</th><th class='num'>Ind Ratio (T/B)</th><th class='num'>Eager T (s)</th><th class='num'>Eager B (s)</th><th class='num'>Eager Ratio (T/B)</th><th class='status'>Regression Type</th><th>Message</th></tr></thead>"
+                f"<tbody>{''.join(prows)}</tbody></table></div>"
+            )
+
+    # Section 2: Improvements HTML
+    sec2_parts: list[str] = []
+    if total_imp == 0:
+        sec2_parts.append(
+            '<div class="muted-note" style="padding:8px 2px">No new passes or &gt;10% latency speedups (target / baseline &lt; 0.90x) in this run.</div>'
+        )
+    else:
+        if acc_cmp["improvements"]:
+            ai_rows = [
+                f'<tr class="row-imp"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+                f'<td><b>{esc(r["model"])}</b></td><td>{esc(r["saved_ref"] or "-")}</td><td>{esc(r["db_ref"] or "-")}</td>'
+                f'<td><span class="badge imp">{esc(r["target"])}</span></td>'
+                f'<td class="status"><span class="badge imp">{esc(r["source"])}</span></td></tr>'
+                for r in acc_cmp["improvements"]
+            ]
+            sec2_parts.append(
+                f'<h3 class="subh">2.1 Accuracy Improvements — New Passes ({len(acc_cmp["improvements"])}) '
+                f'<button type="button" class="mini-jump" onclick="jumpToCategory(\'acc\',\'improvement\')">Filter in Accuracy Tab →</button></h3>'
+                f'<div class="table-wrap" style="max-height:360px"><table class="data">'
+                f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th>Saved Ref</th><th>DB Ref</th><th>🎯 Target</th><th class='status'>Improved Against</th></tr></thead>"
+                f"<tbody>{''.join(ai_rows)}</tbody></table></div>"
+            )
+        if perf_cmp["improvements"]:
+            pi_rows = [
+                f'<tr class="row-imp"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+                f'<td><b>{esc(r["model"])}</b></td>'
+                f'<td class="num">{esc(r["t_bs"] or "-")} / {esc(r["b_bs"] or "-")}</td>'
+                f'<td class="num">{fmt_num(r["t_ind"], 4)}</td><td class="num">{fmt_num(r["b_ind"], 4)}</td>'
+                f"{_gm_ratio_td(r['ind_ratio'])}"
+                f'<td class="num">{fmt_num(r["t_eag"], 4)}</td><td class="num">{fmt_num(r["b_eag"], 4)}</td>'
+                f"{_gm_ratio_td(r['eag_ratio'])}"
+                f'<td class="status"><span class="badge imp">{"New Pass" if r["cat"] == "passed" else "Improve (" + esc(r["trigger"]) + ")"}</span></td></tr>'
+                for r in perf_cmp["improvements"]
+            ]
+            sec2_parts.append(
+                f'<h3 class="subh">2.2 Performance Improvements ({len(perf_cmp["improvements"])} — New Passes: {len(perf_cmp["passed"])}, Speedups &lt; 0.90x: {len(perf_cmp["improves"])}) '
+                f'<button type="button" class="mini-jump" onclick="jumpToCategory(\'perf\',\'improvement\')">Filter in Performance Tab →</button></h3>'
+                f'<div class="table-wrap" style="max-height:360px"><table class="data">'
+                f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th class='num'>BS (T/B)</th><th class='num'>Inductor T (s)</th><th class='num'>Inductor B (s)</th><th class='num'>Ind Ratio (T/B)</th><th class='num'>Eager T (s)</th><th class='num'>Eager B (s)</th><th class='num'>Eager Ratio (T/B)</th><th class='status'>Improvement Type</th></tr></thead>"
+                f"<tbody>{''.join(pi_rows)}</tbody></table></div>"
+            )
+
+    # Section 3: Target Run Summary (Highlighted)
+    sec3_html = (
+        f'<h3 class="subh">3.1 E2E Accuracy · <span class="accent">Target Highlighted</span></h3>'
+        + _acc_summary_brief_html(
+            acc_cmp,
+            run_type=run_type,
+            saved_ref_label=saved_ref_label,
+            ref_db_label=ref_db_label,
+        )
+        + f'<h3 class="subh" style="margin-top:20px">3.2 E2E Performance · <span class="accent">Target Highlighted</span></h3>'
+        + _perf_summary_brief_html(
+            perf_cmp, run_type=run_type, ref_db_label=ref_db_label
+        )
+    )
+
+    # Section 4: Expected Regressions (collapsed by default)
+    exp_acc_rows = [
+        f'<tr class="row-notrun"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+        f'<td>{esc(r["model"])}</td><td><span class="badge fail">{esc(r["target"] or "null")}</span></td>'
+        f'<td class="status"><span class="badge notrun">{esc(r["t_sub"])}</span></td>'
+        f'<td>{esc(r["saved_ref"] or "-")}</td><td>{esc(r["db_ref"] or "-")}</td>'
+        f'<td class="msg" onclick="this.classList.toggle(\'expanded\')">{esc(r["msg"])}</td></tr>'
+        for r in acc_cmp["expected_regressions"]
+    ]
+    exp_pf_rows = [
+        f'<tr class="row-notrun"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
+        f'<td>{esc(r["model"])}</td><td><span class="badge fail">{esc(r["t_res"] or "null")}</span></td>'
+        f'<td class="status"><span class="badge notrun">{esc(r["t_sub"])}</span></td>'
+        f'<td>{esc(r["b_res"] or "null")}</td>'
+        f'<td class="msg" onclick="this.classList.toggle(\'expanded\')">{esc(r["msg"])}</td></tr>'
+        for r in perf_cmp["expected_regressions"]
+    ]
+    sec4_inner = []
+    if exp_acc_rows:
+        sec4_inner.append(
+            f'<h4 class="subh">4.1 Accuracy Expected Non-Passing Cases ({len(exp_acc_rows)})</h4>'
+            f'<div class="table-wrap" style="max-height:360px"><table class="data">'
+            f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th>Target</th><th class='status'>Sub-Status</th><th>Saved Ref</th><th>DB Ref</th><th>Message</th></tr></thead>"
+            f"<tbody>{''.join(exp_acc_rows)}</tbody></table></div>"
+        )
+    if exp_pf_rows:
+        sec4_inner.append(
+            f'<h4 class="subh">4.2 Performance Expected Non-Passing Cases ({len(exp_pf_rows)})</h4>'
+            f'<div class="table-wrap" style="max-height:360px"><table class="data">'
+            f"<thead><tr><th>Suite</th><th>Dtype</th><th>Mode</th><th>Model</th><th>Target Status</th><th class='status'>Sub-Status</th><th>DB Ref Status</th><th>Message</th></tr></thead>"
+            f"<tbody>{''.join(exp_pf_rows)}</tbody></table></div>"
+        )
+    sec4_html = (
+        f'<details class="sec-details"><summary>View {total_exp} Expected Regressions / Known Non-Passing Cases '
+        f"(Accuracy: {len(exp_acc_rows)}, Performance: {len(exp_pf_rows)}) — click to expand</summary>"
+        f'<div class="details-body">{"".join(sec4_inner) or "<div class=muted-note>None.</div>"}</div></details>'
+    )
+
+    # Section 5: Others & Full Accuracy Matrix (collapsed by default)
+    matrix_map: dict[tuple[str, str], dict[tuple[str, str], dict]] = defaultdict(dict)
+    for r in acc_cmp["rows"]:
+        matrix_map[(r["suite"], r["model"])][(r["mode"], r["dtype"])] = r
+    m_rows = []
+    for suite, model in sorted(matrix_map):
+        cell_map = matrix_map[(suite, model)]
+        cells = []
+        for mode in MODES:
+            for dt in DTYPES:
+                entry = cell_map.get((mode, dt))
+                if entry is None:
+                    cells.append("<td></td>")
+                    continue
+                val = entry["target"] or "null"
+                cls = (
+                    "reg"
+                    if entry["cat"] == "regression"
+                    else (
+                        "imp"
+                        if entry["cat"] == "improvement"
+                        else (
+                            "fail"
+                            if entry["cat"] == "expected_regression"
+                            else "pass"
+                        )
+                    )
+                )
+                cells.append(f'<td><span class="badge {cls}">{esc(val)}</span></td>')
+        m_rows.append(
+            f"<tr><td>{esc(suite)}</td><td><b>{esc(model)}</b></td>{''.join(cells)}</tr>"
+        )
+
+    sec5_html = f"""
+    <details class="sec-details">
+      <summary>View Full Case-Level Details &amp; 10-Column Accuracy Matrix ({len(acc_cmp['rows'])} Accuracy / {len(perf_cmp['rows'])} Performance cases) — click to expand</summary>
+      <div class="details-body">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+          <button type="button" class="loadmore" onclick="jumpToCategory('acc','all')">Open Interactive Accuracy Table ({len(acc_cmp['rows'])} cases) →</button>
+          <button type="button" class="loadmore" onclick="jumpToCategory('perf','all')">Open Interactive Performance Table ({len(perf_cmp['rows'])} cases) →</button>
+        </div>
+        <h4 class="subh">5.1 Full Accuracy Matrix (Training &amp; Inference × 5 Dtypes)</h4>
+        <div class="table-wrap" style="max-height:520px">
+          <table class="data">
+            <thead>
+              <tr><th rowspan="2">Suite</th><th rowspan="2">Model</th><th colspan="5" style="text-align:center">Training</th><th colspan="5" style="text-align:center">Inference</th></tr>
+              <tr>{"".join(f"<th>{d}</th>" for d in DTYPES)}{"".join(f"<th>{d}</th>" for d in DTYPES)}</tr>
+            </thead>
+            <tbody>{"".join(m_rows)}</tbody>
+          </table>
+        </div>
+      </div>
+    </details>"""
+
+    acc_tab_html = _acc_interactive_tab_html(
+        acc_cmp,
+        run_type=run_type,
+        saved_ref_label=saved_ref_label,
+        ref_db_label=ref_db_label,
+    )
+    perf_tab_html = _perf_interactive_tab_html(
+        perf_cmp, run_type=run_type, ref_db_label=ref_db_label
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E2E Check &amp; Report ({esc(run_type)}) — Target vs Saved ({esc(saved_ref_label)}) &amp; DB ({esc(ref_db_label)})</title>
+<style>
+:root {{
+  --bg:#0f172a; --panel:#111c33; --card:#16233f;
+  --line:#243043; --text:#e2e8f0; --muted:#94a3b8;
+  --reg:#ef4444; --imp:#22c55e; --new:#3b82f6; --rem:#a855f7;
+  --crash:#fb7185; --timeout:#eab308; --notrun:#64748b;
+  --fail:#f59e0b; --pass:#334155; --accent:#38bdf8;
+}}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
+  background:linear-gradient(160deg,#0b1220,#0f172a); color:var(--text); }}
+header.top {{ padding:18px 36px 14px; border-bottom:1px solid var(--line);
+  background:rgba(15,23,42,.90); backdrop-filter:blur(8px); position:sticky; top:0; z-index:25;
+  display:flex; align-items:baseline; justify-content:space-between; gap:16px; flex-wrap:wrap; }}
+header.top h1 {{ margin:0; font-size:21px; letter-spacing:.3px; }}
+header.top .sub {{ color:var(--muted); font-size:13px; }}
+.accent {{ color:var(--accent); }}
+.gate-banner {{ margin:14px 36px 0; padding:12px 18px; border-radius:10px; font-weight:700; font-size:14.5px;
+  display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+.gate-banner.gate-pass {{ background:rgba(34,197,94,.14); border:1px solid rgba(34,197,94,.45); color:#86efac; }}
+.gate-banner.gate-fail {{ background:rgba(239,68,68,.16); border:1px solid rgba(239,68,68,.50); color:#fca5a5; }}
+.tabs {{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; padding:14px 36px 0; }}
+.tab-sep {{ width:1px; height:22px; background:var(--line); margin:0 6px; }}
+.tab-group-lbl {{ font-size:11px; text-transform:uppercase; letter-spacing:.6px; color:var(--muted); margin-right:2px; font-weight:600; }}
+.tab {{ background:var(--card); color:var(--text); border:1px solid var(--line);
+  padding:9px 15px; border-radius:10px 10px 0 0; cursor:pointer; font-size:13.5px; font-weight:500;
+  display:flex; align-items:center; gap:8px; transition:.15s; }}
+.tab:hover {{ background:#1c2c4d; }}
+.tab.active {{ background:var(--panel); border-bottom-color:var(--panel); color:#fff; font-weight:700; box-shadow:inset 0 2px 0 var(--accent); }}
+.tab-badge {{ background:#334155; color:#cbd5e1; font-size:11px; padding:1px 7px; border-radius:999px; font-weight:700; }}
+.tab-badge.warn {{ background:var(--reg); color:#fff; }}
+.tab-badge.ok {{ background:rgba(34,197,94,.2); color:#86efac; }}
+main {{ padding:0 36px 60px; }}
+.panel {{ display:none; background:var(--panel); border:1px solid var(--line);
+  border-radius:0 12px 12px 12px; padding:24px 26px; }}
+.panel.active {{ display:block; }}
+.cat-top {{ display:flex; justify-content:space-between; align-items:flex-start; gap:16px; margin-bottom:12px; flex-wrap:wrap; }}
+.panel h2 {{ margin:0 0 4px; font-size:19px; }}
+.desc {{ color:var(--muted); margin:0; font-size:12.5px; max-width:980px; line-height:1.45; }}
+.backbtn {{ background:rgba(56,189,248,.1); color:var(--accent); border:1px solid rgba(56,189,248,.35);
+  padding:7px 13px; border-radius:8px; cursor:pointer; font-size:12.5px; font-weight:600; white-space:nowrap; }}
+.backbtn:hover {{ background:rgba(56,189,248,.2); }}
+.prio-sec {{ background:rgba(11,18,32,.46); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-top:18px; }}
+.prio-sec.prio-reg {{ border-left:3px solid var(--reg); }}
+.prio-sec.prio-imp {{ border-left:3px solid var(--imp); }}
+.prio-sec.prio-sum {{ border-left:3px solid var(--accent); background:rgba(14,28,54,.62); }}
+.prio-sec h2 {{ margin:0 0 10px; font-size:17.5px; display:flex; align-items:center; gap:8px; }}
+.empty-ok {{ padding:12px 14px; border-radius:8px; background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.35); color:#86efac; font-weight:600; font-size:13px; }}
+details.sec-details {{ background:rgba(11,18,32,.46); border:1px solid var(--line); border-radius:12px; padding:12px 16px; margin-top:16px; }}
+details.sec-details > summary {{ cursor:pointer; font-size:15px; font-weight:700; color:var(--accent); user-select:none; }}
+details.sec-details > .details-body {{ margin-top:14px; }}
+.sec-kicker {{ font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.5px;
+  color:var(--accent); margin:4px 0 10px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }}
+.sec-kicker .hint {{ text-transform:none; letter-spacing:0; font-weight:400; color:var(--muted); }}
+.cat-brief {{ background:rgba(11,18,32,.46); border:1px solid var(--line); border-radius:12px; padding:14px 16px 16px; margin-bottom:20px; }}
+.brief-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:16px; align-items:start; }}
+.card-deck {{ display:flex; gap:12px; flex-wrap:wrap; margin-bottom:12px; align-items:stretch; }}
+.card-deck-sub {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); gap:12px; margin-bottom:16px; }}
+.card-group {{ background:rgba(15,23,42,.72); border:1px solid var(--line); border-radius:11px;
+  padding:10px 12px 12px; display:flex; flex-direction:column; gap:8px; flex:1 1 auto; }}
+.card-group.cg-vs-base {{ border-top:2px solid rgba(239,68,68,.70); }}
+.card-group.cg-both-fail {{ border-top:2px solid rgba(148,163,184,.55); }}
+.card-group.cg-scope {{ border-top:2px solid rgba(34,197,94,.55); }}
+.cg-head {{ display:flex; align-items:center; gap:7px; font-size:11px; font-weight:700;
+  text-transform:uppercase; letter-spacing:.55px; color:#cbd5e1; padding:0 2px; }}
+.cg-dot {{ width:7px; height:7px; border-radius:999px; background:var(--accent); display:inline-block; }}
+.cg-vs-base .cg-dot {{ background:var(--reg); }}
+.cg-both-fail .cg-dot {{ background:#94a3b8; }}
+.cg-scope .cg-dot {{ background:var(--imp); }}
+.cg-cards {{ display:flex; gap:8px; flex-wrap:wrap; flex:1; }}
+.card-group.cg-compact .card {{ padding:8px 10px; min-width:84px; flex:1 1 84px; }}
+.card-group.cg-compact .card .num {{ font-size:19px; }}
+.card-group.cg-compact .card .lbl {{ font-size:11px; }}
+.card {{ position:relative; background:linear-gradient(165deg,#172544,#121d35); border:1px solid var(--line); border-radius:10px;
+  padding:10px 14px; min-width:128px; flex:1 1 128px; display:flex; flex-direction:column; gap:3px;
+  border-left:3px solid var(--line); transition:background .14s,border-color .14s,transform .14s,box-shadow .14s; }}
+.card .lbl {{ font-size:11.5px; font-weight:600; color:#cbd5e1; letter-spacing:.15px; line-height:1.25; }}
+.card .num {{ font-size:23px; font-weight:800; font-variant-numeric:tabular-nums; line-height:1.15; color:#f8fafc; }}
+.card .sub {{ font-size:10.5px; color:var(--muted); line-height:1.25; margin-top:auto; padding-top:2px; }}
+.card.total {{ border-left-color:var(--accent); }}
+.card.reg {{ border-left-color:var(--reg); }}
+.card.reg:not(.is-zero) .num {{ color:#fca5a5; }}
+.card.imp {{ border-left-color:var(--imp); }}
+.card.imp:not(.is-zero) .num {{ color:#86efac; }}
+.card.crash {{ border-left-color:var(--crash); }}
+.card.crash:not(.is-zero) .num {{ color:#fda4af; }}
+.card.timeout {{ border-left-color:var(--timeout); }}
+.card.timeout:not(.is-zero) .num {{ color:#fde047; }}
+.card.notrun {{ border-left-color:var(--notrun); }}
+.card.fail {{ border-left-color:var(--fail); }}
+.card.fail:not(.is-zero) .num {{ color:#fcd34d; }}
+.card.muted {{ border-left-color:#475569; }}
+.card.pass {{ border-left-color:#22c55e; }}
+.card.is-zero {{ opacity:.72; border-left-color:#334155; }}
+.card.is-zero .num {{ color:#94a3b8; }}
+.card.clickable {{ cursor:pointer; }}
+.card.clickable:hover {{ background:#1d2f54; border-color:#475569; transform:translateY(-1px); opacity:1; }}
+.card.clickable.sel {{ background:linear-gradient(165deg,rgba(56,189,248,.18),#192b4d); border-color:var(--accent);
+  border-left-color:var(--accent); box-shadow:0 0 0 1px var(--accent),0 4px 14px rgba(14,165,233,.14); opacity:1; }}
+.ov-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }}
+.ov-card {{ position:relative; background:linear-gradient(150deg,#16233f,#101a30);
+  border:1px solid var(--line); border-radius:13px; padding:15px 16px; overflow:hidden; display:flex; flex-direction:column; }}
+.ov-card::before {{ content:""; position:absolute; top:0; bottom:0; left:0; width:3px; background:var(--imp); opacity:.85; }}
+.ov-card.has-gap::before {{ background:var(--reg); }}
+.ov-top {{ display:flex; align-items:center; gap:7px; margin-bottom:10px; }}
+.ov-spacer {{ flex:1; }}
+.ov-name-btn {{ background:none; border:none; padding:0; color:#fff; font-size:14px; font-weight:700; cursor:pointer; }}
+.ov-name-btn:hover {{ color:var(--accent); text-decoration:underline; }}
+.ov-tag {{ font-size:10px; text-transform:uppercase; letter-spacing:.5px; color:var(--accent);
+  border:1px solid rgba(56,189,248,.5); border-radius:999px; padding:1px 7px; }}
+.ov-verdict {{ font-size:10px; font-weight:700; letter-spacing:.5px; padding:2px 8px; border-radius:999px; }}
+.ov-verdict.pass {{ background:rgba(34,197,94,.18); color:#86efac; }}
+.ov-verdict.gap {{ background:rgba(239,68,68,.22); color:#fca5a5; }}
+.ov-hero {{ display:flex; flex-direction:column; gap:2px; margin-bottom:6px; }}
+.ovh-v {{ font-size:28px; font-weight:800; line-height:1.05; font-variant-numeric:tabular-nums; }}
+.ovh-l {{ font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.45px; }}
+.ov-subline {{ font-size:12px; color:#cbd5e1; margin-bottom:11px; padding-bottom:9px; border-bottom:1px solid rgba(148,163,184,.14); }}
+.ov-pills {{ display:flex; gap:6px; flex-wrap:wrap; margin-top:auto; }}
+.ov-pill {{ display:inline-flex; align-items:baseline; gap:5px; background:rgba(148,163,184,.08);
+  border:1px solid var(--line); border-radius:7px; padding:4px 8px; color:inherit; font-family:inherit; cursor:pointer; }}
+.ov-pill:hover {{ background:#1e3054; border-color:var(--accent); }}
+.ovp-v {{ font-size:13px; font-weight:700; font-variant-numeric:tabular-nums; }}
+.ovp-l {{ font-size:10.5px; color:var(--muted); text-transform:uppercase; letter-spacing:.25px; }}
+.ovh-v.reg, .ovp-v.reg {{ color:var(--reg); }}
+.ovh-v.imp, .ovp-v.imp {{ color:var(--imp); }}
+.ovh-v.fail, .ovp-v.fail {{ color:var(--fail); }}
+.ovh-v.neutral, .ovp-v.neutral {{ color:var(--text); }}
+.mini-jump {{ background:rgba(56,189,248,.1); color:var(--accent); border:1px solid rgba(56,189,248,.3);
+  border-radius:6px; padding:3px 9px; font-size:11.5px; font-weight:600; cursor:pointer; margin-left:6px; }}
+.mini-jump:hover {{ background:rgba(56,189,248,.22); }}
+.hb-wrap {{ margin-bottom:12px; }}
+.hb-bar {{ display:flex; height:9px; border-radius:999px; overflow:hidden; background:#0b1220; border:1px solid var(--line); }}
+.hb-seg.seg-pass {{ background:var(--imp); }}
+.hb-seg.seg-skip {{ background:#64748b; }}
+.hb-seg.seg-fail {{ background:var(--reg); }}
+.hb-legs {{ display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:11.5px; color:var(--muted); }}
+.hb-leg {{ display:inline-flex; align-items:center; gap:5px; }}
+.hb-leg b {{ color:var(--text); }}
+.hb-dot {{ width:8px; height:8px; border-radius:2px; display:inline-block; }}
+.hb-dot.seg-pass {{ background:var(--imp); }}
+.hb-dot.seg-skip {{ background:#64748b; }}
+.hb-dot.seg-fail {{ background:var(--reg); }}
+.active-filter-pill {{ display:inline-block; margin-left:8px; padding:2px 10px; border-radius:999px;
+  font-size:11.5px; font-weight:600; background:rgba(56,189,248,.15); color:var(--accent); border:1px solid rgba(56,189,248,.35); }}
+.toolbar {{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }}
+.search {{ flex:1; min-width:240px; background:var(--card); border:1px solid var(--line);
+  color:var(--text); padding:8px 13px; border-radius:9px; font-size:13px; }}
+.search:focus {{ outline:none; border-color:var(--accent); }}
+.table-wrap {{ overflow:auto; border:1px solid var(--line); border-radius:10px; max-height:70vh; }}
+.table-wrap.small {{ max-height:none; }}
+table.data {{ border-collapse:collapse; width:100%; font-size:12.5px; }}
+table.data thead th {{ position:sticky; top:0; background:#0d1830; color:#cbd5e1;
+  text-align:left; padding:9px 11px; border-bottom:1px solid var(--line); white-space:nowrap; z-index:2; }}
+table.data tbody td {{ padding:7px 11px; border-bottom:1px solid #1a2740; vertical-align:middle; }}
+table.data tbody tr:hover {{ background:#152341; }}
+table.data th.num, table.data td.num {{ text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }}
+table.data th.status, table.data td.status {{ text-align:center; white-space:nowrap; }}
+table.data td.num.gm-good {{ background:rgba(34,197,94,.18); color:#86efac; font-weight:700; }}
+table.data td.num.gm-bad {{ background:rgba(239,68,68,.18); color:#fca5a5; font-weight:700; }}
+table.data td.num.gm-mid {{ color:#cbd5e1; font-weight:600; }}
+.badge {{ padding:2px 9px; border-radius:999px; font-size:11px; font-weight:600; white-space:nowrap; }}
+.badge.reg {{ background:rgba(239,68,68,.18); color:#fca5a5; }}
+.badge.imp {{ background:rgba(34,197,94,.18); color:#86efac; }}
+.badge.crash {{ background:rgba(251,113,133,.20); color:#fda4af; }}
+.badge.timeout {{ background:rgba(234,179,8,.18); color:#fde047; }}
+.badge.notrun {{ background:rgba(100,116,139,.20); color:#cbd5e1; }}
+.badge.fail {{ background:rgba(245,158,11,.18); color:#fcd34d; }}
+.badge.pass {{ background:rgba(148,163,184,.16); color:#cbd5e1; }}
+table.data td.msg {{ max-width:520px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  color:#fca5a5; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; cursor:pointer; }}
+table.data td.msg.expanded {{ max-width:none; white-space:pre-wrap; word-break:break-word; }}
+.row-reg td:first-child {{ box-shadow:inset 3px 0 var(--reg); }}
+.row-imp td:first-child {{ box-shadow:inset 3px 0 var(--imp); }}
+.row-notrun td:first-child {{ box-shadow:inset 3px 0 var(--notrun); }}
+.subh {{ margin:12px 0 8px; font-size:14.5px; color:#e2e8f0; }}
+.subh .hint {{ font-size:12px; color:var(--muted); font-weight:400; }}
+table.data.summary-tbl thead th, table.data.summary-tbl tbody td {{ text-align:right; font-variant-numeric:tabular-nums; }}
+table.data.summary-tbl thead th:first-child, table.data.summary-tbl tbody td.rowlbl {{ text-align:left; font-weight:600; }}
+.summary-tbl .row-target td {{ background:rgba(56,189,248,.11); }}
+.summary-tbl .row-delta td {{ border-top:2px solid var(--line); color:var(--muted); }}
+.summary-tbl td.pr-worse {{ background:rgba(239,68,68,.20); color:#fca5a5; font-weight:700; box-shadow:inset 0 0 0 1px rgba(239,68,68,.45); }}
+.summary-tbl .d-up {{ color:#86efac; font-weight:600; }}
+.summary-tbl .d-down {{ color:#fca5a5; font-weight:600; }}
+tr.colfilters th {{ padding:3px 4px; background:#0e1626; position:sticky; top:35px; z-index:2; }}
+tr.colfilters input.colf {{ width:100%; box-sizing:border-box; font-size:11px;
+  padding:3px 6px; background:#0b1220; color:var(--text); border:1px solid var(--line); border-radius:4px; }}
+table.data thead th.sortable {{ cursor:pointer; user-select:none; }}
+table.data thead th.sort-asc::after {{ content:' \\25B2'; font-size:9px; color:#38bdf8; }}
+table.data thead th.sort-desc::after {{ content:' \\25BC'; font-size:9px; color:#38bdf8; }}
+.pager {{ display:flex; align-items:center; gap:10px; margin-top:12px; font-size:13px; color:var(--muted); flex-wrap:wrap; }}
+.loadmore {{ background:var(--accent); color:#04263a; border:none; padding:7px 14px;
+  border-radius:8px; cursor:pointer; font-size:12.5px; font-weight:600; }}
+.exportbtn {{ background:var(--card); color:var(--text); border:1px solid var(--line);
+  padding:7px 13px; border-radius:8px; cursor:pointer; font-size:12.5px; font-weight:600; }}
+.exportbtn:hover {{ background:#1c2c4d; border-color:var(--accent); }}
+footer {{ text-align:center; color:var(--muted); font-size:12px; padding:24px; }}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>E2E Check &amp; Report <span class="accent">· {esc(run_type.upper())}</span></h1>
+  <div class="sub">Saved Accuracy Ref: <b>{esc(saved_ref_label)}</b> &nbsp;·&nbsp; DB Ref: <b>{esc(ref_db_label)} (latest passed)</b> &nbsp;·&nbsp; Generated {esc(ts)}</div>
+</header>
+<div class="gate-banner {gate_cls}">
+  <span>{gate_title}</span>
+  <span style="font-size:12.5px;font-weight:500">Accuracy Reg: <b>{acc_reg_cnt}</b> (Saved: {len(acc_cmp['reg_saved'])}, DB: {len(acc_cmp['reg_db'])}) &nbsp;|&nbsp; Perf Reg: <b>{perf_reg_cnt}</b> (Failed: {len(perf_cmp['failed'])}, Drops &gt;1.1x: {len(perf_cmp['drops'])}) &nbsp;|&nbsp; Improvements: <b>+{total_imp}</b></span>
+</div>
+<nav class="tabs">
+  <button class="tab active" data-tab="overview" onclick="showTab('overview', this)">Overview &amp; Priority Report<span class="tab-badge {"warn" if total_reg else "ok"}">{"✓" if total_reg == 0 else total_reg}</span></button>
+  <span class="tab-sep"></span><span class="tab-group-lbl">Interactive Category Tabs:</span>
+  <button class="tab" data-tab="acc" onclick="showTab('acc', this)">Accuracy<span class="tab-badge {"warn" if acc_reg_cnt else "ok"}">{acc_reg_cnt}</span></button>
+  <button class="tab" data-tab="perf" onclick="showTab('perf', this)">Performance<span class="tab-badge {"warn" if perf_reg_cnt else "ok"}">{perf_reg_cnt}</span></button>
+</nav>
+<main>
+  <section id="overview" class="panel active">
+    {ov_cards_html}
+    <div class="prio-sec prio-reg">
+      <h2>1. 🔴 Regressions ({total_reg})</h2>
+      {"".join(sec1_parts)}
+    </div>
+    <div class="prio-sec prio-imp">
+      <h2>2. 🟢 Improvements ({total_imp})</h2>
+      {"".join(sec2_parts)}
+    </div>
+    <div class="prio-sec prio-sum">
+      <h2>3. 📊 Target Run Summary <span class="accent">(Highlighted)</span></h2>
+      {sec3_html}
+    </div>
+    <div style="margin-top:18px">
+      <h2 style="font-size:17px;margin:0 0 6px">4. 🟡 Expected Regressions / Known Non-Passing Cases ({total_exp})</h2>
+      {sec4_html}
+    </div>
+    <div style="margin-top:18px">
+      <h2 style="font-size:17px;margin:0 0 6px">5. 📖 Other &amp; Full Case-Level Details</h2>
+      {sec5_html}
+    </div>
+  </section>
+
+  <section id="acc" class="panel">
+    <div class="cat-top">
+      <div><h2>E2E Accuracy</h2><p class="desc">Check 1a vs. Saved Ref ({esc(saved_ref_label)}) + Check 1b vs. DB Ref ({esc(ref_db_label)} latest passed cases). Sub-statuses distinguish not_pass, not_run, crash, and timeout.</p></div>
+      <button type="button" class="backbtn" onclick="showTab('overview')">← Back to Priority Report</button>
+    </div>
+    {acc_tab_html}
+  </section>
+
+  <section id="perf" class="panel">
+    <div class="cat-top">
+      <div><h2>E2E Performance</h2><p class="desc">Check 2a Functionality (DB Ref pass → Target fail/null) + Check 2b Latency Drop (Inductor or Eager target/baseline &gt; {PERF_DROP_RATIO:.2f}x). Speedups &lt; {PERF_IMPROVE_RATIO:.2f}x.</p></div>
+      <button type="button" class="backbtn" onclick="showTab('overview')">← Back to Priority Report</button>
+    </div>
+    {perf_tab_html}
+  </section>
+</main>
+<footer>Generated by e2e_results.py · Accuracy: Saved Ref ({esc(saved_ref_label)}) + DB Ref ({esc(ref_db_label)}) · Performance: Drop &gt; {PERF_DROP_RATIO:.2f}x, Improve &lt; {PERF_IMPROVE_RATIO:.2f}x</footer>
+<script>
+{_INTERACTIVE_REPORT_JS}
+</script>
+</body>
+</html>
+"""
+
+
+_INTERACTIVE_REPORT_JS = r"""
+function showTab(id, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t => {
+    t.classList.toggle('active', t.getAttribute('data-tab') === id);
+  });
+  const panel = document.getElementById(id);
+  if (panel) panel.classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+function jumpToCategory(tabId, filterId) {
+  showTab(tabId);
+  if (tabId === 'acc' && typeof accSetFilter === 'function' && filterId) accSetFilter(filterId);
+  if (tabId === 'perf' && typeof pfSetFilter === 'function' && filterId) pfSetFilter(filterId);
+  const panel = document.getElementById(tabId);
+  if (panel) {
+    const detail = panel.querySelector('.cat-detail') || panel;
+    window.scrollTo({ top: Math.max(0, detail.getBoundingClientRect().top + window.scrollY - 82), behavior: 'smooth' });
+  }
+}
+function hEsc(s){ return String(s==null?'':s).replace(/[&<>]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m])); }
+function csvCell(s){ return '"'+String(s==null?'':s).replace(/"/g,'""')+'"'; }
+function csvDownload(text,fname){
+  const blob=new Blob(["\ufeff"+text],{type:'text/csv;charset=utf-8;'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=fname;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(a.href);
+}
+function copyText(text,btn){
+  const done=()=>{ if(btn){const o=btn.textContent; btn.textContent='\u2713 Copied'; setTimeout(()=>{btn.textContent=o;},1500);} };
+  if(navigator.clipboard && window.isSecureContext){ navigator.clipboard.writeText(text).then(done); }
+}
+function gColMatch(t, f) {
+  for (let i = 0; i < f.length; i++) {
+    if (f[i] && String(t[i] == null ? '' : t[i]).toLowerCase().indexOf(f[i]) < 0) return false;
+  }
+  return true;
+}
+function gAnyF(f) { for (let i = 0; i < f.length; i++) if (f[i]) return true; return false; }
+function gSortRows(rows, tf, c, d, num) {
+  if (c < 0) return rows;
+  const keyed = rows.map((r, i) => [tf(r)[c], i, r]);
+  keyed.sort((x, y) => {
+    let cc;
+    if (num) {
+      const p = parseFloat(x[0]), q = parseFloat(y[0]);
+      const pn = isNaN(p), qn = isNaN(q);
+      cc = (pn && qn) ? 0 : pn ? 1 : qn ? -1 : (p - q);
+    } else cc = String(x[0] == null ? '' : x[0]).localeCompare(String(y[0] == null ? '' : y[0]));
+    return cc !== 0 ? cc * d : (x[1] - y[1]);
+  });
+  return keyed.map(z => z[2]);
+}
+function gMakeFilters(id, n, cb) {
+  const h = document.querySelector('#' + id + ' thead');
+  if (!h || h.querySelector('.colfilters')) return;
+  const tr = document.createElement('tr'); tr.className = 'colfilters';
+  for (let i = 0; i < n; i++) {
+    const th = document.createElement('th');
+    const inp = document.createElement('input');
+    inp.className = 'colf'; inp.type = 'text'; inp.placeholder = 'Filter…';
+    inp.addEventListener('input', () => cb(i, inp.value.toLowerCase().trim()));
+    inp.addEventListener('click', e => e.stopPropagation());
+    th.appendChild(inp); tr.appendChild(th);
+  }
+  h.appendChild(tr);
+}
+function gMakeSort(id, cb) {
+  document.querySelectorAll('#' + id + ' thead tr:first-child th').forEach((th, i) => {
+    th.classList.add('sortable');
+    th.addEventListener('click', () => cb(i));
+  });
+}
+function gSortInd(id, c, d) {
+  document.querySelectorAll('#' + id + ' thead tr:first-child th').forEach((th, i) => {
+    th.classList.remove('sort-asc', 'sort-desc');
+    if (i === c) th.classList.add(d > 0 ? 'sort-asc' : 'sort-desc');
+  });
+}
+function gClearFilters(id) {
+  document.querySelectorAll('#' + id + ' thead tr.colfilters input.colf').forEach(inp => { inp.value = ''; });
+}
+
+// ---- Accuracy Interactive Table ----
+let ACC_FILTER='regression', ACC_SEARCH='', ACC_LIMIT=1000, ACC_COLF=[], ACC_SC=-1, ACC_SD=1;
+const ACC_CATLBL={pass:'Pass',expected_regression:'Expected Non-Pass',regression:'Regression',improvement:'Improvement'};
+const ACC_CATCLS={pass:'pass',expected_regression:'fail',regression:'reg',improvement:'imp'};
+const ACC_FLBL={
+  all:'All Cases',regression:'Regressions (Saved Ref or DB Ref)',
+  reg_saved:'Regressions · vs Saved Ref',reg_db:'Regressions · vs DB Ref',
+  reg_not_pass:'Regressions · Not Pass',reg_not_run:'Regressions · Not Run',
+  reg_crash:'Regressions · Crash',reg_timeout:'Regressions · Timeout / Hang',
+  improvement:'Improvements (New Passes)',pass:'Target Passed (Both Pass)',
+  expected_regression:'Expected Non-Pass (Known Failures)',
+  target_fail:'All Target Non-Pass Cases',
+  bf_not_pass:'Expected Non-Pass · Not Pass',bf_not_run:'Expected Non-Pass · Not Run',
+  bf_crash:'Expected Non-Pass · Crash',bf_timeout:'Expected Non-Pass · Timeout'
+};
+const ACC_SUB_MAP={}; if(typeof ACC_SUBS!=='undefined') ACC_SUBS.forEach((s,i)=>ACC_SUB_MAP[s]=i);
+const ACC_FILTERS=Object.keys(ACC_FLBL);
+function accSideStr(vIdx, subIdx){
+  const raw = vIdx<0 ? 'null' : ACC_VALS[vIdx];
+  const sub = ACC_SUBS[subIdx] || '';
+  if(!sub || sub==='pass' || raw===sub) return raw;
+  return raw + ' [' + sub + ']';
+}
+function accRowInFilter(row, f){
+  const cat=ACC_CATS[row[7]], ts=row[12], flags=row[13];
+  const isReg=(cat==='regression'), isExp=(cat==='expected_regression');
+  switch(f){
+    case 'all': return true;
+    case 'regression': return isReg;
+    case 'reg_saved': return (flags & 1)!==0;
+    case 'reg_db': return (flags & 2)!==0;
+    case 'reg_not_pass': return isReg && ts===ACC_SUB_MAP.not_pass;
+    case 'reg_not_run': return isReg && ts===ACC_SUB_MAP.not_run;
+    case 'reg_crash': return isReg && ts===ACC_SUB_MAP.crash;
+    case 'reg_timeout': return isReg && ts===ACC_SUB_MAP.timeout;
+    case 'improvement': return cat==='improvement';
+    case 'pass': return cat==='pass';
+    case 'expected_regression': return isExp;
+    case 'target_fail': return ts!==ACC_SUB_MAP.pass;
+    case 'bf_not_pass': return isExp && ts===ACC_SUB_MAP.not_pass;
+    case 'bf_not_run': return isExp && ts===ACC_SUB_MAP.not_run;
+    case 'bf_crash': return isExp && ts===ACC_SUB_MAP.crash;
+    case 'bf_timeout': return isExp && ts===ACC_SUB_MAP.timeout;
+    default: return cat===f;
+  }
+}
+function accCellText(row){
+  return [ACC_SUITE[row[0]],ACC_DTYPE[row[1]],ACC_MODE[row[2]],row[3],
+    accSideStr(row[4],row[10]),accSideStr(row[5],row[11]),accSideStr(row[6],row[12]),
+    ACC_CATLBL[ACC_CATS[row[7]]],row[8]||'',row[9]||''];
+}
+function accSearchMatch(row){
+  if(!ACC_SEARCH) return true;
+  return accCellText(row).join(' ').toLowerCase().includes(ACC_SEARCH);
+}
+function accMatch(row){
+  if(!accRowInFilter(row,ACC_FILTER)) return false;
+  if(!accSearchMatch(row)) return false;
+  if(gAnyF(ACC_COLF) && !gColMatch(accCellText(row),ACC_COLF)) return false;
+  return true;
+}
+function accUpdateCounts(){
+  const cnt={}; ACC_FILTERS.forEach(f=>cnt[f]=0);
+  const anyc=gAnyF(ACC_COLF);
+  for(const row of ACC_ROWS){
+    if(!accSearchMatch(row)) continue;
+    if(anyc && !gColMatch(accCellText(row),ACC_COLF)) continue;
+    for(const f of ACC_FILTERS) if(accRowInFilter(row,f)) cnt[f]++;
+  }
+  document.querySelectorAll('.panel#acc .card[data-f]').forEach(card=>{
+    const f=card.getAttribute('data-f'), el=card.querySelector('.num');
+    if(el && cnt[f]!==undefined){ el.textContent=cnt[f].toLocaleString(); card.classList.toggle('is-zero', cnt[f]===0); }
+  });
+}
+function accRowHtml(row){
+  const cat=ACC_CATS[row[7]], cls=ACC_CATCLS[cat];
+  const s=hEsc(accSideStr(row[4],row[10])), d=hEsc(accSideStr(row[5],row[11])), t=hEsc(accSideStr(row[6],row[12]));
+  return '<tr class="row-'+cls+'"><td>'+hEsc(ACC_SUITE[row[0]])+'</td><td>'+hEsc(ACC_DTYPE[row[1]])+
+    '</td><td>'+hEsc(ACC_MODE[row[2]])+'</td><td><b>'+hEsc(row[3])+'</b></td><td>'+s+'</td><td>'+d+'</td><td>'+t+
+    '</td><td class="status"><span class="badge '+cls+'">'+ACC_CATLBL[cat]+'</span></td>'+
+    '<td class="status">'+hEsc(row[8]||'-')+'</td>'+
+    '<td class="msg" onclick="this.classList.toggle(\'expanded\')" title="Click to expand / collapse">'+hEsc(row[9]||'')+'</td></tr>';
+}
+function accRender(reset){
+  if(reset) ACC_LIMIT=1000;
+  const body=document.getElementById('accd_body'); if(!body) return;
+  let arr=[]; for(const row of ACC_ROWS) if(accMatch(row)) arr.push(row);
+  const matched=arr.length;
+  arr=gSortRows(arr,accCellText,ACC_SC,ACC_SD,false);
+  const shown=Math.min(ACC_LIMIT,matched);
+  let html=''; for(let k=0;k<shown;k++) html+=accRowHtml(arr[k]);
+  body.innerHTML = html || '<tr><td colspan="10" style="text-align:center;color:#94a3b8;padding:22px">No matching cases</td></tr>';
+  document.getElementById('accd_shown').textContent=shown;
+  document.getElementById('accd_match').textContent=matched;
+  document.getElementById('accd_total').textContent=ACC_ROWS.length.toLocaleString()+' total';
+  document.getElementById('accd_more').style.display = matched>shown ? '' : 'none';
+  accUpdateCounts();
+}
+function accSetFilter(f){
+  ACC_FILTER=f;
+  document.querySelectorAll('.panel#acc .card[data-f]').forEach(c=>c.classList.toggle('sel',c.getAttribute('data-f')===f));
+  const af=document.getElementById('accd_activef'); if(af) af.textContent='Filter: '+(ACC_FLBL[f]||f);
+  accRender(true);
+}
+function accCardFilter(card){ accSetFilter(card.getAttribute('data-f')); }
+function accColF(i,v){ ACC_COLF[i]=v; accRender(true); }
+function accSortBy(i){ if(ACC_SC===i) ACC_SD=-ACC_SD; else {ACC_SC=i;ACC_SD=1;} gSortInd('tbl_accd',ACC_SC,ACC_SD); accRender(true); }
+function accSearch(v){ ACC_SEARCH=v.toLowerCase().trim(); accRender(true); }
+function accMore(){ ACC_LIMIT+=3000; accRender(false); }
+function accReset(){
+  ACC_SEARCH=''; ACC_COLF=[]; ACC_SC=-1; ACC_SD=1;
+  const s=document.getElementById('accd_search'); if(s) s.value='';
+  gClearFilters('tbl_accd'); gSortInd('tbl_accd',-1,1); accSetFilter('regression');
+}
+function accExportCSV(){
+  const hdr=['Suite','Dtype','Mode','Model','Saved Ref','DB Ref','Target','Status','Check Source','Message'];
+  const lines=[hdr.map(csvCell).join(',')];
+  for(const row of ACC_ROWS){ if(!accMatch(row)) continue; lines.push(accCellText(row).map(csvCell).join(',')); }
+  csvDownload(lines.join('\n'),'e2e_accuracy_'+ACC_FILTER+'.csv');
+}
+function accCopyTasks(btn){
+  const lines=[]; for(const row of ACC_ROWS){ if(accMatch(row)) lines.push(ACC_SUITE[row[0]]+' '+ACC_DTYPE[row[1]]+' '+ACC_MODE[row[2]]+' '+row[3]); }
+  if(lines.length) copyText(lines.join('\n'),btn);
+}
+
+// ---- Performance Interactive Table ----
+let PF_FILTER='regression', PF_SEARCH='', PF_LIMIT=1000, PF_COLF=[], PF_SC=-1, PF_SD=1;
+const PF_NUM=[4,5,6,7,8,9,10,11];
+const PF_CATLBL={pass:'Stable',expected_regression:'Expected Non-Pass',failed:'Failed',drops:'Drop (>1.1x)',passed:'New Pass',improves:'Improve (<0.9x)'};
+const PF_CATCLS={pass:'pass',expected_regression:'fail',failed:'reg',drops:'reg',passed:'imp',improves:'imp'};
+const PF_FLBL={
+  all:'All Cases',regression:'Regressions (Failed + Latency Drops > 1.10x)',
+  failed:'Functionality Failed (DB Pass → Target Not Pass)',drops:'Latency Drops (Target / Baseline > 1.10x)',
+  reg_failed:'Failed · Execution Error',reg_not_run:'Failed · Not Run',
+  reg_crash:'Failed · Crash',reg_timeout:'Failed · Timeout / Hang',
+  improvement:'Improvements (New Passes + Speedups < 0.90x)',
+  passed:'New Passes',improves:'Speedups (Target / Baseline < 0.90x)',
+  expected_regression:'Expected Non-Pass',pass:'Stable Pass'
+};
+const PF_SUB_MAP={}; if(typeof PF_SUBS!=='undefined') PF_SUBS.forEach((s,i)=>PF_SUB_MAP[s]=i);
+const PF_FILTERS=Object.keys(PF_FLBL);
+function pfIndR(row){ return (row[6]>0&&row[7]>0)? row[6]/row[7] : null; }
+function pfEagR(row){ return (row[8]>0&&row[9]>0)? row[8]/row[9] : null; }
+function pfFmtLat(x, subIdx, rawSt){
+  if(x>0) return x.toFixed(4);
+  const sub=PF_SUBS[subIdx]||'';
+  return (rawSt || sub || 'null') + (sub && sub!=='pass' && rawSt!==sub ? ' ['+sub+']' : '');
+}
+function pfRowInFilter(row,f){
+  const cat=PF_CATS[row[10]], ts=row[14];
+  const isFail=(cat==='failed'), isDrop=(cat==='drops');
+  switch(f){
+    case 'all': return true;
+    case 'regression': return isFail || isDrop;
+    case 'failed': return isFail;
+    case 'drops': return isDrop;
+    case 'reg_failed': return isFail && ts===PF_SUB_MAP.failed;
+    case 'reg_not_run': return isFail && ts===PF_SUB_MAP.not_run;
+    case 'reg_crash': return isFail && ts===PF_SUB_MAP.crash;
+    case 'reg_timeout': return isFail && ts===PF_SUB_MAP.timeout;
+    case 'improvement': return cat==='passed' || cat==='improves';
+    default: return cat===f;
+  }
+}
+function pfCellText(row){
+  const ir=pfIndR(row), er=pfEagR(row);
+  return [PF_SUITE[row[0]],PF_DTYPE[row[1]],PF_MODE[row[2]],row[3],row[4],row[5],
+    pfFmtLat(row[6],row[14],row[15]),pfFmtLat(row[7],row[13],row[16]),ir==null?'-':ir.toFixed(3)+'x',
+    row[8]>0?row[8].toFixed(4):'-',row[9]>0?row[9].toFixed(4):'-',er==null?'-':er.toFixed(3)+'x',
+    PF_CATLBL[PF_CATS[row[10]]],row[11]||'',row[12]||''];
+}
+function pfSearchMatch(row){
+  if(!PF_SEARCH) return true;
+  return pfCellText(row).join(' ').toLowerCase().includes(PF_SEARCH);
+}
+function pfMatch(row){
+  if(!pfRowInFilter(row,PF_FILTER)) return false;
+  if(!pfSearchMatch(row)) return false;
+  if(gAnyF(PF_COLF) && !gColMatch(pfCellText(row),PF_COLF)) return false;
+  return true;
+}
+function pfUpdateCounts(){
+  const cnt={}; PF_FILTERS.forEach(f=>cnt[f]=0);
+  const anyc=gAnyF(PF_COLF);
+  for(const row of PF_ROWS){
+    if(!pfSearchMatch(row)) continue;
+    if(anyc && !gColMatch(pfCellText(row),PF_COLF)) continue;
+    for(const f of PF_FILTERS) if(pfRowInFilter(row,f)) cnt[f]++;
+  }
+  document.querySelectorAll('.panel#perf .card[data-f]').forEach(card=>{
+    const f=card.getAttribute('data-f'), el=card.querySelector('.num');
+    if(el && cnt[f]!==undefined){ el.textContent=cnt[f].toLocaleString(); card.classList.toggle('is-zero', cnt[f]===0); }
+  });
+}
+function pfRatioTd(r){
+  if(r==null) return '<td class="num">-</td>';
+  const cls = r>PF_DROP_TH ? ' gm-bad' : (r<PF_IMP_TH ? ' gm-good' : '');
+  return '<td class="num'+cls+'">'+r.toFixed(3)+'x</td>';
+}
+function pfRowHtml(row){
+  const cat=PF_CATS[row[10]], cls=PF_CATCLS[cat];
+  const ir=pfIndR(row), er=pfEagR(row);
+  return '<tr class="row-'+cls+'"><td>'+hEsc(PF_SUITE[row[0]])+'</td><td>'+hEsc(PF_DTYPE[row[1]])+
+    '</td><td>'+hEsc(PF_MODE[row[2]])+'</td><td><b>'+hEsc(row[3])+'</b></td>'+
+    '<td class="num">'+hEsc(row[4])+'</td><td class="num">'+hEsc(row[5])+'</td>'+
+    '<td class="num">'+hEsc(pfFmtLat(row[6],row[14],row[15]))+'</td><td class="num">'+hEsc(pfFmtLat(row[7],row[13],row[16]))+'</td>'+pfRatioTd(ir)+
+    '<td class="num">'+(row[8]>0?row[8].toFixed(4):'-')+'</td><td class="num">'+(row[9]>0?row[9].toFixed(4):'-')+'</td>'+pfRatioTd(er)+
+    '<td class="status"><span class="badge '+cls+'">'+PF_CATLBL[cat]+'</span></td>'+
+    '<td class="status">'+hEsc(row[11]||'-')+'</td>'+
+    '<td class="msg" onclick="this.classList.toggle(\'expanded\')" title="Click to expand / collapse">'+hEsc(row[12]||'')+'</td></tr>';
+}
+function pfRender(reset){
+  if(reset) PF_LIMIT=1000;
+  const body=document.getElementById('pfd_body'); if(!body) return;
+  let arr=[]; for(const row of PF_ROWS) if(pfMatch(row)) arr.push(row);
+  const matched=arr.length;
+  arr=gSortRows(arr,pfCellText,PF_SC,PF_SD,PF_NUM.indexOf(PF_SC)>=0);
+  const shown=Math.min(PF_LIMIT,matched);
+  let html=''; for(let k=0;k<shown;k++) html+=pfRowHtml(arr[k]);
+  body.innerHTML = html || '<tr><td colspan="15" style="text-align:center;color:#94a3b8;padding:22px">No matching cases</td></tr>';
+  document.getElementById('pfd_shown').textContent=shown;
+  document.getElementById('pfd_match').textContent=matched;
+  document.getElementById('pfd_total').textContent=PF_ROWS.length.toLocaleString()+' total';
+  document.getElementById('pfd_more').style.display = matched>shown ? '' : 'none';
+  pfUpdateCounts();
+}
+function pfSetFilter(f){
+  PF_FILTER=f;
+  document.querySelectorAll('.panel#perf .card[data-f]').forEach(c=>c.classList.toggle('sel',c.getAttribute('data-f')===f));
+  const af=document.getElementById('pfd_activef'); if(af) af.textContent='Filter: '+(PF_FLBL[f]||f);
+  pfRender(true);
+}
+function pfCardFilter(card){ pfSetFilter(card.getAttribute('data-f')); }
+function pfColF(i,v){ PF_COLF[i]=v; pfRender(true); }
+function pfSortBy(i){ if(PF_SC===i) PF_SD=-PF_SD; else {PF_SC=i;PF_SD=1;} gSortInd('tbl_pfd',PF_SC,PF_SD); pfRender(true); }
+function pfSearch(v){ PF_SEARCH=v.toLowerCase().trim(); pfRender(true); }
+function pfMore(){ PF_LIMIT+=3000; pfRender(false); }
+function pfReset(){
+  PF_SEARCH=''; PF_COLF=[]; PF_SC=-1; PF_SD=1;
+  const s=document.getElementById('pfd_search'); if(s) s.value='';
+  gClearFilters('tbl_pfd'); gSortInd('tbl_pfd',-1,1); pfSetFilter('regression');
+}
+function pfExportCSV(){
+  const hdr=['Suite','Dtype','Mode','Model','BS(T)','BS(B)','Inductor(T)','Inductor(B)','Ind Ratio(T/B)','Eager(T)','Eager(B)','Eager Ratio(T/B)','Status','Trigger','Message'];
+  const lines=[hdr.map(csvCell).join(',')];
+  for(const row of PF_ROWS){ if(!pfMatch(row)) continue; lines.push(pfCellText(row).map(csvCell).join(',')); }
+  csvDownload(lines.join('\n'),'e2e_performance_'+PF_FILTER+'.csv');
+}
+function pfCopyTasks(btn){
+  const lines=[]; for(const row of PF_ROWS){ if(pfMatch(row)) lines.push(PF_SUITE[row[0]]+' '+PF_DTYPE[row[1]]+' '+PF_MODE[row[2]]+' '+row[3]); }
+  if(lines.length) copyText(lines.join('\n'),btn);
+}
+
+document.addEventListener('DOMContentLoaded',()=>{
+  if(typeof ACC_ROWS!=='undefined'){ gMakeFilters('tbl_accd',10,accColF); gMakeSort('tbl_accd',accSortBy); accSetFilter(ACC_ROWS.some(r=>ACC_CATS[r[7]]==='regression')?'regression':'all'); }
+  if(typeof PF_ROWS!=='undefined'){ gMakeFilters('tbl_pfd',15,pfColF); gMakeSort('tbl_pfd',pfSortBy); pfSetFilter(PF_ROWS.some(r=>PF_CATS[r[10]]==='failed'||PF_CATS[r[10]]==='drops')?'regression':'all'); }
+});
+"""
+
+
 def render_pr_regression_comment(acc_cmp: dict, perf_cmp: dict) -> str:
     """Render concise PR comment when performance regressions (failed or drops) occur."""
     if not perf_cmp["regressions"]:
@@ -1135,16 +3066,25 @@ def render_pr_regression_comment(acc_cmp: dict, perf_cmp: dict) -> str:
     lines = [
         "### Performance regressions detected, please check!",
         "",
-        "| Suite | Dtype | Mode | Model | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Status |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Suite | Dtype | Mode | Model | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Status | Message |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for r in perf_cmp["regressions"]:
-        t_ind_s = fmt_num(r["t_ind"], 4) if r["t_pass"] else f"🔴 {r['t_res'] or 'null'}"
-        badge = "🔴 Failed" if r["cat"] == "failed" else f"🔴 Drop ({r['trigger']})"
+        t_ind_s = (
+            fmt_num(r["t_ind"], 4)
+            if r["t_pass"]
+            else f"🔴 {r['t_res'] or 'null'} [{r['t_sub']}]"
+        )
+        badge = (
+            f"🔴 Failed ({r['t_sub']})"
+            if r["cat"] == "failed"
+            else f"🔴 Drop ({r['trigger']})"
+        )
         lines.append(
             f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` | **{r['model']}** "
             f"| {t_ind_s} | {fmt_num(r['b_ind'], 4)} | {fmt_ratio(r['ind_ratio'])} "
-            f"| {fmt_num(r['t_eag'], 4)} | {fmt_num(r['b_eag'], 4)} | {fmt_ratio(r['eag_ratio'])} | {badge} |"
+            f"| {fmt_num(r['t_eag'], 4)} | {fmt_num(r['b_eag'], 4)} | {fmt_ratio(r['eag_ratio'])} "
+            f"| {badge} | {_md_msg(r['msg'])} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1166,12 +3106,30 @@ def run_check_and_report(
     db_acc, db_perf = load_e2e_dir(baseline_dir)
     saved_acc = load_saved_accuracy_ref(resolved_saved_dir)
 
+    acc_log_idx = build_log_index(target_dir, "accuracy")
+    perf_log_idx = build_log_index(target_dir, "performance")
+
     acc_cmp = compare_accuracy(
-        target_acc, db_acc, saved_acc, run_type=run_type
+        target_acc,
+        db_acc,
+        saved_acc,
+        run_type=run_type,
+        target_log_idx=acc_log_idx,
     )
-    perf_cmp = compare_performance(target_perf, db_perf, run_type=run_type)
+    perf_cmp = compare_performance(
+        target_perf,
+        db_perf,
+        run_type=run_type,
+        target_log_idx=perf_log_idx,
+    )
 
     summary_md = render_step_summary(
+        acc_cmp,
+        perf_cmp,
+        run_type=run_type,
+        saved_ref_label=saved_label,
+    )
+    html_report = render_html_report(
         acc_cmp,
         perf_cmp,
         run_type=run_type,
@@ -1181,6 +3139,7 @@ def run_check_and_report(
     out_root = out_dir or Path(".")
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "e2e-test-result.html").write_text(summary_md, encoding="utf-8")
+    (out_root / "e2e_report.html").write_text(html_report, encoding="utf-8")
 
     # Write compatibility regression markers / PR comment file
     acc_reg_file = out_root / "accuracy.regression.html"
@@ -1208,9 +3167,10 @@ def run_check_and_report(
             f"vs Saved Ref: {len(acc_cmp['reg_saved'])}, vs DB Ref: {len(acc_cmp['reg_db'])}):"
         )
         for r in acc_cmp["regressions"]:
+            msg_s = f" | msg={r['msg']}" if r.get("msg") else ""
             reg_log_lines.append(
                 f"  - [{r['source']}] {r['backend']}/{r['suite']}/{r['dtype']}/{r['mode']}/{r['model']}: "
-                f"target={r['target'] or 'null'}, saved_ref={r['saved_ref'] or '-'}, db_ref={r['db_ref'] or '-'}"
+                f"target={r['target'] or 'null'} [{r['t_sub']}], saved_ref={r['saved_ref'] or '-'}, db_ref={r['db_ref'] or '-'}{msg_s}"
             )
     if perf_cmp["regressions"]:
         reg_log_lines.append(
@@ -1219,9 +3179,10 @@ def run_check_and_report(
         )
         for r in perf_cmp["regressions"]:
             if r["cat"] == "failed":
+                msg_s = f" | msg={r['msg']}" if r.get("msg") else ""
                 reg_log_lines.append(
-                    f"  - [Failed] {r['backend']}/{r['suite']}/{r['dtype']}/{r['mode']}/{r['model']}: "
-                    f"target={r['t_res'] or 'null'}, db_ref={r['b_res']} (inductor={fmt_num(r['b_ind'], 4)}s)"
+                    f"  - [Failed ({r['t_sub']})] {r['backend']}/{r['suite']}/{r['dtype']}/{r['mode']}/{r['model']}: "
+                    f"target={r['t_res'] or 'null'}, db_ref={r['b_res']} (inductor={fmt_num(r['b_ind'], 4)}s){msg_s}"
                 )
             else:
                 reg_log_lines.append(
@@ -1303,7 +3264,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         type=Path,
         default=Path("."),
-        help="output directory for e2e-test-result.html and e2e_verdict.json",
+        help="output directory for e2e_report.html, e2e-test-result.html, and e2e_verdict.json",
     )
     parser.add_argument(
         "--check",
