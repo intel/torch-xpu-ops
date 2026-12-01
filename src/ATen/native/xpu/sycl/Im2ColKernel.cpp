@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace at::native::xpu {
 
@@ -135,15 +136,22 @@ static void im2col_launch_baseline(
 }
 
 // ---------------------------------------------------------------------------
-// Candidate: one launch per call, persistent work-groups over SLM channel-block tiles
+// Candidate: one launch per call, persistent work-groups over SLM channel-block
+// tiles
 // ---------------------------------------------------------------------------
 
 namespace {
 
 template <int ESZ>
 struct Bits;
-template <> struct Bits<2> { using type = uint16_t; };
-template <> struct Bits<4> { using type = uint32_t; };
+template <>
+struct Bits<2> {
+  using type = uint16_t;
+};
+template <>
+struct Bits<4> {
+  using type = uint32_t;
+};
 
 enum Loader : int { kChannelsLastVec = 0, kPlaneVec = 1, kGeneric = 2 };
 
@@ -166,11 +174,13 @@ struct TileKernel {
   using U = typename Bits<ESZ>::type;
   static constexpr int V = 16 / ESZ;
   static constexpr int LOGV = V == 8 ? 3 : 2;
-  typedef U VecU __attribute__((ext_vector_type(V)));
-  typedef uint16_t VecT __attribute__((ext_vector_type(V)));
-  typedef uint32_t VecW __attribute__((ext_vector_type(4)));
+  using VecU __attribute__((ext_vector_type(V))) = U;
+  using VecT __attribute__((ext_vector_type(V))) = uint16_t;
+  using VecW __attribute__((ext_vector_type(4))) = uint32_t;
 
-  struct Tile { int n, c0, cbv; };
+  struct Tile {
+    int n, c0, cbv;
+  };
 
   Tile decode(int t) const {
     Tile r;
@@ -180,8 +190,14 @@ struct TileKernel {
     return r;
   }
 
-  void issue(const Tile& tt, int lid, int WG, VecW (&v)[MAXLD], int (&so)[MAXLD]) const {
-    const U* src = in + static_cast<int64_t>(tt.n) * p.sn + static_cast<int64_t>(tt.c0) * p.sc;
+  void issue(
+      const Tile& tt,
+      int lid,
+      int WG,
+      VecW (&v)[MAXLD],
+      int (&so)[MAXLD]) const {
+    const U* src = in + static_cast<int64_t>(tt.n) * p.sn +
+        static_cast<int64_t>(tt.c0) * p.sc;
     if constexpr (LOADER == kChannelsLastVec) {
       const int NV = tt.cbv / V;
       const int total = p.plane * NV;
@@ -192,10 +208,13 @@ struct TileKernel {
       for (int j = 0; j < MAXLD; ++j) {
         const int msk = -static_cast<int>(lid + j * WG < total);
         so[j] = ((pp * p.CB + cq * V) * ESZ) | ~msk;
-        v[j] = *reinterpret_cast<const VecW*>(src + ((pp * p.spix + cq * V) & msk));
-        cq += b; pp += a;
+        v[j] = *reinterpret_cast<const VecW*>(
+            src + ((pp * p.spix + cq * V) & msk));
+        cq += b;
+        pp += a;
         const int c = -static_cast<int>(cq >= NV);
-        cq -= NV & c; pp -= c;
+        cq -= NV & c;
+        pp -= c;
       }
     } else {
       const int total = tt.cbv * (p.plane / V);
@@ -208,17 +227,25 @@ struct TileKernel {
         const int msk = -static_cast<int>(lid + j * WG < total);
         so[j] = ((cc * p.planepad + pp) * ESZ) | ~msk;
         v[j] = *reinterpret_cast<const VecW*>(src + ((cc * sc + pp) & msk));
-        pp += p.pb; cc += p.pa;
+        pp += p.pb;
+        cc += p.pa;
         const int c = -static_cast<int>(pp >= p.plane);
-        pp -= p.plane & c; cc -= c;
+        pp -= p.plane & c;
+        cc -= c;
       }
     }
   }
 
-  void commit(const Tile& tt, int lid, int WG, char* sd, const VecW (&v)[MAXLD],
-              const int (&so)[MAXLD]) const {
+  void commit(
+      const Tile& tt,
+      int lid,
+      int WG,
+      char* sd,
+      const VecW (&v)[MAXLD],
+      const int (&so)[MAXLD]) const {
     U* data = reinterpret_cast<U*>(sd);
-    const U* src = in + static_cast<int64_t>(tt.n) * p.sn + static_cast<int64_t>(tt.c0) * p.sc;
+    const U* src = in + static_cast<int64_t>(tt.n) * p.sn +
+        static_cast<int64_t>(tt.c0) * p.sc;
     if constexpr (LOADER == kGeneric) {
       const int total = tt.cbv * p.plane;
       for (int m = lid; m < total; m += WG) {
@@ -236,7 +263,12 @@ struct TileKernel {
     }
   }
 
-  void gather(const Tile& tt, int lid, int WG, const char* sd, const uint16_t* tab) const {
+  void gather(
+      const Tile& tt,
+      int lid,
+      int WG,
+      const char* sd,
+      const uint16_t* tab) const {
     const int KL = p.KL;
     const int64_t A = (static_cast<int64_t>(tt.n) * p.C + tt.c0) * KL;
     const int64_t E = A + static_cast<int64_t>(tt.cbv) * KL;
@@ -253,15 +285,20 @@ struct TileKernel {
     int r = off - crel * KL;
     for (; k < khi; k += WG) {
       const int s = (-r) & (V - 1);
-      const VecT tv = *reinterpret_cast<const VecT*>(tab + (s >> p.gshift) * p.RS + r + s);
+      const VecT tv =
+          *reinterpret_cast<const VecT*>(tab + (s >> p.gshift) * p.RS + r + s);
       const char* d = sd + crel * p.CH;
       VecU o;
 #pragma unroll
       for (int i = 0; i < V; ++i)
         o[i] = *reinterpret_cast<const U*>(d + tv[i]);
       *reinterpret_cast<VecU*>(outp + k * V) = o;
-      r += p.dr; crel += p.dq;
-      if (r >= KL) { r -= KL; ++crel; }
+      r += p.dr;
+      crel += p.dq;
+      if (r >= KL) {
+        r -= KL;
+        ++crel;
+      }
     }
     const bool first = lead && lid == 0;
     const bool last = tail && lid == WG - 1;
@@ -276,7 +313,12 @@ struct TileKernel {
     }
   }
 
-  void gather_cvec(const Tile& tt, int lid, int WG, const char* sd, const uint16_t* tab) const {
+  void gather_cvec(
+      const Tile& tt,
+      int lid,
+      int WG,
+      const char* sd,
+      const uint16_t* tab) const {
     const int KL = p.KL;
     const int nx = KL / V;
     const int nb = (tt.cbv / V) * nx;
@@ -349,7 +391,10 @@ struct TileKernel {
           if (r < s)
             tr[r] = static_cast<uint16_t>(p.plane * p.PIX);
         }
-        if (++j == p.KW) { j = 0; ++i; }
+        if (++j == p.KW) {
+          j = 0;
+          ++i;
+        }
       }
     }
 
@@ -366,13 +411,19 @@ struct TileKernel {
         gather_cvec(cur, lid, WG, sd, tab);
       else
         gather(cur, lid, WG, sd, tab);
-      if (nt >= p.T) break;
-      t = nt; cur = nxt;
+      if (nt >= p.T)
+        break;
+      t = nt;
+      cur = nxt;
     }
   }
 
-  TileKernel(const U* in_, U* out_, Params p_, sycl::local_accessor<VecU, 1> d_,
-             sycl::local_accessor<VecT, 1> t_)
+  TileKernel(
+      const U* in_,
+      U* out_,
+      Params p_,
+      sycl::local_accessor<VecU, 1> d_,
+      sycl::local_accessor<VecT, 1> t_)
       : in(in_), out(out_), p(p_), slm_data(d_), slm_tab(t_) {}
 
  private:
@@ -383,20 +434,25 @@ struct TileKernel {
   sycl::local_accessor<VecT, 1> slm_tab;
 };
 
-static inline int64_t round_up(int64_t a, int64_t b) { return (a + b - 1) / b * b; }
+inline int64_t round_up(int64_t a, int64_t b) {
+  return (a + b - 1) / b * b;
+}
 
-static inline int xe_cores() {
-  static const int v = [] {
-    auto dev = at::xpu::getCurrentSYCLQueue().get_device();
-    int cu = static_cast<int>(dev.get_info<sycl::info::device::max_compute_units>());
-    return std::max(1, cu / 8);
-  }();
-  return v;
+inline int xe_cores() {
+  const auto* properties =
+      at::xpu::getDeviceProperties(at::xpu::current_device());
+  return std::max(1, static_cast<int>(properties->max_compute_units) / 8);
 }
 
 template <int ESZ, int LOADER, int MAXLD, bool CVEC>
-static void launch(const void* in, void* out, const Params& p, int64_t groups, int WG,
-                   int64_t data_bytes, int64_t tab_elems) {
+void launch(
+    const void* in,
+    void* out,
+    const Params& p,
+    int64_t groups,
+    int WG,
+    int64_t data_bytes,
+    int64_t tab_elems) {
   using K = TileKernel<ESZ, LOADER, MAXLD, CVEC>;
   using U = typename K::U;
   using VecU = typename K::VecU;
@@ -404,7 +460,8 @@ static void launch(const void* in, void* out, const Params& p, int64_t groups, i
   constexpr int V = K::V;
   auto& q = at::xpu::getCurrentSYCLQueue();
   q.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<VecU, 1> d(sycl::range<1>((data_bytes + 15) / 16), cgh);
+    sycl::local_accessor<VecU, 1> d(
+        sycl::range<1>((data_bytes + 15) / 16), cgh);
     sycl::local_accessor<VecT, 1> t(sycl::range<1>(tab_elems / V), cgh);
     cgh.parallel_for<K>(
         sycl::nd_range<1>(sycl::range<1>(groups * WG), sycl::range<1>(WG)),
@@ -413,46 +470,113 @@ static void launch(const void* in, void* out, const Params& p, int64_t groups, i
 }
 
 template <int ESZ, int LOADER, int MAXLD, bool CVEC>
-static int64_t max_wg() {
-  return at::xpu::getKernelMaxWorkGroupSize<TileKernel<ESZ, LOADER, MAXLD, CVEC>>();
+int64_t max_wg() {
+  return at::xpu::getKernelMaxWorkGroupSize<
+      TileKernel<ESZ, LOADER, MAXLD, CVEC>>();
 }
 
-static bool try_fast_path(const at::Tensor& input, int64_t N, int64_t sn, int64_t C,
-                          int64_t sc, int64_t H, int64_t sh, int64_t W, int64_t sw,
-                          int64_t KH, int64_t KW, int64_t dil_h, int64_t dil_w,
-                          int64_t pad_h, int64_t pad_w, int64_t str_h, int64_t str_w,
-                          int64_t OH, int64_t OW, at::Tensor& out) {
+bool try_fast_path(
+    const at::Tensor& input,
+    int64_t N,
+    int64_t sn,
+    int64_t C,
+    int64_t sc,
+    int64_t H,
+    int64_t sh,
+    int64_t W,
+    int64_t sw,
+    int64_t KH,
+    int64_t KW,
+    int64_t dil_h,
+    int64_t dil_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t str_h,
+    int64_t str_w,
+    int64_t OH,
+    int64_t OW,
+    at::Tensor& out) {
+  const auto st = input.scalar_type();
+  if (st != kFloat && st != kHalf && st != kBFloat16) {
+    return false;
+  }
+  if (out.scalar_type() != st || !out.is_contiguous() ||
+      out.is_alias_of(input)) {
+    return false;
+  }
+  constexpr int64_t kMaxInt = std::numeric_limits<int32_t>::max();
+  if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || OH <= 0 || OW <= 0 || KH <= 0 ||
+      KW <= 0 || pad_h < 0 || pad_w < 0 || str_h <= 0 || str_w <= 0 ||
+      dil_h <= 0 || dil_w <= 0) {
+    return false;
+  }
+  if (C > kMaxInt || H > kMaxInt || W > kMaxInt || OH > kMaxInt ||
+      OW > kMaxInt || KH > kMaxInt || KW > kMaxInt || pad_h > kMaxInt ||
+      pad_w > kMaxInt || str_h > kMaxInt || str_w > kMaxInt ||
+      dil_h > kMaxInt || dil_w > kMaxInt) {
+    return false;
+  }
+  if ((OH - 1) > kMaxInt / str_h || (OW - 1) > kMaxInt / str_w ||
+      (KH - 1) > kMaxInt / dil_h || (KW - 1) > kMaxInt / dil_w) {
+    return false;
+  }
+  const int64_t max_h_coord = (OH - 1) * str_h + (KH - 1) * dil_h;
+  const int64_t max_w_coord = (OW - 1) * str_w + (KW - 1) * dil_w;
+  if (max_h_coord > kMaxInt || max_w_coord > kMaxInt) {
+    return false;
+  }
+  if (H > kMaxInt / W || OH > kMaxInt / OW || KH > kMaxInt / KW) {
+    return false;
+  }
   const int esz = static_cast<int>(input.element_size());
-  if (esz != 2 && esz != 4) return false;
   const int64_t V = 16 / esz;
   const int64_t plane = H * W;
   const int64_t L = OH * OW;
   const int64_t K = KH * KW;
+  if (K > kMaxInt / L) {
+    return false;
+  }
   const int64_t KL = K * L;
+  if (C > kMaxInt / KL) {
+    return false;
+  }
   const uintptr_t ip = reinterpret_cast<uintptr_t>(input.const_data_ptr());
   const uintptr_t op = reinterpret_cast<uintptr_t>(out.data_ptr());
-  if (op % 16 != 0 || KL < 3 * V || C * KL >= (int64_t(1) << 31)) return false;
-  if (std::abs(sc) * C + std::abs(sh) * H + std::abs(sw) * W >= (int64_t(1) << 31)) return false;
+  if (op % 16 != 0 || KL < 3 * V || C * KL >= (int64_t(1) << 31)) {
+    return false;
+  }
+  const int64_t asc = std::abs(sc);
+  const int64_t ash = std::abs(sh);
+  const int64_t asw = std::abs(sw);
+  if (asc > kMaxInt / C || ash > kMaxInt / H || asw > kMaxInt / W ||
+      asc * C + ash * H + asw * W >= (int64_t(1) << 31)) {
+    return false;
+  }
 
   int loader = kGeneric;
   int64_t spix = 0;
   const bool al16 = ip % 16 == 0 && (N == 1 || (sn * esz) % 16 == 0);
   if (C > 1 && sc == 1 && C % V == 0 && al16) {
     spix = W > 1 ? sw : (H > 1 ? sh : C);
-    if ((H == 1 || sh == W * spix) && (spix * esz) % 16 == 0)
+    if (spix > 0 && spix <= kMaxInt && (H == 1 || sh == W * spix) &&
+        (spix * esz) % 16 == 0) {
       loader = kChannelsLastVec;
+    }
   }
-  if (loader == kGeneric && (W == 1 || sw == 1) && (H == 1 || sh == W) && plane % V == 0 &&
-      al16 && (C == 1 || (sc * esz) % 16 == 0))
+  if (loader == kGeneric && (W == 1 || sw == 1) && (H == 1 || sh == W) &&
+      plane % V == 0 && al16 && (C == 1 || (sc * esz) % 16 == 0)) {
     loader = kPlaneVec;
+  }
 
   const bool pixmajor = loader == kChannelsLastVec;
   const int64_t planepad = round_up(plane + 1, V);
   int64_t g = 1;
-  while (g < V && KL % (2 * g) == 0) g *= 2;
+  while (g < V && KL % (2 * g) == 0)
+    g *= 2;
   const int64_t P = V / g;
   int gshift = 0;
-  while ((int64_t(1) << gshift) < g) ++gshift;
+  while ((int64_t(1) << gshift) < g)
+    ++gshift;
   const int64_t RS = round_up(KL + 2 * V, V);
   const int64_t tab_bytes = P * RS * 2;
   const int64_t unit = pixmajor ? V : 1;
@@ -461,14 +585,18 @@ static bool try_fast_path(const at::Tensor& input, int64_t N, int64_t sn, int64_
   int64_t budget = 32768, WG = 256, wgs_per_core = 4;
   int64_t cbmax = (budget - tab_bytes) / ch_bytes / unit * unit;
   if (cbmax < unit) {
-    budget = 65536; WG = 512; wgs_per_core = 2;
+    budget = 65536;
+    WG = 512;
+    wgs_per_core = 2;
     cbmax = (budget - tab_bytes) / ch_bytes / unit * unit;
   }
-  if (cbmax < unit) return false;
+  if (cbmax < unit)
+    return false;
   cbmax = std::min(cbmax, round_up(C, unit));
 
   const int64_t conc = static_cast<int64_t>(xe_cores()) * wgs_per_core;
-  const double ovh = 0.68e6 / static_cast<double>(conc) / static_cast<double>((plane + KL) * esz);
+  const double ovh = 0.68e6 / static_cast<double>(conc) /
+      static_cast<double>((plane + KL) * esz);
   const int64_t nmin = (C + cbmax - 1) / cbmax;
   const int64_t nmax = std::min(4 * nmin, (C + unit - 1) / unit);
   int64_t best_cb = cbmax, best_nb = nmin;
@@ -476,66 +604,106 @@ static bool try_fast_path(const at::Tensor& input, int64_t N, int64_t sn, int64_
   for (int64_t nb = nmin; nb <= nmax; ++nb) {
     const int64_t cb = round_up((C + nb - 1) / nb, unit);
     const int64_t nbe = (C + cb - 1) / cb;
+    const int64_t waves = (N * nbe + conc - 1) / conc;
     const double cost =
-        static_cast<double>((N * nbe + conc - 1) / conc) * (static_cast<double>(cb) + ovh);
-    if (cost < best_cost) { best_cost = cost; best_cb = cb; best_nb = nbe; }
+        static_cast<double>(waves) * (static_cast<double>(cb) + ovh);
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_cb = cb;
+      best_nb = nbe;
+    }
   }
   const int64_t T = N * best_nb;
-  if (T >= (int64_t(1) << 31)) return false;
+  if (T >= (int64_t(1) << 31))
+    return false;
 
   const int64_t PIX = pixmajor ? best_cb * esz : esz;
   const int64_t CH = pixmajor ? esz : planepad * esz;
-  const int64_t data_bytes = pixmajor ? (plane + 1) * best_cb * esz : round_up(best_cb * planepad, V) * esz;
-  if (plane * PIX + (best_cb > 1 ? CH : 0) > 65535) return false;
+  const int64_t data_bytes = pixmajor ? (plane + 1) * best_cb * esz
+                                      : round_up(best_cb * planepad, V) * esz;
+  if (plane * PIX + (best_cb > 1 ? CH : 0) > 65535)
+    return false;
 
   Params p;
-  p.sn = sn; p.sc = sc; p.sh = sh; p.sw = sw; p.spix = int(spix);
-  p.C = int(C); p.H = int(H); p.W = int(W); p.plane = int(plane); p.planepad = int(planepad);
-  p.L = int(L); p.OW = int(OW); p.KW = int(KW); p.K = int(K); p.KL = int(KL);
-  p.pad_h = int(pad_h); p.pad_w = int(pad_w); p.str_h = int(str_h); p.str_w = int(str_w);
-  p.dil_h = int(dil_h); p.dil_w = int(dil_w);
-  p.CB = int(best_cb); p.nblk = int(best_nb); p.T = int(T);
-  p.RS = int(RS); p.P = int(P); p.gshift = gshift;
-  p.PIX = int(PIX); p.CH = int(CH);
-  p.dq = int((WG * V) / KL); p.dr = int((WG * V) % KL);
-  p.pa = int((WG * V) / plane); p.pb = int((WG * V) % plane);
+  p.sn = sn;
+  p.sc = sc;
+  p.sh = sh;
+  p.sw = sw;
+  p.spix = int(spix);
+  p.C = int(C);
+  p.H = int(H);
+  p.W = int(W);
+  p.plane = int(plane);
+  p.planepad = int(planepad);
+  p.L = int(L);
+  p.OW = int(OW);
+  p.KW = int(KW);
+  p.K = int(K);
+  p.KL = int(KL);
+  p.pad_h = int(pad_h);
+  p.pad_w = int(pad_w);
+  p.str_h = int(str_h);
+  p.str_w = int(str_w);
+  p.dil_h = int(dil_h);
+  p.dil_w = int(dil_w);
+  p.CB = int(best_cb);
+  p.nblk = int(best_nb);
+  p.T = int(T);
+  p.RS = int(RS);
+  p.P = int(P);
+  p.gshift = gshift;
+  p.PIX = int(PIX);
+  p.CH = int(CH);
+  p.dq = int((WG * V) / KL);
+  p.dr = int((WG * V) % KL);
+  p.pa = int((WG * V) / plane);
+  p.pb = int((WG * V) % plane);
   p.NL = int((best_cb * plane / V + WG - 1) / WG);
-  if (p.NL > 8) return false;
+  if (p.NL > 8)
+    return false;
   const int64_t tab_elems = P * RS;
   const int64_t groups = std::min(T, conc);
 
   const void* in = input.const_data_ptr();
   void* o = out.data_ptr();
-#define KB_IM2COL_LAUNCH(E, LD, M, CV)                                    \
-  {                                                                       \
-    if (max_wg<E, LD, M, CV>() < WG)                                      \
-      return false;                                                       \
+#define KB_IM2COL_LAUNCH(E, LD, M, CV)                                      \
+  {                                                                         \
+    if (max_wg<E, LD, M, CV>() < WG)                                        \
+      return false;                                                         \
     launch<E, LD, M, CV>(in, o, p, groups, int(WG), data_bytes, tab_elems); \
-    return true;                                                          \
+    return true;                                                            \
   }
   const bool small = p.NL <= 4;
   const bool cvec = pixmajor && KL % V == 0;
   if (esz == 2) {
     if (loader == kChannelsLastVec) {
-      if (cvec && small) KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, true)
-      if (cvec) KB_IM2COL_LAUNCH(2, kChannelsLastVec, 8, true)
-      if (small) KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, false)
+      if (cvec && small)
+        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, true)
+      if (cvec)
+        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 8, true)
+      if (small)
+        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, false)
       KB_IM2COL_LAUNCH(2, kChannelsLastVec, 8, false)
     }
     if (loader == kPlaneVec) {
-      if (small) KB_IM2COL_LAUNCH(2, kPlaneVec, 4, false)
+      if (small)
+        KB_IM2COL_LAUNCH(2, kPlaneVec, 4, false)
       KB_IM2COL_LAUNCH(2, kPlaneVec, 8, false)
     }
     KB_IM2COL_LAUNCH(2, kGeneric, 1, false)
   } else {
     if (loader == kChannelsLastVec) {
-      if (cvec && small) KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, true)
-      if (cvec) KB_IM2COL_LAUNCH(4, kChannelsLastVec, 8, true)
-      if (small) KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, false)
+      if (cvec && small)
+        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, true)
+      if (cvec)
+        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 8, true)
+      if (small)
+        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, false)
       KB_IM2COL_LAUNCH(4, kChannelsLastVec, 8, false)
     }
     if (loader == kPlaneVec) {
-      if (small) KB_IM2COL_LAUNCH(4, kPlaneVec, 4, false)
+      if (small)
+        KB_IM2COL_LAUNCH(4, kPlaneVec, 4, false)
       KB_IM2COL_LAUNCH(4, kPlaneVec, 8, false)
     }
     KB_IM2COL_LAUNCH(4, kGeneric, 1, false)
@@ -556,10 +724,22 @@ void im2col_kernel(
     IntArrayRef dilation,
     IntArrayRef padding,
     IntArrayRef stride) {
-  TORCH_CHECK(kernel_size.size() == 2, "It is expected kernel_size equals to 2, but got size ", kernel_size.size());
-  TORCH_CHECK(dilation.size() == 2, "It is expected dilation equals to 2, but got size ", dilation.size());
-  TORCH_CHECK(padding.size() == 2, "It is expected padding equals to 2, but got size ", padding.size());
-  TORCH_CHECK(stride.size() == 2, "It is expected stride equals to 2, but got size ", stride.size());
+  TORCH_CHECK(
+      kernel_size.size() == 2,
+      "It is expected kernel_size equals to 2, but got size ",
+      kernel_size.size());
+  TORCH_CHECK(
+      dilation.size() == 2,
+      "It is expected dilation equals to 2, but got size ",
+      dilation.size());
+  TORCH_CHECK(
+      padding.size() == 2,
+      "It is expected padding equals to 2, but got size ",
+      padding.size());
+  TORCH_CHECK(
+      stride.size() == 2,
+      "It is expected stride equals to 2, but got size ",
+      stride.size());
 
   auto kernel_height = kernel_size[0];
   auto kernel_width = kernel_size[1];
@@ -570,8 +750,17 @@ void im2col_kernel(
   auto stride_height = stride[0];
   auto stride_width = stride[1];
 
-  im2col_shape_check(input_, Tensor(), kernel_height, kernel_width, dilation_height,
-                     dilation_width, pad_height, pad_width, stride_height, stride_width);
+  im2col_shape_check(
+      input_,
+      Tensor(),
+      kernel_height,
+      kernel_width,
+      dilation_height,
+      dilation_width,
+      pad_height,
+      pad_width,
+      stride_height,
+      stride_width);
 
   bool batched_input = true;
   Tensor input = input_;
@@ -586,9 +775,13 @@ void im2col_kernel(
   auto input_width = input.size(3);
 
   auto output_height = (input_height + 2 * pad_height -
-                        (dilation_height * (kernel_height - 1) + 1)) / stride_height + 1;
+                        (dilation_height * (kernel_height - 1) + 1)) /
+          stride_height +
+      1;
   auto output_width = (input_width + 2 * pad_width -
-                       (dilation_width * (kernel_width - 1) + 1)) / stride_width + 1;
+                       (dilation_width * (kernel_width - 1) + 1)) /
+          stride_width +
+      1;
   auto n_output_plane = n_input_plane * kernel_width * kernel_height;
   auto output_length = output_height * output_width;
 
@@ -598,11 +791,29 @@ void im2col_kernel(
   const int64_t N = batch_size;
   const int64_t sn = input.stride(0);
   const int64_t C = n_input_plane, H = input_height, W = input_width;
-  const int64_t sc = input.stride(1), sh = input.stride(2), sw = input.stride(3);
-  if (try_fast_path(input, N, sn, C, sc, H, sh, W, sw,
-                    kernel_height, kernel_width, dilation_height, dilation_width,
-                    pad_height, pad_width, stride_height, stride_width,
-                    output_height, output_width, output)) {
+  const int64_t sc = input.stride(1), sh = input.stride(2),
+                sw = input.stride(3);
+  if (try_fast_path(
+          input,
+          N,
+          sn,
+          C,
+          sc,
+          H,
+          sh,
+          W,
+          sw,
+          kernel_height,
+          kernel_width,
+          dilation_height,
+          dilation_width,
+          pad_height,
+          pad_width,
+          stride_height,
+          stride_width,
+          output_height,
+          output_width,
+          output)) {
     if (!batched_input)
       output.resize_({n_output_plane, output_length});
     return;
@@ -618,9 +829,20 @@ void im2col_kernel(
           input_n = input_contig.select(0, elt);
           output_n = output.select(0, elt);
           im2col_launch_baseline<scalar_t>(
-              input_n.const_data_ptr<scalar_t>(), n_input_plane, input_height, input_width,
-              output_height, output_width, kernel_height, kernel_width, pad_height, pad_width,
-              stride_height, stride_width, dilation_height, dilation_width,
+              input_n.const_data_ptr<scalar_t>(),
+              n_input_plane,
+              input_height,
+              input_width,
+              output_height,
+              output_width,
+              kernel_height,
+              kernel_width,
+              pad_height,
+              pad_width,
+              stride_height,
+              stride_width,
+              dilation_height,
+              dilation_width,
               output_n.data_ptr<scalar_t>());
         }
         if (!batched_input)
