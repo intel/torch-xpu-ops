@@ -17,6 +17,9 @@ Like pytorch's Dr.CI promotion, all of these must hold on the PR's head commit:
     nightly ran is UNKNOWN; both block, as does any other failed job (lint,
     build, a crashed or cancelled test job -- rerun those).
 
+UT cases that `@torchxpubot ut-check` judged unrelated, and a bot review the
+author disputed, do not block; the promotion comment flags them to reviewers.
+
 Run when the review is posted and when `pull` completes; whichever comes last
 decides. Usage:
 
@@ -41,6 +44,12 @@ from pathlib import Path
 
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
+UT_CHECK_CONTEXT = "bot-ut-check"
+TRUSTED_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
+DISPUTED = "Author disputed"  # `bot-review` description set by `@torchxpubot dispute`
+# One failing UT case (`category,class,test`), as written by ut_group_blockers;
+# the only kind of blocker ut-check may judge unrelated.
+UT_CASE_BLOCKER = re.compile(r"^UT `[^`]*,[^`]*`: ")
 MAINTAINER_ROLES = {"triage", "write", "maintain", "admin"}
 UNKNOWN_ROLE = "unknown"  # permission lookup failed
 BOT_LOGINS = {"torchxpubot"}
@@ -404,11 +413,12 @@ def request_reviewers(repo, pr):
 
 
 def comment_once(repo, pr, sha, kind, body):
+    # Marker last: a bot command in `body` must start the comment.
     marker = f"<!-- bot-review-promote:{kind}:{sha} -->"
     existing = api_items(f"repos/{repo.name}/issues/{pr}/comments?per_page=100")
     if any(marker in (c.get("body") or "") for c in existing):
         return
-    gh("api", f"repos/{repo.name}/issues/{pr}/comments", "-f", f"body={marker}\n{body}")
+    gh("api", f"repos/{repo.name}/issues/{pr}/comments", "-f", f"body={body}\n{marker}")
 
 
 def promote(repo, pr_number):
@@ -418,8 +428,9 @@ def promote(repo, pr_number):
         print("not an `in progress` PR in the gate; nothing to do")
         return
     sha = pr["head"]["sha"]
-    status = next((s for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]
-                   if s["context"] == STATUS_CONTEXT), None)
+    # The combined status holds the latest status per context.
+    statuses = {s["context"]: s for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]}
+    status = statuses.get(STATUS_CONTEXT)
     if not status or status["state"] != "success":
         print(f"bot review has not passed on {sha}")
         return
@@ -439,6 +450,22 @@ def promote(repo, pr_number):
     if pending:
         print("CI has not finished; promotion waits for it")
         return
+    unrelated = []
+    if blockers and all(UT_CASE_BLOCKER.match(b) for b in blockers):
+        if statuses.get(UT_CHECK_CONTEXT, {}).get("state") == "success":
+            unrelated, blockers = blockers, []
+        else:
+            # Once per commit; ut-check sets `bot-ut-check` if unrelated and reruns this.
+            # The model reads PR-controlled test output with MERGE_TOKEN, so only
+            # authors with write access get it automatically; others need a maintainer.
+            if pr.get("author_association") in TRUSTED_AUTHORS:
+                comment_once(repo, pr_number, sha, "ut-check",
+                             f"{BOT_COMMAND} ut-check\n\n_Automated ut-check (if these UT failures are unrelated, they stop blocking)._")
+            else:
+                comment_once(repo, pr_number, sha, "ut-check",
+                             "Only UT failures block `ready for review`. If they are unrelated to this PR, "
+                             f"ask a maintainer to comment `{BOT_COMMAND} ut-check` to confirm it; "
+                             "failures judged unrelated stop blocking.")
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])
@@ -460,6 +487,12 @@ def promote(repo, pr_number):
     if tolerated:
         note += (f" {len(tolerated)} CI failure(s) also fail on main or are flaky there and were not counted: "
                 + ", ".join(f"`{t}`" for t in tolerated[:10]) + (" ..." if len(tolerated) > 10 else ""))
+    if unrelated:
+        note += ("\n\n**Reviewers, please check:** `ut-check` judged these UT failures unrelated to this PR:\n"
+                 + "\n".join(f"- {u}" for u in unrelated[:30]))
+    if (status.get("description") or "").startswith(DISPUTED):
+        note += ("\n\n**Reviewers, please check:** the author disputed the bot review's blocking findings "
+                 "(`@torchxpubot dispute`); the bot did not judge the reason.")
     comment_once(repo, pr_number, sha, "promoted",
                  f"Bot review passed and CI is clean: moved to `{READY}` for maintainers.{note}")
     print("promoted")
