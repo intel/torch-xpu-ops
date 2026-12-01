@@ -7,6 +7,10 @@ on:
         required: true
         type: string
         description: Nightly run to analyse
+      platform:
+        type: string
+        default: linux
+        description: UT platform to analyse, linux or windows
       test_type:
         type: string
         default: ''
@@ -23,6 +27,11 @@ on:
         required: true
         type: string
         description: Nightly run to analyse. Use a past build-from-source run id
+      platform:
+        type: choice
+        options: [linux, windows]
+        default: linux
+        description: UT platform to analyse
       test_type:
         type: string
         default: ''
@@ -37,9 +46,9 @@ permissions:
 
 # Neither nightly_ondemand.yml nor _linux_ut.yml declares concurrency, so two
 # attempts against the same run must serialise rather than race each other into
-# duplicate issues.
+# duplicate issues. Per platform: the two platforms file disjoint label sets.
 concurrency:
-  group: ut-auto-issue-${{ inputs.run_id }}
+  group: ut-auto-issue-${{ inputs.run_id }}-${{ inputs.platform }}
   cancel-in-progress: false
 
 env:
@@ -85,6 +94,7 @@ jobs:
         run: |
           python3 .github/scripts/ut_collect_evidence.py \
             --run-id "${{ inputs.run_id }}" \
+            --platform "${{ inputs.platform }}" \
             --test-type "${{ inputs.test_type }}" \
             --work-dir "${WORK_DIR}" \
             --report-dir "${{ github.workspace }}/ut_auto_issue_report" \
@@ -110,8 +120,8 @@ jobs:
             --model ${{ secrets.AWS_BEDROCK_MODEL_UT_AUTO_ISSUE || env.AWS_BEDROCK_MODEL }} --max-turns 120
             --allowedTools ${{ env.ANALYSIS_ALLOWED_TOOLS }}
           prompt: |
-            Use the /ut-issue-authoring skill for nightly run
-            ${{ inputs.run_id }} in ${{ github.repository }}.
+            Use the /ut-issue-authoring skill for ${{ inputs.platform }}
+            nightly run ${{ inputs.run_id }} in ${{ github.repository }}.
 
             Evidence directory: ${{ env.EVIDENCE_DIR }}
             Write your drafts to: ${{ env.DRAFTS }}
@@ -189,13 +199,13 @@ jobs:
             await costClient.rest.issues.createComment({
               owner: costOwner, repo: costRepo,
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
-              body: `\`${date}\` [\`ut-auto-issue\`](${jobUrl}) on nightly run \`${{ inputs.run_id }}\` — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
+              body: `\`${date}\` [\`ut-auto-issue\`](${jobUrl}) on ${{ inputs.platform }} nightly run \`${{ inputs.run_id }}\` — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
             });
 
       - name: Upload report
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: UT-Auto-Issue-Report-${{ inputs.run_id }}
+          name: UT-Auto-Issue-Report-${{ inputs.platform }}-${{ inputs.run_id }}
           path: ${{ github.workspace }}/ut_auto_issue_report
           if-no-files-found: ignore

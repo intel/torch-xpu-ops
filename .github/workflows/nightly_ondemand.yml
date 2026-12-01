@@ -215,6 +215,7 @@ jobs:
     uses: ./.github/workflows/_ut_auto_issue.yml
     with:
       run_id: ${{ github.run_id }}
+      platform: linux
       test_type: ${{ needs.Conditions-Filter.outputs.test_type }}
       # Off unless the repo variable is set to 'true'. Kept as a variable rather
       # than hardcoded so filing can be stopped without merging a PR. Never on
@@ -320,3 +321,26 @@ jobs:
     uses: ./.github/workflows/_ut_report.yml
     with:
       platform: windows
+
+  Windows-Nightly-Ondemand-UT-Auto-Issue:
+    name: windows-ut-auto-issue
+    # Same shape as the Linux job, on its own so neither platform waits for
+    # the other's UT jobs.
+    needs: [Conditions-Filter, Windows-Nightly-Ondemand-UT-Tests]
+    if: >-
+      ${{ !cancelled()
+          && (github.event_name == 'schedule'
+              || (inputs.ut_auto_issue && contains(inputs.ut, 'windows')))
+          && needs.Conditions-Filter.outputs.pytorch != 'nightly_wheel' }}
+    secrets: inherit
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    uses: ./.github/workflows/_ut_auto_issue.yml
+    with:
+      run_id: ${{ github.run_id }}
+      platform: windows
+      test_type: ${{ needs.Conditions-Filter.outputs.test_type }}
+      # Its own switch, so Windows filing can be turned on after Linux.
+      create_issues: ${{ github.event_name == 'schedule' && vars.UT_AUTO_ISSUE_WINDOWS_ENABLED == 'true' }}

@@ -9,13 +9,16 @@ labels: ["skipped"]
 # reorder or rename a field and the bot follows; only a new `id` needs the
 # script to learn what goes in it.
 #
-# It also reads the `labels:` above, and the three below that no form can
+# It also reads the `labels:` above, and the four below that no form can
 # express, because a form cannot set a label from what a field contains:
-# the first follows the machine that ran the job, the others follow this run's
-# comparison against the last healthy nightly. A `persistent` or `unknown`
-# failure deliberately has no classification label.
+# the first follows the machine that ran the job, the second replaces
+# `skipped` for a Windows failure (Windows honors `skipped_windows` only, and
+# Linux never does), the others follow this run's comparison against the last
+# healthy nightly. A
+# `persistent` or `unknown` failure deliberately has no classification label.
 #
 # bot-label bmg-runner: skipped_bmg
+# bot-label windows-platform: skipped_windows
 # bot-label cls-regression: regression
 # bot-label cls-new_case_failure: new_case_failure
 #

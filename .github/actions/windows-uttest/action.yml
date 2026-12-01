@@ -1,5 +1,5 @@
 name: Windows Unit Test
-description: Run one Windows UT scope; junit reports land in ut_log/junit
+description: Run one Windows UT scope; junit reports land in ut_log/junit, reproduce_<category>.log in ut_log
 
 inputs:
   ut_name:
@@ -14,6 +14,9 @@ runs:
       shell: cmd
       continue-on-error: true
       run: |
+        if not exist "%GITHUB_WORKSPACE%\ut_log" mkdir "%GITHUB_WORKSPACE%\ut_log"
+        > "%GITHUB_WORKSPACE%\ut_log\reproduce_op_extended.log" echo File Path: cd pytorch\third_party\torch-xpu-ops\test\xpu\extended
+        >> "%GITHUB_WORKSPACE%\ut_log\reproduce_op_extended.log" echo Reproduce Command: python -m pytest -sv failed_case
         call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
         set PYTORCH_TEST_WITH_SLOW=1
         set PYTEST_ADDOPTS=-v
@@ -27,6 +30,9 @@ runs:
       shell: cmd
       continue-on-error: true
       run: |
+        if not exist "%GITHUB_WORKSPACE%\ut_log" mkdir "%GITHUB_WORKSPACE%\ut_log"
+        > "%GITHUB_WORKSPACE%\ut_log\reproduce_test_cpp_extensions_aot_xpu.log" echo File Path: cd pytorch\third_party\torch-xpu-ops\test\xpu
+        >> "%GITHUB_WORKSPACE%\ut_log\reproduce_test_cpp_extensions_aot_xpu.log" echo Reproduce Command: python -m pytest -sv failed_case
         call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
         call "C:\Program Files (x86)\Intel\oneAPI\compiler\latest\env\vars.bat"
         call "C:\Program Files (x86)\Intel\oneAPI\ocloc\latest\env\vars.bat"
@@ -41,6 +47,9 @@ runs:
       shell: cmd
       continue-on-error: true
       run: |
+        if not exist "%GITHUB_WORKSPACE%\ut_log" mkdir "%GITHUB_WORKSPACE%\ut_log"
+        > "%GITHUB_WORKSPACE%\ut_log\reproduce_test_xpu.log" echo File Path: cd pytorch\third_party\torch-xpu-ops\test\xpu
+        >> "%GITHUB_WORKSPACE%\ut_log\reproduce_test_xpu.log" echo Reproduce Command: python -m pytest -sv failed_case
         call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
         call "C:\Program Files (x86)\Intel\oneAPI\compiler\latest\env\vars.bat"
         call "C:\Program Files (x86)\Intel\oneAPI\ocloc\latest\env\vars.bat"
@@ -55,6 +64,9 @@ runs:
       shell: cmd
       continue-on-error: true
       run: |
+        if not exist "%GITHUB_WORKSPACE%\ut_log" mkdir "%GITHUB_WORKSPACE%\ut_log"
+        > "%GITHUB_WORKSPACE%\ut_log\reproduce_op_ut.log" echo File Path: cd pytorch\third_party\torch-xpu-ops\test\xpu
+        >> "%GITHUB_WORKSPACE%\ut_log\reproduce_op_ut.log" echo Reproduce Command: python -m pytest -sv failed_case
         call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
         set PYTORCH_TEST_WITH_SLOW=1
         set PYTEST_ADDOPTS=-v --timeout 600 --timeout_method=thread --max-worker-restart 1000000 -n 1 --only-rerun crashed.*while.*running --reruns 2

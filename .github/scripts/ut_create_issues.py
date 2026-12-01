@@ -46,9 +46,16 @@ CASES_END = "<!-- cases:end -->"
 TITLE_PREFIX = "[Bug Skip]: "
 MAX_TITLE = 140
 CLS_PREFIX = {"regression": "[Regression] ", "new_case_failure": "[New Case] "}
+PLATFORM_PREFIX = {"windows": "[Windows] "}
+# What ut_known_issues.sh subtracts on each platform: `skipped` on Linux,
+# `skipped_windows` on Windows.
+WINDOWS_SKIP_LABEL = "skipped_windows"
 # An issue may carry any of these, so dedup has to ask for each separately:
 # repeated --label on one `gh issue list` means every label at once.
-DEDUP_LABELS = ("skipped", "skipped_bmg", "regression", "new_case_failure")
+DEDUP_LABELS = {
+    "linux": ("skipped", "skipped_bmg", "regression", "new_case_failure"),
+    "windows": (WINDOWS_SKIP_LABEL, "regression", "new_case_failure"),
+}
 MAX_CASES_PER_ISSUE = 400
 # Headroom below GitHub's 65536, so appending to an issue later has room.
 SAFE_BODY_LIMIT = 60000
@@ -102,8 +109,9 @@ def parse_cases_block(body: str) -> set[str]:
     return live
 
 
-def already_muted() -> dict[str, int]:
-    """Every case line an open issue still mutes, and which issue mutes it.
+def already_muted(platform: str) -> dict[str, int]:
+    """Every case line an open issue still mutes on `platform`, and which issue
+    mutes it.
 
     Raises rather than returning what it managed to read: this is the only
     thing standing between a case an issue already covers and a second issue
@@ -111,17 +119,24 @@ def already_muted() -> dict[str, int]:
     "the query failed".
     """
     muted: dict[str, int] = {}
-    for label in DEDUP_LABELS:
+    for label in DEDUP_LABELS[platform]:
         rows = gh_tsv(
             f"repos/{REPO}/issues?state=open&labels={label}&per_page=100",
             ".[] | select(.pull_request == null) "
-            '| [(.number|tostring), (.body // "" | @base64)] | @tsv',
+            '| [(.number|tostring), ([.labels[].name] | join(",")), '
+            '(.body // "" | @base64)] | @tsv',
         )
         for row in rows:
-            if len(row) < 2:
+            if len(row) < 3:
                 continue
             number = int(row[0])
-            body = base64.b64decode(row[1]).decode("utf-8", errors="replace")
+            labels = set(row[1].split(","))
+            # Another platform's issue leaves the case failing on this one.
+            own, other = ((WINDOWS_SKIP_LABEL, "skipped") if platform == "windows"
+                          else ("skipped", WINDOWS_SKIP_LABEL))
+            if other in labels and own not in labels:
+                continue
+            body = base64.b64decode(row[2]).decode("utf-8", errors="replace")
             for line in parse_cases_block(body):
                 muted.setdefault(line, number)
     return muted
@@ -178,7 +193,8 @@ def form_labels(text: str) -> list[str]:
 def bot_labels(text: str) -> dict[str, str]:
     found = dict(re.findall(r"^#\s*bot-label\s+(\S+):\s*(\S+)\s*$", text,
                             re.MULTILINE))
-    missing = {"bmg-runner", "cls-regression", "cls-new_case_failure"} - set(found)
+    missing = {"bmg-runner", "windows-platform", "cls-regression",
+               "cls-new_case_failure"} - set(found)
     if missing:
         raise SystemExit(
             f"::error::{SKIP_FORM} declares no bot-label for {sorted(missing)}")
@@ -196,20 +212,28 @@ def is_bmg(runner: str) -> bool:
     return "bmg" in runner.lower()
 
 
-def labels_for(cls: str, runner: str, base: list[str],
+def labels_for(cls: str, runner: str, platform: str, base: list[str],
                extra: dict[str, str]) -> list[str]:
     """A `persistent` or `unknown` group gets no classification label, because
-    neither "it used to pass" nor "it is a new case" is true of it."""
-    labels = list(base)
-    if is_bmg(runner):
-        labels.append(extra["bmg-runner"])
+    neither "it used to pass" nor "it is a new case" is true of it.
+
+    A Windows group gets the Windows skip label instead of the form's: the
+    form's `skipped` would mute the case on Linux as well.
+    """
+    if platform == "windows":
+        labels = [extra["windows-platform"]]
+    else:
+        labels = list(base)
+        if is_bmg(runner):
+            labels.append(extra["bmg-runner"])
     if f"cls-{cls}" in extra:
         labels.append(extra[f"cls-{cls}"])
     return labels
 
 
-def title_for(text: str, cls: str, collection_error: bool) -> str:
-    prefix = TITLE_PREFIX
+def title_for(text: str, cls: str, collection_error: bool,
+              platform: str = "linux") -> str:
+    prefix = TITLE_PREFIX + PLATFORM_PREFIX.get(platform, "")
     if collection_error:
         prefix += "[Failed to collect] "
     prefix += CLS_PREFIX.get(cls, "")
@@ -608,13 +632,15 @@ def main() -> int:
     evidence = json.loads((Path(args.evidence_dir) / "evidence.json").read_text())
     tracebacks = evidence.get("tracebacks", {})
     run_json = evidence["run"]
+    platform = run_json.get("platform", "linux")
     index = {c["line"]: c for c in evidence["cases"]}
     contexts = {c["line"]: c for c in evidence.get("collection_context", [])}
     reproduce = evidence.get("reproduce", {})
 
     work = Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
-    report = {"run_id": run_json["run_id"], "dry_run": args.dry_run,
+    report = {"run_id": run_json["run_id"], "platform": platform,
+              "dry_run": args.dry_run,
               "created": [], "skipped": [], "rejected": [], "misquoted": [],
               "reproduce_dropped": [], "unplaced": []}
     report_dir = Path(args.report_dir)
@@ -656,7 +682,7 @@ def main() -> int:
     fields = form_fields(form)
     base_labels = form_labels(form)
     extra_labels = bot_labels(form)
-    muted = already_muted()
+    muted = already_muted(platform)
     created: list[tuple[dict, list[int]]] = []
 
     for draft in drafts_doc.get("drafts", []):
@@ -692,7 +718,7 @@ def main() -> int:
 
         cls = cases[0]["cls"]
         runner = cases[0]["runner_name"]
-        labels = labels_for(cls, runner, base_labels, extra_labels)
+        labels = labels_for(cls, runner, platform, base_labels, extra_labels)
         category = cases[0]["category"]
         group_contexts = [contexts[c["line"]] for c in cases
                           if c["line"] in contexts]
@@ -718,7 +744,8 @@ def main() -> int:
                 "cases": cases_section([c["line"] for c in chunk]),
                 "summary": draft["summary"].strip(),
                 "error_log": error_log,
-                "reproduce": f"```bash\n{reproduce_for(chunk[0], reproduce, drafted)}\n```",
+                "reproduce": (f"```{'bat' if platform == 'windows' else 'bash'}\n"
+                              f"{reproduce_for(chunk[0], reproduce, drafted)}\n```"),
                 "pytorch_version": evidence_block(
                     run_json, category, cls, cases[0].get("cls_reason", ""),
                     group_contexts if part == 1 else []),
@@ -732,7 +759,7 @@ def main() -> int:
         numbers: list[int] = []
         for position, chunk in enumerate(chunks, 1):
             title = title_for(draft["title_text"], cls,
-                              cases[0]["is_collection_error"])
+                              cases[0]["is_collection_error"], platform)
             if len(chunks) > 1:
                 title = f"{title} (part {position}/{len(chunks)})"
             body = body_of(chunk, position, len(chunks),
@@ -783,7 +810,7 @@ def cross_link(created: list[tuple[dict, list[int]]]) -> None:
 def finish(report: dict, report_dir: Path) -> int:
     (report_dir / "created.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
-    lines = ["## UT auto-issue - filing", "",
+    lines = [f"## UT auto-issue - filing ({report.get('platform', 'linux')})", "",
              f"Run `{report['run_id']}`"
              + (" (dry run, nothing created)" if report["dry_run"] else ""), ""]
     if report["created"]:

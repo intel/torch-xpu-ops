@@ -905,6 +905,11 @@ class Checker:
 # --------------------------------------------------------------------------- #
 
 
+def windows_only_skips(runner: str) -> bool:
+    """Whether this job mutes through skipped_windows issues alone (see ut_known_issues.sh)."""
+    return "windows" in runner
+
+
 @dataclass
 class JobMeta:
     ut_job: str
@@ -956,7 +961,9 @@ class KnownIssues:
     def open_issues(self, category: str, runner: str) -> str:
         key = (category, runner)
         if key not in self._open:
-            text = self._snapshot_text("issues_snapshot.log")
+            # The shared snapshot holds `skipped` issues, which Windows does not honor.
+            text = ("" if windows_only_skips(runner)
+                    else self._snapshot_text("issues_snapshot.log"))
             if "bmg" in runner:
                 text += self._snapshot_text("issues_snapshot_bmg.log")
             if category == "dpclang":
@@ -994,12 +1001,14 @@ class KnownIssues:
         issues = self.open_issues(meta.category, meta.runner)
         (dest.parent / "issues.log").write_text(issues, encoding="utf-8")
         pairs = self.issue_cases(issues, category)
+        # The static list is Linux's; Windows mutes through skipped_windows issues only.
+        static = "" if windows_only_skips(meta.runner) else self.static
         dest.write_text(
-            self.static + "\n" + "\n".join(line for _, line in pairs) + "\n",
+            static + "\n" + "\n".join(line for _, line in pairs) + "\n",
             encoding="utf-8",
         )
         ids: dict[str, list[str]] = defaultdict(list)
-        for issue, line in [*((str(STATIC_ISSUE), raw) for raw in self.static.splitlines()),
+        for issue, line in [*((str(STATIC_ISSUE), raw) for raw in static.splitlines()),
                             *pairs]:
             if line.strip() and issue and issue not in ids[line.strip()]:
                 ids[line.strip()].append(issue)

@@ -12,8 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       issues: write
-    # Only run when the 'skipped' label is present
-    if: contains(github.event.issue.labels.*.name, 'skipped')
+    # Only run for skip issues; Windows-only ones carry 'skipped_windows' instead
+    if: >-
+      ${{ contains(github.event.issue.labels.*.name, 'skipped')
+          || contains(github.event.issue.labels.*.name, 'skipped_windows') }}
     steps:
       - name: Set milestone for skipped issues
         uses: actions/github-script@v9
