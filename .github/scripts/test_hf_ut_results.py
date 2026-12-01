@@ -287,6 +287,65 @@ class HfUtResultsTest(unittest.TestCase):
         self.assertIn("tests_models_0", crashes_csv)
         self.assertIn("tests_models_1", crashes_csv)
 
+    def test_patch_hf_hub_disables_xet_metadata_and_retries_429(self) -> None:
+        """patch-hf-hub is idempotent, skips Xet metadata when disabled, and retries HTTP 429."""
+        pkg = self.root / "fake_hf_hub"
+        (pkg / "utils").mkdir(parents=True)
+        (pkg / "utils" / "_xet.py").write_text(
+            textwrap.dedent(
+                """\
+                class constants:
+                    HF_HUB_DISABLE_XET = True
+
+                def parse_xet_file_data_from_response(response, endpoint=None):
+                    return {"hash": "abc"}
+                """
+            ),
+            encoding="utf-8",
+        )
+        (pkg / "utils" / "_http.py").write_text(
+            textwrap.dedent(
+                """\
+                import logging
+                import time
+
+                logger = logging.getLogger(__name__)
+                CALLS = []
+
+                class _Resp:
+                    def __init__(self, status_code, headers=None):
+                        self.status_code = status_code
+                        self.headers = headers or {}
+
+                class UniqueRequestIdAdapter:
+                    def send(self, request, *args, **kwargs):
+                        CALLS.append(request.url)
+                        if len(CALLS) < 3:
+                            return _Resp(429, {"Retry-After": "0.01"})
+                        return _Resp(200)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(hf_ut_results.main(["patch-hf-hub", "--hf-hub-dir", str(pkg)]), 0)
+        # Idempotent second run
+        self.assertEqual(hf_ut_results.main(["patch-hf-hub", "--hf-hub-dir", str(pkg)]), 0)
+
+        xet_ns: dict = {}
+        exec((pkg / "utils" / "_xet.py").read_text(encoding="utf-8"), xet_ns)
+        self.assertIsNone(xet_ns["parse_xet_file_data_from_response"](object()))
+        xet_ns["constants"].HF_HUB_DISABLE_XET = False
+        self.assertEqual(xet_ns["parse_xet_file_data_from_response"](object()), {"hash": "abc"})
+
+        http_ns: dict = {}
+        exec((pkg / "utils" / "_http.py").read_text(encoding="utf-8"), http_ns)
+        http_ns["time"].sleep = lambda _s: None
+        req = type("Req", (), {"url": "https://huggingface.co/api/models/foo", "method": "GET"})()
+        resp = http_ns["UniqueRequestIdAdapter"]().send(req)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(http_ns["CALLS"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

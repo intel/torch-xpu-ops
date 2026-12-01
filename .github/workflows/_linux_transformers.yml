@@ -59,7 +59,9 @@ concurrency:
 env:
   GH_TOKEN: ${{ github.token }}
   HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+  HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+  HF_HUB_DISABLE_XET: '1'
   HF_HUB_ETAG_TIMEOUT: 120
   HF_HUB_DOWNLOAD_TIMEOUT: 120
   ACCELERATE_VER: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0' }}
@@ -363,6 +365,7 @@ jobs:
             sed -i '0,/from torchvision\.io import VideoReader/s//VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", None)/' \
               "${ds_dir}/features/video.py"
           fi
+          python "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" patch-hf-hub
           rm -rf reports && mkdir -p reports
           cp "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/spec.py" ./
       - name: Report installed versions

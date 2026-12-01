@@ -6,6 +6,7 @@ Subcommands (matching ut_results.py & ut_launcher.py conventions):
     mark-shard-crash Synthesize shard-crash metadata/XML when a job step fails or times out before completion
     check            Compare a shard's JUnit/crash outputs against known failures and emit verdict + CSVs
     summary          Aggregate all expected shards (plus GitHub job statuses) into one UT-style Markdown report
+    patch-hf-hub     Patch installed huggingface_hub with HTTP 429 rate-limit backoff and Xet bypass
 
 Standard library only: safe to invoke even if Python dependencies failed to install in a crashed container.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -1365,6 +1367,87 @@ def cmd_summary(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# Subcommand: patch-hf-hub (HTTP 429 backoff + Xet metadata bypass)
+# --------------------------------------------------------------------------- #
+
+_HF_XET_PATCH_MARKER = "# TORCH_XPU_OPS_HF_DISABLE_XET_PATCH"
+_HF_XET_PATCH = """
+# TORCH_XPU_OPS_HF_DISABLE_XET_PATCH
+_orig_parse_xet_file_data = parse_xet_file_data_from_response
+
+
+def parse_xet_file_data_from_response(response, endpoint=None):
+    if getattr(constants, "HF_HUB_DISABLE_XET", False):
+        return None
+    return _orig_parse_xet_file_data(response, endpoint=endpoint)
+"""
+
+_HF_HTTP_PATCH_MARKER = "# TORCH_XPU_OPS_HF_RATE_LIMIT_PATCH"
+_HF_HTTP_PATCH = """
+# TORCH_XPU_OPS_HF_RATE_LIMIT_PATCH
+if hasattr(UniqueRequestIdAdapter, "send"):
+    _orig_unique_adapter_send = UniqueRequestIdAdapter.send
+
+    def _rate_limit_resilient_send(self, request, *args, **kwargs):
+        url = getattr(request, "url", "") or ""
+        method = (getattr(request, "method", "GET") or "GET").upper()
+        if "huggingface.co" not in url or method not in ("GET", "HEAD"):
+            return _orig_unique_adapter_send(self, request, *args, **kwargs)
+        waits = (5.0, 10.0, 20.0, 35.0, 50.0, 60.0, 60.0)
+        for idx, default_wait in enumerate(waits):
+            resp = _orig_unique_adapter_send(self, request, *args, **kwargs)
+            if resp.status_code != 429:
+                return resp
+            retry_after = resp.headers.get("Retry-After")
+            wait = default_wait
+            if retry_after is not None:
+                try:
+                    wait = min(max(float(retry_after), 1.0), 60.0)
+                except ValueError:
+                    pass
+            logger.warning(
+                f"HTTP 429 rate limit on {method} {url}; sleeping {wait:.1f}s before retry {idx + 1}/{len(waits)}"
+            )
+            time.sleep(wait)
+        return _orig_unique_adapter_send(self, request, *args, **kwargs)
+
+    UniqueRequestIdAdapter.send = _rate_limit_resilient_send
+"""
+
+
+def patch_hf_hub(hf_hub_dir: Path | None = None) -> list[Path]:
+    if hf_hub_dir is None:
+        spec = importlib.util.find_spec("huggingface_hub")
+        if spec is None or spec.origin is None:
+            raise RuntimeError("huggingface_hub is not installed in the current Python environment")
+        hf_hub_dir = Path(spec.origin).resolve().parent
+
+    patched: list[Path] = []
+    xet_path = hf_hub_dir / "utils" / "_xet.py"
+    if xet_path.is_file():
+        src = xet_path.read_text(encoding="utf-8")
+        if _HF_XET_PATCH_MARKER not in src and "def parse_xet_file_data_from_response" in src:
+            xet_path.write_text(src.rstrip() + "\n" + _HF_XET_PATCH, encoding="utf-8")
+            patched.append(xet_path)
+
+    http_path = hf_hub_dir / "utils" / "_http.py"
+    if http_path.is_file():
+        src = http_path.read_text(encoding="utf-8")
+        if _HF_HTTP_PATCH_MARKER not in src and "class UniqueRequestIdAdapter" in src:
+            http_path.write_text(src.rstrip() + "\n" + _HF_HTTP_PATCH, encoding="utf-8")
+            patched.append(http_path)
+
+    return patched
+
+
+def cmd_patch_hf_hub(args: argparse.Namespace) -> int:
+    patched = patch_hf_hub(args.hf_hub_dir.resolve() if args.hf_hub_dir else None)
+    for path in patched:
+        print(f"Patched {path}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1424,6 +1507,9 @@ def build_parser() -> argparse.ArgumentParser:
     sum_p.add_argument("--env-dir", type=Path, default=None)
     sum_p.add_argument("--platform", default="linux")
 
+    phf_p = sub.add_parser("patch-hf-hub", help="Patch huggingface_hub with 429 backoff and Xet bypass")
+    phf_p.add_argument("--hf-hub-dir", type=Path, default=None)
+
     return parser
 
 
@@ -1436,6 +1522,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_mark_shard_crash(args)
     if args.command == "check":
         return cmd_check(args)
+    if args.command == "patch-hf-hub":
+        return cmd_patch_hf_hub(args)
     return cmd_summary(args)
 
 
