@@ -353,11 +353,11 @@ jobs:
           # PyTorch >=2.16 removes @torch.jit.script and @torch.jit.interface; patch transformers and timm to no-op decorators.
           (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' src/transformers || true) | xargs -r sed -i -E \
             's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
-          timm_dir="$(python -c 'import os; os.chdir("/tmp"); import pathlib, timm; print(pathlib.Path(timm.__file__).parent)')"
+          timm_dir="$(python -c 'import importlib.util, os, pathlib; os.chdir("/tmp"); print(pathlib.Path(importlib.util.find_spec("timm").origin).parent)')"
           (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' "${timm_dir}" || true) | xargs -r sed -i -E \
             's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
           # torchvision >=0.30 removes torchvision.io.VideoReader, which datasets 3.6 imports during row formatting.
-          ds_dir="$(python -c 'import os; os.chdir("/tmp"); import pathlib, datasets; print(pathlib.Path(datasets.__file__).parent)')"
+          ds_dir="$(python -c 'import importlib.util, os, pathlib; os.chdir("/tmp"); print(pathlib.Path(importlib.util.find_spec("datasets").origin).parent)')"
           (grep -rlF 'from torchvision.io import VideoReader' "${ds_dir}/formatting" || true) | xargs -r sed -i \
             's/from torchvision\.io import VideoReader/VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", ())/'
           if [ -f "${ds_dir}/features/video.py" ]; then

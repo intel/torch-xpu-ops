@@ -749,14 +749,34 @@ def extract_xpu_ops(search_dirs: list[Path], default_category: str) -> list[list
 
 
 def parse_jobs_json(jobs_json_path: Path | None) -> dict[str, dict[str, str]]:
-    """Map shard/job name -> {conclusion, status, failed_step, runner_name, html_url}."""
+    """Map shard/job name -> {conclusion, status, failed_step, runner_name, html_url}.
+
+    Handles both a single JSON object and concatenated `gh api --paginate` pages.
+    """
     if not jobs_json_path or not jobs_json_path.is_file():
         return {}
     try:
-        payload = json.loads(jobs_json_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        raw = jobs_json_path.read_text(encoding="utf-8").strip()
+    except OSError:
         return {}
-    jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
+    if not raw:
+        return {}
+    decoder = json.JSONDecoder()
+    jobs: list[dict] = []
+    idx = 0
+    while idx < len(raw):
+        while idx < len(raw) and raw[idx].isspace():
+            idx += 1
+        if idx >= len(raw):
+            break
+        try:
+            payload, idx = decoder.raw_decode(raw, idx)
+        except json.JSONDecodeError:
+            break
+        if isinstance(payload, dict):
+            jobs.extend(payload.get("jobs") or [])
+        elif isinstance(payload, list):
+            jobs.extend(payload)
     info: dict[str, dict[str, str]] = {}
     for j in jobs:
         jname = str(j.get("name", ""))
@@ -1146,6 +1166,13 @@ def render_summary_report(
         pass_rows = read_pipe_csv(cat_dir / "new_passes.csv")
         all_fail_rows = read_pipe_csv(cat_dir / "all_failures.csv")
         ops_rows = read_pipe_csv(cat_dir / "ops.csv")
+
+        # Enrich shard_crash messages with the exact failed GitHub Actions step when available
+        if jinfo and jinfo.get("failed_step"):
+            fstep = jinfo["failed_step"]
+            for cr in crashes:
+                if cr[3] == "shard_crash" and fstep not in cr[4]:
+                    cr[4] = f"{cr[4]} (failed step: {fstep})"
 
         # Also cross-check GitHub job conclusion if the job crashed after check or was cancelled
         status_str = str(verdict.get("status") or ("passed" if verdict.get("passed") else "failed"))
