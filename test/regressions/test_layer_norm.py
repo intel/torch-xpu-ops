@@ -9,7 +9,10 @@
 # Owner(s): ["module: intel"]
 import torch
 import torch.nn as nn
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -58,7 +61,13 @@ class TestLayerNorm(TestCase):
         x_cpu = torch.randn(rows, norm, dtype=torch.float32)
 
         layer_cpu = nn.LayerNorm(norm, dtype=torch.float32)
-        y_cpu = layer_cpu(x_cpu)
+        # nn.LayerNorm() returns wrong results on CPU for vectorized path (AVX)
+        # so the step-by-step calculation is needed. More details:
+        # https://github.com/pytorch/pytorch/issues/204610
+        x64 = x_cpu.double()
+        var, mean = torch.var_mean(x64, dim=-1, correction=0, keepdim=True)
+        y_cpu = ((x64 - mean) * torch.rsqrt(var + layer_cpu.eps)).float()
+        y_cpu = y_cpu * layer_cpu.weight.data + layer_cpu.bias.data
 
         layer_xpu = nn.LayerNorm(norm, dtype=dtype).to(xpu_device)
         layer_xpu.weight.data.copy_(layer_cpu.weight.data)
@@ -191,6 +200,39 @@ class TestLayerNorm(TestCase):
         self.assertEqual(actual.float().cpu(), baseline, atol=atol, rtol=rtol)
 
 
+class TestLayerNormBackwardFp16(TestCase):
+    @parametrize("n", [8192, 20001, 65536])
+    @parametrize("affine", [True, False])
+    def test_backward_large_n(self, device, n, affine):
+        """Regression test for https://github.com/intel/torch-xpu-ops/issues/6310.
+
+        fH * gamma * dY used to be evaluated in float16 and overflowed to inf
+        for N >= 8192; only the input gradient was affected.
+        """
+        torch.manual_seed(0)
+        shape, normalized_shape = (2, n), (n,)
+        x = torch.randn(shape, dtype=torch.half)
+        grad = torch.randn(shape, dtype=torch.half)
+        weight = torch.randn(normalized_shape, dtype=torch.half) if affine else None
+        bias = torch.randn(normalized_shape, dtype=torch.half) if affine else None
+
+        def grads(dev, dtype):
+            tensors = [t for t in (x, weight, bias) if t is not None]
+            inputs = [t.to(dev, dtype).requires_grad_() for t in tensors]
+            out = nn.functional.layer_norm(inputs[0], normalized_shape, *inputs[1:])
+            return torch.autograd.grad(out, inputs, grad.to(dev, dtype))
+
+        for actual, expected in zip(
+            grads(device, torch.half), grads("cpu", torch.float)
+        ):
+            self.assertEqual(
+                actual.cpu().float(),
+                expected,
+                atol=2e-3 * expected.abs().max().item(),
+                rtol=0,
+            )
+
+
 class TestLayerNormMultidimBackward(TestCase):
     @parametrize("has_weight,has_bias", [(True, True), (True, False), (False, True)])
     def test_layer_norm_backward_multidim_normalized_shape_large_rows(
@@ -232,8 +274,26 @@ class TestLayerNormMultidimBackward(TestCase):
                 self.assertEqual(grad.cpu(), ref, name, atol=1e-3, rtol=1e-3)
 
 
+class TestLayerNormWideRows(TestCase):
+    # Wide rows reach the SLM subgroup tree in compute_stats, sized from the
+    # kernel max work-group size (not always a power of two).
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize("n", (384, 768, 1536, 3072, 12288))
+    def test_layer_norm_wide_rows(self, device, dtype, n):
+        x = torch.randn(64, n) * 3 + 1
+        expected = nn.functional.layer_norm(x.to(dtype).float(), (n,))
+        actual = nn.functional.layer_norm(x.to(device, dtype), (n,))
+        self.assertEqual(actual.cpu().float(), expected, atol=5e-2, rtol=1e-2)
+
+
 instantiate_device_type_tests(
     TestLayerNormMultidimBackward, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormBackwardFp16, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormWideRows, globals(), only_for="xpu", allow_xpu=True
 )
 
 
