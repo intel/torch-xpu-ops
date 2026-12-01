@@ -290,7 +290,7 @@ def _split_nodeid(nodeid, default_cls):
     parts = [p for p in (nodeid or "").split("::") if p]
     if not parts:
         return default_cls, "runner"
-    mod = parts[0].removesuffix(".py").replace("/", ".")
+    mod = parts[0].removesuffix(".py").replace("\\", ".").replace("/", ".")
     if len(parts) == 1:
         return mod, "runner"
     if len(parts) == 2:

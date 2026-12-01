@@ -57,6 +57,7 @@ jobs:
           cd ./torch-xpu-ops
           set -o pipefail
           bash .github/scripts/lintrunner.sh 2>&1 | tee ${{ github.workspace }}/lint_python_errors.log
+          python3 .github/scripts/test_run_upstream_ut.py -v 2>&1 | tee -a ${{ github.workspace }}/lint_python_errors.log
       - name: Checkout PyTorch (for headers)
         uses: actions/checkout@v7
         with:

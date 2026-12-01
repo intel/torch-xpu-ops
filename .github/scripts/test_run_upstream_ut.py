@@ -414,6 +414,73 @@ class TestWorkerRestartPlugin(unittest.TestCase):
         mock_exit.assert_called_once_with(plugin._WORKER_RESTART_CODE)
         plugin._worker_id = None
 
+    def test_watchdog_resets_per_attempt_and_ignores_collateral_setup_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diag_dir = Path(tmp)
+            plugin._worker_id = "gw2"
+            plugin._diag_dir = diag_dir
+            item = mock.MagicMock()
+            item.nodeid = "test/test_nn.py::TestNN::test_retry_xpu"
+            item.get_closest_marker.return_value = None
+            item.config.getoption.return_value = 600
+
+            with (
+                mock.patch.object(
+                    plugin.faulthandler, "dump_traceback_later"
+                ) as mock_later,
+                mock.patch.object(
+                    plugin.faulthandler, "cancel_dump_traceback_later"
+                ) as mock_cancel,
+            ):
+                # Attempt 1
+                plugin.pytest_runtest_setup(item)
+                self.assertTrue((diag_dir / "gw2.diag").is_file())
+                gen = plugin.pytest_runtest_teardown(item)
+                next(gen)
+                with self.assertRaises(StopIteration):
+                    next(gen)
+                self.assertFalse((diag_dir / "gw2.diag").exists())
+
+                # Attempt 2 (in-process rerun) resets the timer cleanly
+                plugin.pytest_runtest_setup(item)
+                self.assertTrue((diag_dir / "gw2.diag").is_file())
+                gen2 = plugin.pytest_runtest_teardown(item)
+                next(gen2)
+                with self.assertRaises(StopIteration):
+                    next(gen2)
+                self.assertEqual(mock_later.call_count, 2)
+                self.assertGreaterEqual(mock_cancel.call_count, 2)
+
+            # Controller must not consume a new test's gw2.diag on a collateral
+            # setup failure from an earlier worker crash.
+            plugin._worker_id = None
+            next_meta = {
+                "nodeid": "test/test_nn.py::TestNN::test_next_xpu",
+                "worker": "gw2",
+                "timeout": 600,
+                "watchdog_timeout": 630,
+                "start": 500.0,
+            }
+            (diag_dir / "gw2.diag").write_text(
+                json.dumps(next_meta) + "\n", encoding="utf-8"
+            )
+            collateral_setup = types.SimpleNamespace(
+                failed=True,
+                nodeid="test/test_nn.py::TestNN::test_innocent_xpu",
+                longrepr=(
+                    'failed on setup with "[gw2] node down: '
+                    "worker 'gw2' crashed while running 'test_prev'\""
+                ),
+            )
+            plugin.pytest_runtest_logreport(collateral_setup)
+            self.assertTrue((diag_dir / "gw2.diag").is_file())
+            self.assertNotIn("SIGKILL", collateral_setup.longrepr)
+
+            # Node configuration passes xpu_diag_dir via workerinput.
+            node = types.SimpleNamespace(workerinput={})
+            plugin.pytest_configure_node(node)
+            self.assertEqual(node.workerinput["xpu_diag_dir"], str(diag_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

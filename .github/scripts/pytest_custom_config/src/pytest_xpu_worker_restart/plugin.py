@@ -41,6 +41,10 @@ _WORKER_RESTART_CODE = 101
 _worker_id = None
 _diag_dir = None
 _owns_diag_dir = False
+_active_diag_f = None
+_active_diag_path = None
+_armed_later = False
+_armed_usr1 = False
 
 ENV_RERUN_PATTERNS = [
     r"failed on setup with.*crashed while running",
@@ -206,14 +210,22 @@ def format_diag_reason(meta, trace_text, now=None):
 def _append_longrepr(report, extra_text, summary_line):
     if hasattr(report.longrepr, "reprcrash") and report.longrepr.reprcrash is not None:
         report.longrepr.reprcrash.message = summary_line
+    extra_lines = [ln for ln in (extra_text or "").splitlines() if ln]
+    if extra_lines and extra_lines[-1] != summary_line:
+        extra_lines.append(summary_line)
+    elif not extra_lines:
+        extra_lines = [summary_line]
     if (
         hasattr(report.longrepr, "reprtraceback")
         and getattr(report.longrepr.reprtraceback, "reprentries", None)
     ):
         entry = report.longrepr.reprtraceback.reprentries[-1]
         if hasattr(entry, "lines") and isinstance(entry.lines, list):
-            entry.lines.append(summary_line)
+            entry.lines.extend(extra_lines)
             return
+    if hasattr(report.longrepr, "addsection"):
+        report.longrepr.addsection("XPU worker diagnostics", "\n".join(extra_lines))
+        return
     base = str(report.longrepr or "").rstrip()
     report.longrepr = f"{base}\n{extra_text}".strip()
 
@@ -221,9 +233,10 @@ def _append_longrepr(report, extra_text, summary_line):
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     global _worker_id, _diag_dir, _owns_diag_dir
-    try:
-        _worker_id = config.workerinput.get("workerid")
-    except Exception:
+    workerinput = getattr(config, "workerinput", None)
+    if isinstance(workerinput, dict):
+        _worker_id = workerinput.get("workerid")
+    else:
         _worker_id = None
 
     # Never allow unrestricted --reruns to retry real test failures or timeouts.
@@ -245,7 +258,9 @@ def pytest_configure(config):
     if not config.pluginmanager.hasplugin("xpu_worker_exit"):
         config.pluginmanager.register(_WorkerExitPlugin(), "xpu_worker_exit")
 
-    env_dir = os.environ.get("PYTEST_XPU_DIAG_DIR")
+    env_dir = (
+        workerinput.get("xpu_diag_dir") if isinstance(workerinput, dict) else None
+    ) or os.environ.get("PYTEST_XPU_DIAG_DIR")
     if env_dir:
         _diag_dir = Path(env_dir)
         _diag_dir.mkdir(parents=True, exist_ok=True)
@@ -255,82 +270,114 @@ def pytest_configure(config):
         _owns_diag_dir = True
 
 
+def pytest_configure_node(node):
+    if _diag_dir is not None and hasattr(node, "workerinput"):
+        node.workerinput["xpu_diag_dir"] = str(_diag_dir)
+
+
 def pytest_unconfigure(config):
     global _owns_diag_dir
+    _disarm_worker_watchdog()
     if _owns_diag_dir and _diag_dir and _diag_dir.is_dir():
         shutil.rmtree(_diag_dir, ignore_errors=True)
         _owns_diag_dir = False
 
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_protocol(item):
-    timeout = _item_timeout(item) if _worker_id else 0.0
-    diag_path = (
-        _diag_dir / f"{_worker_id}.diag"
-        if (_worker_id and _diag_dir is not None)
-        else None
-    )
-    diag_f = None
-    armed_later = False
-    armed_usr1 = False
+def _disarm_worker_watchdog():
+    global _active_diag_f, _active_diag_path, _armed_later, _armed_usr1
+    if _armed_later:
+        faulthandler.cancel_dump_traceback_later()
+        _armed_later = False
+    if _armed_usr1 and hasattr(signal, "SIGUSR1"):
+        try:
+            faulthandler.unregister(signal.SIGUSR1)
+        except Exception:
+            pass
+        _armed_usr1 = False
+    if _active_diag_f is not None:
+        try:
+            faulthandler.enable(file=sys.stderr, all_threads=True)
+        except Exception:
+            pass
+        try:
+            _active_diag_f.close()
+        except OSError:
+            pass
+        _active_diag_f = None
+    if _active_diag_path is not None:
+        try:
+            _active_diag_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _active_diag_path = None
+
+
+def _arm_worker_watchdog(item):
+    global _active_diag_f, _active_diag_path, _armed_later, _armed_usr1
+    _disarm_worker_watchdog()
+    if not _worker_id:
+        return
+    timeout = _item_timeout(item)
+    if _diag_dir is not None:
+        diag_path = _diag_dir / f"{_worker_id}.diag"
+        try:
+            diag_f = open(diag_path, "w+", encoding="utf-8", buffering=1)
+            header = {
+                "nodeid": item.nodeid,
+                "worker": _worker_id,
+                "timeout": timeout,
+                "watchdog_timeout": timeout + 30 if timeout > 0 else 0,
+                "start": time.time(),
+            }
+            diag_f.write(json.dumps(header) + "\n")
+            diag_f.flush()
+            faulthandler.enable(file=diag_f, all_threads=True)
+            if hasattr(signal, "SIGUSR1"):
+                faulthandler.register(
+                    signal.SIGUSR1,
+                    file=diag_f,
+                    all_threads=True,
+                    chain=False,
+                )
+                _armed_usr1 = True
+            _active_diag_f = diag_f
+            _active_diag_path = diag_path
+        except OSError:
+            _active_diag_f = None
+            _active_diag_path = None
+
+    if timeout > 0 and hasattr(faulthandler, "dump_traceback_later"):
+        # C-level backstop: pytest-timeout's thread method needs the GIL, so a
+        # hung C++/SYCL/driver call holding the GIL never times out without
+        # this. Dumping to diag_f lets the controller report the exact stack.
+        target_file = _active_diag_f if _active_diag_f is not None else sys.stderr
+        faulthandler.dump_traceback_later(
+            timeout + 30, file=target_file, exit=True
+        )
+        _armed_later = True
+
+
+# Re-arm per test attempt (setup -> teardown) so in-process reruns via
+# pytest-rerunfailures reset the watchdog timer and start timestamp on each try.
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _arm_worker_watchdog(item)
+
+
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtest_teardown(item):
     try:
-        if diag_path is not None:
-            try:
-                diag_f = open(diag_path, "w+", encoding="utf-8", buffering=1)
-                header = {
-                    "nodeid": item.nodeid,
-                    "worker": _worker_id,
-                    "timeout": timeout,
-                    "watchdog_timeout": timeout + 30 if timeout > 0 else 0,
-                    "start": time.time(),
-                }
-                diag_f.write(json.dumps(header) + "\n")
-                diag_f.flush()
-                faulthandler.enable(file=diag_f, all_threads=True)
-                if hasattr(signal, "SIGUSR1"):
-                    faulthandler.register(
-                        signal.SIGUSR1,
-                        file=diag_f,
-                        all_threads=True,
-                        chain=False,
-                    )
-                    armed_usr1 = True
-            except OSError:
-                diag_f = None
-
-        if _worker_id and timeout > 0 and hasattr(faulthandler, "dump_traceback_later"):
-            # C-level backstop: pytest-timeout's thread method needs the GIL, so
-            # a hung C++/SYCL/driver call holding the GIL never times out without
-            # this. Dumping to diag_f lets the controller report the exact stack.
-            target_file = diag_f if diag_f is not None else sys.stderr
-            faulthandler.dump_traceback_later(
-                timeout + 30, file=target_file, exit=True
-            )
-            armed_later = True
-
         yield
     finally:
-        if armed_later:
-            faulthandler.cancel_dump_traceback_later()
-        if armed_usr1 and hasattr(signal, "SIGUSR1"):
-            try:
-                faulthandler.unregister(signal.SIGUSR1)
-            except Exception:
-                pass
-        if diag_f is not None:
-            try:
-                faulthandler.enable(file=sys.stderr, all_threads=True)
-            except Exception:
-                pass
-            try:
-                diag_f.close()
-            except OSError:
-                pass
-        if diag_path is not None:
-            try:
-                diag_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _disarm_worker_watchdog()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item):
+    try:
+        yield
+    finally:
+        _disarm_worker_watchdog()
 
 
 def _find_worker_diag(report, text):
@@ -341,7 +388,9 @@ def _find_worker_diag(report, text):
         gw = match.group(1) or match.group(2)
         candidate = _diag_dir / f"{gw}.diag"
         if candidate.is_file():
-            return candidate
+            meta, _ = parse_diag_file(candidate)
+            if meta and meta.get("nodeid") == report.nodeid:
+                return candidate
     for path in sorted(_diag_dir.glob("*.diag")):
         meta, _ = parse_diag_file(path)
         if meta and meta.get("nodeid") == report.nodeid:
@@ -359,6 +408,10 @@ def pytest_runtest_logreport(report):
     lower = raw_text.lower()
 
     if not _worker_id:
+        # Leave collateral setup failures from a prior worker crash untouched so
+        # pytest-rerunfailures can match and rerun them on a fresh worker.
+        if "failed on setup with" in lower and "crashed while running" in lower:
+            return
         if "node down" in lower or "crashed while running" in lower:
             diag_path = _find_worker_diag(report, raw_text)
             if diag_path is not None:
@@ -406,11 +459,7 @@ class _WorkerExitPlugin:
             # or hit a GPU hang/UR error, synchronizing blocks indefinitely and
             # turns a clean worker recycle into a 630s hang. os._exit releases
             # all process and device resources immediately in the OS kernel.
-            if _diag_dir is not None:
-                try:
-                    (_diag_dir / f"{_worker_id}.diag").unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _disarm_worker_watchdog()
             sys.stderr.write(f"\n!RESTART {_worker_id} {report.nodeid}\n")
             sys.stderr.flush()
             os._exit(_WORKER_RESTART_CODE)
