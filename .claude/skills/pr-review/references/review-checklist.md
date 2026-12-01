@@ -124,7 +124,9 @@ Also flag during review:
 
 ## Kernel Mapping And Performance
 
+- [ ] Use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` or legacy `sycl*` wrappers in `src/comm/DeviceProperties.h`.
 - [ ] Work-group or subgroup decisions look deliberate rather than arbitrary
+- [ ] Sizes from `getKernelMaxWorkGroupSize` that feed a halving tree reduction are rounded to a power of two (see `domain-xpu-kernel.md`)
 - [ ] The hot path is not made branch-heavy just to support rare cases
 - [ ] Expensive queue, context, descriptor, or host-side setup is not repeated unnecessarily
 - [ ] Claimed optimizations come with benchmark evidence or at least a concrete design rationale
