@@ -92,19 +92,18 @@ class TestLoopsKernel(TestCase):
 class TestStridedUnary(TestCase):
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     def test_broadcast_row_crossing_and_tail(self, device, dtype):
-        rows = torch.tensor([[-3], [1], [7]], dtype=dtype)
-        # Nine elements per row cross vec4 and vec8 boundaries; 27 leave a tail.
-        x = rows.to(device).expand(3, 9)
-        ref = rows.expand(3, 9)
+        rows = torch.arange(-128, 129, dtype=dtype).view(-1, 1)
+        # Nine elements per row cross vec4 and vec8 boundaries and leave a tail.
+        x = rows.to(device).expand(-1, 9)
+        ref = rows.expand(-1, 9)
         self.assertEqual(torch.neg(x).cpu(), torch.neg(ref))
         self.assertEqual((x - 2).cpu(), ref - 2)
         self.assertEqual((2 - x).cpu(), 2 - ref)
 
-    @parametrize(
-        "shape,order", [((24, 16), (1, 0)), ((2, 3, 4, 16), (0, 3, 1, 2))]
-    )
+    @parametrize("shape,order", [((384, 16), (1, 0)), ((32, 3, 4, 16), (0, 3, 1, 2))])
     def test_padded_rows(self, device, shape, order):
-        rows = torch.arange(-192, 192, dtype=torch.float32).view(shape)
+        n = torch.Size(shape).numel()
+        rows = torch.arange(-n // 2, n // 2, dtype=torch.float32).view(shape)
         ref = rows[..., :8].permute(order)
         x = rows.to(device)[..., :8].permute(order)
         for offset in (0, 1):

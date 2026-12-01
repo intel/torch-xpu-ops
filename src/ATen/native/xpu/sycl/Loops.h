@@ -781,7 +781,8 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       }
     }
     if constexpr (packed_strided_unary) {
-      if (try_launch_strided_unary(
+      if (!latency_case &&
+          try_launch_strided_unary(
               iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
         return;
       }
