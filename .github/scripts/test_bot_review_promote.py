@@ -174,9 +174,9 @@ def test_maintainer_activity_since_review():
     assert failed == ["maint"]
 
 
-def run_promote(monkeypatch, labels, status, ci, activity=()):
+def run_promote(monkeypatch, labels, status, ci, activity=(), assoc="MEMBER"):
     calls = []
-    pr = {"number": 7, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
+    pr = {"number": 7, "author_association": assoc, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
           "head": {"sha": "s" * 40}, "base": {"ref": "main"}, "user": {"login": "author"},
           "body": "Reviewers: @alice"}
     monkeypatch.setattr(p, "api", lambda path: pr if "/pulls/" in path else {"statuses": status})
@@ -212,7 +212,7 @@ def test_promote_holds_on_ci_review_or_maintainer(monkeypatch):
     blocked = run_promote(monkeypatch, ["in progress"], PASSED, (False, ["job `x` failure"], []))
     assert len(blocked) == 1 and "CI blocks" in blocked[0][-1]          # one explanatory comment
     other = run_promote(monkeypatch, ["in progress"], PASSED, (False, ["job `y` failure"], []))
-    assert blocked[0][-1].split("-->")[0] != other[0][-1].split("-->")[0]   # new reasons, new marker
+    assert blocked[0][-1].split("<!--")[1] != other[0][-1].split("<!--")[1]   # new reasons, new marker
     assert run_promote(monkeypatch, ["in progress"], PASSED, (True, [], [])) == []      # CI running
     failed = [{"context": "bot-review", "state": "failure", "description": ""}]
     assert run_promote(monkeypatch, ["in progress"], failed, (False, [], [])) == []
@@ -220,6 +220,43 @@ def test_promote_holds_on_ci_review_or_maintainer(monkeypatch):
     late = [{"login": "maint", "type": "User", "at": "2026-11-20T08:00:00Z"}]
     held = run_promote(monkeypatch, ["in progress"], PASSED, (False, [], []), late)
     assert len(held) == 1 and "@maint commented after" in held[0][-1]
+
+
+UT_NEW = f"UT `{B}`: passes on main"
+
+
+def ut_status(state):
+    return [{"context": "bot-ut-check", "state": state, "description": ""}]
+
+
+def test_ut_case_blockers_ask_ut_check(monkeypatch):
+    for whole_group in ["UT `linux-basic` did not finish", "UT `op_ut` did not run completely",
+                        "UT `UT `linux-basic`` check results are missing"]:
+        assert not p.UT_CASE_BLOCKER.match(whole_group)
+    calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW], []))
+    bodies = [c[-1] for c in calls]
+    assert bodies[0].startswith("body=@torchxpubot ut-check\n")         # a bot command starts the comment
+    assert "CI blocks" in bodies[1]
+    # anything besides UT cases blocks without asking ut-check
+    calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW, "job `lint` failure"], []))
+    assert len(calls) == 1 and "CI blocks" in calls[0][-1]
+    # an outside author gets a hint to ask a maintainer, not an automatic ut-check
+    calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW], []), assoc="CONTRIBUTOR")
+    assert "ask a maintainer" in calls[0][-1] and not calls[0][-1].startswith("body=@torchxpubot")
+
+
+def test_ut_check_unrelated_promotes_and_flags_reviewers(monkeypatch):
+    calls = run_promote(monkeypatch, ["in progress"], PASSED + ut_status("success"), (False, [UT_NEW], []))
+    assert ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=ready for review") in calls
+    assert "Reviewers, please check" in calls[-1][-1] and B in calls[-1][-1]
+
+
+def test_disputed_review_promotes_and_flags_reviewers(monkeypatch):
+    disputed = [{"context": "bot-review", "state": "success",
+                 "description": "Author disputed findings (review started 2026-11-20T07:00:00Z)"}]
+    calls = run_promote(monkeypatch, ["in progress"], disputed, (False, [], []))
+    assert "dispute" in calls[-1][-1] and "Reviewers, please check" in calls[-1][-1]
+    assert "Reviewers, please check" not in run_promote(monkeypatch, ["in progress"], PASSED, (False, [], []))[-1][-1]
 
 
 def test_only_the_latest_attempt_counts(tmp_path):
