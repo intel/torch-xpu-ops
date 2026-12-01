@@ -297,9 +297,11 @@ def compare_accuracy(
     )
     active_cat_set = set(active_cats)
 
-    keys = {k for k in target_acc if (k[0], k[1], k[2], k[3]) in active_cat_set} | {
-        k for k in db_acc if (k[0], k[1], k[2], k[3]) in active_cat_set
-    }
+    keys = {k for k in target_acc if (k[0], k[1], k[2], k[3]) in active_cat_set}
+    if run_type != "on-demand":
+        keys |= {
+            k for k in db_acc if (k[0], k[1], k[2], k[3]) in active_cat_set
+        }
 
     rows = []
     regressions = []
@@ -419,9 +421,13 @@ def compare_performance(
     )
     active_cat_set = set(active_cats)
 
-    keys = {k for k in target_perf if (k[0], k[1], k[2], k[3]) in active_cat_set} | {
-        k for k in db_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
+    keys = {
+        k for k in target_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
     }
+    if run_type != "on-demand":
+        keys |= {
+            k for k in db_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
+        }
 
     rows = []
     failed_list = []
