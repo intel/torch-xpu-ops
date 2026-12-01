@@ -1374,19 +1374,18 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
     int64_t thread_slots,
-    size_t local_size_x = 8,
-    size_t SIMD = 32) {
+    size_t local_size_x = 8) {
   int tile_size_m = 1024;
   int tile_size_n = N < 32 ? static_cast<int>(N) : 32;
   int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
   int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
   bool adjust_m = true;
 
-  const int max_sg_size = at::xpu::getDeviceMaxSubGroupSize();
-
+  // for M = 64*1024, N = 1, we choose tile size (256, 16) on pvc
   for (int i = 0; i < 3; ++i) {
-    if (num_tile_m * num_tile_n * local_size_x * SIMD / max_sg_size * 2 >
-        thread_slots) {
+    // each work-group has local_size_x * SIMD work-items, i.e. local_size_x
+    // sub-groups (HW threads) of size SIMD
+    if (num_tile_m * num_tile_n * local_size_x * 2 > thread_slots) {
       break;
     }
 
@@ -1500,16 +1499,24 @@ void layer_norm_backward_kernel_impl(
        dY.dtype() == kHalf) &&
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize() * 2 <=
           thread_slots;
+  // The original dispatch condition was copied from cuda, which uses
+  // M > 64 * 1024 && N / 32 < sm_count / 2 to parallelize in the M dimension
+  // (32 is the SIMD size). On XPU it was
+  // M > xe_core_count * 1024 && N / 32 < xe_core_count * 2. The M check is now
+  // replaced by the serial chain cost model below.
   int xe_core_count = at::xpu::getDeviceXeCoreCount();
   int tile_n = N / 32;
 
   const size_t local_size_x = 8;
   const size_t SIMD = 32;
+  // workgroup size is 256
+  // slm is 16KB, 64*32 float * 2
+  // elements_per_thread is at least 16
   const int elements_per_thread = 16;
   // TODO: Consider tuning the tile size selection logic (tile_size_m,
   // tile_size_n) and occupancy calculation
   const auto tile_config =
-      layer_norm_bwd_tile_config_select(M, N, thread_slots, local_size_x, SIMD);
+      layer_norm_bwd_tile_config_select(M, N, thread_slots, local_size_x);
   const int tile_size_m = tile_config.tile_size_m;
   const int tile_size_n = tile_config.tile_size_n;
   const int num_tile_m = tile_config.num_tile_m;
@@ -1518,7 +1525,12 @@ void layer_norm_backward_kernel_impl(
   size_t num_workgroup = std::min(
       num_tile_m * num_tile_n, static_cast<int>(thread_slots / local_size_x));
 
-  // choose two-stage path when its chain of each work-item is shorter.
+  // Choose two-stage path when its serial chain of each work-item is shorter.
+  // Assumption: the serial row iterations per work-item dominate the cost, so
+  // only those are compared. The fixed costs of the two-stage path (two
+  // {num_tile_m, N} scratch allocations, the sum(0) and copy_ launches) are
+  // not modeled, so near the crossover point the two-stage path may be chosen
+  // even if it is slightly slower end to end.
   int64_t simple_serial_iters_per_item =
       (M + config_w.block_row - 1) / config_w.block_row;
   int64_t two_stage_serial_iters_per_item = tile_size_m / local_size_x *
