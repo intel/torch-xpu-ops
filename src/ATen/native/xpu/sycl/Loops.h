@@ -936,7 +936,8 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
 
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
-      // Keep legacy row-vector restrictions for split iterators.
+      // Legacy row vectorization checks the original output tensor for contiguity.
+      // Packed unary checks each split's output strides and uses split-relative pointers.
       gpu_kernel<func_t, false>(sub_iter, f);
     }
     return;
