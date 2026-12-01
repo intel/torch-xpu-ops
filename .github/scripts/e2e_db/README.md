@@ -11,7 +11,8 @@ The PostgreSQL service, backup scripts, and table/view schema (`services/e2e-db/
 | --- | --- |
 | `collect_env.py` | Collects `host`, `container`, `torch`, and `python` metadata JSON in the test environment |
 | `db.py` | CRUD (`load`, `query`, `compare`, `reference`, `update`, `delete`) CLI and Python API |
-| `test_db.py` | Unit tests for CRUD operations, reference selection, comparison rules, CSV parsing, error handling, and metadata collection |
+| `../e2e_results.py` | Pure-Python E2E check & report generator (`e2e-test-result.html`, `e2e_verdict.json`) |
+| `test_db.py` | Unit tests for CRUD operations, reference selection, comparison rules, E2E check/report generation, and metadata collection |
 
 ## Connection settings
 
@@ -57,10 +58,10 @@ Reference resolution and classification rules:
 - **Performance classification**:
   - **Regressions**:
     - `failed`: target is `NULL` or failed, while reference passed.
-    - `drops`: both target and reference passed, and `target_latency / baseline_latency > 1.1`.
+    - `drops`: both target and reference passed, and either `inductor_latency` or `eager_latency` has `target / baseline > 1.1`.
   - **Improvements**:
     - `passed`: target passed, while reference is `NULL` or failed.
-    - `improves`: both target and reference passed, and `target_latency / baseline_latency < 0.9`.
+    - `improves`: both target and reference passed, and either `inductor_latency` or `eager_latency` has `target / baseline < 0.9` (with neither `> 1.1`).
 
 ```bash
 # List recent nightly runs

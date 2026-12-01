@@ -445,7 +445,12 @@ def classify_accuracy_case(target_result, baseline_result):
 
 
 def classify_performance_case(
-    target_result, target_latency, baseline_result, baseline_latency
+    target_result,
+    target_latency,
+    baseline_result,
+    baseline_latency,
+    target_eager_latency=None,
+    baseline_eager_latency=None,
 ):
     """Classify performance case into regression (failed/drops) or improvement (passed/improves)."""
     t_lat = to_float(target_latency)
@@ -457,10 +462,21 @@ def classify_performance_case(
     if t_pass and not b_pass:
         return "improvement", "passed"
     if t_pass and b_pass:
-        ratio = t_lat / b_lat
-        if ratio > PERF_DROP_RATIO:
+        ind_ratio = t_lat / b_lat
+        t_eag = to_float(target_eager_latency)
+        b_eag = to_float(baseline_eager_latency)
+        eag_ratio = (
+            t_eag / b_eag
+            if (t_eag is not None and t_eag > 0 and b_eag is not None and b_eag > 0)
+            else None
+        )
+        if ind_ratio > PERF_DROP_RATIO or (
+            eag_ratio is not None and eag_ratio > PERF_DROP_RATIO
+        ):
             return "regression", "drops"
-        if ratio < PERF_IMPROVE_RATIO:
+        if ind_ratio < PERF_IMPROVE_RATIO or (
+            eag_ratio is not None and eag_ratio < PERF_IMPROVE_RATIO
+        ):
             return "improvement", "improves"
     return None, None
 
@@ -583,17 +599,24 @@ def compare_runs(
                 "b.inductor_latency AS baseline_latency, "
                 "t.inductor_latency AS target_latency, "
                 "t.inductor_latency / NULLIF(b.inductor_latency, 0) AS ratio, "
+                "b.eager_latency AS baseline_eager_latency, "
+                "t.eager_latency AS target_eager_latency, "
+                "t.eager_latency / NULLIF(b.eager_latency, 0) AS eager_ratio, "
                 "b.inductor_latency / NULLIF(t.inductor_latency, 0) "
                 "AS speedup_vs_baseline"
             )
             if only_diff:
                 t_ok = "(rt.name IS NOT NULL AND strpos(rt.name, 'pass') > 0 AND t.inductor_latency IS NOT NULL AND t.inductor_latency > 0)"
                 b_ok = "(rb.name IS NOT NULL AND strpos(rb.name, 'pass') > 0 AND b.inductor_latency IS NOT NULL AND b.inductor_latency > 0)"
+                eag_ok = "(t.eager_latency IS NOT NULL AND t.eager_latency > 0 AND b.eager_latency IS NOT NULL AND b.eager_latency > 0)"
                 clauses.append(
                     f"({t_ok} IS DISTINCT FROM {b_ok} "
                     f"OR ({t_ok} AND {b_ok} AND ("
                     f"t.inductor_latency / b.inductor_latency > {PERF_DROP_RATIO} "
-                    f"OR t.inductor_latency / b.inductor_latency < {PERF_IMPROVE_RATIO})))"
+                    f"OR t.inductor_latency / b.inductor_latency < {PERF_IMPROVE_RATIO} "
+                    f"OR ({eag_ok} AND ("
+                    f"t.eager_latency / b.eager_latency > {PERF_DROP_RATIO} "
+                    f"OR t.eager_latency / b.eager_latency < {PERF_IMPROVE_RATIO})))))"
                 )
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         cur.execute(
@@ -637,6 +660,8 @@ def compare_runs(
                 row.get("target_latency"),
                 row.get("baseline_result"),
                 row.get("baseline_latency"),
+                row.get("target_eager_latency"),
+                row.get("baseline_eager_latency"),
             )
         row["status"] = status
         if only_diff and status is None:

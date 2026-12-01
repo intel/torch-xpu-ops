@@ -46,7 +46,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install gh rsync ca-certificates -y
           fi
-          uv pip install pandas requests pygithub 'psycopg[binary]'
+          uv pip install 'psycopg[binary]'
           python .github/scripts/e2e_db/test_db.py
       - name: Download Target Artifact
         run: |
@@ -82,23 +82,19 @@ jobs:
         id: summary
         if: ${{ ! cancelled() }}
         run: |
-          acc_failed=0
-          e2e_result=0
           e2e_summary_csv="$(find ./target/ -name "inductor-*.csv" |head -n 1)"
           if [ -f "${e2e_summary_csv}" ];then
-            bash -e ./.github/scripts/e2e_summary.sh ./target ./baseline
+            python .github/scripts/e2e_results.py \
+              --target ./target \
+              --baseline ./baseline \
+              --run-type "${E2E_RUN_TYPE:-ci}"
             if [ -e e2e-test-result.html ];then
-              cat e2e-test-result.html >> ${GITHUB_STEP_SUMMARY}
-              e2e_result=1
+              cat e2e-test-result.html >> "${GITHUB_STEP_SUMMARY}"
             fi
-            if [ -e /tmp/tmp-acc-result.txt ];then
-              acc_failed=$(awk 'BEGIN{sum=0}{if($2>0){sum++}}END{print sum}' /tmp/tmp-acc-result.txt)
-            else
-              acc_failed=0
-            fi
+          else
+            echo "e2e_result=0" >> "${GITHUB_OUTPUT}"
+            echo "e2e_failed=0" >> "${GITHUB_ENV}"
           fi
-          echo "acc_failed=${acc_failed}" >> ${GITHUB_ENV}
-          echo "e2e_result=${e2e_result}" >> ${GITHUB_OUTPUT}
       - name: Add comment for performance outliers
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && steps.summary.outputs.performance_regression == 1 }}
         uses: actions/github-script@v9
@@ -117,12 +113,10 @@ jobs:
       - name: Result check
         if: ${{ ! cancelled() }}
         run: |
-          if [ ${acc_failed} -ne 0 ];then
-            grep -E "(Real failed|to passed|Warning timeout).*: [1-9]|Summary for" /tmp/tmp-*.txt |grep -E "failed|passed|timeout" -B 1
-            echo "🔴 Accuracy regression, please check!"
+          if [ -f e2e_verdict.json ];then
+            python .github/scripts/e2e_results.py \
+              --target ./target \
+              --baseline ./baseline \
+              --run-type "${E2E_RUN_TYPE:-ci}" \
+              --check
           fi
-          if [ -f ./performance.regression.pr.html ];then
-            echo "🟡 Performance regression, please check!"
-          fi
-          # only gating accuracy, others throw warning
-          exit ${acc_failed}

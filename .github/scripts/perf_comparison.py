@@ -49,8 +49,10 @@ def classify_perf_row(
 ) -> str:
     """
     Classify performance comparison row:
-      - regressions: 'failed' (target null/failed, reference passed) or 'drops' (target / reference > 1.1)
-      - improvements: 'passed' (target passed, reference null/failed) or 'improves' (target / reference < 0.9)
+      - regressions: 'failed' (target null/failed, reference passed) or
+        'drops' (either eager or inductor target / reference > 1.1)
+      - improvements: 'passed' (target passed, reference null/failed) or
+        'improves' (either eager or inductor target / reference < 0.9)
     """
     t_pass = is_perf_row_passed(xpu_value)
     r_pass = is_perf_row_passed(refer_value)
@@ -59,14 +61,15 @@ def classify_perf_row(
     if t_pass and not r_pass:
         return "passed"
     if t_pass and r_pass:
-        t_lat = to_float(xpu_value.get("abs_latency"))
-        r_lat = to_float(refer_value.get("abs_latency"))
-        if t_lat and r_lat and r_lat > 0:
-            ratio = t_lat / r_lat
-            if ratio > PERF_DROP_RATIO:
-                return "drops"
-            if ratio < PERF_IMPROVE_RATIO:
-                return "improves"
+        eager_ratio, inductor_ratio = calculate_comparison_ratios(
+            xpu_value, refer_value
+        )
+        if (inductor_ratio > PERF_DROP_RATIO) or (eager_ratio > PERF_DROP_RATIO):
+            return "drops"
+        if (0 < inductor_ratio < PERF_IMPROVE_RATIO) or (
+            0 < eager_ratio < PERF_IMPROVE_RATIO
+        ):
+            return "improves"
     return ""
 
 

@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 import os
-import subprocess
 import tempfile
 import types
 import unittest
@@ -26,6 +25,7 @@ def _load_module(name, filename):
 
 db_mod = _load_module("e2e_db_mod", "db.py")
 env_mod = _load_module("e2e_collect_env_mod", "collect_env.py")
+results_mod = _load_module("e2e_results_mod", "../e2e_results.py")
 
 
 class _Col:
@@ -296,7 +296,7 @@ class TestReadUpdateDelete(unittest.TestCase):
             db_mod.classify_accuracy_case("fail_to_run", None), (None, None)
         )
 
-        # Performance regressions: failed and drops (target / reference > 1.1)
+        # Performance regressions: failed and drops (inductor or eager target / reference > 1.1)
         self.assertEqual(
             db_mod.classify_performance_case(None, None, "pass", 10.0),
             ("regression", "failed"),
@@ -309,7 +309,18 @@ class TestReadUpdateDelete(unittest.TestCase):
             db_mod.classify_performance_case("pass", 12.0, "pass", 10.0),
             ("regression", "drops"),
         )
-        # Performance improvements: passed and improves (target / reference < 0.9)
+        self.assertEqual(
+            db_mod.classify_performance_case(
+                "pass",
+                10.0,
+                "pass",
+                10.0,
+                target_eager_latency=12.0,
+                baseline_eager_latency=10.0,
+            ),
+            ("regression", "drops"),
+        )
+        # Performance improvements: passed and improves (inductor or eager target / reference < 0.9)
         self.assertEqual(
             db_mod.classify_performance_case("pass", 10.0, None, None),
             ("improvement", "passed"),
@@ -320,6 +331,17 @@ class TestReadUpdateDelete(unittest.TestCase):
         )
         self.assertEqual(
             db_mod.classify_performance_case("pass", 8.0, "pass", 10.0),
+            ("improvement", "improves"),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case(
+                "pass",
+                10.0,
+                "pass",
+                10.0,
+                target_eager_latency=8.0,
+                baseline_eager_latency=10.0,
+            ),
             ("improvement", "improves"),
         )
         # Performance unchanged within threshold
@@ -399,6 +421,9 @@ class TestReadUpdateDelete(unittest.TestCase):
                 "baseline_latency",
                 "target_latency",
                 "ratio",
+                "baseline_eager_latency",
+                "target_eager_latency",
+                "eager_ratio",
                 "speedup_vs_baseline",
             ],
         )
@@ -416,6 +441,9 @@ class TestReadUpdateDelete(unittest.TestCase):
                 10.0,
                 12.5,
                 1.25,
+                15.0,
+                15.0,
+                1.0,
                 0.8,
             ),
             (
@@ -431,6 +459,9 @@ class TestReadUpdateDelete(unittest.TestCase):
                 10.0,
                 8.0,
                 0.8,
+                15.0,
+                15.0,
+                1.0,
                 1.25,
             ),
         ]
@@ -657,88 +688,197 @@ class TestCollectEnv(unittest.TestCase):
             self.assertEqual(meta["torch"]["commit"], "cafebabe")
 
 
-class TestE2ESummaryScripts(unittest.TestCase):
-    @unittest.skipUnless(
-        importlib.util.find_spec("pandas") is not None, "pandas is required"
-    )
-    def test_e2e_summary_accuracy_and_performance_criteria(self):
-        repo_root = HERE.parent.parent.parent
-        summary_sh = repo_root / ".github" / "scripts" / "e2e_summary.sh"
+class TestE2EResultsCheckAndReport(unittest.TestCase):
+    def test_e2e_results_check_rules_and_priority_ordered_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target_dir = root / "target"
             ref_dir = root / "baseline"
+            saved_dir = root / "saved_ref"
+            out_dir = root / "out"
             target_dir.mkdir()
             ref_dir.mkdir()
+            saved_dir.mkdir()
 
-            # Target accuracy: m_pass (pass), m_reg_fail (fail_to_run), m_imp (pass); m_reg_null omitted
+            # Saved accuracy reference (Check 1a):
+            # m_pass: pass, m_reg_saved: pass, m_reg_db: fail_accuracy, m_reg_null: pass,
+            # m_imp: fail_accuracy, m_expected_fail: fail_accuracy
+            (saved_dir / "inductor_huggingface_inference.csv").write_text(
+                "name,float32,bfloat16,float16,amp_bf16,amp_fp16\n"
+                "m_pass,pass,pass,pass,pass,pass\n"
+                "m_reg_saved,pass,pass,pass,pass,pass\n"
+                "m_reg_db,pass,fail_accuracy,pass,pass,pass\n"
+                "m_reg_null,pass,pass,pass,pass,pass\n"
+                "m_imp,pass,fail_accuracy,pass,pass,pass\n"
+                "m_expected_fail,pass,fail_accuracy,pass,pass,pass\n",
+                encoding="utf-8",
+            )
+
+            # Target accuracy:
+            # m_pass (pass), m_reg_saved (fail_to_run -> fails 1a),
+            # m_reg_db (fail_to_run -> fails 1b), m_imp (pass -> improvement),
+            # m_expected_fail (fail_accuracy -> expected regression);
+            # m_reg_null is omitted (null -> fails 1a & 1b)
             (target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
-                "xpu,m_reg_fail,4,huggingface,bfloat16,inference,accuracy,fail_to_run,fail_to_run\n"
-                "xpu,m_imp,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
+                "xpu,m_reg_saved,4,huggingface,bfloat16,inference,accuracy,fail_to_run,fail_to_run\n"
+                "xpu,m_reg_db,4,huggingface,bfloat16,inference,accuracy,fail_to_run,fail_to_run\n"
+                "xpu,m_imp,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_expected_fail,4,huggingface,bfloat16,inference,accuracy,fail_accuracy,fail_accuracy\n",
                 encoding="utf-8",
             )
-            # Reference accuracy (latest passed cases): m_pass, m_reg_fail, m_reg_null
+            # DB reference accuracy (Check 1b - latest passed cases):
+            # m_pass, m_reg_db, m_reg_null passed in DB; m_reg_saved & m_expected_fail not in DB
             (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
-                "xpu,m_reg_fail,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_reg_db,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
                 "xpu,m_reg_null,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
                 encoding="utf-8",
             )
 
-            # Target performance: p_pass (10.5), p_drop (12.5), p_fail (0), p_imp (8.0), p_new (9.0); p_null omitted
+            # Target performance:
+            # p_pass: ind=10.5, eag=15.0 (stable vs 10.0, 15.0)
+            # p_drop_ind: ind=12.5 (>1.1x vs 10.0), eag=15.0 -> drops (fails 2b)
+            # p_drop_eag: ind=10.0, eag=18.0 (>1.1x vs 15.0) -> drops (fails 2b)
+            # p_fail: status=fail_to_run -> failed (fails 2a)
+            # p_imp_ind: ind=8.0 (<0.9x vs 10.0), eag=15.0 -> improves
+            # p_imp_eag: ind=10.0, eag=12.0 (<0.9x vs 15.0) -> improves
+            # p_new: ind=9.0, eag=13.5 (not in DB ref) -> passed (new pass)
+            # p_expected_fail: status=fail_to_run (not in DB ref) -> expected_regression
+            # p_null is omitted (in DB ref -> fails 2a)
             (target_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
-                "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.5,15.75\n"
-                "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n"
+                "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.4286,10.5,15.0\n"
+                "xpu,p_drop_ind,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n"
+                "xpu,p_drop_eag,4,huggingface,bfloat16,inference,performance,pass,1.8,10.0,18.0\n"
                 "xpu,p_fail,0,huggingface,bfloat16,inference,performance,fail_to_run,0,0,0\n"
-                "xpu,p_imp,4,huggingface,bfloat16,inference,performance,pass,2.0,8.0,16.0\n"
-                "xpu,p_new,4,huggingface,bfloat16,inference,performance,pass,1.5,9.0,13.5\n",
+                "xpu,p_imp_ind,4,huggingface,bfloat16,inference,performance,pass,1.875,8.0,15.0\n"
+                "xpu,p_imp_eag,4,huggingface,bfloat16,inference,performance,pass,1.2,10.0,12.0\n"
+                "xpu,p_new,4,huggingface,bfloat16,inference,performance,pass,1.5,9.0,13.5\n"
+                "xpu,p_expected_fail,0,huggingface,bfloat16,inference,performance,fail_to_run,0,0,0\n",
                 encoding="utf-8",
             )
-            # Reference performance (latest passed cases): p_pass (10), p_drop (10), p_fail (10), p_null (10), p_imp (10)
             (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
                 "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
-                "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_drop_ind,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_drop_eag,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
                 "xpu,p_fail,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
                 "xpu,p_null,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
-                "xpu,p_imp,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
+                "xpu,p_imp_ind,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_imp_eag,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
                 encoding="utf-8",
             )
 
-            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request"}
-            subprocess.run(
-                ["bash", str(summary_sh), str(target_dir), str(ref_dir)],
-                cwd=root,
-                env=env,
-                check=True,
+            with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}):
+                rc = results_mod.main(
+                    [
+                        "--target",
+                        str(target_dir),
+                        "--baseline",
+                        str(ref_dir),
+                        "--saved-ref",
+                        str(saved_dir),
+                        "--out",
+                        str(out_dir),
+                        "--check",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+
+            verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
+            self.assertFalse(verdict["passed"])
+            # Accuracy regressions: m_reg_saved (1a), m_reg_db (1b), m_reg_null (1a + 1b) = 3
+            self.assertEqual(verdict["acc_regressions"], 3)
+            self.assertEqual(verdict["acc_reg_saved"], 2)
+            self.assertEqual(verdict["acc_reg_db"], 2)
+            self.assertEqual(verdict["acc_improvements"], 1)
+            self.assertEqual(verdict["acc_expected_regressions"], 1)
+            # Performance regressions: p_fail & p_null (2a failed = 2), p_drop_ind & p_drop_eag (2b drops = 2)
+            self.assertEqual(verdict["perf_failed"], 2)
+            self.assertEqual(verdict["perf_drops"], 2)
+            self.assertEqual(verdict["perf_regressions"], 4)
+            self.assertEqual(verdict["perf_new_pass"], 1)
+            self.assertEqual(verdict["perf_improves"], 2)
+            self.assertEqual(verdict["perf_improvements"], 3)
+            self.assertEqual(verdict["perf_expected_regressions"], 1)
+
+            report = (out_dir / "e2e-test-result.html").read_text(encoding="utf-8")
+            # Verify strict priority order of sections:
+            # 1. Regressions < 2. Improvements < 3. Target Run Summary < 4. Expected Regressions < 5. Other & Full Details
+            idx_1 = report.index("### 1. 🔴 Regressions")
+            idx_2 = report.index("### 2. 🟢 Improvements")
+            idx_3 = report.index("### 3. 📊 Target Run Summary")
+            idx_4 = report.index("### 4. 🟡 Expected Regressions")
+            idx_5 = report.index("### 5. 📖 Other & Full Case-Level Details")
+            self.assertTrue(idx_1 < idx_2 < idx_3 < idx_4 < idx_5)
+
+            # Target Run Summary is highlighted and details are collapsed (<details>)
+            self.assertIn("🎯 Overall (Target)", report)
+            self.assertIn("background-color: rgba(56, 189, 248, 0.14)", report)
+            self.assertIn("<details>", report[idx_4:])
+            self.assertTrue((out_dir / "performance.regression.pr.html").is_file())
+
+    def test_e2e_results_check_passes_when_only_expected_failures_and_improvements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_dir = root / "target"
+            ref_dir = root / "baseline"
+            saved_dir = root / "saved_ref"
+            out_dir = root / "out"
+            target_dir.mkdir()
+            ref_dir.mkdir()
+            saved_dir.mkdir()
+
+            (saved_dir / "inductor_huggingface_inference.csv").write_text(
+                "name,float32,bfloat16,float16,amp_bf16,amp_fp16\n"
+                "m_pass,pass,pass,pass,pass,pass\n"
+                "m_xfail,pass,fail_accuracy,pass,pass,pass\n",
+                encoding="utf-8",
+            )
+            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_xfail,4,huggingface,bfloat16,inference,accuracy,fail_accuracy,fail_accuracy\n",
+                encoding="utf-8",
+            )
+            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
+                encoding="utf-8",
+            )
+            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,9.5,14.5\n",
+                encoding="utf-8",
+            )
+            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
+                encoding="utf-8",
             )
 
-            acc_reg = (root / "accuracy.regression.html").read_text(encoding="utf-8")
-            self.assertIn("m_reg_fail", acc_reg)
-            self.assertIn("🔴fail_to_run", acc_reg)
-            self.assertIn("m_reg_null", acc_reg)
-            self.assertIn("🔴null", acc_reg)
-            self.assertNotIn("m_imp", acc_reg)
-
-            acc_det = (root / "accuracy.details.html").read_text(encoding="utf-8")
-            self.assertIn("🟢pass", acc_det)
-
-            perf_reg = (root / "performance.regression.html").read_text(encoding="utf-8")
-            self.assertIn("p_drop", perf_reg)
-            self.assertIn("drops", perf_reg)
-            self.assertIn("p_fail", perf_reg)
-            self.assertIn("p_null", perf_reg)
-            self.assertIn("failed", perf_reg)
-            self.assertNotIn("p_imp", perf_reg)
-            self.assertNotIn("p_new", perf_reg)
-
-            perf_pr = (root / "performance.regression.pr.html").read_text(encoding="utf-8")
-            self.assertIn("Failed (target is null or failed, reference passed)", perf_pr)
-            self.assertIn("Drops (target / reference ratio > 1.1)", perf_pr)
+            rc = results_mod.main(
+                [
+                    "--target",
+                    str(target_dir),
+                    "--baseline",
+                    str(ref_dir),
+                    "--saved-ref",
+                    str(saved_dir),
+                    "--out",
+                    str(out_dir),
+                    "--check",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["acc_regressions"], 0)
+            self.assertEqual(verdict["perf_regressions"], 0)
+            self.assertEqual(verdict["acc_expected_regressions"], 1)
 
 
 if __name__ == "__main__":
