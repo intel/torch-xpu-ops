@@ -45,6 +45,7 @@ from pathlib import Path
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
 UT_CHECK_CONTEXT = "bot-ut-check"
+TRUSTED_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 DISPUTED = "Author disputed"  # `bot-review` description set by `@torchxpubot dispute`
 # One failing UT case (`category,class,test`), as written by ut_group_blockers;
 # the only kind of blocker ut-check may judge unrelated.
@@ -455,8 +456,16 @@ def promote(repo, pr_number):
             unrelated, blockers = blockers, []
         else:
             # Once per commit; ut-check sets `bot-ut-check` if unrelated and reruns this.
-            comment_once(repo, pr_number, sha, "ut-check",
-                         f"{BOT_COMMAND} ut-check\n\n_Automated ut-check (if these UT failures are unrelated, they stop blocking)._")
+            # The model reads PR-controlled test output with MERGE_TOKEN, so only
+            # authors with write access get it automatically; others need a maintainer.
+            if pr.get("author_association") in TRUSTED_AUTHORS:
+                comment_once(repo, pr_number, sha, "ut-check",
+                             f"{BOT_COMMAND} ut-check\n\n_Automated ut-check (if these UT failures are unrelated, they stop blocking)._")
+            else:
+                comment_once(repo, pr_number, sha, "ut-check",
+                             "Only UT failures block `ready for review`. If they are unrelated to this PR, "
+                             f"ask a maintainer to comment `{BOT_COMMAND} ut-check` to confirm it; "
+                             "failures judged unrelated stop blocking.")
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])

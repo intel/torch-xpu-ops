@@ -174,9 +174,9 @@ def test_maintainer_activity_since_review():
     assert failed == ["maint"]
 
 
-def run_promote(monkeypatch, labels, status, ci, activity=()):
+def run_promote(monkeypatch, labels, status, ci, activity=(), assoc="MEMBER"):
     calls = []
-    pr = {"number": 7, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
+    pr = {"number": 7, "author_association": assoc, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
           "head": {"sha": "s" * 40}, "base": {"ref": "main"}, "user": {"login": "author"},
           "body": "Reviewers: @alice"}
     monkeypatch.setattr(p, "api", lambda path: pr if "/pulls/" in path else {"statuses": status})
@@ -240,6 +240,9 @@ def test_ut_case_blockers_ask_ut_check(monkeypatch):
     # anything besides UT cases blocks without asking ut-check
     calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW, "job `lint` failure"], []))
     assert len(calls) == 1 and "CI blocks" in calls[0][-1]
+    # an outside author gets a hint to ask a maintainer, not an automatic ut-check
+    calls = run_promote(monkeypatch, ["in progress"], PASSED, (False, [UT_NEW], []), assoc="CONTRIBUTOR")
+    assert "ask a maintainer" in calls[0][-1] and not calls[0][-1].startswith("body=@torchxpubot")
 
 
 def test_ut_check_unrelated_promotes_and_flags_reviewers(monkeypatch):
