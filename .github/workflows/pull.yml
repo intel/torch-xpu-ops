@@ -336,6 +336,7 @@ jobs:
     name: linux-e2e-summary
     needs: [linux-e2e, preci-lint-check]
     if: ${{ !cancelled() && needs.preci-lint-check.outputs.skip_all != 'true' && !endsWith(needs.linux-e2e.result, 'ed') }}
+    secrets: inherit
     permissions:
       actions: read
       contents: read

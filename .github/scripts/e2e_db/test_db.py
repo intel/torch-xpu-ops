@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import types
 import unittest
@@ -155,6 +156,17 @@ class TestCreateAndCsvMapping(unittest.TestCase):
         self.assertAlmostEqual(vals["inductor_latency"], 2.5)
         self.assertAlmostEqual(vals["eager_latency"], 5.0)
 
+        perf_skip_pass = {
+            **perf_pass,
+            "status": "pass_due_to_skip",
+            "abs_latency": "1.25",
+            "speedup": "2.0x",
+        }
+        skip_vals = db_mod.build_values(
+            cur, "performance", env_ids, perf_skip_pass, cache
+        )
+        self.assertAlmostEqual(skip_vals["inductor_latency"], 1.25)
+
         perf_fail = {
             **perf_pass,
             "batch_size": "0",
@@ -250,12 +262,79 @@ class TestReadUpdateDelete(unittest.TestCase):
         self.assertEqual(len(cases), 1)
         sql, params = cur2.queries[0]
         self.assertIn("FROM v_accuracy WHERE", sql)
-        self.assertIn("result IS DISTINCT FROM 'pass'", sql)
+        self.assertIn("(result IS NULL OR strpos(result, 'pass') = 0)", sql)
         self.assertEqual(params[:3], ["run-1", "intel/torch-xpu-ops", 123])
+
+    def test_reference_type_and_classification_rules(self):
+        self.assertEqual(db_mod.reference_run_type("ci"), "nightly")
+        self.assertEqual(db_mod.reference_run_type("nightly"), "nightly")
+        self.assertEqual(db_mod.reference_run_type("acceptance"), "nightly")
+        self.assertEqual(db_mod.reference_run_type("on-demand"), "nightly")
+        self.assertEqual(db_mod.reference_run_type("weekly"), "weekly")
+
+        # Accuracy regressions: target is null or not contain pass, reference contains pass -> failed
+        self.assertEqual(
+            db_mod.classify_accuracy_case(None, "pass"), ("regression", "failed")
+        )
+        self.assertEqual(
+            db_mod.classify_accuracy_case("fail_to_run", "pass_due_to_skip"),
+            ("regression", "failed"),
+        )
+        # Accuracy improvements: opposite -> passed
+        self.assertEqual(
+            db_mod.classify_accuracy_case("pass", None), ("improvement", "passed")
+        )
+        self.assertEqual(
+            db_mod.classify_accuracy_case("pass_due_to_skip", "fail_accuracy"),
+            ("improvement", "passed"),
+        )
+        # Accuracy unchanged
+        self.assertEqual(
+            db_mod.classify_accuracy_case("pass", "pass_due_to_skip"), (None, None)
+        )
+        self.assertEqual(
+            db_mod.classify_accuracy_case("fail_to_run", None), (None, None)
+        )
+
+        # Performance regressions: failed and drops (target / reference > 1.1)
+        self.assertEqual(
+            db_mod.classify_performance_case(None, None, "pass", 10.0),
+            ("regression", "failed"),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case("fail_to_run", None, "pass", 10.0),
+            ("regression", "failed"),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case("pass", 12.0, "pass", 10.0),
+            ("regression", "drops"),
+        )
+        # Performance improvements: passed and improves (target / reference < 0.9)
+        self.assertEqual(
+            db_mod.classify_performance_case("pass", 10.0, None, None),
+            ("improvement", "passed"),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case("pass", 10.0, "fail_to_run", None),
+            ("improvement", "passed"),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case("pass", 8.0, "pass", 10.0),
+            ("improvement", "improves"),
+        )
+        # Performance unchanged within threshold
+        self.assertEqual(
+            db_mod.classify_performance_case("pass", 10.5, "pass", 10.0),
+            (None, None),
+        )
+        self.assertEqual(
+            db_mod.classify_performance_case("fail_to_run", None, "fail_to_run", None),
+            (None, None),
+        )
 
     def test_compare_runs_by_type_and_explicit(self):
         cur = FakeCursor(
-            fetch_queue=[[(2, "n2"), (1, "n1")]],
+            fetch_queue=[(2, "n2", "nightly")],
             description=[
                 "device",
                 "backend",
@@ -263,34 +342,155 @@ class TestReadUpdateDelete(unittest.TestCase):
                 "dtype",
                 "mode",
                 "model",
+                "baseline_run",
                 "baseline_result",
                 "target_result",
             ],
         )
-        # Override fetchall sequencing for two queries (run lookup + comparison).
-        calls = [
-            [(2, "n2"), (1, "n1")],
-            [
-                (
-                    "xpu",
-                    "inductor",
-                    "huggingface",
-                    "float32",
-                    "inference",
-                    "bert",
-                    "pass",
-                    "fail",
-                )
-            ],
+        cur.fetchall = lambda: [
+            (
+                "xpu",
+                "inductor",
+                "huggingface",
+                "float32",
+                "inference",
+                "bert",
+                "n1",
+                "pass",
+                "fail_to_run",
+            ),
+            (
+                "xpu",
+                "inductor",
+                "huggingface",
+                "float32",
+                "inference",
+                "gpt2",
+                None,
+                None,
+                "pass",
+            ),
         ]
-        cur.fetchall = lambda: calls.pop(0)
         res = db_mod.compare_runs(
             FakeConn(cur), "accuracy", run_type="nightly", only_diff=True
         )
         self.assertEqual(res["target"], "n2")
-        self.assertEqual(res["baseline"], "n1")
-        self.assertEqual(res["cases"][0]["target_result"], "fail")
+        self.assertEqual(res["baseline"], "nightly")
+        self.assertEqual(len(res["regressions"]["failed"]), 1)
+        self.assertEqual(res["regressions"]["failed"][0]["model"], "bert")
+        self.assertEqual(len(res["improvements"]["passed"]), 1)
+        self.assertEqual(res["improvements"]["passed"][0]["model"], "gpt2")
+        self.assertIn("DISTINCT ON", cur.queries[1][0])
         self.assertIn("FULL OUTER JOIN", cur.queries[1][0])
+
+        # Weekly run uses weekly reference; explicit target + baseline compares two runs directly
+        cur_w = FakeCursor(
+            fetch_queue=[(5, "w2", "weekly")],
+            description=[
+                "device",
+                "backend",
+                "suite",
+                "dtype",
+                "mode",
+                "model",
+                "baseline_run",
+                "baseline_result",
+                "target_result",
+                "baseline_latency",
+                "target_latency",
+                "ratio",
+                "speedup_vs_baseline",
+            ],
+        )
+        cur_w.fetchall = lambda: [
+            (
+                "xpu",
+                "inductor",
+                "torchbench",
+                "bfloat16",
+                "inference",
+                "resnet50",
+                "w1",
+                "pass",
+                "pass",
+                10.0,
+                12.5,
+                1.25,
+                0.8,
+            ),
+            (
+                "xpu",
+                "inductor",
+                "torchbench",
+                "bfloat16",
+                "inference",
+                "alexnet",
+                "w1",
+                "pass",
+                "pass",
+                10.0,
+                8.0,
+                0.8,
+                1.25,
+            ),
+        ]
+        res_w = db_mod.compare_runs(
+            FakeConn(cur_w), "performance", target="w2", only_diff=True
+        )
+        self.assertEqual(res_w["baseline"], "weekly")
+        self.assertEqual(len(res_w["regressions"]["drops"]), 1)
+        self.assertEqual(res_w["regressions"]["drops"][0]["model"], "resnet50")
+        self.assertEqual(len(res_w["improvements"]["improves"]), 1)
+        self.assertEqual(res_w["improvements"]["improves"][0]["model"], "alexnet")
+
+    def test_export_reference_csvs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cur_acc = FakeCursor(
+                fetch_queue=[
+                    (
+                        "n1",
+                        "nightly",
+                        "xpu",
+                        "inductor",
+                        "huggingface",
+                        "bfloat16",
+                        "inference",
+                        "bert",
+                        4,
+                        "pass",
+                    )
+                ],
+                description=[
+                    "run",
+                    "run_type",
+                    "device",
+                    "backend",
+                    "suite",
+                    "dtype",
+                    "mode",
+                    "model",
+                    "batch_size",
+                    "result",
+                ],
+            )
+            n_acc = db_mod.export_reference_csvs(
+                FakeConn(cur_acc),
+                "accuracy",
+                run_type="ci",
+                output_dir=tmp,
+                exclude_run="ci-1",
+            )
+            self.assertEqual(n_acc, 1)
+            self.assertEqual(cur_acc.queries[0][1], ["nightly", "ci-1"])
+            acc_csv = (
+                Path(tmp)
+                / "inductor_huggingface_bfloat16_inference"
+                / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
+            )
+            self.assertTrue(acc_csv.is_file())
+            batches, _ = db_mod.load_csv_dir(tmp)
+            self.assertEqual(len(batches["accuracy"]), 1)
+            self.assertEqual(batches["accuracy"][0]["name"], "bert")
 
     def test_update_run_and_cases_safety(self):
         conn = FakeConn(FakeCursor(rowcount=2))
@@ -455,6 +655,90 @@ class TestCollectEnv(unittest.TestCase):
                 meta["container"]["name"], "intel/omix:0.5.0-devel-ubuntu26.04"
             )
             self.assertEqual(meta["torch"]["commit"], "cafebabe")
+
+
+class TestE2ESummaryScripts(unittest.TestCase):
+    @unittest.skipUnless(
+        importlib.util.find_spec("pandas") is not None, "pandas is required"
+    )
+    def test_e2e_summary_accuracy_and_performance_criteria(self):
+        repo_root = HERE.parent.parent.parent
+        summary_sh = repo_root / ".github" / "scripts" / "e2e_summary.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_dir = root / "target"
+            ref_dir = root / "baseline"
+            target_dir.mkdir()
+            ref_dir.mkdir()
+
+            # Target accuracy: m_pass (pass), m_reg_fail (fail_to_run), m_imp (pass); m_reg_null omitted
+            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_reg_fail,4,huggingface,bfloat16,inference,accuracy,fail_to_run,fail_to_run\n"
+                "xpu,m_imp,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
+                encoding="utf-8",
+            )
+            # Reference accuracy (latest passed cases): m_pass, m_reg_fail, m_reg_null
+            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
+                "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_reg_fail,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
+                "xpu,m_reg_null,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
+                encoding="utf-8",
+            )
+
+            # Target performance: p_pass (10.5), p_drop (12.5), p_fail (0), p_imp (8.0), p_new (9.0); p_null omitted
+            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
+                "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.5,15.75\n"
+                "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n"
+                "xpu,p_fail,0,huggingface,bfloat16,inference,performance,fail_to_run,0,0,0\n"
+                "xpu,p_imp,4,huggingface,bfloat16,inference,performance,pass,2.0,8.0,16.0\n"
+                "xpu,p_new,4,huggingface,bfloat16,inference,performance,pass,1.5,9.0,13.5\n",
+                encoding="utf-8",
+            )
+            # Reference performance (latest passed cases): p_pass (10), p_drop (10), p_fail (10), p_null (10), p_imp (10)
+            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+                "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
+                "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_fail,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_null,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
+                "xpu,p_imp,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request"}
+            subprocess.run(
+                ["bash", str(summary_sh), str(target_dir), str(ref_dir)],
+                cwd=root,
+                env=env,
+                check=True,
+            )
+
+            acc_reg = (root / "accuracy.regression.html").read_text(encoding="utf-8")
+            self.assertIn("m_reg_fail", acc_reg)
+            self.assertIn("🔴fail_to_run", acc_reg)
+            self.assertIn("m_reg_null", acc_reg)
+            self.assertIn("🔴null", acc_reg)
+            self.assertNotIn("m_imp", acc_reg)
+
+            acc_det = (root / "accuracy.details.html").read_text(encoding="utf-8")
+            self.assertIn("🟢pass", acc_det)
+
+            perf_reg = (root / "performance.regression.html").read_text(encoding="utf-8")
+            self.assertIn("p_drop", perf_reg)
+            self.assertIn("drops", perf_reg)
+            self.assertIn("p_fail", perf_reg)
+            self.assertIn("p_null", perf_reg)
+            self.assertIn("failed", perf_reg)
+            self.assertNotIn("p_imp", perf_reg)
+            self.assertNotIn("p_new", perf_reg)
+
+            perf_pr = (root / "performance.regression.pr.html").read_text(encoding="utf-8")
+            self.assertIn("Failed (target is null or failed, reference passed)", perf_pr)
+            self.assertIn("Drops (target / reference ratio > 1.1)", perf_pr)
 
 
 if __name__ == "__main__":

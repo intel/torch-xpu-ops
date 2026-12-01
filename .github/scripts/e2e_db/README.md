@@ -3,11 +3,15 @@
 CRUD client (`db.py`) and test-environment collector (`collect_env.py`) for storing and querying
 E2E inductor accuracy and performance results in PostgreSQL.
 
+The PostgreSQL service, backup scripts, and table/view schema (`services/e2e-db/schema/common.sql`,
+`services/e2e-db/schema/accuracy.sql`, and `services/e2e-db/schema/performance.sql`) live in
+`torchxpubot/ci-infra` under `services/e2e-db/`.
+
 | File | Purpose |
 | --- | --- |
 | `collect_env.py` | Collects `host`, `container`, `torch`, and `python` metadata JSON in the test environment |
-| `db.py` | CRUD (`load`, `query`, `compare`, `update`, `delete`) CLI and Python API |
-| `test_db.py` | Unit tests for CRUD operations, CSV parsing, error handling, and metadata collection |
+| `db.py` | CRUD (`load`, `query`, `compare`, `reference`, `update`, `delete`) CLI and Python API |
+| `test_db.py` | Unit tests for CRUD operations, reference selection, comparison rules, CSV parsing, error handling, and metadata collection |
 
 ## Connection settings
 
@@ -42,19 +46,41 @@ python .github/scripts/e2e_db/db.py load \
 Re-loading a shard updates matching `(run, device, backend, suite, dtype, mode, model)` rows in
 place without duplicating records.
 
-### 2. Read (`query` and `compare`)
+### 2. Read (`query`, `reference`, and `compare`)
+
+Reference resolution and classification rules:
+- **CI & Nightly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `nightly` runs (`run.type = 'nightly'`, excluding the target run).
+- **Weekly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `weekly` runs (`run.type = 'weekly'`, excluding the target run).
+- **Accuracy classification**:
+  - **Regressions (`failed`)**: target is `NULL` or does not contain `pass`, while reference contains `pass`.
+  - **Improvements (`passed`)**: target contains `pass`, while reference is `NULL` or does not contain `pass`.
+- **Performance classification**:
+  - **Regressions**:
+    - `failed`: target is `NULL` or failed, while reference passed.
+    - `drops`: both target and reference passed, and `target_latency / baseline_latency > 1.1`.
+  - **Improvements**:
+    - `passed`: target passed, while reference is `NULL` or failed.
+    - `improves`: both target and reference passed, and `target_latency / baseline_latency < 0.9`.
 
 ```bash
 # List recent nightly runs
 python .github/scripts/e2e_db/db.py query --db accuracy --runs --run-type nightly --limit 10
 
-# Query failed cases in a specific run
+# Query failed cases in a specific run (pass and pass_due_to_skip are excluded)
 python .github/scripts/e2e_db/db.py query \
   --db accuracy --run 123456789 --only-failed --format tsv
 
-# Compare latest vs. previous nightly run (only differences)
+# Export latest passed reference CSVs (nightly for CI/nightly, weekly for weekly)
+python .github/scripts/e2e_db/db.py reference \
+  --run-type ci --exclude-run 123456789 --output baseline/
+
+# Compare latest nightly run against latest passed nightly reference cases (only regressions & improvements)
 python .github/scripts/e2e_db/db.py compare \
   --db accuracy --run-type nightly --only-diff --format tsv
+
+# Compare a target CI run against latest passed nightly reference cases
+python .github/scripts/e2e_db/db.py compare \
+  --db performance --target 123456789 --only-diff
 
 # Compare two explicit performance runs
 python .github/scripts/e2e_db/db.py compare \

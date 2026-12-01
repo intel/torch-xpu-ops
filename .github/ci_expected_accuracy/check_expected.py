@@ -93,6 +93,36 @@ def update_reference_dataframe(refer_data, model_name, dtype, accuracy):
     return refer_data
 
 
+def extract_accuracy(row, column="accuracy"):
+    """Extract accuracy string from a DataFrame row, falling back to status when padded with '0'."""
+    if row is None:
+        return "N/A"
+    val = row.get(column) if column in row else None
+    if pd.isna(val) or str(val).strip() in ("", "0", "nan"):
+        status = row.get("status") if "status" in row else None
+        if status is not None and not pd.isna(status) and str(status).strip() not in ("", "0", "nan"):
+            return str(status).strip()
+        return "N/A"
+    return str(val).strip()
+
+
+def categorize_db_model(test_accuracy, refer_accuracy):
+    """
+    Categorize a model against DB reference:
+      - regression (failed): target is null or does not contain 'pass', reference contains 'pass'
+      - improvement (passed): target contains 'pass', reference is null or does not contain 'pass'
+    """
+    t_pass = test_accuracy is not None and test_accuracy != "N/A" and "pass" in str(test_accuracy)
+    r_pass = refer_accuracy is not None and refer_accuracy != "N/A" and "pass" in str(refer_accuracy)
+    if not t_pass and r_pass:
+        return "real_failed", False
+    if t_pass and not r_pass:
+        return "new_pass", False
+    if t_pass and r_pass:
+        return "passed", False
+    return "expected_failed", False
+
+
 def categorize_model(model_name, test_accuracy, refer_accuracy, known_accuracy, skipped_models):
     """
     Categorize a model based on its test results.
@@ -140,9 +170,17 @@ def print_results_summary(suite, dtype, mode, categories):
     print(f"Not run/in models: {len(categories['lost'])} , {categories['lost']}")
 
     total_models = len(categories['all_models'])
+    passed_count = len(categories['passed']) + len(categories['new_pass'])
     if total_models > 0:
-        pass_rate = len(categories['passed']) / total_models * 100
+        pass_rate = passed_count / total_models * 100
         print(f"Pass rate: {pass_rate:.2f}%")
+
+
+def load_refer_csv(refer_file):
+    """Load reference CSV file if present, returning an empty DataFrame when missing."""
+    if refer_file and Path(refer_file).is_file():
+        return load_data(refer_file)
+    return pd.DataFrame(columns=["name", "accuracy"])
 
 
 def main():
@@ -157,28 +195,37 @@ def main():
     parser.add_argument("--mode", type=str, required=True, help="inference or training")
     parser.add_argument("--dtype", type=str, required=True, help="float32, bfloat16, float16, amp_bf16 or amp_fp16")
     parser.add_argument("--csv_file", type=str, required=True, help="Test results CSV file path")
-    parser.add_argument("--issue_file", type=str, required=True, help="Known test data JSON file path")
+    parser.add_argument("--refer_file", type=str, default="", help="Reference results CSV file path from DB")
+    parser.add_argument("--issue_file", type=str, default="", help="Known test data JSON file path")
     parser.add_argument('--update', action='store_true', help="Whether to update new pass and new failed info")
 
     args = parser.parse_args()
 
     # Load data files
-    test_data = load_data(args.csv_file)
-    test_known_data = load_known_data(args.issue_file)
-    skip_labels = {'skipped', 'skipped_bmg', 'random'}
-    skip_data = [i for i in test_known_data if skip_labels & set(i.get('labels', []))]
+    test_data = load_refer_csv(args.csv_file)
     suite, dtype, mode = args.suite, args.dtype, args.mode
+    use_db_reference = bool(args.refer_file) or not args.issue_file
 
-    # Load reference data
-    current_path = Path(__file__).parent.resolve()
-    refer_filename = f"{args.category}_{args.suite}_{args.mode}.csv"
-    refer_file = current_path / args.driver / refer_filename
-    refer_data = load_data(refer_file)
+    if use_db_reference:
+        refer_file = Path(args.refer_file) if args.refer_file else None
+        refer_data = load_refer_csv(refer_file)
+        refer_col = "accuracy" if "accuracy" in refer_data.columns else args.dtype
+        test_known_data = []
+        skip_data = []
+    else:
+        test_known_data = load_known_data(args.issue_file)
+        skip_labels = {'skipped', 'skipped_bmg', 'random'}
+        skip_data = [i for i in test_known_data if skip_labels & set(i.get('labels', []))]
+        current_path = Path(__file__).parent.resolve()
+        refer_filename = f"{args.category}_{args.suite}_{args.mode}.csv"
+        refer_file = current_path / args.driver / refer_filename
+        refer_data = load_data(refer_file)
+        refer_col = args.dtype
 
     # Get model names
-    test_names = test_data['name'].tolist()
-    refer_names = refer_data['name'].tolist()
-    model_names = set(refer_names + test_names)
+    test_names = test_data['name'].dropna().tolist() if 'name' in test_data.columns else []
+    refer_names = refer_data['name'].dropna().tolist() if 'name' in refer_data.columns else []
+    model_names = sorted(set(refer_names + test_names))
 
     # Initialize result categories
     categories = {
@@ -203,25 +250,24 @@ def main():
         test_row = find_model_row(test_data, model_name)
         refer_row = find_model_row(refer_data, model_name)
 
-        test_accuracy = str(test_row['accuracy']) if test_row is not None else "N/A"
-        refer_accuracy = str(refer_row[args.dtype]) if refer_row is not None else "N/A"
-        known_accuracy = get_test_result(test_known_data, suite, dtype, mode, model_name)
+        test_accuracy = extract_accuracy(test_row, "accuracy")
+        refer_accuracy = extract_accuracy(refer_row, refer_col)
 
-        # Debug print (optional)
-        # print(f"{model_name}: test={test_accuracy}, ref={refer_accuracy}, known={known_accuracy}")
-
-        # Categorize model and determine if reference needs update
-        if is_tracked(skip_data, suite, dtype, mode, model_name):
-            category, should_update = "skipped", False
+        if use_db_reference:
+            category, should_update = categorize_db_model(test_accuracy, refer_accuracy)
         else:
-            category, should_update = categorize_model(
-                model_name, test_accuracy, refer_accuracy, known_accuracy, skipped_models
-            )
+            known_accuracy = get_test_result(test_known_data, suite, dtype, mode, model_name)
+            if is_tracked(skip_data, suite, dtype, mode, model_name):
+                category, should_update = "skipped", False
+            else:
+                category, should_update = categorize_model(
+                    model_name, test_accuracy, refer_accuracy, known_accuracy, skipped_models
+                )
 
         categories[category].append([model_name, test_accuracy])
 
         # Update reference data if needed
-        if should_update and args.update:
+        if should_update and args.update and refer_file is not None:
             refer_data = update_reference_dataframe(
                 refer_data, model_name, args.dtype, test_accuracy
             )
@@ -231,7 +277,7 @@ def main():
     print_results_summary(args.suite, args.dtype, args.mode, categories)
 
     # Update reference CSV if requested
-    if needs_update:
+    if needs_update and refer_file is not None:
         refer_data.to_csv(refer_file, sep=',', encoding='utf-8', index=False)
         print(f"Reference file updated: {refer_file}")
 

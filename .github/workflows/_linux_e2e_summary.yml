@@ -21,7 +21,7 @@ defaults:
 
 jobs:
   summary:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.E2E_DB_RUNNER || 'xpu-e2e-db' }}
     permissions:
       actions: read
       contents: read
@@ -29,7 +29,10 @@ jobs:
       pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
-      REFERENCE_ISSUE_ID: 1645
+      E2E_DB_HOST: ${{ vars.E2E_DB_HOST || '/var/run/e2e-db' }}
+      E2E_DB_PORT: ${{ vars.E2E_DB_PORT || '5432' }}
+      E2E_DB_USER: ${{ vars.E2E_DB_USER || 'e2e_loader' }}
+      E2E_DB_PASSWORD: ${{ secrets.E2E_DB_PASSWORD }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -37,11 +40,14 @@ jobs:
         uses: ./.github/actions/setup-python
         with:
           python: ${{ inputs.python }}
-      - name: Install gh-cli
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install gh rsync ca-certificates -y
-          uv pip install pandas requests pygithub
+          if ! command -v gh >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install gh rsync ca-certificates -y
+          fi
+          uv pip install pandas requests pygithub 'psycopg[binary]'
+          python .github/scripts/e2e_db/test_db.py
       - name: Download Target Artifact
         run: |
           mkdir target/
@@ -50,23 +56,28 @@ jobs:
           find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
                   while read line; do rsync -az $line/ $(basename $line)/; done
           rm -rf Inductor-*-XPU-E2E-* || true
-      - name: Download Baseline Artifact
+      - name: Export Baseline Reference from E2E Database
         run: |
-          mkdir baseline/
-          cd baseline/
-          if [[ "${{ inputs.test_type }}" != *"ly" ]];then
-            artifact_type="$(echo ${{ inputs.test_type }} |awk -F '-' '{print $1}')-nightly"
-          else
-            artifact_type="${{ inputs.test_type }}"
+          mkdir -p baseline/
+          case "${{ inputs.test_type }}" in
+            *nightly*) run_type=nightly ;;
+            *weekly*) run_type=weekly ;;
+            *ondemand*) run_type=on-demand ;;
+            *acceptance*) run_type=acceptance ;;
+            *) run_type=ci ;;
+          esac
+          echo "E2E_RUN_TYPE=${run_type}" >> "${GITHUB_ENV}"
+          if [ -z "${E2E_DB_PASSWORD}" ];then
+            echo "::warning::E2E_DB_PASSWORD is not available, skip DB reference export"
+            exit 0
+          elif [[ "${E2E_DB_HOST}" == /* ]] && [ ! -S "${E2E_DB_HOST}/.s.PGSQL.${E2E_DB_PORT}" ];then
+            echo "::warning::E2E database socket not found, skip DB reference export"
+            exit 0
           fi
-          gh --repo intel/torch-xpu-ops issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee body.txt
-          REFERENCE_RUN_ID="$(cat body.txt |grep "Inductor-${artifact_type}-LTS2" |sed 's/.*: *//' || echo '')"
-          if [ "${REFERENCE_RUN_ID}" != "" ];then
-            gh --repo intel/torch-xpu-ops run download ${REFERENCE_RUN_ID} -p "Inductor-*-XPU-E2E-*"
-            find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
-                    while read line; do rsync -az $line/ $(basename $line)/; done
-            rm -rf Inductor-*-XPU-E2E-* || true
-          fi
+          python .github/scripts/e2e_db/db.py reference \
+            --run-type "${run_type}" \
+            --exclude-run "${GITHUB_RUN_ID}" \
+            --output baseline/
       - name: Get summary
         id: summary
         if: ${{ ! cancelled() }}
@@ -88,17 +99,6 @@ jobs:
           fi
           echo "acc_failed=${acc_failed}" >> ${GITHUB_ENV}
           echo "e2e_result=${e2e_result}" >> ${GITHUB_OUTPUT}
-      - name: Upload Reference Run ID
-        if: ${{ endsWith(inputs.test_type, 'ly') && steps.summary.outputs.e2e_result == 1 }}
-        run: |
-          gh --repo ${GITHUB_REPOSITORY} issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee new_body.txt 2>&1
-          has_or_not="$(grep -c 'Inductor-${{ inputs.test_type }}-LTS2' new_body.txt || true)"
-          if [ ${has_or_not} -ne 0 ];then
-            sed -i "s/Inductor-${{ inputs.test_type }}-LTS2:.*/Inductor-${{ inputs.test_type }}-LTS2: ${GITHUB_RUN_ID}/" new_body.txt
-          else
-            echo "Inductor-${{ inputs.test_type }}-LTS2: ${GITHUB_RUN_ID}" |tee -a new_body.txt
-          fi
-          gh --repo ${GITHUB_REPOSITORY} issue edit ${REFERENCE_ISSUE_ID} --body-file new_body.txt
       - name: Add comment for performance outliers
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && steps.summary.outputs.performance_regression == 1 }}
         uses: actions/github-script@v9
