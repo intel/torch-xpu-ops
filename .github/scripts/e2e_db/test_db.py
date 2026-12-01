@@ -772,7 +772,16 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}):
+            gh_env_file = root / "gh_env.txt"
+            gh_out_file = root / "gh_out.txt"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_ENV": str(gh_env_file),
+                    "GITHUB_OUTPUT": str(gh_out_file),
+                },
+            ):
                 rc = results_mod.main(
                     [
                         "--target",
@@ -787,6 +796,10 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 1)
+            self.assertIn("e2e_failed=7", gh_env_file.read_text(encoding="utf-8"))
+            self.assertIn(
+                "performance_regression=1", gh_out_file.read_text(encoding="utf-8")
+            )
 
             verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
             self.assertFalse(verdict["passed"])
@@ -860,19 +873,22 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            rc = results_mod.main(
-                [
-                    "--target",
-                    str(target_dir),
-                    "--baseline",
-                    str(ref_dir),
-                    "--saved-ref",
-                    str(saved_dir),
-                    "--out",
-                    str(out_dir),
-                    "--check",
-                ]
-            )
+            with mock.patch.dict(
+                os.environ, {"GITHUB_ENV": "", "GITHUB_OUTPUT": ""}
+            ):
+                rc = results_mod.main(
+                    [
+                        "--target",
+                        str(target_dir),
+                        "--baseline",
+                        str(ref_dir),
+                        "--saved-ref",
+                        str(saved_dir),
+                        "--out",
+                        str(out_dir),
+                        "--check",
+                    ]
+                )
             self.assertEqual(rc, 0)
             verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
             self.assertTrue(verdict["passed"])
