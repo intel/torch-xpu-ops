@@ -660,7 +660,7 @@ struct AvgPoolMixedBlockTile {
       }
     }
     if constexpr (S == 1)
-      it.barrier(sycl::access::fence_space::local_space);
+      sycl::group_barrier(it.get_group());
     else
       sycl::group_barrier(it.get_sub_group());
     constexpr int StoreThreads = S == 1 ? Channels : 16;
@@ -761,7 +761,7 @@ struct AvgPoolMixedTile {
         normalized[(c / 2 + j) * Plane + pos] = sycl::bit_cast<uint32_t>(pair);
       }
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
     constexpr int OutputPairs = Rows * W / 2;
     for (int i = lid; i < Channels * OutputPairs; i += 256) {
       const int c = i / OutputPairs, pos = i % OutputPairs * 2;
@@ -923,7 +923,7 @@ struct AvgPoolPlanarBlock7 {
         compute<3>(it);
         break;
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
     for (int i = lid; i < 64 * 49 / 4; i += 64) {
       const int pos = i * 4;
       if (base * 49 + pos < pairs * 49) {
