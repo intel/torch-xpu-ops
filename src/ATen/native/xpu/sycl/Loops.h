@@ -938,7 +938,8 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       // Broadcasting vectorization is disabled for sub-iterators to prevent
       // potential output offset calculation issues.
-      // Packed unary rechecks output density and uses each split's base pointers.
+      // Packed unary rejects splits with gaps in the output, so linear stores are safe.
+      // Input and output offsets are relative to each split's base pointers.
       gpu_kernel<func_t, false>(sub_iter, f);
     }
     return;
