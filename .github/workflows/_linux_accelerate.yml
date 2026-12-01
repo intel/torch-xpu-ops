@@ -279,14 +279,23 @@ jobs:
         uses: actions/checkout@v7
         with:
           sparse-checkout: .github
-      - name: Download Accelerate check & data artifacts
+      - name: Download Accelerate check artifacts
         continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'HF-Check-accelerate-*'
+          path: hf-ci/checks
+          merge-multiple: false
+      - name: Download Accelerate data artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'HF-Data-accelerate-*'
+          path: hf-ci/data
+          merge-multiple: false
+      - name: Fetch workflow job statuses
         run: |
           mkdir -p hf-ci/checks hf-ci/data hf-ci/report
-          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
-            --dir hf-ci/checks -p "HF-Check-accelerate-*" || true
-          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
-            --dir hf-ci/data -p "HF-Data-accelerate-*" || true
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" > hf-ci/jobs.json || true
       - name: Render Accelerate UT report
         id: summary

@@ -340,13 +340,12 @@ jobs:
       - name: Prepare Transformers
         run: |
           cd transformers
-          # Pin upper bounds compatible with transformers v4.51.x (numpy<2, pandas<3, sentencepiece<=0.2.0, timm<=1.0.11).
+          # Pin upper bounds compatible with transformers v4.51.x (numpy<2, pandas<3, timm<=1.0.11).
           uv pip install \
             "accelerate==${ACCELERATE_VER}" \
             "datasets==${DATASETS_VER}" \
             "pyarrow<20" \
             "pandas<3" \
-            "sentencepiece<=0.2.0" \
             "timm<=1.0.11" \
             -e . \
             -e ".[dev-torch,testing,video]"
@@ -491,14 +490,23 @@ jobs:
         with:
           path: torch-xpu-ops
           sparse-checkout: .github
-      - name: Download shard check & data artifacts
+      - name: Download shard check artifacts
         continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'HF-Check-transformers-*'
+          path: hf-ci/checks
+          merge-multiple: false
+      - name: Download shard data artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'HF-Data-transformers-*'
+          path: hf-ci/data
+          merge-multiple: false
+      - name: Fetch workflow job statuses
         run: |
           mkdir -p hf-ci/checks hf-ci/data hf-ci/report
-          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
-            --dir hf-ci/checks -p "HF-Check-transformers-*" || true
-          gh --repo "${GITHUB_REPOSITORY}" run download "${GITHUB_RUN_ID}" \
-            --dir hf-ci/data -p "HF-Data-transformers-*" || true
           gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" > hf-ci/jobs.json || true
       - name: Render Transformers UT report
         id: summary

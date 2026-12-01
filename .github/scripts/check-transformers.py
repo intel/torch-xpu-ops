@@ -66,8 +66,12 @@ failing_cases = {
         'test_call_numpy': { 'cuda': 'failed' },
         'test_call_pil': { 'cuda': 'failed' },
         'test_call_pytorch': { 'cuda': 'failed' },
+        'test_call_segmentation_maps': { 'cuda': 'failed' },
         'test_reduce_labels': { 'cuda': 'failed' },
-        'test_segmentation_maps': { 'flaky': True, 'cuda': 'failed' },
+    },
+    # sentencepiece >=0.2.1 raises ValueError instead of TypeError on Load(None)
+    'tests.models.bert.test_tokenization_bert.BertTokenizationTest': {
+        'test_tokenizer_mismatch_warning': { 'cuda': 'failed' },
     },
     'tests.models.detr.test_image_processing_detr.DetrImageProcessingTest': {
         'test_fast_is_faster_than_slow': { 'flaky': True },
@@ -76,8 +80,8 @@ failing_cases = {
         'test_call_numpy': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pil': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pytorch': { 'flaky': True, 'cuda': 'failed' },
+        'test_call_segmentation_maps': { 'cuda': 'failed' },
         'test_reduce_labels': { 'cuda': 'failed' },
-        'test_segmentation_maps': { 'flaky': True, 'cuda': 'failed' },
     },
     'tests.models.dpt.test_modeling_dpt_auto_backbone.DPTModelTest': {
         'test_batching_equivalence': { 'flaky': True, 'cuda': 'passed' },
@@ -87,6 +91,10 @@ failing_cases = {
     },
     'tests.models.git.test_modeling_git.GitModelTest': {
         'test_generate_continue_from_past_key_values': { 'flaky': True, 'cuda': 'passed' },
+    },
+    # torchvision >=0.30 fast resize rounding differs slightly from PIL slow processor (0.0021 vs 0.001)
+    'tests.models.got_ocr2.test_image_processing_got_ocr2.GotOcr2ProcessingTest': {
+        'test_slow_fast_equivalence_crop_to_patches': { 'flaky': True, 'cuda': 'failed' },
     },
     'tests.models.informer.test_modeling_informer.InformerModelTest': {
         # v4.51.0 (regression)
@@ -120,11 +128,12 @@ failing_cases = {
         'test_call_numpy': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pil': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pytorch': { 'flaky': True, 'cuda': 'failed' },
+        'test_call_segmentation_maps': { 'cuda': 'failed' },
         'test_reduce_labels': { 'flaky': True, 'cuda': 'failed' },
-        'test_segmentation_maps': { 'flaky': True, 'cuda': 'failed' },
     },
     # Upstream hf-internal-testing/fixtures_docvqa removed nougat_pdf.png (HTTP 404 EntryNotFoundError)
     'tests.models.nougat.test_image_processing_nougat.NougatImageProcessingTest': {
+        'test_crop_margin_equality_cv2_python': { 'cuda': 'failed' },
         'test_expected_output': { 'cuda': 'failed' },
     },
     'tests.models.pix2struct.test_modeling_pix2struct.Pix2StructModelTest': {
@@ -132,8 +141,11 @@ failing_cases = {
         'test_new_cache_format_1': { 'cuda': 'passed' },
         'test_new_cache_format_2': { 'cuda': 'passed' },
     },
-    # torchvision >=0.30 fast bilinear resize rounding differs slightly from PIL slow processor (0.00159 vs 0.001)
+    # torchvision >=0.30 fast bilinear resize rounding differs slightly from PIL slow processor
     'tests.models.pixtral.test_image_processing_pixtral.PixtralImageProcessingTest': {
+        'test_slow_fast_equivalence_batched': { 'flaky': True, 'cuda': 'failed' },
+    },
+    'tests.models.qwen2_vl.test_image_processing_qwen2_vl.Qwen2VLImageProcessingTest': {
         'test_slow_fast_equivalence_batched': { 'flaky': True, 'cuda': 'failed' },
     },
     'tests.models.roberta.test_modeling_roberta.RobertaModelTest': {
@@ -158,8 +170,8 @@ failing_cases = {
         'test_call_numpy': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pil': { 'flaky': True, 'cuda': 'failed' },
         'test_call_pytorch': { 'flaky': True, 'cuda': 'failed' },
+        'test_call_segmentation_maps': { 'cuda': 'failed' },
         'test_reduce_labels': { 'cuda': 'failed' },
-        'test_segmentation_maps': { 'flaky': True, 'cuda': 'failed' },
     },
     'tests.models.speecht5.test_modeling_speecht5.SpeechT5ForTextToSpeechIntegrationTests': {
         'test_batch_generation': { 'cuda': 'passed' },
@@ -202,6 +214,9 @@ failing_cases = {
     'tests.pipelines.test_pipelines_zero_shot_image_classification.ZeroShotImageClassificationPipelineTests': {
         'test_small_model_pt': { 'cuda': 'failed' },
         'test_small_model_pt_fp16': { 'cuda': 'failed' },
+    },
+    'tests.test_pipeline_mixin.AudioClassificationPipelineTests': {
+        'test_small_model_pt_fp16': { 'cuda': 'failed', 'link': 'https://github.com/huggingface/transformers/issues/36340' },
     },
     'tests.test_pipeline_mixin.AutomaticSpeechRecognitionPipelineTests': {
         'test_small_model_pt': { 'flaky': True },
