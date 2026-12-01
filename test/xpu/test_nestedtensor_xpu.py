@@ -15,16 +15,13 @@ import torch.nn.functional as F
 from torch.testing._internal.common_cuda import SM70OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
-    dtypesIfXPU,
     instantiate_device_type_tests,
-    onlyOn,
-    skipCUDAIf,
+    onlyAccelerator,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     run_tests,
     serialTest,
-    skipIfTorchDynamo,
     skipIfXpu,
     xfailIfTorchDynamo,
 )
@@ -36,9 +33,6 @@ except Exception:
 
 with XPUImportCtx(False):
     from test_nestedtensor import (
-        convert_jagged_to_nested_tensor,
-        convert_nt_to_jagged,
-        get_tolerances,
         TestNestedInt,
         TestNestedTensor,
         TestNestedTensorAutograd,
@@ -67,19 +61,6 @@ TestNestedTensorSubclass.test_pin_memory = retarget_outermost_onlycuda_to_onlyon
     TestNestedTensorSubclass.test_pin_memory
 )
 
-# ======================================================================
-# dtypesIfXPU decorator additions
-# ======================================================================
-
-TestNestedTensorDeviceType.test_layer_norm = dtypesIfXPU(torch.float, torch.half)(
-    TestNestedTensorDeviceType.test_layer_norm
-)
-TestNestedTensorDeviceType.test_layer_norm_breaking = dtypesIfXPU(
-    torch.float, torch.half
-)(TestNestedTensorDeviceType.test_layer_norm_breaking)
-TestNestedTensorSubclass.test_sdpa = dtypesIfXPU(torch.bfloat16)(
-    TestNestedTensorSubclass.test_sdpa
-)
 
 # ======================================================================
 # XPU skips
@@ -94,9 +75,6 @@ TestNestedTensorSubclass.test_sdpa_with_packed_in_proj = skipIfXpu(
 TestNestedTensorSubclass.test_sdpa_flop_counter = skipIfXpu(
     msg="XPU does not support NestedTensor SDPA flop-counter coverage in this test."
 )(TestNestedTensorSubclass.test_sdpa_flop_counter)
-TestNestedTensorSubclass.test_dummy_mha_with_nt = skipIfXpu(
-    msg="XPU does not support NestedTensor for SDPA operations."
-)(TestNestedTensorSubclass.test_dummy_mha_with_nt)
 
 
 # ======================================================================
@@ -104,7 +82,7 @@ TestNestedTensorSubclass.test_dummy_mha_with_nt = skipIfXpu(
 # ======================================================================
 
 
-@onlyOn(["cuda", "xpu"])
+@onlyAccelerator
 @dtypes(torch.float32)
 @serialTest()
 def _test_linear_backward_memory_usage(self, device, dtype):
@@ -140,7 +118,7 @@ TestNestedTensorSubclass.test_linear_backward_memory_usage = (
 
 
 @xfailIfTorchDynamo
-@onlyOn(["cuda", "xpu"])
+@onlyAccelerator
 def _test_jagged_layout_construction_with_pinned_memory(self, device):
     for tensor_list in self._get_example_tensor_lists():
         nt = torch.nested.nested_tensor(
@@ -177,8 +155,8 @@ TestNestedTensorSubclass.test_jagged_layout_construction_with_pinned_memory = (
 )
 
 
-@onlyOn(["cuda", "xpu"])
 @dtypes(torch.double, torch.half)
+@onlyAccelerator
 def _test_device_dtype_transfer_updates_offsets(self, device, dtype):
     for tensor_list in self._get_example_tensor_lists():
         orig_device = torch.device("cpu")
@@ -197,111 +175,6 @@ def _test_device_dtype_transfer_updates_offsets(self, device, dtype):
 TestNestedTensorSubclass.test_device_dtype_transfer_updates_offsets = (
     _test_device_dtype_transfer_updates_offsets
 )
-
-
-@skipIfTorchDynamo("SDPA test compiles internally")
-@skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-@onlyOn(["cuda", "xpu"])
-@dtypes(torch.bfloat16)
-def _test_sdpa_backwards(self, device, dtype):
-    values = torch.randn(9, 3, 256, requires_grad=True, device=device, dtype=dtype)
-    offsets = torch.tensor([0, 1, 3, 5, 9], device=device, dtype=torch.int64)
-
-    @torch.compile
-    def f(values, offsets):
-        nt = convert_jagged_to_nested_tensor(values, offsets, max_length=4)
-        nt = nt.transpose(-2, -3)
-        # purposefully graph break to trigger view replay for subclass view input
-        torch.tensor(1).item()
-        output = F.scaled_dot_product_attention(nt, nt, nt).transpose(-2, -3)
-        return convert_nt_to_jagged(output)
-
-    output = f(values, offsets)
-    output.sum().backward()
-    self.assertEqual(values.grad, torch.ones_like(values))
-
-
-TestNestedTensorSubclass.test_sdpa_backwards = _test_sdpa_backwards
-
-
-@skipIfTorchDynamo("SDPA test compiles internally")
-@skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-@onlyOn(["cuda", "xpu"])
-@dtypes(torch.bfloat16)
-def _test_sdpa_compile(self, device, dtype):
-    batch_size = 1
-    emb_dims = 1024
-    n_heads = 8
-    head_dims = emb_dims // n_heads
-
-    sen1 = torch.randn(11, emb_dims, dtype=dtype, device=device)
-    sen2 = torch.randn(13, emb_dims, dtype=dtype, device=device)
-
-    query = torch.nn.Linear(emb_dims, emb_dims, bias=False, device=device, dtype=dtype)
-    key = torch.nn.Linear(emb_dims, emb_dims, bias=False, device=device, dtype=dtype)
-    value = torch.nn.Linear(emb_dims, emb_dims, bias=False, device=device, dtype=dtype)
-
-    # Simplest case: 1 sentence, no batching
-    x_d1 = sen1.unsqueeze(0)
-    x_d2 = sen2.unsqueeze(0)
-    x_nt = torch.nested.as_nested_tensor([sen1, sen2], layout=torch.jagged)
-
-    q_d1 = query(x_d1).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-    k_d1 = key(x_d1).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-    v_d1 = value(x_d1).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-    q_d2 = query(x_d2).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-    k_d2 = key(x_d2).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-    v_d2 = value(x_d2).view(batch_size, -1, n_heads, head_dims).transpose(1, 2)
-
-    q_nt = (
-        query(x_nt).view(*x_nt.size()[0:2], n_heads, head_dims).detach().transpose(1, 2)
-    )
-    k_nt = (
-        key(x_nt).view(*x_nt.size()[0:2], n_heads, head_dims).detach().transpose(1, 2)
-    )
-    v_nt = (
-        value(x_nt).view(*x_nt.size()[0:2], n_heads, head_dims).detach().transpose(1, 2)
-    )
-
-    # High Precision Math Reference
-    q_d1_f32 = q_d1.to(torch.float32)
-    k_d1_f32 = k_d1.to(torch.float32)
-    v_d1_f32 = v_d1.to(torch.float32)
-    out_ref = torch.ops.aten._scaled_dot_product_attention_math(
-        q_d1_f32, k_d1_f32, v_d1_f32
-    )[0]
-    # Low Precision Math Reference
-    out_lp_ref = torch.ops.aten._scaled_dot_product_attention_math(q_d1, k_d1, v_d1)[0]
-    output_ref_atol, output_ref_rtol = get_tolerances(
-        out_ref, out_lp_ref, fudge_factor=2
-    )
-
-    attn_d1 = torch.nn.functional.scaled_dot_product_attention(
-        q_d1, k_d1, v_d1
-    ).transpose(1, 2)
-    attn_d2 = torch.nn.functional.scaled_dot_product_attention(
-        q_d2, k_d2, v_d2
-    ).transpose(1, 2)
-
-    compiled_sdpa = torch.compile(torch.nn.functional.scaled_dot_product_attention)
-    attn_nt = compiled_sdpa(q_nt, k_nt, v_nt).transpose(1, 2)
-
-    attn_nts = attn_nt.unbind()
-    self.assertEqual(
-        attn_d1,
-        attn_nts[0].unsqueeze(0),
-        atol=output_ref_atol,
-        rtol=output_ref_rtol,
-    )
-    self.assertEqual(
-        attn_d2,
-        attn_nts[1].unsqueeze(0),
-        atol=output_ref_atol,
-        rtol=output_ref_rtol,
-    )
-
-
-TestNestedTensorSubclass.test_sdpa_compile = _test_sdpa_compile
 
 
 # ======================================================================
