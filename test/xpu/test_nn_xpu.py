@@ -6674,6 +6674,88 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                     exact_dtype=False,
                 )
 
+    @onlyOn(["cuda", "xpu"])
+    def test_batchnorm_backward_channels_last(self):
+        """Cover the 1-D grid-stride channels-last backward elementwise kernel.
+
+        Shapes cover aligned C, even non-aligned C, odd C with odd total
+        element count (vec2 wrap-around + scalar tail), and C >= 1024
+        (non-SLM path).  storage_offset=1 on input / grad_output exercises
+        the unaligned scalar fallback.  weight=None and mixed fp32-weight
+        cover the dispatch branches.
+        """
+        shapes = [
+            (2, 32, 5, 5),     # aligned C
+            (2, 24, 7, 7),     # even non-aligned C
+            (3, 27, 3, 3),     # odd C, odd total -> wrap-around + tail
+            (1, 61, 3, 3),     # odd C, odd total
+            (2, 1026, 3, 3),   # C >= 1024 -> non-SLM vec2
+            (1, 1025, 3, 3),   # odd C >= 1024 -> scalar
+        ]
+        dtypes = [torch.float32, torch.float16, torch.bfloat16]
+
+        def tol(dt):
+            if dt == torch.float32:
+                return 1e-4, 1e-4
+            if dt == torch.float16:
+                return 2e-3, 2e-3
+            return 2e-2, 2e-2
+
+        def cl_with_offset(src, offset):
+            numel = src.numel()
+            _, C, H, W = src.shape
+            buf = torch.empty(numel + offset, dtype=src.dtype, device=device_type)
+            t = buf.as_strided(src.shape, (H * W * C, 1, W * C, C), offset)
+            t.copy_(src.to(device_type))
+            return t
+
+        for shape in shapes:
+            C = shape[1]
+            for dtype in dtypes:
+                torch.manual_seed(0)
+                x = torch.randn(shape).to(dtype)
+                go = torch.randn(shape).to(dtype)
+                w = (torch.arange(C, dtype=torch.float32) / C + 0.5)
+                b = torch.randn(C)
+
+                for in_off, go_off in [(0, 0), (1, 0), (0, 1)]:
+                    for weight_kind in ["same", "none", "mixed"]:
+                        with self.subTest(
+                            shape=shape, dtype=dtype,
+                            in_off=in_off, go_off=go_off, weight=weight_kind,
+                        ):
+                            x_ref = x.double().requires_grad_()
+                            w_ref = None if weight_kind == "none" else w.double()
+                            b_ref = None if weight_kind == "none" else b.double()
+                            out = F.batch_norm(
+                                x_ref, None, None, w_ref, b_ref,
+                                training=True, eps=1e-5,
+                            )
+                            out.backward(go.double())
+                            ref_grad = x_ref.grad
+
+                            xx = cl_with_offset(x, in_off).requires_grad_()
+                            gx = cl_with_offset(go, go_off)
+                            if weight_kind == "none":
+                                ww = None
+                                bb = None
+                            elif weight_kind == "mixed":
+                                ww = w.to(device_type).float()
+                                bb = b.to(device_type).float()
+                            else:
+                                ww = w.to(dtype).to(device_type)
+                                bb = b.to(dtype).to(device_type)
+
+                            out = F.batch_norm(
+                                xx, None, None, ww, bb,
+                                training=True, eps=1e-5,
+                            )
+                            out.backward(gx)
+                            atol, rtol = tol(dtype)
+                            self.assertEqual(
+                                xx.grad.cpu().double(), ref_grad, atol=atol, rtol=rtol,
+                            )
+
     def test_pairwise_distance(self):
         input1 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
         input2 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
