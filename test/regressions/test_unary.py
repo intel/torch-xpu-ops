@@ -9,7 +9,17 @@
 # Owner(s): ["module: intel"]
 import numpy as np
 import torch
-from torch.testing._internal.common_utils import TestCase
+import torch._refs as refs
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import (
+    parametrize,
+    run_tests,
+    subtest,
+    TestCase,
+)
 
 floating_types = [torch.float, torch.half, torch.bfloat16, torch.double]
 integral_types = [
@@ -167,3 +177,37 @@ class TestSimpleUnary(TestCase):
                 self.assertEqual(
                     out.to(torch.complex64).cpu(), ref, rtol=3e-2, atol=3e-2
                 )
+
+
+class TestComplexUnary(TestCase):
+    @dtypes(torch.complex32, torch.bcomplex32, torch.complex64, torch.complex128)
+    @parametrize("real", [501.0, 1001.2, 13437.7, 3000.0])
+    @parametrize(
+        "op,real_sign",
+        [
+            subtest((torch.exp, -1), name="exp"),
+            subtest((refs.sigmoid, 1), name="reference_sigmoid"),
+        ],
+    )
+    def test_complex_exp_infinite_phase(self, device, dtype, real, op, real_sign):
+        x = torch.tensor(
+            [
+                complex(real_sign * real, float("-inf")),
+                complex(real_sign * real, float("inf")),
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        actual = op(x)
+        self.assertEqual(actual.dtype, dtype)
+        expected = torch.full_like(actual.real, float("nan"))
+        self.assertEqual(actual.real, expected, equal_nan=True)
+        self.assertEqual(actual.imag, expected, equal_nan=True)
+
+
+instantiate_device_type_tests(
+    TestComplexUnary, globals(), only_for="xpu", allow_xpu=True
+)
+
+if __name__ == "__main__":
+    run_tests()
