@@ -56,21 +56,33 @@ struct SigmoidFunctor {
 };
 
 template <typename scalar_t, int width>
-class DensePackedSigmoidKernel;
-
-template <typename scalar_t, int width>
-void launch_dense_sigmoid(TensorIteratorBase& iter) {
-  using func_t = SigmoidFunctor<scalar_t>;
+struct DensePackedSigmoidKernel {
   using element_t = std::conditional_t<
       std::is_same_v<scalar_t, at::Half>,
       sycl::half,
       sycl::ext::oneapi::bfloat16>;
   using pack_t = sycl::vec<element_t, width>;
+
+  const pack_t* input;
+  pack_t* output;
+
+  SYCL_REQD_SUB_GROUP_SIZE(32)
+  void operator()(sycl::nd_item<1> item) const {
+    const uint32_t i = item.get_global_linear_id();
+    const sycl::vec<float, width> one(1.0f);
+    const auto y = one / (one + sycl::exp(-input[i].template convert<float>()));
+    output[i] = y.template convert<element_t, sycl::rounding_mode::rte>();
+  }
+};
+
+template <typename scalar_t, int width>
+bool launch_dense_sigmoid(TensorIteratorBase& iter) {
+  using func_t = SigmoidFunctor<scalar_t>;
+  using kernel_t = DensePackedSigmoidKernel<scalar_t, width>;
+  using pack_t = typename kernel_t::pack_t;
   at::detail::Array<char*, 2> data;
   data[0] = static_cast<char*>(iter.data_ptr(0));
   data[1] = static_cast<char*>(iter.data_ptr(1));
-  const int aligned_width =
-      std::min(width, memory::can_vectorize_up_to<func_t>(data));
   // Keep SG32 and WG64 fixed across both widths: width 4 with SG32 processes
   // 128 elements (256 B) per subgroup and WG64 divides shapes down to 256.
   constexpr int subgroup = 32;
@@ -78,54 +90,38 @@ void launch_dense_sigmoid(TensorIteratorBase& iter) {
   const auto n = iter.numel();
   const auto* device = at::xpu::getDeviceProperties(iter.device(0).index());
   const auto& sizes = device->sub_group_sizes;
-  if (aligned_width < width || n % (group * width) != 0 ||
-      device->max_work_group_size < group ||
+  if (memory::can_vectorize_up_to<func_t>(data) < width ||
+      n % (group * width) != 0 || device->max_work_group_size < group ||
       std::find(sizes.begin(), sizes.end(), subgroup) == sizes.end()) {
-    launch_vectorized_kernel(
-        n, func_t{}, data, TrivialOffsetCalculator<1>{}, aligned_width);
-    return;
+    return false;
   }
-  const auto* input = reinterpret_cast<const pack_t*>(data[1]);
-  auto* output = reinterpret_cast<pack_t*>(data[0]);
-  getCurrentSYCLQueue().parallel_for<DensePackedSigmoidKernel<scalar_t, width>>(
-      sycl::nd_range<1>(n / width, group),
-      [=](sycl::nd_item<1> item) SYCL_REQD_SUB_GROUP_SIZE(subgroup) {
-        const uint32_t i = item.get_global_linear_id();
-        const sycl::vec<float, width> one(1.0f);
-        const auto y =
-            one / (one + sycl::exp(-input[i].template convert<float>()));
-        output[i] = y.template convert<element_t, sycl::rounding_mode::rte>();
-      });
+  sycl_kernel_submit(
+      n / width,
+      group,
+      getCurrentSYCLQueue(),
+      kernel_t{
+          reinterpret_cast<const pack_t*>(data[1]),
+          reinterpret_cast<pack_t*>(data[0])});
+  return true;
 }
 
 template <typename scalar_t>
 bool try_packed_sigmoid(TensorIteratorBase& iter) {
   using func_t = SigmoidFunctor<scalar_t>;
-#if !defined(SYCL_EXT_ONEAPI_BFLOAT16_MATH_FUNCTIONS)
-  // c10 uses software BF16 conversion with this toolchain.
-  if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+  if (iter.numel() == 0 || !iter.is_contiguous() ||
+      !iter.can_use_32bit_indexing() || !iter.device(0).is_xpu() ||
+      !iter.device(1).is_xpu() || needs_dynamic_casting<func_t>::check(iter)) {
     return false;
-  } else
-#endif
-  {
-    if (iter.numel() == 0 || !iter.is_contiguous() ||
-        !iter.can_use_32bit_indexing() || !iter.device(0).is_xpu() ||
-        !iter.device(1).is_xpu() ||
-        needs_dynamic_casting<func_t>::check(iter)) {
-      return false;
-    }
-    const auto n = iter.numel();
-    // A full device wave processes `width * wave` elements. Use width 2 up to
-    // 2.75 * wave (11/4, empirical crossover before width 4 wins) so small
-    // tensors keep the GPU full, and width 4 above.
-    const int64_t wave = getDeviceMaxWorkItems();
-    if (n <= 11 * wave / 4) {
-      launch_dense_sigmoid<scalar_t, 2>(iter);
-    } else {
-      launch_dense_sigmoid<scalar_t, 4>(iter);
-    }
-    return true;
   }
+  const auto n = iter.numel();
+  // A full device wave processes `width * wave` elements. Use width 2 up to
+  // 2.75 * wave (11/4, empirical crossover before width 4 wins) so small
+  // tensors keep the GPU full, and width 4 above.
+  const int64_t wave = getDeviceMaxWorkItems();
+  if (n <= 11 * wave / 4) {
+    return launch_dense_sigmoid<scalar_t, 2>(iter);
+  }
+  return launch_dense_sigmoid<scalar_t, 4>(iter);
 }
 
 void sigmoid_kernel(TensorIteratorBase& iter) {
@@ -133,9 +129,12 @@ void sigmoid_kernel(TensorIteratorBase& iter) {
       iter.common_dtype(),
       "sigmoid_xpu",
       AT_WRAP([&]() {
-        if constexpr (
-            std::is_same_v<scalar_t, at::Half> ||
-            std::is_same_v<scalar_t, at::BFloat16>) {
+        constexpr bool can_pack = std::is_same_v<scalar_t, at::Half>
+#if defined(SYCL_EXT_ONEAPI_BFLOAT16_MATH_FUNCTIONS)
+            || std::is_same_v<scalar_t, at::BFloat16>
+#endif
+            ;
+        if constexpr (can_pack) {
           if (try_packed_sigmoid<scalar_t>(iter)) {
             return;
           }

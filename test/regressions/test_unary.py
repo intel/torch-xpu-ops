@@ -99,8 +99,15 @@ class TestSimpleUnary(TestCase):
     @Dtypes([torch.float16, torch.bfloat16])
     def test_sigmoid_low_precision_opmath(self, dtype):
         bits = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16)
-        values = bits.view(dtype).xpu().repeat(3)
-        for numel, offset in [(32768, 0), (65536, 0), (65536, 2), (196608, 0)]:
+        values = bits.view(dtype).xpu().repeat(65)
+        for numel, offset in [
+            (32768, 0),
+            (65536, 0),
+            (65535, 0),
+            (65536, 1),
+            (4194304, 0),
+            (4194304, 2),
+        ]:
             with self.subTest(dtype=dtype, numel=numel, offset=offset):
                 x = values[offset : offset + numel]
                 expected = x.float().sigmoid().to(dtype)
