@@ -456,7 +456,7 @@ def promote(repo, pr_number):
         else:
             # Once per commit; ut-check sets `bot-ut-check` if unrelated and reruns this.
             comment_once(repo, pr_number, sha, "ut-check",
-                         f"{BOT_COMMAND} ut-check\n\n_Automated: if these UT failures are unrelated, they stop blocking._")
+                         f"{BOT_COMMAND} ut-check\n\n_Automated ut-check (if these UT failures are unrelated, they stop blocking)._")
     if blockers:
         print("CI blocks promotion:\n  " + "\n  ".join(blockers))
         shown = "\n".join(f"- {b}" for b in blockers[:30])

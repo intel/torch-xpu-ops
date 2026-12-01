@@ -31,8 +31,10 @@ permissions:
 # The gate's automatic `@torchxpubot review` (bot_review_label.yml, marked by its
 # `_Automated review (` footer) queues apart from other commands, so a push
 # cannot replace a pending maintainer command such as `merge` or `rebase`.
+# Its automatic `@torchxpubot ut-check` (bot_review_promote.py, `_Automated ut-check (`)
+# queues apart for the same reason.
 concurrency:
-  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || contains(github.event.comment.body, '_Automated review (') && '-auto-review' || '' }}
+  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || contains(github.event.comment.body, '_Automated review (') && '-auto-review' || contains(github.event.comment.body, '_Automated ut-check (') && '-auto-ut-check' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -1394,9 +1396,8 @@ jobs:
             });
             // Read by bot_review_promote.py; only success is written, so it never blocks merging.
             if (parseGate(result.result) === 'unrelated') {
-              const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} })).data;
               await github.rest.repos.createCommitStatus({
-                ...context.repo, sha: pr.head.sha, context: 'bot-ut-check', target_url: jobUrl,
+                ...context.repo, sha: '${{ steps.collect.outputs.head_sha }}', context: 'bot-ut-check', target_url: jobUrl,
                 state: 'success', description: 'New UT failures judged unrelated to the PR'
               });
             }
