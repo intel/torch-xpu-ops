@@ -166,9 +166,15 @@ runs:
           git clone https://github.com/pytorch/benchmark benchmark
           cd benchmark
           git checkout ${TORCHBENCH_COMMIT_ID}
-          # newer PyTorch drops torch.jit.interface; fall back to a no-op decorator
-          grep -rlE '^\s*@torch\.jit\.interface\s*$' torchbenchmark | xargs -r sed -i -E \
-            's/^(\s*)@torch\.jit\.interface\s*$/\1@getattr(torch.jit, "interface", lambda c: c)/'
+          # newer PyTorch drops torch.jit.interface and torch.jit.script; fall back to a no-op decorator
+          grep -rlE '^\s*@torch\.jit\.(interface|script)\s*$' torchbenchmark | xargs -r sed -i -E \
+            's/^(\s*)@torch\.jit\.(interface|script)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
+          # locate effdet via importlib so timm_efficientdet/install.py does not import unpatched @torch.jit.script
+          if [ -f torchbenchmark/models/timm_efficientdet/install.py ];then
+            sed -i -e 's/import effdet/import importlib.util/' \
+                   -e 's/effdet\.__file__/importlib.util.find_spec("effdet").origin/' \
+              torchbenchmark/models/timm_efficientdet/install.py
+          fi
           # torchbench carries its own transformers/timm pins, drop them for the pytorch ones
           sed -i -E '/^[[:space:]]*(pynvml|transformers|timm)([[:space:]]*[<>=!~;[].*)?[[:space:]]*$/d' requirements.txt
           # Work around legacy deps (e.g. visdom) that still import
@@ -185,6 +191,13 @@ runs:
             python install.py ${models}
           else
             python install.py --continue_on_fail $(echo "${MODEL_ONLY_NAME}" |sed 's/,/ /g')
+          fi
+          # newer PyTorch drops torch.jit.script; patch module-level uses in torchbench model deps
+          mapfile -t JIT_PATCH_DIRS < <(python -c 'import importlib.util, os, pathlib; os.chdir("/tmp"); [print(pathlib.Path(s.origin).parent) for p in ("detectron2", "fvcore", "effdet", "diffusers") if (s := importlib.util.find_spec(p)) and s.origin]')
+          if [ "${#JIT_PATCH_DIRS[@]}" -gt 0 ];then
+            grep -rlE '^\s*@torch\.jit\.script\s*$|^[[:alpha:]_][[:alnum:]_]*(\s*:[^=]+)?\s*=\s*torch\.jit\.script\(' "${JIT_PATCH_DIRS[@]}" | xargs -r sed -i -E \
+              -e 's/^(\s*)@torch\.jit\.script\s*$/\1@getattr(torch.jit, "script", lambda f: f)/' \
+              -e 's/^([[:alpha:]_][[:alnum:]_]*(\s*:[^=]+)?\s*=\s*)torch\.jit\.script\(/\1getattr(torch.jit, "script", lambda f: f)(/'
           fi
           echo "PYTHONPATH=${PWD}:${PYTHONPATH}" >> ${GITHUB_ENV}
           # for dlrm
