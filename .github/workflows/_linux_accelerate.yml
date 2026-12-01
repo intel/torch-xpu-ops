@@ -92,6 +92,7 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/mem --device=/dev/dri
               --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+              --ulimit nofile=65536:65536
               -e ZE_AFFINITY_MASK
       env:
         WORK_DIR: 'accelerate'
@@ -121,11 +122,27 @@ jobs:
             SUDO=""
             [ "$(id -u)" -eq 0 ] || SUDO="sudo"
             ${SUDO} mkdir -p /etc/apt/apt.conf.d
-            printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' \
+            printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\nAcquire::http::Pipeline-Depth "0";\n' \
               | ${SUDO} tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
-            for src_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            for src_file in /etc/apt/sources.list.d/*.sources; do
               if [ -f "${src_file}" ]; then
-                ${SUDO} sed -i 's|http://\(archive\.ubuntu\.com\|security\.ubuntu\.com\)|https://\1|g' "${src_file}" || true
+                sed -e 's|http://archive.ubuntu.com/ubuntu/|http://archive.ubuntu.com/ubuntu|g' \
+                    -e 's|http://security.ubuntu.com/ubuntu/|http://security.ubuntu.com/ubuntu|g' \
+                    -e 's|http://archive.ubuntu.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/|g' \
+                    -e 's|http://security.ubuntu.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/|g' \
+                    "${src_file}" > /tmp/apt_src.tmp
+                ${SUDO} cp /tmp/apt_src.tmp "${src_file}"
+                rm -f /tmp/apt_src.tmp
+                grep -n "URIs:" "${src_file}" || true
+              fi
+            done
+            for src_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+              if [ -f "${src_file}" ]; then
+                sed -e 's|http://archive.ubuntu.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu|g' \
+                    -e 's|http://security.ubuntu.com/ubuntu|https://mirrors.edge.kernel.org/ubuntu|g' \
+                    "${src_file}" > /tmp/apt_src.tmp
+                ${SUDO} cp /tmp/apt_src.tmp "${src_file}"
+                rm -f /tmp/apt_src.tmp
               fi
             done
           fi

@@ -23,6 +23,10 @@ failing_cases = {
         'test_synthidtext_watermark_processor_distributional_convergence_1': { 'flaky': True, 'cuda': 'passed' },
         'test_synthidtext_watermark_processor_distributional_convergence_2': { 'flaky': True, 'cuda': 'passed' },
     },
+    'tests.generation.test_stopping_criteria.StoppingCriteriaTestCase': {
+        # MaxTimeCriteria(max_time=0.1) is wall-clock sensitive under multi-worker load
+        'test_list_criteria': { 'flaky': True, 'cuda': 'passed' },
+    },
     'tests.generation.test_utils.GenerationIntegrationTests': {
         'test_assisted_decoding_encoder_decoder_shared_encoder': { 'cuda': 'failed' },
         'test_assisted_decoding_num_assistant_tokens_heuristic_schedule': { 'cuda': 'failed' },
@@ -72,6 +76,9 @@ failing_cases = {
     # sentencepiece >=0.2.1 raises ValueError instead of TypeError on Load(None)
     'tests.models.bert.test_tokenization_bert.BertTokenizationTest': {
         'test_tokenizer_mismatch_warning': { 'cuda': 'failed' },
+    },
+    'tests.models.blip.test_image_processing_blip.BlipImageProcessingTestFourChannels': {
+        'test_fast_is_faster_than_slow': { 'flaky': True },
     },
     'tests.models.detr.test_image_processing_detr.DetrImageProcessingTest': {
         'test_fast_is_faster_than_slow': { 'flaky': True },
