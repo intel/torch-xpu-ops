@@ -79,6 +79,7 @@ jobs:
   tests:
     needs: config
     runs-on: ${{ needs.config.outputs.runner }}
+    timeout-minutes: 120
     container:
       image: ${{ needs.config.outputs.image }}
       volumes:
@@ -133,11 +134,13 @@ jobs:
           echo "pip installed packages:"
           uv pip list | tee ${{ github.workspace }}/$WORK_DIR/tests_log/pip_list.txt
           echo "lspci gpu devices:"
-          lspci -d ::0380 | tee ${{ github.workspace }}/$WORK_DIR/tests_log/lspci_0380.txt
+          { lspci -d ::0300 || true; lspci -d ::0380 || true; } | tee ${{ github.workspace }}/$WORK_DIR/tests_log/lspci_0380.txt
           echo "GPU render nodes:"
-          cat /sys/class/drm/render*/device/device | tee ${{ github.workspace }}/$WORK_DIR/tests_log/device_IDs.txt
+          (cat /sys/class/drm/render*/device/device 2>/dev/null || true) | tee ${{ github.workspace }}/$WORK_DIR/tests_log/device_IDs.txt
           echo "xpu-smi output:"
-          xpu-smi discovery -y --json --dump -1
+          if command -v xpu-smi >/dev/null 2>&1; then
+            xpu-smi discovery --json --dump -1 2>/dev/null || xpu-smi discovery -y --json --dump -1 || true
+          fi
       - name: Sanity check installed packages
         run: |
           # Use latest pytest
@@ -197,4 +200,6 @@ jobs:
         if: ${{ always() }}
         run: |
           # Runner user's uid differs per node; /__e is its read-only externals mount.
-          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          if [ -e /__e ]; then
+            chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          fi
