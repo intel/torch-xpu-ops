@@ -6675,22 +6675,14 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                 )
 
     @onlyOn(["cuda", "xpu"])
-    def test_batchnorm_backward_channels_last(self):
-        """Cover the 1-D grid-stride channels-last backward elementwise kernel.
-
-        Shapes cover aligned C, even non-aligned C, odd C with odd total
-        element count (vec2 wrap-around + scalar tail), and C >= 1024
-        (non-SLM path).  storage_offset=1 on input / grad_output exercises
-        the unaligned scalar fallback.  weight=None and mixed fp32-weight
-        cover the dispatch branches.
-        """
+    def test_batchnorm_backward_channels_last(self, device):
         shapes = [
-            (2, 32, 5, 5),  # aligned C
-            (2, 24, 7, 7),  # even non-aligned C
-            (3, 27, 3, 3),  # odd C, odd total -> wrap-around + tail
-            (1, 61, 3, 3),  # odd C, odd total
-            (2, 1026, 3, 3),  # C >= 1024 -> non-SLM vec2
-            (1, 1025, 3, 3),  # odd C >= 1024 -> scalar
+            (2, 32, 5, 5),
+            (2, 24, 7, 7),
+            (3, 27, 3, 3),
+            (1, 61, 3, 3),
+            (2, 1026, 3, 3),
+            (1, 1025, 3, 3),
         ]
         dtypes = [torch.float32, torch.float16, torch.bfloat16]
 
@@ -6704,9 +6696,9 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
         def cl_with_offset(src, offset):
             numel = src.numel()
             _, C, H, W = src.shape
-            buf = torch.empty(numel + offset, dtype=src.dtype, device=device_type)
+            buf = torch.empty(numel + offset, dtype=src.dtype, device=device)
             t = buf.as_strided(src.shape, (H * W * C, 1, W * C, C), offset)
-            t.copy_(src.to(device_type))
+            t.copy_(src.to(device))
             return t
 
         for shape in shapes:
@@ -6738,6 +6730,38 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                                 b_ref,
                                 training=True,
                                 eps=1e-5,
+                            )
+                            out.backward(go.double())
+                            ref_grad = x_ref.grad
+
+                            xx = cl_with_offset(x, in_off).requires_grad_()
+                            gx = cl_with_offset(go, go_off)
+                            if weight_kind == "none":
+                                ww = None
+                                bb = None
+                            elif weight_kind == "mixed":
+                                ww = w.to(device).float()
+                                bb = b.to(device).float()
+                            else:
+                                ww = w.to(dtype).to(device)
+                                bb = b.to(dtype).to(device)
+
+                            out = F.batch_norm(
+                                xx,
+                                None,
+                                None,
+                                ww,
+                                bb,
+                                training=True,
+                                eps=1e-5,
+                            )
+                            out.backward(gx)
+                            atol, rtol = tol(dtype)
+                            self.assertEqual(
+                                xx.grad.cpu().double(),
+                                ref_grad,
+                                atol=atol,
+                                rtol=rtol,
                             )
                             out.backward(go.double())
                             ref_grad = x_ref.grad
