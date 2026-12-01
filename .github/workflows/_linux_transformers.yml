@@ -283,6 +283,18 @@ jobs:
             echo "RUNNER=${RUNNER_LABEL}"
             echo "STATUS=started"
           } > "${GITHUB_WORKSPACE}/hf_data/hf_meta.env"
+          if [ -f /.dockerenv ]; then
+            SUDO=""
+            [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+            ${SUDO} mkdir -p /etc/apt/apt.conf.d
+            printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' \
+              | ${SUDO} tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+            for src_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              if [ -f "${src_file}" ]; then
+                ${SUDO} sed -i 's|http://\(archive\.ubuntu\.com\|security\.ubuntu\.com\)|https://\1|g' "${src_file}" || true
+              fi
+            done
+          fi
       - name: Setup gcc
         uses: ./torch-xpu-ops/.github/actions/ci-config
         with:
@@ -311,15 +323,10 @@ jobs:
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
           start_time=$SECONDS
-          while ! ${SUDO} apt-get update; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
-          done
-          start_time=$SECONDS
           # shellcheck disable=SC2086
-          while ! ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
+          while ! (${SUDO} apt-get update && ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}); do
+            sleep 3
+            if (( SECONDS - start_time > 180 )); then exit 1; fi
           done
           start_time=$SECONDS
           while ! git lfs install; do
@@ -439,18 +446,23 @@ jobs:
       - name: Ensure shard crash report and check shard
         if: ${{ always() }}
         run: |
-          python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" mark-shard-crash \
-            --suite transformers \
-            --category "${TEST_CASE}" \
-            --data-dir "${GITHUB_WORKSPACE}/hf_data" \
-            --runner "${RUNNER_LABEL}"
-          python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" check \
-            --suite transformers \
-            --category "${TEST_CASE}" \
-            --data "${GITHUB_WORKSPACE}/hf_data" \
-            --out "${GITHUB_WORKSPACE}/hf_check" \
-            --expected-shards "${TEST_CASE}" \
-            --summary "${GITHUB_STEP_SUMMARY}" || echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          if command -v python3 >/dev/null 2>&1; then
+            python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" mark-shard-crash \
+              --suite transformers \
+              --category "${TEST_CASE}" \
+              --data-dir "${GITHUB_WORKSPACE}/hf_data" \
+              --runner "${RUNNER_LABEL}"
+            python3 "${GITHUB_WORKSPACE}/torch-xpu-ops/.github/scripts/hf_ut_results.py" check \
+              --suite transformers \
+              --category "${TEST_CASE}" \
+              --data "${GITHUB_WORKSPACE}/hf_data" \
+              --out "${GITHUB_WORKSPACE}/hf_check" \
+              --expected-shards "${TEST_CASE}" \
+              --summary "${GITHUB_STEP_SUMMARY}" || echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          else
+            echo "STATUS=crashed" >> "${GITHUB_WORKSPACE}/hf_data/hf_meta.env"
+            echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          fi
       - name: Upload shard UT data
         if: ${{ always() }}
         uses: actions/upload-artifact@v7

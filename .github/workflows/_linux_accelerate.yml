@@ -117,6 +117,18 @@ jobs:
             echo "RUNNER=${RUNNER_LABEL}"
             echo "STATUS=started"
           } > "${GITHUB_WORKSPACE}/hf_data/hf_meta.env"
+          if [ -f /.dockerenv ]; then
+            SUDO=""
+            [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+            ${SUDO} mkdir -p /etc/apt/apt.conf.d
+            printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' \
+              | ${SUDO} tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+            for src_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+              if [ -f "${src_file}" ]; then
+                ${SUDO} sed -i 's|http://\(archive\.ubuntu\.com\|security\.ubuntu\.com\)|https://\1|g' "${src_file}" || true
+              fi
+            done
+          fi
       - name: Setup gcc
         uses: ./.github/actions/ci-config
         with:
@@ -233,18 +245,23 @@ jobs:
       - name: Ensure shard crash report
         if: ${{ always() }}
         run: |
-          python3 "${GITHUB_WORKSPACE}/.github/scripts/hf_ut_results.py" mark-shard-crash \
-            --suite accelerate \
-            --category accelerate \
-            --data-dir "${GITHUB_WORKSPACE}/hf_data" \
-            --runner "${RUNNER_LABEL}"
-          python3 "${GITHUB_WORKSPACE}/.github/scripts/hf_ut_results.py" check \
-            --suite accelerate \
-            --category accelerate \
-            --data "${GITHUB_WORKSPACE}/hf_data" \
-            --out "${GITHUB_WORKSPACE}/hf_check" \
-            --expected-shards accelerate \
-            --summary "${GITHUB_STEP_SUMMARY}" || echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          if command -v python3 >/dev/null 2>&1; then
+            python3 "${GITHUB_WORKSPACE}/.github/scripts/hf_ut_results.py" mark-shard-crash \
+              --suite accelerate \
+              --category accelerate \
+              --data-dir "${GITHUB_WORKSPACE}/hf_data" \
+              --runner "${RUNNER_LABEL}"
+            python3 "${GITHUB_WORKSPACE}/.github/scripts/hf_ut_results.py" check \
+              --suite accelerate \
+              --category accelerate \
+              --data "${GITHUB_WORKSPACE}/hf_data" \
+              --out "${GITHUB_WORKSPACE}/hf_check" \
+              --expected-shards accelerate \
+              --summary "${GITHUB_STEP_SUMMARY}" || echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          else
+            echo "STATUS=crashed" >> "${GITHUB_WORKSPACE}/hf_data/hf_meta.env"
+            echo "CHECK_FAILED=1" >> "${GITHUB_ENV}"
+          fi
       - name: Upload Accelerate UT data
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
