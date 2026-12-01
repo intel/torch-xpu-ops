@@ -697,6 +697,110 @@ class ProcessGroupXCCLSplitTest(MultiProcessTestCase):
         self.assertEqual(t, torch.full((8,), float(self.world_size), device="xpu"))
         dist.destroy_process_group()
 
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_group_data_order(self):
+        # all_reduce cannot see rank order; all_gather and broadcast can.
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        position_order = [3, 1, 2, 0]
+        sub = dist.split_group(pg, split_ranks=[position_order])
+        out = [torch.empty(1, device="xpu") for _ in range(self.world_size)]
+        dist.all_gather(
+            out, torch.full((1,), float(self.rank), device="xpu"), group=sub
+        )
+        self.assertEqual(torch.cat(out).tolist(), [float(r) for r in position_order])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=sub)
+        self.assertEqual(t, torch.full_like(t, float(position_order[0])))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_group_non_member(self):
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        sub = dist.split_group(pg, split_ranks=[[0, 1]])
+        if self.rank in (0, 1):
+            t = torch.ones(1, device="xpu")
+            dist.all_reduce(t, group=sub)
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        else:
+            self.assertEqual(sub, c10d.GroupMember.NON_GROUP_MEMBER)
+        # The parent still works after being split.
+        t = torch.ones(1, device="xpu")
+        dist.all_reduce(t)
+        self.assertEqual(t, torch.full_like(t, float(self.world_size)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_child_before_first_collective(self):
+        # A child of an eagerly connected parent connects eagerly, so it can be
+        # split again before running any collective of its own.
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        child = dist.split_group(pg, split_ranks=[[0, 1], [2, 3]])
+        self.assertTrue(child._get_backend(self._xpu_device())._is_initialized())
+        grandchild = dist.split_group(child, split_ranks=[[1, 0]])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=grandchild)
+        self.assertEqual(t, torch.full_like(t, float(self.rank | 1)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_child_of_parent_initialized_by_collective(self):
+        # Without device_id the parent is initialized by its first collective;
+        # its child still connects eagerly and can be split right away.
+        torch.xpu.set_device(self._xpu_device())
+        pg = self._create_process_group_xccl()
+        t = torch.ones(1, device="xpu")
+        dist.all_reduce(t)
+        child = dist.split_group(pg, split_ranks=[[0, 1], [2, 3]])
+        self.assertTrue(child._get_backend(self._xpu_device())._is_initialized())
+        grandchild = dist.split_group(child, split_ranks=[[1, 0]])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=grandchild)
+        self.assertEqual(t, torch.full_like(t, float(self.rank | 1)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_backend_split_with_lazy_parent(self):
+        # Without device_id neither the parent nor the child connects eagerly.
+        torch.xpu.set_device(self._xpu_device())
+        pg = self._create_process_group_xccl()
+        backend = pg._get_backend(self._xpu_device())
+        self.assertFalse(backend._is_initialized())
+        child = backend.split(
+            c10d.distributed_c10d._get_default_store(),
+            [0, 1],
+            c10d.ProcessGroupXCCL.Options(),
+        )
+        self.assertFalse(backend._is_initialized())
+        if self.rank in (0, 1):
+            self.assertFalse(child._is_initialized())
+            t = torch.ones(1, device="xpu")
+            child.allreduce([t]).wait()
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        else:
+            self.assertIsNone(child)
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_device_mesh_unflatten(self):
+        from torch.distributed.device_mesh import init_device_mesh
+
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        world_mesh = init_device_mesh(
+            "xpu", (self.world_size,), mesh_dim_names=("world",)
+        )
+        mesh = world_mesh._unflatten(0, (2, 2), ("dp", "tp"))
+        for dim in ("dp", "tp"):
+            t = torch.ones(1, device="xpu")
+            dist.all_reduce(t, group=mesh.get_group(dim))
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        dist.destroy_process_group()
+
 
 class CommTest(MultiProcessTestCase):
     @property
