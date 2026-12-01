@@ -1,0 +1,175 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+
+# Owner(s): ["module: intel"]
+
+import concurrent.futures
+
+import torch
+import torch.nn.functional as F
+from torch.testing._internal.common_utils import run_tests, TestCase
+
+
+def _num_blocks(output_size, kernel_size, dilation, padding, stride):
+    bh = (
+        output_size[0] + 2 * padding[0] - dilation[0] * (kernel_size[0] - 1) - 1
+    ) // stride[0] + 1
+    bw = (
+        output_size[1] + 2 * padding[1] - dilation[1] * (kernel_size[1] - 1) - 1
+    ) // stride[1] + 1
+    return bh * bw
+
+
+class TestCol2Im(TestCase):
+    def _assert_col2im_matches_cpu(
+        self,
+        x_cpu,
+        output_size,
+        kernel_size,
+        dilation=(1, 1),
+        padding=(0, 0),
+        stride=(1, 1),
+    ):
+        ref = F.fold(
+            x_cpu.float(),
+            output_size=output_size,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=padding,
+            stride=stride,
+        ).to(x_cpu.dtype)
+        out = F.fold(
+            x_cpu.to("xpu"),
+            output_size=output_size,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=padding,
+            stride=stride,
+        )
+        torch.xpu.synchronize()
+        if x_cpu.dtype == torch.bfloat16:
+            atol, rtol = 2e-1, 5e-2
+        elif x_cpu.dtype == torch.float16:
+            atol, rtol = 2e-2, 1e-2
+        else:
+            atol, rtol = 1e-5, 1e-5
+        self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
+
+        # For 3-D floating fast-path inputs, also verify bitwise equality
+        # against the XPU fallback path (triggered via unaligned storage offset).
+        if x_cpu.dim() == 3 and x_cpu.dtype in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+        ):
+            flat = x_cpu.contiguous().reshape(-1)
+            buf = torch.empty(flat.numel() + 1, dtype=x_cpu.dtype, device="xpu")
+            buf[1:].copy_(flat)
+            out_fb = F.fold(
+                buf[1:].view_as(x_cpu),
+                output_size=output_size,
+                kernel_size=kernel_size,
+                dilation=dilation,
+                padding=padding,
+                stride=stride,
+            )
+            torch.xpu.synchronize()
+            self.assertTrue(torch.equal(out, out_fb))
+
+    def test_col2im_fast_path_tile_and_col_kernels(self):
+        # Contiguous TileKernel (VOLO-like + partial channel/height groups)
+        tile_configs = [
+            (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
+            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),  # partial CB
+            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),  # TNT-like
+            (2, 12, "permuted", (12, 12), (2, 2), (1, 1), (0, 0), (2, 2)),
+            (
+                2,
+                5,
+                "contig",
+                (16, 16),
+                (2, 2),
+                (1, 1),
+                (0, 0),
+                (3, 3),
+            ),  # uncovered gaps
+        ]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for n, c, layout, osz, k, d, p, s in tile_configs:
+                length = _num_blocks(osz, k, d, p, s)
+                ck = c * k[0] * k[1]
+                if layout == "permuted":
+                    x = torch.randn((n, length, ck), dtype=dtype).transpose(1, 2)
+                else:
+                    x = torch.randn((n, ck, length), dtype=dtype)
+                self._assert_col2im_matches_cpu(x, osz, k, d, p, s)
+
+        # Specialized ColKernel (1-D permuted unit-stride 16-bit folds, KH in {3, 5, 7, 9})
+        for dtype in (torch.float16, torch.bfloat16):
+            for kh in (3, 5, 7, 9):
+                for c in (16, 24, 32):
+                    oh = 128
+                    pad = (kh // 2, 0)
+                    length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+                    x = torch.randn((2, length, c * kh), dtype=dtype).transpose(1, 2)
+                    self._assert_col2im_matches_cpu(
+                        x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1)
+                    )
+
+    def test_col2im_safety_guards_and_fallbacks(self):
+        # Unaligned contiguous length (24 bytes, not 16B multiple) -> must not OOB-read
+        x_unaligned = torch.randn((1, 2, 3), dtype=torch.float32)
+        self._assert_col2im_matches_cpu(
+            x_unaligned, (1, 4), (1, 2), (1, 1), (0, 0), (1, 1)
+        )
+
+        # Storage-offset view (unaligned pointer)
+        raw = torch.randn(2 + 2 * 18 * 16, dtype=torch.float32)
+        x_view = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        self._assert_col2im_matches_cpu(x_view, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2))
+
+        # 64-bit stride parameter must fall back to 64-bit baseline (no uint32 truncation/div0)
+        x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
+        self._assert_col2im_matches_cpu(
+            x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32)
+        )
+
+        # Dilation > 1, 2-D input, and float64 fallbacks
+        dil_len = _num_blocks((9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
+        x_dil = torch.randn((2, 45, dil_len), dtype=torch.float32)
+        self._assert_col2im_matches_cpu(x_dil, (9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
+
+        len_2d = _num_blocks((6, 7), (2, 3), (1, 1), (1, 0), (1, 1))
+        x_2d = torch.randn((24, len_2d), dtype=torch.float16)
+        self._assert_col2im_matches_cpu(x_2d, (6, 7), (2, 3), (1, 1), (1, 0), (1, 1))
+
+        x_f64 = torch.randn((2, 18, 16), dtype=torch.float64)
+        self._assert_col2im_matches_cpu(x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2))
+
+    def test_col2im_bounded_planner_and_thread_safety(self):
+        # Large C x OH permuted shape that previously triggered 4M+ planner checks
+        x_plan = torch.randn((1, 256, 8192), dtype=torch.float32).transpose(1, 2)
+        out = F.fold(x_plan.to("xpu"), output_size=(256, 1), kernel_size=(1, 1))
+        torch.xpu.synchronize()
+        self.assertEqual(out.cpu(), x_plan.view(1, 8192, 256, 1))
+
+        # Concurrent Python threads calling fold across distinct shapes (thread-safe cache)
+        def worker(c):
+            x = torch.randn((2, 9 * c, 16), dtype=torch.float16, device="xpu")
+            y = F.fold(x, output_size=(8, 8), kernel_size=(3, 3), padding=1, stride=2)
+            torch.xpu.synchronize()
+            return y.shape
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(worker, c) for c in (8, 12, 16, 20, 24, 28, 32, 36)]
+            for fut, c in zip(futs, (8, 12, 16, 20, 24, 28, 32, 36)):
+                self.assertEqual(fut.result(), torch.Size([2, c, 8, 8]))
+
+
+if __name__ == "__main__":
+    run_tests()
