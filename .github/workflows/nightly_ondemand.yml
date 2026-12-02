@@ -12,7 +12,7 @@ on:
     inputs:
       pytorch:
         type: string
-        default: 'main'
+        default: 'release/2.16'
         description: Pytorch version, or 'commit/branch', or 'repo@commit/repo@branch'
       torch_xpu_ops:
         type: string

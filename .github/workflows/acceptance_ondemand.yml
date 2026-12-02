@@ -32,7 +32,7 @@ on:
       # ----- Common base refs -----
       pytorch:
         type: string
-        default: 'main'
+        default: 'release/2.16'
         description: 'Base PyTorch ref (commit/branch/tag, or `repo@ref`).'
       torch_xpu_ops:
         type: string
