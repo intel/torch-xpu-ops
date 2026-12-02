@@ -23,26 +23,14 @@
 namespace at::native {
 namespace xpu {
 
-// Packed accesses require dense channels-last tensors with pairs of channels.
+// Four channel pairs per forward store can span at most two pixels.
 inline bool can_use_upsample_nearest2d_channels_last_packed(
     const Tensor& input,
     const Tensor& output,
     bool is_exact) {
-  if (is_exact || input.dim() != 4 || output.dim() != 4 || input.numel() == 0 ||
-      output.numel() == 0 || input.numel() >= INT_MAX ||
-      output.numel() >= INT_MAX) {
-    return false;
-  }
-  if ((input.scalar_type() != kHalf && input.scalar_type() != kBFloat16) ||
-      output.scalar_type() != input.scalar_type()) {
-    return false;
-  }
-  if (!input.is_contiguous(MemoryFormat::ChannelsLast) ||
-      !output.is_contiguous(MemoryFormat::ChannelsLast)) {
-    return false;
-  }
-  return input.size(0) == output.size(0) && input.size(1) == output.size(1) &&
-      input.size(1) >= 16 && input.size(1) % 2 == 0;
+  const auto channels = input.size(1);
+  return !is_exact && channels >= 8 && channels % 2 == 0 &&
+      input.numel() < INT_MAX && output.numel() < INT_MAX;
 }
 
 // Explicit scales must agree with the integer replication implied by the sizes.
@@ -380,7 +368,7 @@ void upsample_nearest2d_backward_kernel(
               std::is_same_v<scalar_t, c10::Half> ||
               std::is_same_v<scalar_t, c10::BFloat16>) {
             if (can_use_upsample_nearest2d_channels_last_packed(
-                    grad_output_, grad_input, is_exact) &&
+                    grad_output, grad_input, is_exact) &&
                 reinterpret_cast<uintptr_t>(go) %
                         alignof(memory::aligned_vector<scalar_t, 2>) ==
                     0 &&
@@ -823,7 +811,7 @@ void upsample_nearest2d_kernel(
               std::is_same_v<scalar_t, c10::Half> ||
               std::is_same_v<scalar_t, c10::BFloat16>) {
             if (can_use_upsample_nearest2d_channels_last_packed(
-                    input_, output, is_exact) &&
+                    input, output, is_exact) &&
                 reinterpret_cast<uintptr_t>(idata) %
                         alignof(memory::aligned_vector<scalar_t, 2>) ==
                     0 &&
