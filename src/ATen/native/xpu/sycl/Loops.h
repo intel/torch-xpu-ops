@@ -105,17 +105,6 @@ struct UnrolledElementwiseKernel {
   storer_t s_;
 };
 
-// Reconstruct only values whose type completely determines their state.
-template <typename func_t>
-constexpr bool is_stateless_functor_v =
-    std::is_empty_v<func_t> && std::is_default_constructible_v<func_t>;
-
-template <typename calc_t>
-constexpr bool is_trivial_offset_calculator_v = false;
-template <int N, typename index_t>
-constexpr bool
-    is_trivial_offset_calculator_v<TrivialOffsetCalculator<N, index_t>> = true;
-
 template <
     int vec_size,
     typename func_t,
@@ -124,24 +113,6 @@ template <
     bool full_tile,
     int work_group_size = 0>
 struct VectorizedElementwiseKernel {
-  template <bool omit, typename T>
-  static auto capture(const T& value) {
-    if constexpr (omit) {
-      return std::tuple<>{};
-    } else {
-      return value;
-    }
-  }
-
-  template <typename T, typename stored_t>
-  static T restore(const stored_t& value) {
-    if constexpr (std::is_same_v<T, stored_t>) {
-      return value;
-    } else {
-      return T{};
-    }
-  }
-
   template <int width>
   static inline void apply(
       const func_t& f,
@@ -160,17 +131,17 @@ struct VectorizedElementwiseKernel {
         work_group_size ? work_group_size : item.get_local_range(0);
     const uint32_t grpid = item.get_group(0);
     const uint32_t lid = item.get_local_id(0);
-    const auto f = restore<func_t>(f_);
-    const auto ic = restore<in_calc_t>(ic_);
     if constexpr (full_tile) {
-      apply<vec_size>(f, data_, ic, lid, grpid, grpsz);
+      apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
     } else {
       const uint32_t numel = numel_;
       if (grpid * grpsz + lid < numel / vec_size) {
-        apply<vec_size>(f, data_, ic, lid, grpid, grpsz);
+        apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
       }
+      // The last group's first numel % vec_size work-items handle the tail.
+      // With group 0 and size 1, apply<1> uses the absolute element index.
       if (grpid == numel / (vec_size * grpsz) && lid < numel % vec_size) {
-        apply<1>(f, data_, ic, (numel / vec_size) * vec_size + lid, 0, 1);
+        apply<1>(f_, data_, ic_, (numel / vec_size) * vec_size + lid, 0, 1);
       }
     }
   }
@@ -180,21 +151,17 @@ struct VectorizedElementwiseKernel {
       const func_t& f,
       array_t data,
       in_calc_t ic)
-      : numel_(capture<full_tile>(numel)),
-        f_(capture<is_stateless_functor_v<func_t>>(f)),
-        data_(data),
-        ic_(capture<is_trivial_offset_calculator_v<in_calc_t>>(ic)) {}
+      : f_(f), data_(data), ic_(ic) {
+    if constexpr (!full_tile) {
+      numel_ = numel;
+    }
+  }
 
  private:
   XPU_NO_UNIQUE_ADDRESS std::conditional_t<full_tile, std::tuple<>, int> numel_;
-  XPU_NO_UNIQUE_ADDRESS
-  std::conditional_t<is_stateless_functor_v<func_t>, std::tuple<>, func_t> f_;
+  XPU_NO_UNIQUE_ADDRESS func_t f_;
   array_t data_;
-  XPU_NO_UNIQUE_ADDRESS std::conditional_t<
-      is_trivial_offset_calculator_v<in_calc_t>,
-      std::tuple<>,
-      in_calc_t>
-      ic_;
+  XPU_NO_UNIQUE_ADDRESS in_calc_t ic_;
 };
 
 template <
