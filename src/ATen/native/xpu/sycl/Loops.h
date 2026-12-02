@@ -24,7 +24,7 @@
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <comm/SYCLContext.h>
 
-#if defined(_MSC_VER) && !defined(__SYCL_DEVICE_ONLY__)
+#if defined(_MSC_VER)
 #define XPU_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
 #else
 #define XPU_NO_UNIQUE_ADDRESS [[no_unique_address]]
