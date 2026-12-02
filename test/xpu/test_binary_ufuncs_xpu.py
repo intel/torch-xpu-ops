@@ -105,6 +105,25 @@ class TestMixedDtypeElementwise(TestCase):
                 for shape in [[4, 1024, 3072], [16, 512, 3072]]:
                     self._test_mixed_dtype_binary(op, shape, dt, "xpu")
 
+    def test_mixed_fp_non_contiguous_atan2_bit_identical(self):
+        """Strided and contiguous mixed fp32/bf16/fp16 atan2 must match bit-for-bit."""
+        sizes = [1, 512, 2047, 2048, 2049, 16383, 16384, 16385]
+        for low_dtype in [torch.bfloat16, torch.float16]:
+            for n in sizes:
+                x = torch.randn(n, device="xpu", dtype=torch.float32)
+                y = torch.randn(n, device="xpu", dtype=torch.float32).to(low_dtype)
+                x_nc = torch.empty(2 * n, device="xpu", dtype=torch.float32)[::2].copy_(
+                    x
+                )
+                y_nc = torch.empty(2 * n, device="xpu", dtype=low_dtype)[::2].copy_(y)
+                expected = torch.atan2(x, y)
+                self.assertEqual(torch.atan2(x_nc, y), expected, atol=0, rtol=0)
+                self.assertEqual(torch.atan2(x, y_nc), expected, atol=0, rtol=0)
+                self.assertEqual(torch.atan2(x_nc, y_nc), expected, atol=0, rtol=0)
+                out_nc = torch.empty(2 * n, device="xpu", dtype=torch.float32)[::2]
+                torch.atan2(x_nc, y, out=out_nc)
+                self.assertEqual(out_nc, expected, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     run_tests()

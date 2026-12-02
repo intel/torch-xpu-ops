@@ -316,6 +316,40 @@ struct LegacyKernelWithCastScalarFunctor {
   const func_t f_;
 };
 
+template <typename Tuple>
+struct all_float_args : std::false_type {};
+
+template <typename... Ts>
+struct all_float_args<std::tuple<Ts...>>
+    : std::conjunction<std::is_same<Ts, float>...> {};
+
+template <
+    typename arg0_t,
+    int ntensors,
+    typename offset_calc_t,
+    typename func_t>
+struct LegacyKernelWithCastFPScalarFunctor {
+  void operator()(int idx) const {
+    auto offsets = offset_calc_.get(idx);
+    auto* out = reinterpret_cast<arg0_t*>(data_[0] + offsets[0]);
+    *out = invoke_fp_cast(
+        f_, &data_.data[1], &offsets.data[1], &dtypes_.data[1], 1);
+  }
+
+  LegacyKernelWithCastFPScalarFunctor(
+      at::detail::Array<char*, ntensors> data,
+      at::detail::Array<ScalarType, ntensors> dtypes,
+      offset_calc_t offset_calc,
+      const func_t f)
+      : data_(data), dtypes_(dtypes), offset_calc_(offset_calc), f_(f) {}
+
+ private:
+  at::detail::Array<char*, ntensors> data_;
+  at::detail::Array<ScalarType, ntensors> dtypes_;
+  offset_calc_t offset_calc_;
+  const func_t f_;
+};
+
 template <int vec_size, typename func_t>
 static void launch_legacy_group_range_kernel(int64_t N, const func_t& f) {
   TORCH_INTERNAL_ASSERT(N >= 0 && N <= std::numeric_limits<int32_t>::max());
@@ -638,6 +672,19 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
     }
     auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
     constexpr int unroll_factor = sizeof(arg0_t) > 4 ? 2 : 4;
+    if constexpr (
+        fp_result && all_float_args<typename traits::ArgsTuple>::value) {
+      if (use_fp_cast) {
+        launch_legacy_group_range_kernel<unroll_factor>(
+            numel,
+            LegacyKernelWithCastFPScalarFunctor<
+                arg0_t,
+                ntensors,
+                decltype(offset_calc),
+                func_t>(data, dtypes, offset_calc, f));
+        return;
+      }
+    }
     launch_legacy_group_range_kernel<unroll_factor>(
         numel,
         LegacyKernelWithCastScalarFunctor<
