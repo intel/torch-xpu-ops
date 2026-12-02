@@ -715,15 +715,18 @@ struct alignas(N) OpaqueType {
   char data[N];
 };
 
-namespace {
-
+// kCatMaxInputs: each input adds 48 B to CatParams; 32 inputs take 1624 B,
+// within the 2 KB kernel-argument limit (max 25 inputs in tested models).
+// kCatMaxDims: max rank after merging contiguous dims is 5 in tested models.
+// TODO: refine these two limits. Cases exceeding them fall back to the
+// existing cat kernels.
 constexpr int kCatMaxDims = 6;
 constexpr int kCatMaxInputs = 32;
 constexpr int kCatGroupSize = 256;
 // Output vectors per work-item of the SLM kernel (amortizes its setup).
 constexpr int kCatChunk = 2;
-// Below this output size, the SLM setup outweighs the register metadata
-// blend also for element gathers (measured with cold caches).
+// Below this output size, register-based metadata selection
+// is faster than SLM staging
 constexpr int64_t kCatSmallBytes = int64_t(12) << 20;
 
 struct CatInputMeta {
@@ -775,22 +778,21 @@ inline void cat_next_row(const CatParams<N>& p, uint32_t e, uint32_t* c) {
   }
 }
 
-// Output-driven cat: each work-item writes V consecutive output units of U
-// bytes as one aligned store and gathers them from the input holding them,
-// so sub-group stores cover whole cache lines whatever the inputs' widths
-// (the input-driven kernels below write per-input stripes, which turn into
-// partial-line writes for narrow slices, e.g. channels-last cat along C).
-// kRegInputs > 0: up to kRegInputs inputs, whose metadata is selected from
-// the kernel parameters by a branch-free blend (a dynamic index would move
-// them to private memory). kRegInputs == 0: up to kCatMaxInputs inputs, whose
-// metadata is staged in SLM.
-// kWrap: a vector may run past the end of an output row.
+// Output-driven cat gathers V units of U bytes per vector and
+// writes them with an aligned store, avoiding partial cache-line
+// writes caused by narrow input slices.
+// kRegInputs > 0: branch-free register metadata selection,
+// avoiding private memory from dynamic indexing.
+// kRegInputs == 0: metadata staged in SLM.
+// kWrap: allow output vectors to cross row boundaries.
 template <int U, int V, bool kWrap, int kRegInputs>
-struct CatGatherFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
+struct CatGather {
   using T = OpaqueType<U>;
   using VecT = memory::aligned_vector<T, V>;
   static constexpr bool kReg = kRegInputs > 0;
   static constexpr int N = kReg ? kRegInputs : kCatMaxInputs;
+
+  const CatParams<N>& p_;
 
   // Start of the outer coordinates' row in input m. Coordinates are taken
   // relative to the input (cat coordinate minus begin), so the offset stays
@@ -905,51 +907,46 @@ struct CatGatherFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
     }
     return v;
   }
-
-  void operator()(sycl::nd_item<1> item) const {
-    VecT* out = reinterpret_cast<VecT*>(out_);
-    if constexpr (kReg) {
-      const uint32_t vid = item.get_global_linear_id();
-      if (vid < p_.nvec) {
-        out[vid] = gather(nullptr, vid);
-      }
-    } else {
-      const int lid = item.get_local_linear_id();
-      const int lsize = item.get_local_range(0);
-      CatInputMeta* meta =
-          slm_meta_.template get_multi_ptr<sycl::access::decorated::no>().get();
-#pragma unroll
-      for (int k = 0; k < N; ++k) {
-        if (lid == 0 && k < p_.ninputs) {
-          meta[k] = p_.in[k];
-        }
-      }
-      sycl::group_barrier(item.get_group());
-      // Each work-group writes kCatChunk consecutive blocks of lsize vectors.
-      const uint32_t span = static_cast<uint32_t>(lsize) * kCatChunk;
-      const uint32_t first =
-          static_cast<uint32_t>(item.get_group_linear_id()) * span;
-      const uint32_t last = p_.nvec - first < span ? p_.nvec : first + span;
-      for (uint32_t vid = first + lid; vid < last; vid += lsize) {
-        out[vid] = gather(meta, vid);
-      }
-    }
-  }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    if constexpr (!kReg) {
-      slm_meta_ = sycl::local_accessor<CatInputMeta, 1>(N, cgh);
-    }
-  }
-
-  CatGatherFunctor(void* out, const CatParams<N>& p)
-      : out_(static_cast<T*>(out)), p_(p) {}
-
- private:
-  T* out_;
-  CatParams<N> p_;
-  sycl::local_accessor<CatInputMeta, 1> slm_meta_;
 };
+
+// N must equal CatGather<U, V, kWrap, kRegInputs>::N.
+template <int U, int V, bool kWrap, int kRegInputs, int N>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void cat_gather_kernel(void* out_ptr, CatParams<N> p) {
+  using G = CatGather<U, V, kWrap, kRegInputs>;
+  static_assert(G::N == N);
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const G g{p};
+  auto* out = static_cast<typename G::VecT*>(out_ptr);
+  if constexpr (G::kReg) {
+    const uint32_t vid = item.get_global_linear_id();
+    if (vid < p.nvec) {
+      out[vid] = g.gather(nullptr, vid);
+    }
+  } else {
+    const int lid = item.get_local_linear_id();
+    const int lsize = item.get_local_range(0);
+    auto* meta =
+        static_cast<CatInputMeta*>(syclexp::get_work_group_scratch_memory());
+#pragma unroll
+    for (int k = 0; k < G::N; ++k) {
+      if (lid == 0 && k < p.ninputs) {
+        meta[k] = p.in[k];
+      }
+    }
+    sycl::group_barrier(item.get_group());
+    // Each work-group writes kCatChunk consecutive blocks of lsize vectors.
+    const uint32_t span = static_cast<uint32_t>(lsize) * kCatChunk;
+    const uint32_t first =
+        static_cast<uint32_t>(item.get_group_linear_id()) * span;
+    const uint32_t last = p.nvec - first < span ? p.nvec : first + span;
+    for (uint32_t vid = first + lid; vid < last; vid += lsize) {
+      out[vid] = g.gather(meta, vid);
+    }
+  }
+}
+
+namespace {
 
 // Stack along the last dim: K inputs each give one unit per output row of K
 // units (cat_dim 0, size[0] == K). A work-item writes R rows (16 bytes) with
@@ -1024,7 +1021,7 @@ struct CatLayout {
   int64_t total_bytes = 0;
 };
 
-// Output store of each work-item of CatGatherFunctor.
+// Output store of each work-item of cat_gather_kernel.
 struct CatVector {
   int64_t bytes;
   int64_t units; // V
@@ -1100,7 +1097,11 @@ bool cat_merge_dims(const Tensor& out, int64_t dim, CatLayout& layout) {
     layout.cat_dim = d == dim ? nd : layout.cat_dim;
     size[nd] = n;
     for (int k = 0; k < layout.nin; ++k) {
-      stride[k][nd] = in[k]->stride(d);
+      // A size-1 input's cat-dim stride is arbitrary and never read (its
+      // coordinate is 0): 1 keeps an innermost cat dim contiguous, 0 adds no
+      // unit or vector constraint.
+      stride[k][nd] = d == dim && in[k]->size(d) == 1 ? (nd == 0 ? 1 : 0)
+                                                      : in[k]->stride(d);
     }
     ++nd;
   }
@@ -1113,9 +1114,13 @@ bool cat_merge_dims(const Tensor& out, int64_t dim, CatLayout& layout) {
   return true;
 }
 
-// Unit: the largest power of two (<= 16 bytes) dividing every byte offset
-// the kernel forms, so it moves U-byte units instead of elements. Needs
-// contiguous inner dims. Rescales the layout to units.
+// U is the largest power of two (up to 16 bytes) that divides all byte
+// offsets used by the kernel. Larger units require contiguous inner dims.
+// The layout is rescaled to U-byte units.
+// Each output vector is written with a single aligned U * V-byte store,
+// where V is selected by cat_pick_vector. Input data is loaded as a single
+// U * V-byte vector when contiguous, aligned, and within one input row;
+// otherwise, it is gathered using V individual U-byte loads.
 void cat_to_units(const Tensor& out, CatLayout& layout) {
   const int nin = layout.nin;
   const int nd = layout.nd;
@@ -1258,18 +1263,20 @@ void launch_cat_gather(
     const Tensor& out,
     const CatLayout& layout,
     const CatVector& vec) {
-  using Kernel = CatGatherFunctor<U, V, kWrap, kRegInputs>;
+  constexpr int N = CatGather<U, V, kWrap, kRegInputs>::N;
   // Zeroed: the register blend in meta() reads all N entries.
-  CatParams<Kernel::N> p{};
+  CatParams<N> p{};
   cat_fill_params(p, layout, vec);
   const int64_t per_group = kCatGroupSize * (kRegInputs ? 1 : kCatChunk);
   const int64_t groups = ceil_div<int64_t>(p.nvec, per_group);
-  Kernel kfn(out.mutable_data_ptr(), p);
-  sycl_kernel_submit(
-      sycl::range<1>(groups * kCatGroupSize),
-      sycl::range<1>(kCatGroupSize),
+  const int slm_bytes = kRegInputs ? 0 : N * sizeof(CatInputMeta);
+  sycl_kernel_submit<cat_gather_kernel<U, V, kWrap, kRegInputs, N>>(
+      groups * kCatGroupSize,
+      kCatGroupSize,
       getCurrentSYCLQueue(),
-      kfn);
+      slm_bytes,
+      out.mutable_data_ptr(),
+      p);
 }
 
 // Register metadata for up to 2 or 4 inputs (reg_inputs), else SLM. Vectors
@@ -1302,7 +1309,7 @@ void launch_cat(
   launch_cat_gather<U, V, false, 0>(out, layout, vec);
 }
 
-// Launches CatGatherFunctor for the layout's unit and the vector width.
+// Launches cat_gather_kernel for the layout's unit and the vector width.
 // False if no kernel is instantiated for them: 1-byte units and unvectorized
 // 2- or 4-byte units are rare and use the fallback.
 bool cat_dispatch_gather(
@@ -1328,7 +1335,7 @@ bool cat_dispatch_gather(
 }
 
 // Cat of same-dtype `inputs` along `dim` into the dense `out` with
-// CatInterleaveFunctor or CatGatherFunctor. Returns false if unsupported.
+// CatInterleaveFunctor or cat_gather_kernel. Returns false if unsupported.
 bool cat_output_driven(
     const MaterializedITensorListRef& inputs,
     int64_t dim,
