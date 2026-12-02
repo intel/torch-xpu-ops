@@ -16,6 +16,8 @@ from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 def make(shape, dtype):
+    if dtype == torch.bool:
+        return torch.randint(0, 2, shape).bool()
     if dtype.is_complex:
         return torch.randn(shape, dtype=dtype)
     return torch.randn(shape).mul(10).to(dtype)
@@ -47,6 +49,13 @@ class TestRoll(TestCase):
                 self.assertTrue(res.is_contiguous())
                 self.assertEqual(res.cpu(), ref, atol=0, rtol=0)
         self.assertEqual(torch.roll(x.to(device), 3).cpu(), torch.roll(x, 3))
+        # Seven shifted dims cannot merge, more than the kernel's 6: this
+        # takes the at::native::roll fallback.
+        y = make((2, 3, 2, 3, 2, 3, 2), dtype)
+        shifts, dims = (1, -1, 1, 2, -1, 1, 1), tuple(range(7))
+        res = torch.roll(y.to(device), shifts, dims)
+        self.assertTrue(res.is_contiguous())
+        self.assertEqual(res.cpu(), torch.roll(y, shifts, dims), atol=0, rtol=0)
 
     def test_roll_errors(self, device):
         x = torch.randn(3, 4, device=device)

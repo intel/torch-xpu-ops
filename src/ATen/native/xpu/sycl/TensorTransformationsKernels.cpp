@@ -166,8 +166,7 @@ void flip_kernel(TensorIterator& iter, bool quantized) {
 
 namespace {
 
-// Shifted copy, out[c] = in[c + shift]: roll_kernel uses it with shifts taken
-// mod size; constant_pad_nd reuses it as well, so it is not named after roll.
+// Shifted copy used by roll_kernel: out[c] = in[(c + shift) mod size].
 constexpr int kShiftedCopyMaxDims = 6;
 constexpr int kShiftedCopyGroupSize = 256;
 
@@ -275,12 +274,15 @@ void launch_shifted_copy(
     const Tensor& input,
     Tensor& output,
     const ShiftedCopyParams& p) {
-  ShiftedCopyFunctor<U, V, kWrap> kfn(
-      input.const_data_ptr(), output.mutable_data_ptr(), p);
-  const int64_t groups = ceil_div<int64_t>(p.nvec, kShiftedCopyGroupSize);
+  using Kernel = ShiftedCopyFunctor<U, V, kWrap>;
+  Kernel kfn(input.const_data_ptr(), output.mutable_data_ptr(), p);
+  // Queried once per instantiation: the query costs microseconds per call.
+  static const int64_t wg = std::min<int64_t>(
+      kShiftedCopyGroupSize, at::xpu::getKernelMaxWorkGroupSize<Kernel>());
+  const int64_t groups = ceil_div<int64_t>(p.nvec, wg);
   sycl_kernel_submit(
-      sycl::range<1>(groups * kShiftedCopyGroupSize),
-      sycl::range<1>(kShiftedCopyGroupSize),
+      sycl::range<1>(groups * wg),
+      sycl::range<1>(wg),
       getCurrentSYCLQueue(),
       kfn);
 }
