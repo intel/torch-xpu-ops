@@ -485,6 +485,16 @@ void ProcessGroupXCCL::attachRetireAndStatusCallback(
       /*use_future*/ false);
 }
 
+void ProcessGroupXCCL::attachRecordFunctionEndCallback(
+    c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
+  if (!work->recordFunctionEndCallback_) {
+    return;
+  }
+  work->future_->addCallback(
+      [work](at::ivalue::Future&) { work->recordFunctionEndCallback_(); },
+      /*use_future*/ false);
+}
+
 void ProcessGroupXCCL::setSequenceNumberForGroup() {}
 
 uint64_t ProcessGroupXCCL::getSequenceNumberForGroup() {
@@ -668,6 +678,61 @@ std::shared_ptr<onecclComm_t> ProcessGroupXCCL::initXCCLComm(
   return XCCLComm;
 }
 
+void ProcessGroupXCCL::eagerConnectSingleDevice(at::Device device) {
+  const auto key = std::to_string(device.index());
+  LOG(INFO) << logPrefix() << "Eagerly connecting xccl backend with device "
+            << device;
+  initXCCLComm(key, device, OpType::ALLREDUCE);
+}
+
+// Nothing to do: split() below builds the child communicator from a
+// members-only Store rendezvous, not from `onecclCommSplit`, so there is no
+// collective on the parent for a non-member rank to join. The method exists
+// because c10d calls it on non-members of a new_group() whenever the parent
+// backend reports supportsSplitting().
+void ProcessGroupXCCL::performNocolorSplit(at::Device device) {}
+
+c10::intrusive_ptr<Backend> ProcessGroupXCCL::split(
+    const c10::intrusive_ptr<Store>& store,
+    const std::vector<int>& ranks,
+    const c10::intrusive_ptr<Backend::Options>& opts) {
+  auto it = std::find(ranks.begin(), ranks.end(), rank_);
+  if (it == ranks.end()) {
+    return nullptr;
+  }
+  auto groupRank = static_cast<int>(std::distance(ranks.begin(), it));
+
+  auto xcclOpts = c10::dynamic_intrusive_pointer_cast<Options>(opts);
+  TORCH_CHECK(xcclOpts != nullptr, "opts not a ProcessGroupXCCL::Options.");
+
+  // groupRanks() is empty for a default group that is not the first XCCL
+  // process group built in this process; its group ranks are the global ones.
+  const auto& parentRanks = groupRanks();
+  std::vector<uint64_t> globalRanksInGroup;
+  globalRanksInGroup.reserve(ranks.size());
+  for (auto rank : ranks) {
+    globalRanksInGroup.emplace_back(
+        parentRanks.empty() ? static_cast<uint64_t>(rank) : parentRanks[rank]);
+  }
+  xcclOpts->global_ranks_in_group = std::move(globalRanksInGroup);
+
+  // `ranks` is ordered: position in it is the rank in the child group, which
+  // `onecclCommSplit` cannot express -- it ignores its `key` argument and
+  // orders the child by parent rank, so any other order would leave c10d and
+  // oneCCL disagreeing about who is who. The child is therefore built like
+  // new_group() does, by rendezvous on the Store the caller prefixed for it.
+  // The communicator itself is created lazily on the child's first operation.
+  auto pg = c10::make_intrusive<ProcessGroupXCCL>(
+      store, groupRank, static_cast<int>(ranks.size()), xcclOpts);
+  pg->setGroupDesc(xcclOpts->group_desc);
+  ++xcclCommSplitCounter_;
+  return c10::static_intrusive_pointer_cast<Backend>(pg);
+}
+
+uint64_t ProcessGroupXCCL::getCommSplitCounter() const {
+  return xcclCommSplitCounter_;
+}
+
 void ProcessGroupXCCL::groupStart() {
   xccl::oneccl_group_start();
   ++xcclActiveGroupCounter_;
@@ -748,7 +813,9 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::endCoalescing(OpType optype) {
     std::vector<at::Device> devices{device};
     work->future_ = c10::make_intrusive<at::ivalue::Future>(
         c10::ListType::create(c10::TensorType::get()), devices);
-    work->future_->markCompleted(at::IValue(std::vector<at::Tensor>()));
+    // Add a callback that runs profiling end callbacks.
+    attachRecordFunctionEndCallback(work);
+    work->future_->markCompleted(at::IValue(std::vector<at::Tensor>{}));
   }
 
   // Skip PG status update during graph capture
@@ -890,12 +957,16 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
     work->xcclEndEvent_->record(stream);
   }
 
-  std::vector<c10::Stream> streams = {stream.unwrap()};
-  c10::MultiStreamGuard streamGuard(streams);
-  std::vector<at::Device> devices{device};
-  work->future_ = c10::make_intrusive<at::ivalue::Future>(
-      c10::ListType::create(c10::TensorType::get()), devices);
-  work->future_->markCompleted(at::IValue(*work->outputs_));
+  {
+    std::vector<c10::Stream> streams = {stream.unwrap()};
+    c10::MultiStreamGuard streamGuard(streams);
+    std::vector<at::Device> devices{device};
+    work->future_ = c10::make_intrusive<at::ivalue::Future>(
+        c10::ListType::create(c10::TensorType::get()), devices);
+    // Add a callback that runs profiling end callbacks.
+    attachRecordFunctionEndCallback(work);
+    work->future_->markCompleted(at::IValue(*work->outputs_));
+  }
   work->blockingWait_ = blockingWait_;
 
   work->numelIn_ = 0;
@@ -1058,6 +1129,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
       std::vector<at::Device> devices{device};
       work->future_ = c10::make_intrusive<at::ivalue::Future>(
           c10::ListType::create(c10::TensorType::get()), devices);
+      // Add a callback that runs profiling end callbacks.
+      attachRecordFunctionEndCallback(work);
       work->future_->markCompleted(at::IValue(*work->outputs_));
     }
 

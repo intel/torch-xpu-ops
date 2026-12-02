@@ -18,28 +18,17 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/Pool.h>
+#include <c10/util/safe_conv.h>
 
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
+#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
+#include <ATen/native/xpu/sycltla/AveragePool2dBlockKernels.h>
+#endif
 #include <ATen/xpu/XPUContext.h>
-#ifdef USE_SYCLTLA
-#define CUTLASS_SYCL_BUILTIN_ENABLE
-// Keep dependency-header diagnostics separate from kernel diagnostics.
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-local-typedef"
-#endif
-#include <cute/tensor.hpp>
-
-#include <cute/atom/copy_traits_xe_2d.hpp>
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
-#endif
 
 #include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
@@ -50,12 +39,41 @@ namespace xpu {
 
 namespace avg_pool_backward {
 constexpr int kLinearGroupElements = 256 * 8;
-#ifdef USE_SYCLTLA
-bool can_use_tla_block_io() {
-  return at::xpu::getDeviceProperties(at::xpu::current_device())
-      ->has_subgroup_2d_block_io;
+
+template <typename Body>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void backward_kernel(Body body) {
+  body(syclext::this_work_item::get_nd_item<1>());
 }
-#endif
+
+template <auto* Kernel, typename Body>
+bool submit_backward(int groups, int group_size, size_t slm_bytes, Body body) {
+  const auto device = at::xpu::current_device();
+  static thread_local at::DeviceIndex cached_device = -1;
+  static thread_local size_t max_group_size = 0;
+  if (cached_device != device) {
+    max_group_size = at::xpu::getKernelMaxWorkGroupSize<Kernel>(device);
+    cached_device = device;
+  }
+  if (max_group_size < static_cast<size_t>(group_size) ||
+      (slm_bytes &&
+       at::xpu::getDeviceProperties(device)->local_mem_size < slm_bytes)) {
+    return false;
+  }
+  sycl_kernel_submit<Kernel>(
+      int64_t(groups) * group_size,
+      group_size,
+      at::xpu::getCurrentSYCLQueue(),
+      slm_bytes,
+      body);
+  return true;
+}
+
+template <typename Body>
+bool submit_linear(int work_items, Body body) {
+  return submit_backward<backward_kernel<Body>>(
+      at::ceil_div(work_items, 256), 256, 0, body);
+}
 
 template <typename scalar_t, int V>
 void store(scalar_t* p, memory::aligned_vector<scalar_t, V> v) {
@@ -195,12 +213,12 @@ struct Linear {
   }
 };
 template <typename scalar_t, int K, int S, int P, bool Include, int V>
-void launch(at::Tensor go, at::Tensor out) {
+bool launch(const Tensor& go, const Tensor& out) {
   if (out.size(1) % 32 != 0) {
     int C = out.size(1), H = out.size(2), W = out.size(3),
         count = out.numel() / V;
-    c10::xpu::getCurrentXPUStream().queue().parallel_for(
-        sycl::nd_range<1>((count + 255) / 256 * 256, 256),
+    return submit_linear(
+        count,
         Linear<scalar_t, K, S, P, Include, V>{
             reinterpret_cast<const scalar_t*>(go.data_ptr()),
             reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -214,14 +232,12 @@ void launch(at::Tensor go, at::Tensor out) {
             at::detail::IntDivider<uint32_t>(C / V),
             at::detail::IntDivider<uint32_t>(W),
             at::detail::IntDivider<uint32_t>(H)});
-    return;
   }
   int C = out.size(1), H = out.size(2), W = out.size(3), tx = (W + 1) / 2,
       ty = (H + 1) / 2;
   int count = out.size(0) * tx * ty * (C / V);
-  auto& q = c10::xpu::getCurrentXPUStream().queue();
-  q.parallel_for(
-      sycl::nd_range<1>((count + 255) / 256 * 256, 256),
+  return submit_linear(
+      count,
       Tile<scalar_t, K, S, P, Include, V>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -240,6 +256,7 @@ void launch(at::Tensor go, at::Tensor out) {
 }
 template <typename scalar_t, int K, int S, int P, bool Include>
 struct Planar {
+  static_assert(K == 2 && S == 2 && P == 0);
   const scalar_t* src;
   scalar_t* dst;
   int H, W, OH, OW, total;
@@ -249,54 +266,23 @@ struct Planar {
     if (start >= total)
       return;
     memory::aligned_vector<scalar_t, 8> v;
-    if constexpr (K == 2) {
-      int nc = dp.div(start), pos = start - nc * H * W, y = dw.div(pos),
-          x = pos - y * W;
+    int nc = dp.div(start), pos = start - nc * H * W, y = dw.div(pos),
+        x = pos - y * W;
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        scalar_t a = scalar_t(
-            float(src[nc * OH * OW + (y / 2) * OW + x / 2 + j]) * .25f);
-        v[j * 2] = a;
-        v[j * 2 + 1] = a;
-      }
-      store<scalar_t, 8>(dst + start, v);
-      return;
-    }
-
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      int index = start + j, nc = dp.div(index), pos = index - nc * H * W,
-          y = dw.div(pos), x = pos - y * W;
-      float acc = 0;
-      int sy0 = sycl::max(0, (y + P - K + S) / S),
-          sy1 = sycl::min(OH, (y + P) / S + 1),
-          sx0 = sycl::max(0, (x + P - K + S) / S),
-          sx1 = sycl::min(OW, (x + P) / S + 1);
-      for (int sy = sy0; sy < sy1; sy++)
-        for (int sx = sx0; sx < sx1; sx++) {
-          float div;
-          if constexpr (Include)
-            div = float(K * K);
-          else
-            div = float(
-                (sycl::min(sy * S - P + K, H) - sycl::max(sy * S - P, 0)) *
-                (sycl::min(sx * S - P + K, W) - sycl::max(sx * S - P, 0)));
-          acc += float(scalar_t(
-              float(src[nc * OH * OW + sy * OW + sx]) *
-              (div == 4.f       ? .25f
-                   : div == 6.f ? 1.f / 6.f
-                                : 1.f / 9.f)));
-        }
-      v[j] = scalar_t(acc);
+    for (int j = 0; j < 4; j++) {
+      scalar_t a =
+          scalar_t(float(src[nc * OH * OW + (y / 2) * OW + x / 2 + j]) * .25f);
+      v[j * 2] = a;
+      v[j * 2 + 1] = a;
     }
     store<scalar_t, 8>(dst + start, v);
   }
 };
 template <typename scalar_t, int K, int S, int P, bool Include>
-void planar_launch(at::Tensor go, at::Tensor out) {
+bool planar_launch(const Tensor& go, const Tensor& out) {
   int H = out.size(2), W = out.size(3), n = out.numel();
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>(at::ceil_div(n, kLinearGroupElements) * 256, 256),
+  return submit_linear(
+      n / 8,
       Planar<scalar_t, K, S, P, Include>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -367,10 +353,10 @@ struct PackedLinear {
   }
 };
 template <typename scalar_t, int K, int S, int P, bool Include>
-void packed_launch(at::Tensor go, at::Tensor out) {
+bool packed_launch(const Tensor& go, const Tensor& out) {
   int n = out.numel(), C = out.size(1), H = out.size(2), W = out.size(3);
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>(at::ceil_div(n, kLinearGroupElements) * 256, 256),
+  return submit_linear(
+      n / 8,
       PackedLinear<scalar_t, K, S, P, Include>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -470,12 +456,12 @@ struct WideTile {
 };
 
 template <typename scalar_t, int K, int S, int P, bool Include>
-void wide_launch(at::Tensor go, at::Tensor out) {
+bool wide_launch(const Tensor& go, const Tensor& out) {
   int C = out.size(1), H = out.size(2), W = out.size(3), tx = (W + 3) / 4,
       ty = (H + 1) / 2;
   int count = out.size(0) * tx * ty * (C / 4);
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>((count + 255) / 256 * 256, 256),
+  return submit_linear(
+      count,
       WideTile<scalar_t, K, S, P, Include, 4>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -532,11 +518,11 @@ struct StrideTwo {
   }
 };
 template <typename scalar_t, int V>
-void stride_two_launch(at::Tensor go, at::Tensor out) {
+bool stride_two_launch(const Tensor& go, const Tensor& out) {
   int C = out.size(1), H = out.size(2), W = out.size(3),
       count = out.numel() / V;
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>((count + 255) / 256 * 256, 256),
+  return submit_linear(
+      count,
       StrideTwo<scalar_t, V>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -552,184 +538,27 @@ void stride_two_launch(at::Tensor go, at::Tensor out) {
           at::detail::IntDivider<uint32_t>(H)});
 }
 
-#ifdef USE_SYCLTLA
-template <typename scalar_t, int W, int S, int Rows = 4, int Channels = 64>
-struct AvgPoolMixedBlockTile {
-  const scalar_t* src;
-  scalar_t* dst;
-  int C;
-  at::detail::IntDivider<uint32_t> dc, dy;
-  sycl::local_accessor<uint32_t, 1> tile;
-  static constexpr int OH = W / S;
-  static constexpr int InputRows = Rows / S + (S == 1 ? 2 : 1);
-  static constexpr int InputSize = (InputRows * OH + 15) / 16 * 16;
-  static constexpr int Plane = Rows * W / 2 + 1;
-  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    const int lid = it.get_local_linear_id(), g = it.get_group_linear_id();
-    const int row = dc.div(g), cb = (g - row * dc.divisor) * Channels;
-    const int n = dy.div(row), y0 = (row - n * dy.divisor) * Rows;
-    const int sy0 = y0 / S - (S == 1 ? 1 : 0);
-    using Term = std::conditional_t<S == 1, scalar_t, uint32_t>;
-    Term normalized[S == 1 ? InputSize : InputSize / 2];
-#pragma unroll
-    for (int b = 0; b < InputSize / 16; ++b) {
-      if constexpr (S == 1) {
-        memory::aligned_vector<scalar_t, 16> input;
-        cute::XE_2D_U16x16x16_LD_N::copy(
-            src + n * OH * OH * C,
-            C * 2,
-            OH * OH,
-            C * 2,
-            cute::intel::coord_t{cb + lid / 16 * 16, sy0 * OH + b * 16},
-            input.val);
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          const int sy = sy0 + (b * 16 + j) / OH, sx = (b * 16 + j) % OH;
-          const int d = (sy == 0 || sy == OH - 1 ? 2 : 3) *
-              (sx == 0 || sx == OH - 1 ? 2 : 3);
-          const float inv = d == 4 ? .25f : d == 6 ? 1.f / 6.f : 1.f / 9.f;
-          normalized[b * 16 + j] = sy >= 0 && sy < OH
-              ? scalar_t(float(input[j]) * inv)
-              : scalar_t(0);
-        }
-      } else {
-        memory::aligned_vector<uint32_t, 8> input;
-        cute::XE_2D_U16x16x16_LD_V::copy(
-            src + n * OH * OH * C,
-            C * 2,
-            OH * OH,
-            C * 2,
-            cute::intel::coord_t{cb + lid / 16 * 16, sy0 * OH + b * 16},
-            reinterpret_cast<scalar_t*>(input.val));
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          auto pair =
-              sycl::bit_cast<memory::aligned_vector<scalar_t, 2>>(input[j]);
-#pragma unroll
-          for (int q = 0; q < 2; ++q)
-            pair[q] = sy0 * OH + b * 16 + j * 2 + q < OH * OH
-                ? scalar_t(float(pair[q]) * (1.f / 9.f))
-                : scalar_t(0);
-          normalized[b * 8 + j] = sycl::bit_cast<uint32_t>(pair);
-        }
-      }
-    }
-    auto value = [&](int index) {
-      if constexpr (S == 1)
-        return float(normalized[index]);
-      else
-        return float(sycl::bit_cast<memory::aligned_vector<scalar_t, 2>>(
-            normalized[index / 2])[index % 2]);
-    };
-    float vertical[Rows * W];
-    if constexpr (S == 1) {
-#pragma unroll
-      for (int y = 0; y < Rows; ++y) {
-#pragma unroll
-        for (int x = 0; x < W; ++x)
-          vertical[y * W + x] = (value(y * W + x) + value((y + 1) * W + x)) +
-              value((y + 2) * W + x);
-      }
-    }
-#pragma unroll
-    for (int y = 0; y < Rows; ++y) {
-#pragma unroll
-      for (int x = 0; x < W; x += 2) {
-        memory::aligned_vector<scalar_t, 2> result;
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          float sum = 0;
-          if constexpr (S == 1) {
-            sum = (x + j > 0 ? vertical[y * W + x + j - 1] : 0.f) +
-                vertical[y * W + x + j] +
-                (x + j + 1 < W ? vertical[y * W + x + j + 1] : 0.f);
-          } else {
-            const int sy = y / 2, sx = (x + j) / 2;
-            sum = value(sy * OH + sx);
-            if (j && sx + 1 < OH)
-              sum += value(sy * OH + sx + 1);
-            if (y % 2) {
-              sum += value((sy + 1) * OH + sx);
-              if (j && sx + 1 < OH)
-                sum += value((sy + 1) * OH + sx + 1);
-            }
-          }
-          result[j] = scalar_t(sum);
-        }
-        tile[lid * Plane + (y * W + x) / 2] = sycl::bit_cast<uint32_t>(result);
-      }
-    }
-    if constexpr (S == 1)
-      sycl::group_barrier(it.get_group());
-    else
-      sycl::group_barrier(it.get_sub_group());
-    constexpr int StoreThreads = S == 1 ? Channels : 16;
-    const int lane = S == 1 ? lid : lid % 16;
-    const int channel_base = S == 1 ? 0 : lid / 16 * 16;
-    if constexpr (Rows == W) {
-      for (int i = lane; i < StoreThreads * W * W / 8; i += StoreThreads) {
-        const int pos = i * 4;
-        memory::aligned_vector<uint32_t, 4> packed;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          packed[j] = tile
-              [(channel_base + (pos + j) / (W * W / 2)) * Plane +
-               (pos + j) % (W * W / 2)];
-        *reinterpret_cast<decltype(packed)*>(
-            dst + (n * C + cb + channel_base) * W * W + pos * 2) = packed;
-      }
-      return;
-    }
-    constexpr int Pack = Rows * W % 8 == 0 ? 4 : 2;
-    constexpr int Vectors = Rows * W / (2 * Pack);
-    for (int i = lane; i < StoreThreads * Vectors; i += StoreThreads) {
-      const int ch = channel_base + i / Vectors, pos = i % Vectors * (2 * Pack);
-      if (cb + ch < C && y0 * W + pos < W * W) {
-        memory::aligned_vector<uint32_t, Pack> packed;
-#pragma unroll
-        for (int j = 0; j < Pack; ++j)
-          packed[j] = tile[ch * Plane + pos / 2 + j];
-        *reinterpret_cast<decltype(packed)*>(
-            dst + (n * C + cb + ch) * W * W + y0 * W + pos) = packed;
-      }
-    }
-  }
-};
-template <typename scalar_t, int W, int S>
-void mixed_block_launch(const Tensor& go, const Tensor& out) {
-  constexpr int Rows = S == 1
-      ? (W <= 16 ? W : (W >= 56 ? 2 : 4))
-      : (W == 14 ? 14 : (W == 28 ? 8 : (W == 64 ? 2 : 4)));
-  constexpr int Channels = S == 1 || W == 14 ? 32 : 64;
-  using Kernel = AvgPoolMixedBlockTile<scalar_t, W, S, Rows, Channels>;
-  const int C = out.size(1), ct = (C + Channels - 1) / Channels,
-            yt = (W + Rows - 1) / Rows;
-  const int groups = out.size(0) * ct * yt;
-  c10::xpu::getCurrentXPUStream().queue().submit([&](sycl::handler& h) {
-    sycl::local_accessor<uint32_t, 1> tile(Channels * Kernel::Plane, h);
-    h.parallel_for(
-        sycl::nd_range<1>(groups * Channels, Channels),
-        Kernel{
-            reinterpret_cast<const scalar_t*>(go.data_ptr()),
-            reinterpret_cast<scalar_t*>(out.data_ptr()),
-            C,
-            at::detail::IntDivider<uint32_t>(ct),
-            at::detail::IntDivider<uint32_t>(yt),
-            tile});
-  });
-}
-#endif
-template <typename scalar_t, int W, int S, int Rows = 8, int Channels = 32>
+template <int K, int S, int P, bool Include>
+constexpr bool supports_mixed =
+    K == 3 && P == 1 && ((S == 1 && !Include) || (S == 2 && Include));
+
+template <typename scalar_t, int W, int K, int S, int P, bool Include>
 struct AvgPoolMixedTile {
+  static_assert(supports_mixed<K, S, P, Include>);
+  static_assert(
+      W == 14 || W == 28 || W == 56 ||
+      (S == 2 && (W == 16 || W == 32 || W == 64)));
+  static constexpr int Rows = 8, Channels = 32;
   const scalar_t* src;
   scalar_t* dst;
   int C;
   at::detail::IntDivider<uint32_t> channel_tiles, row_tiles;
-  sycl::local_accessor<uint32_t, 1> normalized;
   static constexpr int OH = (W + S - 1) / S;
   static constexpr int InputRows = Rows / S + (S == 1 ? 2 : 1);
   static constexpr int Plane = InputRows * OH + 1;
   void operator()(sycl::nd_item<1> it) const {
+    auto* normalized =
+        static_cast<uint32_t*>(syclexp::get_work_group_scratch_memory());
     const int lid = it.get_local_linear_id();
     const int group = it.get_group_linear_id();
     const int nc = row_tiles.div(group);
@@ -809,156 +638,44 @@ struct AvgPoolMixedTile {
     }
   }
 };
-template <typename scalar_t, int W, int S>
-void mixed_tile_launch(const Tensor& go, const Tensor& out) {
-#ifdef USE_SYCLTLA
-  if (reinterpret_cast<uintptr_t>(go.data_ptr()) % 64 == 0 &&
-      can_use_tla_block_io()) {
-    mixed_block_launch<scalar_t, W, S>(go, out);
-    return;
+
+bool supports_sg16(const Tensor& out) {
+  const auto& sizes =
+      at::xpu::getDeviceProperties(out.get_device())->sub_group_sizes;
+  return std::find(sizes.begin(), sizes.end(), 16) != sizes.end();
+}
+
+template <typename scalar_t, int W, int K, int S, int P, bool Include>
+bool mixed_tile_launch(const Tensor& go, const Tensor& out) {
+  using Kernel = AvgPoolMixedTile<scalar_t, W, K, S, P, Include>;
+#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
+  if (try_mixed_block(go, out, S)) {
+    return true;
   }
 #endif
-  using Kernel = AvgPoolMixedTile<scalar_t, W, S>;
-  const int C = out.size(1), rows = (W + 7) / 8,
-            groups = out.size(0) * (C / 32) * rows;
-  c10::xpu::getCurrentXPUStream().queue().submit([&](sycl::handler& h) {
-    sycl::local_accessor<uint32_t, 1> normalized(16 * Kernel::Plane, h);
-    h.parallel_for(
-        sycl::nd_range<1>(groups * 256, 256),
-        Kernel{
-            reinterpret_cast<const scalar_t*>(go.data_ptr()),
-            reinterpret_cast<scalar_t*>(out.data_ptr()),
-            C,
-            at::detail::IntDivider<uint32_t>(C / 32),
-            at::detail::IntDivider<uint32_t>(rows),
-            normalized});
-  });
+  constexpr size_t slm_bytes =
+      Kernel::Channels / 2 * Kernel::Plane * sizeof(uint32_t);
+  const int C = out.size(1), rows = at::ceil_div(W, Kernel::Rows),
+            channel_tiles = C / Kernel::Channels,
+            groups = out.size(0) * channel_tiles * rows;
+  return submit_backward<backward_kernel<Kernel>>(
+      groups,
+      256,
+      slm_bytes,
+      Kernel{
+          static_cast<const scalar_t*>(go.const_data_ptr()),
+          static_cast<scalar_t*>(out.mutable_data_ptr()),
+          C,
+          at::detail::IntDivider<uint32_t>(channel_tiles),
+          at::detail::IntDivider<uint32_t>(rows)});
 }
-#ifdef USE_SYCLTLA
-template <typename scalar_t>
-struct AvgPoolPlanarBlock7 {
-  const scalar_t* src;
-  scalar_t* dst;
-  int pairs;
-  sycl::local_accessor<uint32_t, 1> tile;
-  template <int Part>
-  void compute(sycl::nd_item<1> it) const {
-    const int lane = it.get_local_linear_id() % 16;
-    const int row = it.get_group_linear_id() * 16;
-    uint32_t words[56];
-#pragma unroll
-    for (int b = 0; b < 7; ++b) {
-      memory::aligned_vector<uint32_t, 8> raw;
-      using Copy = cute::XE_LOAD_2D_TRANSPOSE<32, 16, 8>;
-      auto source = cute::make_tensor(
-          cute::make_gmem_ptr(reinterpret_cast<const uint32_t*>(src)),
-          cute::make_layout(
-              cute::make_shape(196, pairs / 4),
-              cute::make_stride(cute::_1{}, 196)));
-      cute::Copy_Traits<
-          Copy,
-          cute::_0,
-          cute::_1,
-          uint32_t,
-          cute::Stride<cute::_0, cute::_0>>
-          copy(source);
-      copy.template update_payload<32>(
-          cute::make_coord(Part * 49 / 8 * 8 + b * 8, row));
-      Copy::copy(copy.payload, raw.val);
-#pragma unroll
-      for (int j = 0; j < 8; ++j)
-        words[b * 8 + j] = raw[j];
-    }
-    scalar_t normalized[98];
-#pragma unroll
-    for (int p = 0; p < 49; ++p) {
-      auto input = sycl::bit_cast<memory::aligned_vector<scalar_t, 2>>(
-          words[p + Part * 49 % 8]);
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int pos = (p * 2 + j) % 49, y = pos / 7, x = pos % 7;
-        const int d = (y == 0 || y == 6 ? 2 : 3) * (x == 0 || x == 6 ? 2 : 3);
-        normalized[p * 2 + j] = scalar_t(
-            float(input[j]) *
-            (d == 4       ? .25f
-                 : d == 6 ? 1.f / 6.f
-                          : 1.f / 9.f));
-      }
-    }
-    float horizontal[98];
-#pragma unroll
-    for (int i = 0; i < 98; ++i) {
-      constexpr int W = 7;
-      const int x = i % W;
-      horizontal[i] = (x > 0 ? float(normalized[i - 1]) : 0.f) +
-          float(normalized[i]) + (x + 1 < W ? float(normalized[i + 1]) : 0.f);
-    }
-#pragma unroll
-    for (int p = 0; p < 49; ++p) {
-      memory::aligned_vector<scalar_t, 2> result;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int index = p * 2 + j, pos = index % 49, y = pos / 7;
-        float sum = (y > 0 ? horizontal[index - 7] : 0.f) + horizontal[index] +
-            (y < 6 ? horizontal[index + 7] : 0.f);
-        result[j] = scalar_t(sum);
-      }
-      tile[(lane * 4 + Part) * 51 + p] = sycl::bit_cast<uint32_t>(result);
-    }
-  }
-  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    const int lid = it.get_local_linear_id(),
-              base = it.get_group_linear_id() * 64;
-    switch (lid / 16) {
-      case 0:
-        compute<0>(it);
-        break;
-      case 1:
-        compute<1>(it);
-        break;
-      case 2:
-        compute<2>(it);
-        break;
-      case 3:
-        compute<3>(it);
-        break;
-    }
-    sycl::group_barrier(it.get_group());
-    for (int i = lid; i < 64 * 49 / 4; i += 64) {
-      const int pos = i * 4;
-      if (base * 49 + pos < pairs * 49) {
-        memory::aligned_vector<uint32_t, 4> out;
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          out[j] = tile[(pos + j) / 49 * 51 + (pos + j) % 49];
-        *reinterpret_cast<decltype(out)*>(
-            reinterpret_cast<uint32_t*>(dst) + base * 49 + pos) = out;
-      }
-    }
-  }
-};
-template <typename scalar_t>
-void planar_block7_launch(const Tensor& go, const Tensor& out) {
-  const int pairs = out.numel() / 98;
-  c10::xpu::getCurrentXPUStream().queue().submit([&](sycl::handler& h) {
-    sycl::local_accessor<uint32_t, 1> tile(64 * 51, h);
-    h.parallel_for(
-        sycl::nd_range<1>((pairs + 63) / 64 * 64, 64),
-        AvgPoolPlanarBlock7<scalar_t>{
-            reinterpret_cast<const scalar_t*>(go.data_ptr()),
-            reinterpret_cast<scalar_t*>(out.data_ptr()),
-            pairs,
-            tile});
-  });
-}
-#endif
 
 template <typename scalar_t>
 struct AvgPoolPlanar7 {
   const scalar_t* src;
   scalar_t* dst;
   int total;
-  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+  void operator()(sycl::nd_item<1> it) const {
     const auto sg = it.get_sub_group();
     const int lane = sg.get_local_linear_id();
     const int start = (it.get_global_linear_id() / 16) * 256;
@@ -969,7 +686,7 @@ struct AvgPoolPlanar7 {
     for (int j = 0; j < 16; ++j)
       if (start + lane + j * 16 < total)
         input[j] = src[start + lane + j * 16];
-    float v[18], h[18];
+    float v[18];
 #pragma unroll
     for (int j = 0; j < 18; ++j) {
       const int index = start + lane + (j - 1) * 16;
@@ -986,25 +703,27 @@ struct AvgPoolPlanar7 {
                : d == 6 ? 1.f / 6.f
                         : 1.f / 9.f)));
     }
-#pragma unroll
-    for (int j = 0; j < 18; ++j) {
-      float left_src = lane == 15 ? (j == 0 ? 0.f : v[j - 1]) : v[j];
-      float right_src = lane == 0 ? (j == 17 ? 0.f : v[j + 1]) : v[j];
-      float left = sycl::select_from_group(sg, left_src, (lane + 15) % 16);
-      float right = sycl::select_from_group(sg, right_src, (lane + 1) % 16);
-      const int x = (start + lane + (j - 1) * 16) % 7;
-      h[j] = (x > 0 ? left : 0.f) + v[j] + (x < 6 ? right : 0.f);
-    }
     memory::aligned_vector<scalar_t, 16> output;
 #pragma unroll
     for (int j = 1; j <= 16; ++j) {
-      float up = sycl::select_from_group(
-          sg, lane >= 9 ? h[j - 1] : h[j], (lane + 9) % 16);
-      float down = sycl::select_from_group(
-          sg, lane < 7 ? h[j + 1] : h[j], (lane + 7) % 16);
-      const int y = (start + lane + (j - 1) * 16) % 49 / 7;
-      output[j - 1] =
-          scalar_t((y == 0 ? 0.f : up) + h[j] + (y == 6 ? 0.f : down));
+      const int pos = (start + lane + (j - 1) * 16) % 49;
+      const int y = pos / 7, x = pos % 7;
+      float sum = 0.f;
+#pragma unroll
+      for (int dy = -1; dy <= 1; ++dy) {
+#pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+          const int delta = dy * 7 + dx;
+          const float src_value = lane < delta ? v[j + 1]
+              : lane >= 16 + delta             ? v[j - 1]
+                                               : v[j];
+          const float term =
+              sycl::select_from_group(sg, src_value, (lane + 16 + delta) % 16);
+          if (y + dy >= 0 && y + dy < 7 && x + dx >= 0 && x + dx < 7)
+            sum += term;
+        }
+      }
+      output[j - 1] = scalar_t(sum);
     }
 #pragma unroll
     for (int j = 0; j < 16; ++j)
@@ -1013,17 +732,27 @@ struct AvgPoolPlanar7 {
   }
 };
 template <typename scalar_t>
-void planar7_launch(const Tensor& go, const Tensor& out) {
-#ifdef USE_SYCLTLA
-  if (reinterpret_cast<uintptr_t>(go.data_ptr()) % 64 == 0 &&
-      can_use_tla_block_io()) {
-    planar_block7_launch<scalar_t>(go, out);
-    return;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void planar7_kernel(AvgPoolPlanar7<scalar_t> body) {
+  body(syclext::this_work_item::get_nd_item<1>());
+}
+
+template <typename scalar_t>
+bool planar7_launch(const Tensor& go, const Tensor& out) {
+  if (!supports_sg16(out)) {
+    return false;
+  }
+#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
+  if (try_planar_block7(go, out)) {
+    return true;
   }
 #endif
   const int count = out.numel();
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>(at::ceil_div(count, kLinearGroupElements) * 128, 128),
+  return submit_backward<planar7_kernel<scalar_t>>(
+      at::ceil_div(count, kLinearGroupElements),
+      128,
+      0,
       AvgPoolPlanar7<scalar_t>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
@@ -1074,35 +803,13 @@ struct ZeroInsert {
     }
   }
 };
-struct ZeroInsertSg16 : ZeroInsert {
-  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    ZeroInsert::operator()(it);
-  }
-};
-void zero_launch(at::Tensor go, at::Tensor out, int groups) {
+bool zero_launch(const Tensor& go, const Tensor& out) {
   int C = out.size(1), H = out.size(2), W = out.size(3),
       total = out.numel() / 2;
-  groups = std::min(groups, (total + 1023) / 1024);
-  if (C == 1080 && H == 42 && W == 42) {
-    int groups16 = std::min(5120, (total + 511) / 512);
-    c10::xpu::getCurrentXPUStream().queue().parallel_for(
-        sycl::nd_range<1>(groups16 * 128, 128),
-        ZeroInsertSg16{ZeroInsert{
-            reinterpret_cast<const uint32_t*>(go.data_ptr()),
-            reinterpret_cast<uint32_t*>(out.data_ptr()),
-            C / 2,
-            H,
-            W,
-            int(go.size(2)),
-            int(go.size(3)),
-            total,
-            at::detail::IntDivider<uint32_t>(C / 2),
-            at::detail::IntDivider<uint32_t>(W),
-            at::detail::IntDivider<uint32_t>(H)}});
-    return;
-  }
-  c10::xpu::getCurrentXPUStream().queue().parallel_for(
-      sycl::nd_range<1>(groups * 256, 256),
+  return submit_backward<backward_kernel<ZeroInsert>>(
+      std::min(2560, at::ceil_div(total, 256 * 4)),
+      256,
+      0,
       ZeroInsert{
           reinterpret_cast<const uint32_t*>(go.data_ptr()),
           reinterpret_cast<uint32_t*>(out.data_ptr()),
@@ -1117,91 +824,85 @@ void zero_launch(at::Tensor go, at::Tensor out, int groups) {
           at::detail::IntDivider<uint32_t>(H)});
 }
 
+enum class BackwardLayout { Planar, Mixed, ChannelsLast };
+
 template <typename scalar_t, int K, int S, int P, bool Include>
-void merged_launch(const Tensor& go, const Tensor& out) {
+bool merged_launch(const Tensor& go, const Tensor& out, BackwardLayout layout) {
   const int C = out.size(1), W = out.size(3);
-  if (out.stride(1) != 1) {
-    if (go.stride(1) != 1) {
-      if constexpr (K == 3 && S == 1 && !Include)
-        planar7_launch<scalar_t>(go, out);
+  if (layout != BackwardLayout::ChannelsLast) {
+    if (layout == BackwardLayout::Planar) {
+      if constexpr (K == 3 && S == 1 && P == 1 && !Include)
+        return planar7_launch<scalar_t>(go, out);
+      else if constexpr (K == 2 && S == 2 && P == 0)
+        return planar_launch<scalar_t, K, S, P, Include>(go, out);
       else
-        planar_launch<scalar_t, K, S, P, Include>(go, out);
-    } else {
+        return false;
+    } else if constexpr (supports_mixed<K, S, P, Include>) {
       switch (W) {
         case 14:
-          mixed_tile_launch<scalar_t, 14, S>(go, out);
-          break;
-        case 16:
-          mixed_tile_launch<scalar_t, 16, S>(go, out);
-          break;
+          return mixed_tile_launch<scalar_t, 14, K, S, P, Include>(go, out);
         case 28:
-          mixed_tile_launch<scalar_t, 28, S>(go, out);
-          break;
-        case 32:
-          mixed_tile_launch<scalar_t, 32, S>(go, out);
-          break;
+          return mixed_tile_launch<scalar_t, 28, K, S, P, Include>(go, out);
         case 56:
-          mixed_tile_launch<scalar_t, 56, S>(go, out);
-          break;
-        case 64:
-          mixed_tile_launch<scalar_t, 64, S>(go, out);
-          break;
-        default:
-          TORCH_INTERNAL_ASSERT(false);
+          return mixed_tile_launch<scalar_t, 56, K, S, P, Include>(go, out);
+      }
+      if constexpr (S == 2) {
+        switch (W) {
+          case 16:
+            return mixed_tile_launch<scalar_t, 16, K, S, P, Include>(go, out);
+          case 32:
+            return mixed_tile_launch<scalar_t, 32, K, S, P, Include>(go, out);
+          case 64:
+            return mixed_tile_launch<scalar_t, 64, K, S, P, Include>(go, out);
+        }
       }
     }
-    return;
+    return false;
   }
   if constexpr (K == 3 && S == 2 && Include) {
     if (C % 32 != 0 && go.stride(3) % 4 == 0) {
       if (C % 8 == 0 && go.stride(3) % 8 == 0)
-        stride_two_launch<scalar_t, 8>(go, out);
-      else
-        stride_two_launch<scalar_t, 4>(go, out);
-      return;
+        return stride_two_launch<scalar_t, 8>(go, out);
+      return stride_two_launch<scalar_t, 4>(go, out);
     }
   }
   if constexpr (K == 3 && S == 1 && Include) {
     if (go.stride(3) == C && C % 32 == 0 && W <= 17) {
-      wide_launch<scalar_t, K, S, P, Include>(go, out);
-      return;
+      return wide_launch<scalar_t, K, S, P, Include>(go, out);
     }
   }
   if constexpr (K == 1) {
     if (C % 32 != 0) {
-      zero_launch(go, out, 2560);
-      return;
+      return zero_launch(go, out);
     }
   }
   if (C % 8 != 0 || go.stride(3) % 8 != 0) {
-    packed_launch<scalar_t, K, S, P, Include>(go, out);
-    return;
+    return packed_launch<scalar_t, K, S, P, Include>(go, out);
   }
-  launch<scalar_t, K, S, P, Include, 8>(go, out);
+  return launch<scalar_t, K, S, P, Include, 8>(go, out);
 }
 template <typename scalar_t>
-void dispatch_backward(
+bool dispatch_backward(
     const Tensor& go,
     const Tensor& out,
-    bool pool3,
-    bool pool2,
+    BackwardLayout layout,
+    int kh,
     int sh,
     bool include) {
-  if (pool3 && sh == 1) {
+  if (kh == 3 && sh == 1) {
     if (include)
-      merged_launch<scalar_t, 3, 1, 1, true>(go, out);
-    else
-      merged_launch<scalar_t, 3, 1, 1, false>(go, out);
-  } else if (pool3) {
-    merged_launch<scalar_t, 3, 2, 1, true>(go, out);
-  } else if (pool2) {
+      return merged_launch<scalar_t, 3, 1, 1, true>(go, out, layout);
+    return merged_launch<scalar_t, 3, 1, 1, false>(go, out, layout);
+  } else if (kh == 3 && sh == 2 && include) {
+    return merged_launch<scalar_t, 3, 2, 1, true>(go, out, layout);
+  } else if (kh == 2 && sh == 2) {
     if (include)
-      merged_launch<scalar_t, 2, 2, 0, true>(go, out);
-    else
-      merged_launch<scalar_t, 2, 2, 0, false>(go, out);
-  } else {
-    merged_launch<scalar_t, 1, 2, 0, false>(go, out);
+      return merged_launch<scalar_t, 2, 2, 0, true>(go, out, layout);
+    return merged_launch<scalar_t, 2, 2, 0, false>(go, out, layout);
+  } else if (kh == 1 && sh == 2) {
+    return merged_launch<scalar_t, 1, 2, 0, false>(go, out, layout);
   }
+  return false;
 }
 inline bool try_backward(
     const Tensor& go,
@@ -1244,32 +945,28 @@ inline bool try_backward(
   if (!pool3 && !pool2 && !pool1) {
     return false;
   }
-  const bool go_cl = go.stride(1) == 1 && go.stride(3) >= C &&
-      go.stride(3) % 2 == 0 && go.stride(2) == go.size(3) * go.stride(3) &&
-      go.stride(0) == go.size(2) * go.stride(2);
+  BackwardLayout layout;
   if (cl) {
+    layout = BackwardLayout::ChannelsLast;
+    const auto pitch = go.stride(3);
+    const bool go_cl = go.stride(1) == 1 && pitch >= C && pitch <= INT_MAX &&
+        pitch % 2 == 0 && go.stride(2) == go.size(3) * pitch &&
+        go.stride(0) == go.size(2) * go.stride(2);
     if (!go_cl || C < 8 || C % 2 || out.numel() % 8 ||
         (pool3 && sh == 2 && C % 4) ||
         (pool1 && !go.is_contiguous(MemoryFormat::ChannelsLast))) {
       return false;
     }
-    if (pool3 && sh == 2 && H == 28 && W == 28 && C == 104 &&
-        go.stride(3) % 8) {
-      return false;
-    }
-    if (pool3 && sh == 2 && H == 14 && W == 14 && (C == 112 || C == 208) &&
-        go.stride(3) % 8) {
-      return false;
-    }
   } else if (go.is_contiguous()) {
+    layout = BackwardLayout::Planar;
     if (!(pool3 && sh == 1 && !include && H == 7 && W == 7 &&
           (input.size(0) * C) % 8 == 0) &&
         !(pool2 && W % 8 == 0)) {
       return false;
     }
   } else {
+    layout = BackwardLayout::Mixed;
     if (!go.is_contiguous(MemoryFormat::ChannelsLast) || H != W || C % 32 ||
-        reinterpret_cast<uintptr_t>(go.data_ptr()) % 64 ||
         !(pool3 &&
           ((sh == 1 && !include && (W == 14 || W == 28 || W == 56)) ||
            (sh == 2 &&
@@ -1278,26 +975,9 @@ inline bool try_backward(
       return false;
     }
   }
-  const auto* properties =
-      at::xpu::getDeviceProperties(at::xpu::current_device());
-  const auto& subgroup_sizes = properties->sub_group_sizes;
-  // The largest supported portable mixed tile is W=56, S=1: 35904 bytes.
-  constexpr size_t local_memory_bytes =
-      16 * AvgPoolMixedTile<sycl::half, 56, 1>::Plane * sizeof(uint32_t);
-  const bool may_use_local_memory = out.stride(1) != 1 &&
-      (go.stride(1) == 1 || (pool3 && sh == 1 && !include));
-  if (properties->max_work_group_size < 256 ||
-      (may_use_local_memory &&
-       properties->local_mem_size < local_memory_bytes) ||
-      std::find(subgroup_sizes.begin(), subgroup_sizes.end(), 16) ==
-          subgroup_sizes.end()) {
-    return false;
-  }
   if (input.scalar_type() == kHalf)
-    dispatch_backward<sycl::half>(go, out, pool3, pool2, sh, include);
-  else
-    dispatch_backward<c10::BFloat16>(go, out, pool3, pool2, sh, include);
-  return true;
+    return dispatch_backward<sycl::half>(go, out, layout, kh, sh, include);
+  return dispatch_backward<c10::BFloat16>(go, out, layout, kh, sh, include);
 }
 } // namespace avg_pool_backward
 
@@ -2718,7 +2398,7 @@ void avg_pool2d_kernel(
   const auto memory_format = input_.suggest_memory_format();
 
   Tensor input = input_.contiguous(memory_format);
-  const auto count = safe_downcast<int32_t, int64_t>(output.numel());
+  const auto count = c10::safe_conv<int32_t>(output.numel(), "int32_t");
 
   bool use_divisor = divisor_override.has_value();
   const auto divisor_override_value =
@@ -2802,19 +2482,18 @@ void avg_pool2d_backward_kernel(
     bool count_include_pad,
     std::optional<int64_t> divisor_override,
     const Tensor& gradInput) {
-  const int kH = safe_downcast<int, int64_t>(kernel_size[0]);
-  const int kW = kernel_size.size() == 1
-      ? kH
-      : safe_downcast<int, int64_t>(kernel_size[1]);
+  const int kH = c10::safe_conv<int>(kernel_size[0], "int");
+  const int kW =
+      kernel_size.size() == 1 ? kH : c10::safe_conv<int>(kernel_size[1], "int");
 
-  const int dH = stride.empty() ? kH : safe_downcast<int, int64_t>(stride[0]);
+  const int dH = stride.empty() ? kH : c10::safe_conv<int>(stride[0], "int");
   const int dW = stride.empty() ? kW
       : stride.size() == 1      ? dH
-                                : safe_downcast<int, int64_t>(stride[1]);
+                                : c10::safe_conv<int>(stride[1], "int");
 
-  const int padH = safe_downcast<int, int64_t>(padding[0]);
+  const int padH = c10::safe_conv<int>(padding[0], "int");
   const int padW =
-      padding.size() == 1 ? padH : safe_downcast<int, int64_t>(padding[1]);
+      padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
   if (avg_pool_backward::try_backward(
           gradOutput_,

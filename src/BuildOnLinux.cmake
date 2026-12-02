@@ -50,21 +50,6 @@ if(BUILD_SEPARATE_OPS)
       ${sycl_lib}
       SHARED
       SYCL_SOURCES ${sycl_src})
-
-    if(USE_SYCLTLA AND name STREQUAL "AveragePool2dKernels")
-      target_include_directories(${sycl_lib} SYSTEM PRIVATE ${SYCLTLA_INCLUDE_DIRS})
-      target_compile_definitions(${sycl_lib} PRIVATE USE_SYCLTLA ${SYCLTLA_COMPILE_DEFINITIONS})
-    endif()
-
-    # Sleep.cpp provides at::xpu::sleep, used by libtorch_python but not by any
-    # operator in libtorch_xpu. Since no symbol is referenced within
-    # libtorch_xpu, --as-needed drops it, leaving at::xpu::sleep unresolved at
-    # load time. Force-keep it as a NEEDED dependency.
-    if(name STREQUAL "Sleep")
-      target_link_libraries(torch_xpu_ops PUBLIC "-Wl,--no-as-needed" ${sycl_lib} "-Wl,--as-needed")
-    else()
-      target_link_libraries(torch_xpu_ops PUBLIC ${sycl_lib})
-    endif()
     target_link_libraries(torch_xpu_ops PUBLIC ${sycl_lib})
     target_link_libraries(${sycl_lib} PUBLIC torch-xpu-ops-sycl-Comm-kernels)
     list(APPEND TORCH_XPU_OPS_LIBRARIES ${sycl_lib})
@@ -85,8 +70,7 @@ else()
   endif()
 
   if(USE_SYCLTLA)
-    target_include_directories(torch_xpu_ops SYSTEM PRIVATE ${SYCLTLA_INCLUDE_DIRS})
-    target_compile_definitions(torch_xpu_ops PRIVATE USE_SYCLTLA ${SYCLTLA_COMPILE_DEFINITIONS})
+    target_compile_definitions(torch_xpu_ops PRIVATE USE_SYCLTLA)
   endif()
 
   install(TARGETS torch_xpu_ops DESTINATION "${TORCH_INSTALL_LIB_DIR}")
@@ -103,6 +87,13 @@ if(USE_SYCLTLA)
     SHARED
     SYCL_SOURCES ${ATen_XPU_SYCLTLA_SRCS})
   target_link_libraries(torch_xpu_ops PUBLIC ${sycl_lib})
+  if(BUILD_SEPARATE_OPS)
+    set(pool_caller torch-xpu-ops-sycl-AveragePool2dKernels)
+    target_link_libraries(${pool_caller} PRIVATE ${sycl_lib})
+  else()
+    set(pool_caller torch_xpu_ops)
+  endif()
+  target_compile_definitions(${pool_caller} PRIVATE XPU_AVG_POOL2D_HAS_BLOCK_KERNELS)
   list(APPEND TORCH_XPU_OPS_LIBRARIES ${sycl_lib})
 
   install(TARGETS ${sycl_lib} DESTINATION "${TORCH_INSTALL_LIB_DIR}")
@@ -115,6 +106,18 @@ if(USE_SYCLTLA)
   set(REPLACE_FLAGS_FOR_SYCLTLA FALSE)
   set_build_flags()
 endif()
+
+set(REPLACE_FLAGS_FOR_SLEEP TRUE)
+set_build_flags()
+set(sycl_lib torch-xpu-ops-sycl-Sleep)
+sycl_add_library(
+  ${sycl_lib}
+  STATIC
+  SYCL_SOURCES ${ATen_XPU_SLEEP_SRCS})
+target_link_libraries(torch_xpu_ops PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,${sycl_lib}>")
+list(APPEND TORCH_XPU_OPS_LIBRARIES ${sycl_lib})
+set(REPLACE_FLAGS_FOR_SLEEP FALSE)
+set_build_flags()
 
 set(SYCL_LINK_LIBRARIES_KEYWORD)
 
