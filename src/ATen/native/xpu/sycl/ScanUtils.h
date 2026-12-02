@@ -966,8 +966,10 @@ static inline bool dispatch_to_loop_scan_kernel(
     return false;
   }
 
-  // 1 subgroup (size 32) per batch row saturates all XVEs once
-  // batch >= xve_count.
+  // loop_scan runs 1 subgroup (size 32) per row in a single pass. Once
+  // batch >= xve_count there is at least one subgroup per XVE, and avoiding
+  // segment_scan's multi-pass launches and L3 spills on long rows outweighs
+  // the lower occupancy (tuned on Arc Pro B60).
   const int64_t xve_count = static_cast<int64_t>(
       at::xpu::getDeviceXeCoreCount() * at::xpu::getDeviceEUCountPerXeCore());
   return (batch >= 128 && problem < 16384 /*1024 * 16*/) || batch >= xve_count;
