@@ -7,16 +7,26 @@ trace when a worker hangs or crashes.
 
 When active, the plugin:
 
-1. **Worker restart on fatal/timeout errors**: When a test fails in an xdist
-   worker with a fatal XPU error (`ur_result_error`, `ze_result_error`,
-   `pi_error`, device lost, OOM, segmentation fault) or a `pytest-timeout`
-   timeout (`Timeout >...s`), forwards the failure report to the controller and
-   immediately exits the worker with code `101` (`os._exit(101)`) without
-   blocking on GPU synchronization, so xdist spawns a fresh worker.
-2. **Env-only rerun protection**: Restricts `pytest-rerunfailures` (`--reruns`)
-   to xdist/IPC setup/transport failures (`failed on setup with.*crashed while
-   running`, `BrokenPipeError`, `ConnectionResetError`, `SocketError`) so real
-   test failures, flaky bugs, timeouts, and hangs are never retried or hidden.
+1. **Worker restart on fatal/timeout errors & child rank cleanup**: When a test
+   fails in an xdist worker with a fatal XPU/distributed error
+   (`ur_result_error`, `ze_result_error`, `pi_error`, `onecclCommInitRank
+   failed`, `Process N terminated or timed out`, `ranks [...] did not exit`,
+   device lost, OOM, segmentation fault) or a `pytest-timeout` timeout
+   (`Timeout >...s`), forwards the failure report to the controller, kills any
+   spawned child/descendant rank processes (including processes that called
+   `os.setsid()`), and immediately exits the worker with code `101`
+   (`os._exit(101)`) without blocking on GPU synchronization, so xdist spawns a
+   fresh worker with clean GPU memory.
+2. **Env-only rerun protection & duplicate crash-report suppression**:
+   Restricts `pytest-rerunfailures` (`--reruns`) to xdist/IPC setup/transport
+   failures (`failed on setup with.*crashed while running`, `BrokenPipeError`,
+   `ConnectionResetError`, `SocketError`), neutralizes
+   `pytest-rerunfailures`'s unconditional `pytest_handlecrashitem` hook so
+   crashing/hanging tests are never retried across replacement workers (while
+   preserving xdist's automatic rescheduling of other pre-queued tests on that
+   worker), and suppresses xdist's duplicate synthetic `worker 'gwN' crashed
+   while running ...` failure report when the worker already delivered the real
+   test failure before exiting with code `101`.
 3. **Hang and crash root-cause capture**: Records each worker's active test
    `nodeid` and arms `faulthandler` (including `dump_traceback_later(timeout +
    30, exit=True)` for uninterruptible C++/GPU hangs holding the GIL) into a

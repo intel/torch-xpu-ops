@@ -2,25 +2,30 @@
 
 1. Worker restart on fatal/timeout errors:
    When a test fails in an xdist worker with a fatal XPU error (UR/ZE/PI error,
-   OOM, device lost, segfault) or a `pytest-timeout` thread timeout
-   (`Timeout >...s`), the worker forwards the test report to the controller and
-   immediately exits with code 101 (`os._exit(101)`) without blocking on GPU
-   synchronization, so xdist spawns a fresh worker and subsequent tests do not
-   fail from contaminated worker state.
+   OOM, device lost, segfault, distributed rank timeout/init failure) or a
+   `pytest-timeout` thread timeout (`Timeout >...s`), the worker forwards the
+   test report to the controller, kills any spawned child/descendant processes
+   (such as `MultiProcessTestCase` ranks), and exits with code 101
+   (`os._exit(101)`) without blocking on GPU synchronization, so xdist spawns a
+   fresh worker and subsequent tests do not fail from contaminated state.
 
-2. Rerun protection:
-   If `pytest-rerunfailures` (`--reruns`) is enabled without `--only-rerun`,
-   restricts `only_rerun` to xdist/IPC setup/transport errors so real test
-   failures, flaky bugs, timeouts, and hangs are never retried or masked.
+2. Rerun and duplicate-report protection:
+   - Restricts `pytest-rerunfailures` (`--reruns`) to xdist/IPC setup/transport
+     errors (`ENV_RERUN_PATTERNS`) and disables `pytest_handlecrashitem` so real
+     test failures, crashes, timeouts, and hangs are never retried or masked.
+   - Suppresses xdist's duplicate synthetic `worker 'gwN' crashed while running`
+     report when the worker already sent the real failure report before exiting
+     with code 101.
 
 3. Hang and crash root-cause capture:
    Each worker records the active test `nodeid` and arms `faulthandler` (both
    signal handlers for `SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGUSR1` and
    `dump_traceback_later(timeout + 30, exit=True)` for uninterruptible C++/GPU
    hangs holding the GIL) against a per-worker `.diag` file. When a worker dies
-   mid-test, the controller intercepts xdist's generic `node down` / `crashed
-   while running` report and attaches the real `TimeoutError` or `RuntimeError`
-   reason and stack trace from the `.diag` file.
+   mid-test without sending a report, the controller intercepts xdist's generic
+   `node down` / `crashed while running` report, kills any orphaned child
+   processes of that worker, and attaches the real `TimeoutError` or
+   `RuntimeError` reason and stack trace from the `.diag` file.
 """
 
 import faulthandler
@@ -45,6 +50,7 @@ _active_diag_f = None
 _active_diag_path = None
 _armed_later = False
 _armed_usr1 = False
+_reported_failures = set()
 
 ENV_RERUN_PATTERNS = [
     r"failed on setup with.*crashed while running",
@@ -63,6 +69,9 @@ patterns = [
     "bus error",
     "kernel died",
     "illegal memory",
+    "onecclcomminitrank failed",
+    re.compile(r"process \d+ terminated or timed out"),
+    re.compile(r"ranks \[.*\] did not exit"),
     re.compile(r"failed on setup with.*crashed while running"),
     re.compile(r"out.*of.*memory"),
 ]
@@ -74,6 +83,112 @@ _PYTEST_FRAME_RE = re.compile(
     r"^([^\s:][^:\n]*\.py):(\d+): in ([^\n]+)", re.M
 )
 _GW_RE = re.compile(r"\[(gw\d+)\]|worker '(gw\d+)'")
+
+
+def _descendant_pids(root_pid):
+    """Return all child/descendant PIDs of `root_pid` on Linux via `/proc`."""
+    if os.name == "nt" or not root_pid or root_pid <= 0:
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    children_map = {}
+    for entry in proc_root.iterdir():
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            after_comm = stat.rsplit(")", 1)[1].split()
+            ppid = int(after_comm[1])
+            children_map.setdefault(ppid, []).append(pid)
+        except (OSError, IndexError, ValueError):
+            continue
+    try:
+        for children_file in (proc_root / str(root_pid) / "task").glob("*/children"):
+            for tok in children_file.read_text(encoding="utf-8").split():
+                if tok.isdigit():
+                    cpid = int(tok)
+                    if cpid not in children_map.get(root_pid, []):
+                        children_map.setdefault(root_pid, []).append(cpid)
+    except OSError:
+        pass
+
+    descendants = []
+    seen = {root_pid}
+    stack = list(children_map.get(root_pid, []))
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append(pid)
+        stack.extend(children_map.get(pid, []))
+    return descendants
+
+
+def _tagged_pids(env_key, env_val):
+    """Return PIDs on Linux whose `/proc/<pid>/environ` has `env_key=env_val`."""
+    if os.name == "nt" or not env_key or not env_val:
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    needle = f"{env_key}={env_val}\0".encode("utf-8", errors="replace")
+    matched = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            raw = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle in raw:
+            matched.append(pid)
+    return matched
+
+
+def kill_worker_descendants(worker_pid=None, *, diag_dir=None):
+    """SIGKILL all child/descendant/tagged processes of `worker_pid` (or `diag_dir`)."""
+    if os.name == "nt":
+        return
+    self_pid = os.getpid()
+    self_pgid = os.getpgrp()
+    targets = set()
+    if worker_pid and worker_pid > 0:
+        targets.update(_descendant_pids(worker_pid))
+        targets.update(_tagged_pids("PYTEST_XPU_WORKER_PID", str(worker_pid)))
+    if diag_dir:
+        targets.update(_tagged_pids("PYTEST_XPU_DIAG_DIR", str(diag_dir)))
+    targets.discard(self_pid)
+    if worker_pid:
+        targets.discard(int(worker_pid))
+
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for pid in sorted(targets, reverse=True):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid > 1 and pgid != self_pgid:
+                os.killpg(pgid, sig)
+        except OSError:
+            pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+    if worker_pid == self_pid:
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid <= 0:
+                    break
+            except ChildProcessError:
+                break
+            except OSError:
+                break
 
 
 def _item_timeout(item):
@@ -230,9 +345,42 @@ def _append_longrepr(report, extra_text, summary_line):
     report.longrepr = f"{base}\n{extra_text}".strip()
 
 
+def _disable_crashitem_reruns_and_wrap_dsession(config):
+    """Disable pytest-rerunfailures's unconditional crashitem reruns and
+    suppress duplicate synthetic crash reports for already-reported failures.
+    """
+    pm = getattr(config, "pluginmanager", None)
+    for hook_holder in (getattr(config, "hook", None), getattr(pm, "hook", None)):
+        hook = getattr(hook_holder, "pytest_handlecrashitem", None)
+        if hook is not None and hasattr(hook, "get_hookimpls"):
+            for impl in hook.get_hookimpls():
+                impl.function = lambda *a, **kw: None
+
+    if pm is None or not hasattr(pm, "getplugin"):
+        return
+    dsession = pm.getplugin("dsession")
+    if dsession is None or getattr(dsession, "_xpu_wrapped_crashitem", False):
+        return
+
+    orig_handle_crashitem = dsession.handle_crashitem
+
+    def _handle_crashitem(nodeid, worker):
+        # If the worker already sent the real failing TestReport before
+        # _WorkerExitPlugin exited with code 101, do not emit a second
+        # synthetic "worker 'gwN' crashed while running ..." failure report.
+        if nodeid in _reported_failures:
+            _reported_failures.discard(nodeid)
+            return
+        return orig_handle_crashitem(nodeid, worker)
+
+    dsession.handle_crashitem = _handle_crashitem
+    dsession._xpu_wrapped_crashitem = True
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     global _worker_id, _diag_dir, _owns_diag_dir
+    _reported_failures.clear()
     workerinput = getattr(config, "workerinput", None)
     if isinstance(workerinput, dict):
         _worker_id = workerinput.get("workerid")
@@ -247,13 +395,18 @@ def pytest_configure(config):
             config.option.only_rerun = list(ENV_RERUN_PATTERNS)
         else:
             # Replace overly broad "crashed.*while.*running" (which also matches
-            # a test's own call-phase crash) with setup-only crash matching.
-            config.option.only_rerun = [
-                r"failed on setup with.*crashed while running"
-                if p == "crashed.*while.*running"
-                else p
-                for p in only_rerun
-            ]
+            # a test's own call-phase crash) with setup-only crash matching, and
+            # deduplicate across PYTEST_ADDOPTS + CLI options.
+            cleaned = []
+            for p in only_rerun:
+                val = (
+                    r"failed on setup with.*crashed while running"
+                    if p == "crashed.*while.*running"
+                    else p
+                )
+                if val not in cleaned:
+                    cleaned.append(val)
+            config.option.only_rerun = cleaned
 
     if not config.pluginmanager.hasplugin("xpu_worker_exit"):
         config.pluginmanager.register(_WorkerExitPlugin(), "xpu_worker_exit")
@@ -269,15 +422,59 @@ def pytest_configure(config):
         os.environ["PYTEST_XPU_DIAG_DIR"] = str(_diag_dir)
         _owns_diag_dir = True
 
+    if _worker_id:
+        os.environ["PYTEST_XPU_WORKER_PID"] = str(os.getpid())
+        if _diag_dir is not None:
+            try:
+                (_diag_dir / f"{_worker_id}.pid").write_text(
+                    str(os.getpid()), encoding="utf-8"
+                )
+            except OSError:
+                pass
+    else:
+        _disable_crashitem_reruns_and_wrap_dsession(config)
+
+
+def pytest_sessionstart(session):
+    if not _worker_id:
+        _disable_crashitem_reruns_and_wrap_dsession(session.config)
+
 
 def pytest_configure_node(node):
     if _diag_dir is not None and hasattr(node, "workerinput"):
         node.workerinput["xpu_diag_dir"] = str(_diag_dir)
 
 
+def pytest_testnodedown(node, error):
+    """When any xdist worker goes down, kill any orphaned child processes it left."""
+    if _worker_id or _diag_dir is None:
+        return
+    gw = getattr(getattr(node, "gateway", None), "id", None)
+    if not gw:
+        return
+    pid_path = _diag_dir / f"{gw}.pid"
+    worker_pid = None
+    try:
+        if pid_path.is_file():
+            raw = pid_path.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                worker_pid = int(raw)
+            pid_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if worker_pid is None:
+        meta, _ = parse_diag_file(_diag_dir / f"{gw}.diag")
+        if meta and meta.get("pid"):
+            worker_pid = int(meta["pid"])
+    if worker_pid:
+        kill_worker_descendants(worker_pid)
+
+
 def pytest_unconfigure(config):
     global _owns_diag_dir
     _disarm_worker_watchdog()
+    if not _worker_id and _diag_dir and _diag_dir.is_dir():
+        kill_worker_descendants(diag_dir=_diag_dir)
     if _owns_diag_dir and _diag_dir and _diag_dir.is_dir():
         shutil.rmtree(_diag_dir, ignore_errors=True)
         _owns_diag_dir = False
@@ -325,6 +522,7 @@ def _arm_worker_watchdog(item):
             header = {
                 "nodeid": item.nodeid,
                 "worker": _worker_id,
+                "pid": os.getpid(),
                 "timeout": timeout,
                 "watchdog_timeout": timeout + 30 if timeout > 0 else 0,
                 "start": time.time(),
@@ -412,10 +610,16 @@ def pytest_runtest_logreport(report):
         # pytest-rerunfailures can match and rerun them on a fresh worker.
         if "failed on setup with" in lower and "crashed while running" in lower:
             return
+        if getattr(report, "when", "???") != "???" and not (
+            "node down" in lower or "crashed while running" in lower
+        ):
+            _reported_failures.add(report.nodeid)
         if "node down" in lower or "crashed while running" in lower:
             diag_path = _find_worker_diag(report, raw_text)
             if diag_path is not None:
                 meta, trace_text = parse_diag_file(diag_path)
+                if meta and meta.get("pid"):
+                    kill_worker_descendants(int(meta["pid"]))
                 try:
                     diag_path.unlink(missing_ok=True)
                 except OSError:
@@ -445,7 +649,8 @@ def pytest_runtest_logreport(report):
 
 class _WorkerExitPlugin:
     # trylast: let xdist send the failing report to the controller BEFORE we
-    # os._exit, so results show the real failure reason instead of a worker crash.
+    # kill child rank processes and os._exit, so results show the real failure
+    # reason instead of a worker crash.
     @pytest.hookimpl(trylast=True)
     def pytest_runtest_logreport(self, report):
         if not _worker_id or not report.failed:
@@ -457,9 +662,11 @@ class _WorkerExitPlugin:
         ):
             # Do NOT call torch.xpu.synchronize() here: if the worker timed out
             # or hit a GPU hang/UR error, synchronizing blocks indefinitely and
-            # turns a clean worker recycle into a 630s hang. os._exit releases
-            # all process and device resources immediately in the OS kernel.
+            # turns a clean worker recycle into a 630s hang. Kill all spawned
+            # child/descendant processes (e.g. MultiProcessTestCase ranks) first
+            # so they cannot hold GPU memory or execnet pipes open after exit.
             _disarm_worker_watchdog()
+            kill_worker_descendants(os.getpid())
             sys.stderr.write(f"\n!RESTART {_worker_id} {report.nodeid}\n")
             sys.stderr.flush()
             os._exit(_WORKER_RESTART_CODE)

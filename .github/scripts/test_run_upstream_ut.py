@@ -282,11 +282,35 @@ class TestErrorXmlAndJobLifecycle(unittest.TestCase):
             with (
                 mock.patch.object(subprocess, "Popen", return_value=fake_proc),
                 mock.patch.object(ut, "kill_process_group") as mock_kill,
+                mock.patch.object(ut, "kill_diag_processes") as mock_kill_diag,
             ):
                 with self.assertRaises(SystemExit) as ctx:
                     ut.run_jobs(args, [job])
             self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
             mock_kill.assert_called_once_with(fake_proc)
+            mock_kill_diag.assert_called_once()
+
+    def test_kill_diag_processes_terminates_detached_child_with_matching_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diag_dir = str(Path(tmp) / "diag_marker")
+            env = dict(os.environ, PYTEST_XPU_DIAG_DIR=diag_dir)
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import os, time; os.setsid(); time.sleep(30)"],
+                env=env,
+            )
+            try:
+                # Give child a moment to start
+                for _ in range(20):
+                    if Path(f"/proc/{child.pid}/environ").is_file():
+                        break
+                    ut.time.sleep(0.05)
+                ut.kill_diag_processes(diag_dir)
+                rc = child.wait(timeout=5)
+                self.assertNotEqual(rc, 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
 
 
 class TestWorkerRestartPlugin(unittest.TestCase):
@@ -480,6 +504,113 @@ class TestWorkerRestartPlugin(unittest.TestCase):
             node = types.SimpleNamespace(workerinput={})
             plugin.pytest_configure_node(node)
             self.assertEqual(node.workerinput["xpu_diag_dir"], str(diag_dir))
+
+    def test_disable_crashitem_reruns_and_suppress_duplicate_crash_report(self):
+        plugin._worker_id = None
+        plugin._reported_failures.clear()
+
+        called_impl = []
+        hook_impl = types.SimpleNamespace(
+            function=lambda *a, **kw: called_impl.append((a, kw))
+        )
+        handlecrash_hook = types.SimpleNamespace(
+            get_hookimpls=lambda: [hook_impl]
+        )
+
+        handled_crashes = []
+
+        class FakeDSession:
+            def handle_crashitem(self, nodeid, worker):
+                handled_crashes.append((nodeid, worker))
+
+        dsession = FakeDSession()
+        pm = mock.MagicMock()
+        pm.hook = types.SimpleNamespace(pytest_handlecrashitem=handlecrash_hook)
+        pm.getplugin.side_effect = (
+            lambda name: dsession if name == "dsession" else None
+        )
+        cfg = types.SimpleNamespace(pluginmanager=pm)
+
+        plugin._disable_crashitem_reruns_and_wrap_dsession(cfg)
+
+        # 1. pytest_handlecrashitem hook impl is neutralized (no-op)
+        hook_impl.function("test/foo.py::test_bar", object(), object())
+        self.assertEqual(called_impl, [])
+
+        # 2. When a test already reported its failure before os._exit(101),
+        #    dsession.handle_crashitem suppresses the duplicate crash report.
+        already_failed = "test/dist.py::TestDist::test_oom"
+        report = types.SimpleNamespace(
+            failed=True,
+            when="call",
+            nodeid=already_failed,
+            longrepr="RuntimeError: UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY",
+        )
+        plugin.pytest_runtest_logreport(report)
+        self.assertIn(already_failed, plugin._reported_failures)
+
+        dsession.handle_crashitem(already_failed, "gw0")
+        self.assertEqual(handled_crashes, [])
+        self.assertNotIn(already_failed, plugin._reported_failures)
+
+        # 3. A genuine sudden crash (not previously reported) still delegates
+        #    to the original handle_crashitem.
+        sudden_crash = "test/dist.py::TestDist::test_segfault"
+        dsession.handle_crashitem(sudden_crash, "gw1")
+        self.assertEqual(handled_crashes, [(sudden_crash, "gw1")])
+
+    def test_kill_worker_descendants_and_distributed_error_patterns(self):
+        # 1. Detached child with PYTEST_XPU_WORKER_PID is killed by
+        #    pytest_testnodedown -> kill_worker_descendants(worker_pid)
+        with tempfile.TemporaryDirectory() as tmp:
+            diag_dir = Path(tmp)
+            plugin._worker_id = None
+            plugin._diag_dir = diag_dir
+            fake_worker_pid = 87654321
+            (diag_dir / "gw4.pid").write_text(str(fake_worker_pid), encoding="utf-8")
+            env = dict(os.environ, PYTEST_XPU_WORKER_PID=str(fake_worker_pid))
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import os, time; os.setsid(); time.sleep(30)"],
+                env=env,
+            )
+            try:
+                for _ in range(20):
+                    if Path(f"/proc/{child.pid}/environ").is_file():
+                        break
+                    ut.time.sleep(0.05)
+                node = types.SimpleNamespace(gateway=types.SimpleNamespace(id="gw4"))
+                plugin.pytest_testnodedown(node, error=None)
+                rc = child.wait(timeout=5)
+                self.assertNotEqual(rc, 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+        # 2. Distributed rank timeout/crash patterns trigger worker exit and
+        #    descendant cleanup
+        plugin._worker_id = "gw0"
+        try:
+            for msg in (
+                "RuntimeError: Process 0 terminated or timed out after 300.09 seconds",
+                "RuntimeError: Expected to mark a variable ready only once. "
+                "ranks [0, 1] did not exit within 30s",
+                "ProcessGroupXCCL: xccl: onecclCommInitRank failed",
+            ):
+                report = types.SimpleNamespace(
+                    failed=True,
+                    nodeid="test/distributed/test_c10d.py::Test::test_hang",
+                    longrepr=msg,
+                )
+                with (
+                    mock.patch.object(plugin, "kill_worker_descendants") as mock_kill,
+                    mock.patch.object(os, "_exit") as mock_exit,
+                ):
+                    plugin.worker_exit_logreport(report)
+                mock_kill.assert_called_once()
+                mock_exit.assert_called_once_with(plugin._WORKER_RESTART_CODE)
+        finally:
+            plugin._worker_id = None
 
 
 if __name__ == "__main__":

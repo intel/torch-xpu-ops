@@ -318,6 +318,43 @@ def kill_process_group(proc):
         proc.kill()
 
 
+def kill_diag_processes(diag_dir):
+    """Kill any orphaned rank/helper processes tagged with `PYTEST_XPU_DIAG_DIR`."""
+    if os.name == "nt" or diag_dir is None:
+        return
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return
+    needle = f"PYTEST_XPU_DIAG_DIR={diag_dir}\0".encode(
+        "utf-8", errors="replace"
+    )
+    self_pid = os.getpid()
+    self_pgid = os.getpgrp()
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            raw = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle not in raw:
+            continue
+        try:
+            pgid = os.getpgid(pid)
+            if pgid > 1 and pgid != self_pgid:
+                os.killpg(pgid, sig)
+        except OSError:
+            pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
 def _raise_signal_exit(signum, _frame):
     raise SystemExit(128 + signum)
 
@@ -455,6 +492,7 @@ def run_jobs(args, jobs):
                                 rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
                             except subprocess.TimeoutExpired:
                                 kill_process_group(proc)
+                                kill_diag_processes(diag_dir)
                                 try:
                                     rc = proc.wait(timeout=60)
                                 except subprocess.TimeoutExpired:
@@ -476,6 +514,7 @@ def run_jobs(args, jobs):
                             )
                     finally:
                         kill_process_group(proc)
+                        kill_diag_processes(diag_dir)
                         try:
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
