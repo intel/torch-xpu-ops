@@ -1553,7 +1553,7 @@ jobs:
       CI_TRACKING_ISSUE: "5272"
       # One wheel AOT-compiled for both archs runs on either runner (--on bmg|pvc)
       # without the cost of AOT-compiling every supported arch (the default when
-      # TORCH_XPU_ARCH_LIST is unset). Matches _linux_build.yml.
+      # TORCH_XPU_ARCH_LIST is unset).
       TORCH_XPU_ARCH_LIST: "bmg,pvc"
       # A cold PyTorch+SYCL source build runs 1-3h; the Bash tool caps a call
       # at max(BASH_MAX_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS). Raise MAX so the
