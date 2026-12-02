@@ -78,8 +78,8 @@ batch_size:
 # XPU-local key: not present in upstream PyTorch benchmarks/dynamo/huggingface.yaml,
 # so keep it when re-syncing from upstream. The upstream HuggingFace harness does
 # not read it; the XPU benchmark runner (.github/scripts/run_benchmarks) forwards
-# it as `--inductor-config emulate_precision_casts=True`, only for accuracy runs
-# of the listed models in float16/bfloat16/amp_fp16/amp_bf16 (not float32, not performance).
+# it as `--inductor-config emulate_precision_casts=True`, only for inference
+# accuracy runs of the listed models in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance).
 # It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
 # Workaround for intel/torch-xpu-ops#6293 (fp16, SDPA math decomposition rounding)
 # and #6424 (amp_bf16); remove the entry once those issues are fixed.
