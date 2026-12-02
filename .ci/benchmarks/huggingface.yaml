@@ -75,6 +75,13 @@ batch_size:
     openai/gpt-oss-20b: 8
 
 
+# Models that need torch._inductor.config.emulate_precision_casts=True to match
+# eager autocast rounding semantics (see timm_models.yaml). The benchmark
+# runner passes this as --inductor-config for each listed model.
+emulate_precision_casts:
+  - openai/whisper-tiny
+
+
 tolerance:
   higher_training:
     - MT5ForConditionalGeneration

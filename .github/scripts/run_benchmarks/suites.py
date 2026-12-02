@@ -19,7 +19,7 @@ from packaging import version
 from . import config
 from .config import BACKEND_FLAGS, TestTask, csv_lock
 from .log import log
-from .tasks import get_torch_version
+from .tasks import get_emulate_precision_casts, get_torch_version
 
 # Common leading columns shared by every result CSV; "status" is "pass" or the failure reason.
 CSV_PREFIX = ["dev", "backend", "suite", "dtype", "mode", "name", "scenario", "batch_size", "elapsed", "status"]
@@ -128,6 +128,15 @@ class InductorSuite(BenchmarkSuite):
 
         # Dynamic shapes are selected via the "dynamic" backend, not a separate flag.
         backend_flags = BACKEND_FLAGS.get(backend, ["--backend=inductor"])
+        # The upstream HuggingFace harness does not consume
+        # emulate_precision_casts yet (timm_models.py does), so translate the
+        # yaml key here for that suite only.
+        model_flags = (
+            "--inductor-config emulate_precision_casts=True"
+            if task.suite == "huggingface"
+            and task.model in get_emulate_precision_casts(task.suite)
+            else ""
+        )
 
         parts = [
             f"python benchmarks/dynamo/{task.suite}.py",
@@ -138,6 +147,7 @@ class InductorSuite(BenchmarkSuite):
             mode_flag,
             f"--only {task.model}" if task.model else "",
             " ".join(backend_flags),
+            model_flags,
             "--cold-start-latency",
             "-n10",
             f"--timeout={config.task_timeout_seconds}",

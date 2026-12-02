@@ -70,6 +70,21 @@ def get_skipped_models(suite: str) -> frozenset[str]:
 
 
 @cache
+def get_emulate_precision_casts(suite: str) -> frozenset[str]:
+    """Return the models that request torch._inductor.config.emulate_precision_casts."""
+    yaml_file = Path(f"benchmarks/dynamo/{suite}.yaml")
+    if not yaml_file.exists():
+        return frozenset()
+
+    import yaml
+
+    with yaml_file.open(encoding="utf-8") as f:
+        models = (yaml.safe_load(f) or {}).get("emulate_precision_casts") or []
+
+    return frozenset(str(m) for m in models)
+
+
+@cache
 def get_model_list(suite: str, mode: str, model_only: str | None, scenario: str | None = None) -> list[str]:
     """Retrieve model names from a tier config.yaml, CSV file, string list, or default text file.
 
