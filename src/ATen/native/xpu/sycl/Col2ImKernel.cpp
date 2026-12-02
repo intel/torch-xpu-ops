@@ -484,8 +484,9 @@ inline std::vector<int> bounded_candidates(int step, int limit, int full_dim) {
 
 // Select (channels_per_tile, rows_per_tile, wg_size) balancing halo overlap,
 // work-item tail efficiency, and SLM-constrained occupancy on the active GPU.
-// SLM caps (20 KB tile / 24 KB total) were tuned on Intel Arc Pro B60 and
-// clamped to the active device's local_mem_size.
+// Caps each WG to <= 3/16 of per-Xe-core SLM (24 KB on 128 KB BMG/PVC, 48 KB on
+// 256 KB architectures) to sustain >= 5 resident WGs/core while keeping at
+// least 24 KB (clamped to dev_slm_bytes) on 64 KB devices.
 inline TilePlan make_tile_plan(
     bool is_permuted,
     int channels,
@@ -502,9 +503,9 @@ inline TilePlan make_tile_plan(
     int max_cover_w,
     int64_t dev_slm_bytes,
     int64_t slots_per_core) {
-  const int64_t max_slm_bytes = std::min<int64_t>(24576, dev_slm_bytes);
-  const int64_t max_tile_bytes =
-      std::min<int64_t>(20480, std::max<int64_t>(0, max_slm_bytes - 4096));
+  const int64_t max_slm_bytes = std::min<int64_t>(
+      dev_slm_bytes, std::max<int64_t>(24576, (dev_slm_bytes * 3) / 16));
+  const int64_t max_tile_bytes = std::max<int64_t>(0, max_slm_bytes - 4096);
   if (max_tile_bytes < 256) {
     return TilePlan{};
   }
@@ -630,7 +631,7 @@ inline TilePlan make_tile_plan(
         continue;
       }
       int64_t slm_class_kb = dev_slm_kb;
-      for (int64_t c : {1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128}) {
+      for (int64_t c : {1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256}) {
         if (c * 1024 >= slm_bytes) {
           slm_class_kb = c;
           break;
