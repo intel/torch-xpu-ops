@@ -1426,40 +1426,52 @@ struct LayerNormBwdTileConfig {
   int tile_size_n;
   int num_tile_m;
   int num_tile_n;
+  int num_wg;
+  // Serial loop iterations per work-item summed over the reduce and finalize
+  // kernels (lanes of a sub-group run in lockstep).
+  int64_t serial_iters_per_item;
 };
 
+// Tiles only along M: rows are independent, and keeping tile_size_n at the
+// sub-group width keeps every row access one contiguous segment.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
     int64_t thread_slots,
-    size_t local_size_x = 8) {
-  int tile_size_m = 1024;
-  int tile_size_n = N < 32 ? static_cast<int>(N) : 32;
-  int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-  int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
-  bool adjust_m = true;
+    int local_size_x,
+    int sg_size,
+    int elements_per_thread) {
+  const int tile_size_n = N < sg_size ? static_cast<int>(N) : sg_size;
+  const int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
+  const int sg_per_wg = (local_size_x * tile_size_n + sg_size - 1) / sg_size;
+  const int64_t max_num_wg = std::max<int64_t>(thread_slots / sg_per_wg, 1);
+  // GammaBetaReduceFunctor's SLM layout needs at least one row per sub-group.
+  const int min_tile_size_m = elements_per_thread * local_size_x;
 
-  // for M = 64*1024, N = 1, we choose tile size (256, 16) on pvc
-  for (int i = 0; i < 3; ++i) {
-    // each work-group has local_size_x * SIMD work-items, i.e. local_size_x
-    // sub-groups (HW threads) of size SIMD
-    if (num_tile_m * num_tile_n * local_size_x * 2 > thread_slots) {
-      break;
-    }
-
-    // occupancy <= 50%
-    if (adjust_m) {
-      tile_size_m /= 2;
-      num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-      adjust_m = false;
-    } else {
-      tile_size_n = std::max(1, tile_size_n / 2);
-      num_tile_n = (N + tile_size_n - 1) / tile_size_n;
-      adjust_m = true;
+  LayerNormBwdTileConfig best{};
+  best.serial_iters_per_item = std::numeric_limits<int64_t>::max();
+  for (int tile_size_m = 1024; tile_size_m >= min_tile_size_m;
+       tile_size_m /= 2) {
+    const int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
+    const int64_t num_tiles = int64_t(num_tile_m) * num_tile_n;
+    const int64_t num_wg = std::min(num_tiles, max_num_wg);
+    const int64_t reduce_iters =
+        tile_size_m / local_size_x * ((num_tiles + num_wg - 1) / num_wg);
+    const int64_t finalize_iters =
+        (num_tile_m + kGammaBetaFinalizeRows - 1) / kGammaBetaFinalizeRows;
+    const int64_t serial_iters_per_item = reduce_iters + finalize_iters;
+    // Strict '<' keeps the larger tile on ties: fewer partial rows to sum.
+    if (serial_iters_per_item < best.serial_iters_per_item) {
+      best = {
+          tile_size_m,
+          tile_size_n,
+          num_tile_m,
+          num_tile_n,
+          static_cast<int>(num_wg),
+          serial_iters_per_item};
     }
   }
-
-  return {tile_size_m, tile_size_n, num_tile_m, num_tile_n};
+  return best;
 }
 
 template <
@@ -1571,17 +1583,13 @@ void layer_norm_backward_kernel_impl(
   // slm is 16KB, 64*32 float * 2
   // elements_per_thread is at least 16
   const int elements_per_thread = 16;
-  // TODO: Consider tuning the tile size selection logic (tile_size_m,
-  // tile_size_n) and occupancy calculation
-  const auto tile_config =
-      layer_norm_bwd_tile_config_select(M, N, thread_slots, local_size_x);
+  const auto tile_config = layer_norm_bwd_tile_config_select(
+      M, N, thread_slots, local_size_x, SIMD, elements_per_thread);
   const int tile_size_m = tile_config.tile_size_m;
   const int tile_size_n = tile_config.tile_size_n;
   const int num_tile_m = tile_config.num_tile_m;
   const int num_tile_n = tile_config.num_tile_n;
-
-  size_t num_workgroup = std::min(
-      num_tile_m * num_tile_n, static_cast<int>(thread_slots / local_size_x));
+  const size_t num_workgroup = tile_config.num_wg;
 
   // Choose two-stage path when its serial chain of each work-item is shorter.
   // Assumption: the serial row iterations per work-item dominate the cost, so
@@ -1591,12 +1599,12 @@ void layer_norm_backward_kernel_impl(
   // even if it is slightly slower end to end.
   int64_t simple_serial_iters_per_item =
       (M + config_w.block_row - 1) / config_w.block_row;
-  int64_t two_stage_serial_iters_per_item = tile_size_m / local_size_x *
-      ((num_tile_m * num_tile_n + num_workgroup - 1) / num_workgroup);
+  int64_t two_stage_serial_iters_per_item = tile_config.serial_iters_per_item;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
       simple_serial_iters_per_item > two_stage_serial_iters_per_item) {
-    // tile size can be (1024,32), (512,32), (512,16), (256, 16)
+    // tile_size_m is in [elements_per_thread * local_size_x, 1024] and
+    // tile_size_n = min(N, SIMD).
     // Modifying these parameters (num_subgroup, workgroup_size, tile_size,
     // elements_per_thread) will alter the kernel configuration, potentially
     // affecting performance and behavior.
