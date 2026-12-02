@@ -220,8 +220,8 @@ struct TileKernel {
     }
   }
 
-  // SIMD32 keeps 16-byte vector store traffic aligned across 32 lanes and was
-  // measured optimal on Arc Pro B60 for TileKernel.
+  // Subgroup size 32 keeps 16-byte vector stores aligned across the 32
+  // work-items of a subgroup; measured optimal on Arc Pro B60 for TileKernel.
   [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> it) const {
     const uint32_t lid = it.get_local_id(0);
     const uint32_t g = it.get_group(0);
@@ -876,6 +876,8 @@ bool try_fast_path(
   } else {
     return false;
   }
+  const int64_t dev_slm = static_cast<int64_t>(
+      at::xpu::getDeviceProperties(at::xpu::current_device())->local_mem_size);
   if (layoutB && sz == 2 && KW == 1 && SW == 1 && PW == 0 && OW == 1 &&
       SH == 1 && BW == 1 && OH % 8 == 0 &&
       (KH == 3 || KH == 5 || KH == 7 || KH == 9)) {
@@ -890,9 +892,6 @@ bool try_fast_path(
     cp.RWd = int(CK * sz / 16);
     cp.nCB = int(cdiv(C, 16));
     cp.nHB = int(cdiv(OH, kColRows));
-    const int64_t dev_slm = static_cast<int64_t>(
-        at::xpu::getDeviceProperties(at::xpu::current_device())
-            ->local_mem_size);
     const int64_t tr = kColRows + KH - 1;
     const int64_t pwv = 2 * KH;
     const int64_t col_slm_bytes =
@@ -949,8 +948,6 @@ bool try_fast_path(
   const Plan& pl = it->second;
   if (!pl.ok)
     return false;
-  const int64_t dev_slm = static_cast<int64_t>(
-      at::xpu::getDeviceProperties(at::xpu::current_device())->local_mem_size);
   const int64_t tile_slm_bytes =
       int64_t(pl.TW + 1) * int64_t(sizeof(sycl::uint4)) +
       (int64_t(OW) * CWT + int64_t(pl.HB) * CHT) * int64_t(sizeof(int));
