@@ -157,7 +157,7 @@ runs:
         if exist "%GITHUB_WORKSPACE%\ut_log" exit /b 1
         mkdir "%GITHUB_WORKSPACE%\ut_log\env"
         cd /d "%TEMP%"
-        python -m torch.utils.collect_env > "%GITHUB_WORKSPACE%\ut_log\env\collect_env.log" 2>&1
+        python -c "from torch.utils import collect_env; collect_env.main()" > "%GITHUB_WORKSPACE%\ut_log\env\collect_env.log" 2>&1
         for /f "delims=" %%v in ('python -c "import torch; print(torch.version.git_version)"') do set TORCH_SHA=%%v
         set XPU_OPS_SHA=unknown
         for /f "delims=" %%v in ('git -C "%GITHUB_WORKSPACE%\..\pytorch\third_party\torch-xpu-ops" rev-parse HEAD 2^>nul') do set XPU_OPS_SHA=%%v
