@@ -79,7 +79,7 @@ batch_size:
 # so keep it when re-syncing from upstream. The upstream HuggingFace harness does
 # not read it; the XPU benchmark runner (.github/scripts/run_benchmarks) forwards
 # it as `--inductor-config emulate_precision_casts=True`, only for float16/amp_fp16
-# inference runs of the listed models (accuracy and performance).
+# inference accuracy runs of the listed models (not performance).
 # It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
 # Workaround for intel/torch-xpu-ops#6293 (SDPA math decomposition fp16 rounding);
 # remove the entry once that issue is fixed.

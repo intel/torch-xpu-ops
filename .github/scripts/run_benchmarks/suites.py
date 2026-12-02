@@ -130,12 +130,13 @@ class InductorSuite(BenchmarkSuite):
         backend_flags = BACKEND_FLAGS.get(backend, ["--backend=inductor"])
         # XPU-local: the upstream HuggingFace harness does not read the
         # emulate_precision_casts yaml key (timm_models.py does), so translate it
-        # here for that suite only. Limited to fp16 inference, the only config
+        # here for that suite only. Limited to fp16 inference accuracy, the only config
         # where the failure (#6293) is seen, so other dtypes/training are untouched.
         emulate_casts_flag = (
             "--inductor-config emulate_precision_casts=True"
             if task.suite == "huggingface"
             and task.mode == "inference"
+            and task.scenario == "accuracy"
             and task.dt in ("float16", "amp_fp16")
             and task.model in get_emulate_precision_casts(task.suite)
             else ""
