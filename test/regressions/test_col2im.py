@@ -1,4 +1,4 @@
-# Copyright 2026 Intel Corporation
+# Copyright 2020-2026 Intel Corporation
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -110,16 +110,19 @@ class TestCol2Im(TestCase):
                 self._assert_col2im_matches_cpu(x, osz, k, d, p, s)
 
         # Specialized ColKernel (1-D permuted unit-stride 16-bit folds, KH in {3, 5, 7, 9})
+        # Include oh=72 (non-multiple of kColRows=64) to exercise partial height-block guard.
         for dtype in (torch.float16, torch.bfloat16):
             for kh in (3, 5, 7, 9):
                 for c in (16, 24, 32):
-                    oh = 128
-                    pad = (kh // 2, 0)
-                    length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
-                    x = torch.randn((2, length, c * kh), dtype=dtype).transpose(1, 2)
-                    self._assert_col2im_matches_cpu(
-                        x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1)
-                    )
+                    for oh in (72, 128):
+                        pad = (kh // 2, 0)
+                        length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+                        x = torch.randn((2, length, c * kh), dtype=dtype).transpose(
+                            1, 2
+                        )
+                        self._assert_col2im_matches_cpu(
+                            x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1)
+                        )
 
     def test_col2im_safety_guards_and_fallbacks(self):
         # Unaligned contiguous length (24 bytes, not 16B multiple) -> must not OOB-read

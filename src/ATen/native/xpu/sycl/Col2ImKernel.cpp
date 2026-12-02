@@ -10,6 +10,10 @@
  * Portions of this file are derived from PyTorch
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Kernel for fast unfold+copy
+ * (borrowed from Caffe:
+ * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
 #include <ATen/Dispatch.h>
@@ -33,7 +37,7 @@
 namespace at::native::xpu {
 
 // ---------------------------------------------------------------------------
-// Baseline: one work-item per output pixel, per-batch launch (unchanged)
+// Generic per-batch fallback kernel (one work-item per output pixel)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -68,6 +72,7 @@ void col2im_ff_kernel(
   const int64_t c_im = id / (width * height);
   int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
   int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
+  // compute the start and end of the output
   const int64_t w_col_start =
       (w_im < kernel_extent_w) ? 0 : (w_im - kernel_extent_w) / stride_w + 1;
   const int64_t w_col_end = std::min(w_im / stride_w + 1, output_width);
@@ -140,8 +145,7 @@ static void col2im_launch_baseline(
 }
 
 // ---------------------------------------------------------------------------
-// Candidate: one launch for the whole batch, SLM-staged tiles, 16 B contiguous
-// output stores
+// Fast path: single-launch SLM-staged tiles with 16-byte aligned output stores
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -163,14 +167,24 @@ inline Magic make_magic(uint32_t d) {
   return (sycl::mul_hi(n, g.m) + n) >> g.s;
 }
 
+// Parameters for TileKernel: each work-group handles one (n, channel block CB,
+// output-row block HB) task staged in SLM (TW uint4 vectors + 1 zero-fill slot
+// at tile[TW], plus 1-D per-axis offset tables of length OW*CWT + HB*CHT).
 struct Params {
   const char* in;
   char* out;
+  // Dimensions: image (N,C,OH,OW), block grid (BH,BW,L=BH*BW), K2=KH*KW,
+  // CK=C*K2
   int N, C, OH, OW, BH, BW, KH, KW, SH, SW, PH, PW, L, K2, CK;
+  // layoutB: 0=contiguous [N,CK,L], 1=permuted [N,L,CK]; TW=SLM data uint4s;
+  // RSw/RWd: permuted SLM/global row strides in uint4 units.
   int layoutB, CB, HB, nCB, nHB, WG, TW, RSw, RWd;
+  // PW*: uint4s/row in full/tail CB; PRV*: output 16B vectors/ch in full/tail
+  // HB
   int PWfull, PWtail, PRVfull, PRVtail;
+  // SLM element strides along (kh, kw, oh, ow, channel)
   int sKh, sKw, sOh, sOw, cstr;
-  int PV;
+  int PV; // Output 16-byte vectors per channel (OH * OW / V)
   Magic mOW, mSH, mSW, mPRVfull, mPRVtail, mPWfull, mPWtail;
 };
 
@@ -180,6 +194,8 @@ struct TileKernel {
   static constexpr int V = 16 / SZ;
   static constexpr int EPW = 16 / SZ;
   static constexpr int UNR = 4;
+  // Sentinel offset for out-of-bounds window entries; clamped to zero slot
+  // ZOFF.
   static constexpr uint32_t INV = 1u << 28;
   using U = std::conditional_t<SZ == 2, uint16_t, uint32_t>;
 
@@ -204,6 +220,8 @@ struct TileKernel {
     }
   }
 
+  // SIMD32 keeps 16-byte vector store traffic aligned across 32 lanes and was
+  // measured optimal on Arc Pro B60 for TileKernel.
   [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> it) const {
     const uint32_t lid = it.get_local_id(0);
     const uint32_t g = it.get_group(0);
@@ -317,7 +335,7 @@ struct TileKernel {
       tab[OW * CWT + e] =
           ok ? int(kh * p.sKh + (uint32_t(oh) - ohbase) * p.sOh) : int(INV);
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     auto lp = sycl::address_space_cast<
         sycl::access::address_space::local_space,
@@ -378,6 +396,9 @@ struct TileKernel {
 // ColKernel for 1-D unit-stride folds of permuted 16-bit inputs
 constexpr int kColRows = 64;
 
+// Parameters for ColKernel (1-D permuted 16-bit unit-stride folds):
+// each WG folds 16 channels x kColRows output rows; RWd is global row stride
+// in uint4 units, and SKV inserts 16B skew every 8 SLM rows to avoid conflicts.
 struct ColParams {
   const sycl::uint4* in;
   sycl::uint4* out;
@@ -467,7 +488,7 @@ struct ColKernel {
         tile[ri * PWV + (ri >> 3) * SKV + col] = r[u];
       }
     }
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     const auto sg = it.get_sub_group();
     const uint32_t sgid = sg.get_group_id()[0];
@@ -869,8 +890,15 @@ bool try_fast_path(
     cp.RWd = int(CK * sz / 16);
     cp.nCB = int(cdiv(C, 16));
     cp.nHB = int(cdiv(OH, kColRows));
+    const int64_t dev_slm = static_cast<int64_t>(
+        at::xpu::getDeviceProperties(at::xpu::current_device())
+            ->local_mem_size);
+    const int64_t tr = kColRows + KH - 1;
+    const int64_t pwv = 2 * KH;
+    const int64_t col_slm_bytes =
+        ((tr - 1) * pwv + ((tr - 1) >> 3) + pwv) * int64_t(sizeof(sycl::uint4));
     const int64_t tasks = N * cp.nCB * cp.nHB;
-    if (tasks >= (int64_t(1) << 31))
+    if (tasks >= (int64_t(1) << 31) || col_slm_bytes > dev_slm)
       return false;
     if (st == at::kHalf)
       return launch_col_kh<c10::Half>(int(KH), cp, tasks);
@@ -921,7 +949,12 @@ bool try_fast_path(
   const Plan& pl = it->second;
   if (!pl.ok)
     return false;
-  if (N * pl.nCB * pl.nHB >= (int64_t(1) << 31))
+  const int64_t dev_slm = static_cast<int64_t>(
+      at::xpu::getDeviceProperties(at::xpu::current_device())->local_mem_size);
+  const int64_t tile_slm_bytes =
+      int64_t(pl.TW + 1) * int64_t(sizeof(sycl::uint4)) +
+      (int64_t(OW) * CWT + int64_t(pl.HB) * CHT) * int64_t(sizeof(int));
+  if (N * pl.nCB * pl.nHB >= (int64_t(1) << 31) || tile_slm_bytes > dev_slm)
     return false;
 
   Params p{};
