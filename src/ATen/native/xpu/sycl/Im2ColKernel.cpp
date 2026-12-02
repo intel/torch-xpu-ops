@@ -828,15 +828,21 @@ bool try_im2col_fast_path(
   max_ch_per_tile = std::min(max_ch_per_tile, round_up(channels, ch_unit));
 
   // Balance wave count against per-tile synchronization/setup overhead.
-  // Validated on Intel Arc Pro B60 (Xe2, 20 Xe-cores, 128 KB SLM/core).
-  constexpr double kTileOverheadBytes = 0.68e6;
+  // Expressed per Xe-core (calibrated on Arc Pro B60: 34 KB/Xe-core, equivalent
+  // to ~1.7 us barrier/setup latency at ~20 GB/s/Xe-core) so per-WG overhead
+  // scales linearly with Xe-core count rather than shrinking on larger GPUs.
+  constexpr double kTileOverheadBytesPerXeCore = 34000.0;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
-  const double tile_ovh = kTileOverheadBytes /
-      static_cast<double>(max_resident_wgs) /
+  const double tile_ovh = kTileOverheadBytesPerXeCore /
+      static_cast<double>(wgs_per_core) /
       static_cast<double>((plane_size + channel_out_elems) * elem_bytes);
   const int64_t min_blocks = (channels + max_ch_per_tile - 1) / max_ch_per_tile;
-  const int64_t max_blocks =
-      std::min(4 * min_blocks, (channels + ch_unit - 1) / ch_unit);
+  const int64_t min_blocks_to_fill = batch_size >= max_resident_wgs
+      ? 1
+      : (max_resident_wgs + batch_size - 1) / batch_size;
+  const int64_t max_blocks = std::min(
+      std::max(4 * min_blocks, min_blocks_to_fill),
+      (channels + ch_unit - 1) / ch_unit);
   int64_t best_ch_per_tile = max_ch_per_tile;
   int64_t best_num_blocks = min_blocks;
   double best_cost = 1e300;
