@@ -90,6 +90,9 @@ check("does not report when the verdict is present", () => {
 check("gate: reads the line right after the verdict", () => {
   assert.strictEqual(parseGate("VERDICT: ok.\nGATE: ready_for_human_review\n\nbody"), "ready_for_human_review");
   assert.strictEqual(parseGate("VERDICT: no.\nGATE: changes_requested\n\nbody"), "changes_requested");
+  assert.strictEqual(parseGate("VERDICT: flaky.\nGATE: `unrelated`\n\nbody"), "unrelated");
+  assert.strictEqual(parseGate("VERDICT: broke it.\nGATE: related\n\nbody"), "related");
+  assert.strictEqual(parseGate("VERDICT: ?\nGATE: mostly unrelated"), null);
 });
 
 check("gate: allows a preamble, a blank line and markdown decoration", () => {
