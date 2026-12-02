@@ -29,6 +29,16 @@ NEW_PASSED_ISSUE = 2333
 # The issue whose body is the static known-failure list (ut_known_issues.sh).
 STATIC_ISSUE = 1624
 KNOWN_ISSUE_IDS = "known_issue_ids.json"
+# The labels each platform's UT mutes with (ut_known_issues.sh); an issue with
+# a label of each mutes on both.
+SKIP_LABELS = {"linux": ("skipped", "skipped_bmg"), "windows": ("skipped_windows",)}
+PLATFORM_NAME = {"linux": "Linux", "windows": "Windows"}
+# Issue titles as ut_create_issues.py writes them: `[Windows] ` only on an
+# issue that mutes on Windows alone.
+TITLE_PREFIX = "[Bug Skip]: "
+WINDOWS_PREFIX = "[Windows] "
+# Hidden in a shared issue's body: the case passed on that platform only.
+PASSED_MARK = re.compile(r"^<!-- ut-passed:(linux|windows):(.+) -->$")
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 DEFAULTS_FILE = SCRIPT_DIR.parent / "ci-config" / "defaults.yaml"
@@ -724,14 +734,19 @@ class Checker:
         for issue_id, cases in per_issue.items():
             listed = " ".join(sorted(cases))
             print(f"📝 Processing issue #{issue_id} with cases: {listed}")
-            body = gh("--repo", REPO, "issue", "view", issue_id, "--json", "body",
-                      "-q", ".body")
-            if body.returncode != 0:
-                warn(f"could not read issue #{issue_id}: {body.stderr.strip()}")
+            view = gh("--repo", REPO, "issue", "view", issue_id, "--json",
+                      "body,labels,title")
+            if view.returncode != 0:
+                warn(f"could not read issue #{issue_id}: {view.stderr.strip()}")
+                continue
+            issue = json.loads(view.stdout)
+            labels = {item["name"] for item in issue["labels"]}
+            if all(labels & set(names) for names in SKIP_LABELS.values()):
+                self.mark_shared_passed(issue_id, issue, labels, cases, run_url)
                 continue
             struck = "\n".join(
                 f"~~{line}~~" if line.strip() in cases else line
-                for line in body.stdout.splitlines()
+                for line in issue["body"].splitlines()
             )
             body_file = self.path(f"issue-body-{issue_id}.txt")
             body_file.write_text(struck, encoding="utf-8")
@@ -740,6 +755,71 @@ class Checker:
                f"✅ {listed} Passed in{run_url or ' nightly testing'} on {label}")
             body_file.unlink(missing_ok=True)
             print(f"✅ Updated issue #{issue_id}")
+
+    def mark_shared_passed(self, issue_id: str, issue: dict, labels: set[str],
+                           cases: set[str], run_url: str) -> None:
+        """Cases of an issue muting on both Linux and Windows passed on this one.
+
+        Striking a case unmutes it on both, so it is struck only once it has
+        passed on both; until then the body records, in hidden marks, which
+        platform it passed on. Once every case has passed here, this platform's
+        labels come off instead and the issue goes on muting the other one.
+        """
+        me = self.platform
+        other = "linux" if me == "windows" else "windows"
+        lines, marks = [], set()
+        for raw in issue["body"].splitlines():
+            if m := PASSED_MARK.match(raw.strip()):
+                marks.add((m.group(1), m.group(2)))
+            else:
+                lines.append(raw)
+        both = {case for case in cases if (other, case) in marks}
+        marks = {(p, c) for p, c in marks if c not in both} | {(me, c) for c in cases - both}
+        lines = [f"~~{line}~~" if line.strip() in both else line for line in lines]
+
+        where = f" in{run_url or ' nightly testing'}"
+        live = set(live_case_lines(lines))
+        all_passed = bool(live) and live <= {c for p, c in marks if p == me}
+        notes = []
+        if both:
+            notes.append(f"✅ {' '.join(sorted(both))} passed on both Linux and "
+                         f"Windows{where}, so it is struck.")
+        if cases - both:
+            notes.append(f"✅ {' '.join(sorted(cases - both))} passed on "
+                         f"{PLATFORM_NAME[me]}{where}. ⏳ Not yet passed on "
+                         f"{PLATFORM_NAME[other]}"
+                         + ("." if all_passed else ", so it stays muted on both."))
+        drop: list[str] = []
+        if all_passed:
+            drop = sorted(labels & set(SKIP_LABELS[me]))
+            # No longer shared: what already passed on the other platform is done.
+            done = {c for p, c in marks if p == other}
+            lines = [f"~~{line}~~" if line.strip() in done else line for line in lines]
+            marks = set()
+            notes.append(f"All cases pass on {PLATFORM_NAME[me]}, so removed "
+                         + ", ".join(f"`{name}`" for name in drop)
+                         + f"; still muted on {PLATFORM_NAME[other]}.")
+
+        while lines and not lines[-1].strip():
+            lines.pop()
+        # The blank line keeps the marks out of a `Cases:` block that ends the body.
+        body = "\n".join(lines + ([""] + [f"<!-- ut-passed:{p}:{c} -->"
+                                          for p, c in sorted(marks)] if marks else []))
+        body_file = self.path(f"issue-body-{issue_id}.txt")
+        body_file.write_text(body, encoding="utf-8")
+        # REST, not `gh issue edit`: its GraphQL path fails on this repo's classic projects.
+        gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{issue_id}", "-F", f"body=@{body_file}")
+        body_file.unlink(missing_ok=True)
+        for name in drop:
+            gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_id}/labels/{name}")
+        if drop:
+            title = issue["title"].replace(WINDOWS_PREFIX, "")
+            if me == "linux":
+                title = (title.replace(TITLE_PREFIX, TITLE_PREFIX + WINDOWS_PREFIX, 1)
+                         if title.startswith(TITLE_PREFIX) else WINDOWS_PREFIX + title)
+            gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{issue_id}", "-f", f"title={title}")
+        gh("--repo", REPO, "issue", "comment", issue_id, "--body", "\n\n".join(notes))
+        print(f"✅ Updated shared issue #{issue_id}")
 
     # -- per-category runners ----------------------------------------------- #
 
@@ -1032,6 +1112,20 @@ def collect_job_dir(artifact: Path, job_dir: Path, tag: str = "") -> None:
                 target = job_dir / f"{path.stem}.{tag}{path.suffix}"
             if not target.exists():
                 shutil.copy2(path, target)
+
+
+def live_case_lines(lines: list[str]) -> list[str]:
+    """The unstruck lines of every `Cases:` block, read as KnownIssues does."""
+    out, in_cases = [], False
+    for raw in lines:
+        line = raw.strip()
+        if not re.search(r"[a-zA-Z0-9]", line):
+            in_cases = False
+        elif in_cases and not (line.startswith("~~") and line.endswith("~~")):
+            out.append(line)
+        if "Cases:" in line:
+            in_cases = True
+    return out
 
 
 def case_fields(line: str) -> tuple[str, str]:

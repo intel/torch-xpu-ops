@@ -17,6 +17,12 @@ labels: ["skipped"]
 # healthy nightly. A
 # `persistent` or `unknown` failure deliberately has no classification label.
 #
+# An issue with both `skipped` and `skipped_windows` mutes on both platforms.
+# The bot files one when a case already muted on one platform fails on the
+# other, moving the case out of the first issue. A case of such an issue is
+# struck only once it has passed on both; when every case has passed on one
+# platform, that platform's label is removed instead.
+#
 # bot-label bmg-runner: skipped_bmg
 # bot-label windows-platform: skipped_windows
 # bot-label cls-regression: regression
