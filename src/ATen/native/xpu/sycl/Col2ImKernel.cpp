@@ -26,6 +26,7 @@
 #include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
 #include <array>
@@ -189,7 +190,7 @@ struct Params {
 };
 
 template <typename T, int CHT, int CWT>
-struct TileKernel {
+struct TileKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int SZ = sizeof(T);
   static constexpr int V = 16 / SZ;
   static constexpr int EPW = 16 / SZ;
@@ -197,28 +198,18 @@ struct TileKernel {
   // Sentinel offset for out-of-bounds window entries; clamped to zero slot
   // ZOFF.
   static constexpr uint32_t INV = 1u << 28;
-  using U = std::conditional_t<SZ == 2, uint16_t, uint32_t>;
+  using vec_t = memory::aligned_vector<T, V>;
+
+  explicit TileKernel(Params p_) : p(p_) {}
+
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    tile = sycl_local_acc_t<sycl::uint4, 1>(p.TW + 1, cgh);
+    tab = sycl_local_acc_t<int, 1>(p.OW * CWT + p.HB * CHT, cgh);
+  }
 
   Params p;
-  sycl::local_accessor<sycl::uint4, 1> tile;
-  sycl::local_accessor<int, 1> tab;
-
-  static T from_bits(U u) {
-    if constexpr (SZ == 2) {
-      T t;
-      t.x = u;
-      return t;
-    } else {
-      return sycl::bit_cast<float>(u);
-    }
-  }
-  static U to_bits(T t) {
-    if constexpr (SZ == 2) {
-      return t.x;
-    } else {
-      return sycl::bit_cast<uint32_t>(t);
-    }
-  }
+  sycl_local_acc_t<sycl::uint4, 1> tile;
+  sycl_local_acc_t<int, 1> tab;
 
   // Subgroup size 32 keeps 16-byte vector stores aligned across the 32
   // work-items of a subgroup; measured optimal on Arc Pro B60 for TileKernel.
@@ -339,10 +330,10 @@ struct TileKernel {
 
     auto lp = sycl::address_space_cast<
         sycl::access::address_space::local_space,
-        sycl::access::decorated::no>(reinterpret_cast<const U*>(&tile[0]));
+        sycl::access::decorated::no>(reinterpret_cast<const T*>(&tile[0]));
     const uint32_t nv = CBc * PRV;
     const uint32_t h0OWV = (h0 * OW) / V;
-    sycl::uint4* outv = reinterpret_cast<sycl::uint4*>(p.out);
+    auto* outv = reinterpret_cast<vec_t*>(p.out);
     for (uint32_t v = lid; v < nv; v += WG) {
       const uint32_t c_l = mdiv(v, mPRV);
       const uint32_t pv = v - c_l * PRV;
@@ -350,7 +341,7 @@ struct TileKernel {
       uint32_t r = mdiv(pb, p.mOW);
       uint32_t w = pb - r * OW;
       const uint32_t cbase = base0 + c_l * p.cstr;
-      U bits[V];
+      vec_t out_vec;
 #pragma unroll
       for (int j = 0; j < V; ++j) {
         uint32_t ro[CHT];
@@ -367,28 +358,18 @@ struct TileKernel {
 #pragma unroll
           for (int ww = CWT - 1; ww >= 0; --ww) {
             const uint32_t idx = sycl::min(ro[hh] + co[ww], ZOFF);
-            val += from_bits(lp[idx]);
+            val += lp[idx];
           }
         }
-        bits[j] = to_bits(val);
+        out_vec[j] = val;
         ++w;
         if (w == OW) {
           w = 0;
           ++r;
         }
       }
-      uint32_t o[4];
-      if constexpr (SZ == 2) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k)
-          o[k] = uint32_t(bits[2 * k]) | (uint32_t(bits[2 * k + 1]) << 16);
-      } else {
-#pragma unroll
-        for (int k = 0; k < 4; ++k)
-          o[k] = bits[k];
-      }
       const size_t ovec = size_t(n * p.C + c0 + c_l) * p.PV + h0OWV + pv;
-      outv[ovec] = sycl::uint4(o[0], o[1], o[2], o[3]);
+      outv[ovec] = out_vec;
     }
   }
 };
@@ -401,12 +382,12 @@ constexpr int kColRows = 64;
 // in uint4 units, and SKV inserts 16B skew every 8 SLM rows to avoid conflicts.
 struct ColParams {
   const sycl::uint4* in;
-  sycl::uint4* out;
+  char* out;
   int C, OH, BH, PH, L, RWd, nCB, nHB;
 };
 
 template <typename T, int KHT>
-struct ColKernel {
+struct ColKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int CBt = 16;
   static constexpr int R = kColRows;
   static constexpr int WG = 2 * kColRows;
@@ -418,18 +399,19 @@ struct ColKernel {
   static constexpr int SKV = 1;
   static constexpr int SKE = SKV * 8;
   static constexpr int TV = (TR - 1) * PWV + ((TR - 1) >> 3) * SKV + PWV;
+  using vec_t = memory::aligned_vector<T, 8>;
 
-  ColParams p;
-  sycl::local_accessor<sycl::uint4, 1> tile;
+  explicit ColKernel(ColParams p_) : p(p_) {}
 
-  static T from_bits(uint16_t u) {
-    T t;
-    t.x = u;
-    return t;
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    tile = sycl_local_acc_t<sycl::uint4, 1>(TV, cgh);
   }
 
+  ColParams p;
+  sycl_local_acc_t<sycl::uint4, 1> tile;
+
   template <int P>
-  static void gather(T (&val)[8], const uint32_t* lp, uint32_t lb) {
+  static void gather(vec_t& val, const uint32_t* lp, uint32_t lb) {
     constexpr int PEh = PE / 2;
     constexpr int SKEh = SKE / 2;
 #pragma unroll
@@ -446,7 +428,8 @@ struct ColKernel {
       for (int kh = hi; kh >= lo; --kh) {
         const int q = (kh + P) >> 1;
         const int h = (kh + P) & 1;
-        val[r - (KHT - 1) + kh] += from_bits(uint16_t(w[q - qlo] >> (16 * h)));
+        val[r - (KHT - 1) + kh] +=
+            T(static_cast<uint16_t>(w[q - qlo] >> (16 * h)), T::from_bits());
       }
     }
   }
@@ -492,16 +475,16 @@ struct ColKernel {
 
     const auto sg = it.get_sub_group();
     const uint32_t sgid = sg.get_group_id()[0];
-    const uint32_t lane = sg.get_local_id()[0];
+    const uint32_t sg_lid = sg.get_local_id()[0];
     const uint32_t par = sgid & 1;
-    const uint32_t c = (((sgid >> 1) << 1) | (lane >> 3)) * 2 + par;
-    const uint32_t hc = lane & 7;
+    const uint32_t c = (((sgid >> 1) << 1) | (sg_lid >> 3)) * 2 + par;
+    const uint32_t hc = sg_lid & 7;
     auto lp = sycl::address_space_cast<
         sycl::access::address_space::local_space,
         sycl::access::decorated::no>(
         reinterpret_cast<const uint32_t*>(&tile[0]));
     const uint32_t lb = (hc * (8 * PE + SKE) + c * KHT - par) >> 1;
-    T val[8];
+    vec_t val;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
       val[j] = static_cast<T>(0);
@@ -511,30 +494,21 @@ struct ColKernel {
       gather<0>(val, lp.get(), lb);
     }
     if (c < CBc && hc * 8 < HBc) {
-      uint32_t o[4];
-#pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        o[k] = uint32_t(val[2 * k].x) | (uint32_t(val[2 * k + 1].x) << 16);
-      }
       const uint32_t ov =
           (n * p.C + c0 + c) * (uint32_t(p.OH) >> 3) + (h0 >> 3) + hc;
-      p.out[ov] = sycl::uint4(o[0], o[1], o[2], o[3]);
+      reinterpret_cast<vec_t*>(p.out)[ov] = val;
     }
   }
 };
 
 template <typename T, int KHT>
 void launch_col(const ColParams& p, int64_t tasks) {
-  auto& q = at::xpu::getCurrentSYCLQueue();
-  q.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<sycl::uint4, 1> tile(
-        sycl::range<1>(ColKernel<T, KHT>::TV), cgh);
-    cgh.parallel_for(
-        sycl::nd_range<1>(
-            sycl::range<1>(tasks * ColKernel<T, KHT>::WG),
-            sycl::range<1>(ColKernel<T, KHT>::WG)),
-        ColKernel<T, KHT>{p, tile});
-  });
+  ColKernel<T, KHT> kfn(p);
+  sycl_kernel_submit(
+      tasks * ColKernel<T, KHT>::WG,
+      ColKernel<T, KHT>::WG,
+      at::xpu::getCurrentSYCLQueue(),
+      kfn);
 }
 
 template <typename T>
@@ -714,7 +688,7 @@ inline Plan make_plan(
       const int cbt = C - (nCB - 1) * CB;
       const int hbt = OH - (nHB - 1) * HB;
       for (int WG = 32; WG <= 256; WG += 32) {
-        int64_t lane_it = 0;
+        int64_t wi_iters = 0;
         const int cbc_v[2] = {CB, cbt};
         const int64_t cbn[2] = {nCB - 1, 1};
         const int hbc_v[2] = {HB, hbt};
@@ -722,10 +696,10 @@ inline Plan make_plan(
         for (int a = 0; a < 2; ++a) {
           for (int b = 0; b < 2; ++b) {
             const int64_t nv = int64_t(cbc_v[a]) * hbc_v[b] * OW / V;
-            lane_it += cbn[a] * hbn[b] * cdiv(nv, WG) * WG;
+            wi_iters += cbn[a] * hbn[b] * cdiv(nv, WG) * WG;
           }
         }
-        const double alu = double(lane_it) / double(int64_t(C) * OH * OW / V);
+        const double alu = double(wi_iters) / double(int64_t(C) * OH * OW / V);
         const int occ = std::min(64, (128 / cls) * (WG / 32));
         cands.push_back(
             {halo * alu * std::max(1.0, 16.0 / occ), WG, CB, HB, tile});
@@ -769,15 +743,8 @@ inline Plan make_plan(
 
 template <typename T, int CHT, int CWT>
 void launch_tiles(const Params& p, int64_t tasks) {
-  auto& q = at::xpu::getCurrentSYCLQueue();
-  q.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<sycl::uint4, 1> tile(sycl::range<1>(p.TW + 1), cgh);
-    sycl::local_accessor<int, 1> tab(
-        sycl::range<1>(p.OW * CWT + p.HB * CHT), cgh);
-    cgh.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(tasks * p.WG), sycl::range<1>(p.WG)),
-        TileKernel<T, CHT, CWT>{p, tile, tab});
-  });
+  TileKernel<T, CHT, CWT> kfn(p);
+  sycl_kernel_submit(tasks * p.WG, p.WG, at::xpu::getCurrentSYCLQueue(), kfn);
 }
 
 template <typename T>
@@ -883,7 +850,7 @@ bool try_fast_path(
       (KH == 3 || KH == 5 || KH == 7 || KH == 9)) {
     ColParams cp{};
     cp.in = static_cast<const sycl::uint4*>(in3.const_data_ptr());
-    cp.out = static_cast<sycl::uint4*>(output.data_ptr());
+    cp.out = static_cast<char*>(output.data_ptr());
     cp.C = int(C);
     cp.OH = int(OH);
     cp.BH = int(BH);
