@@ -53,6 +53,8 @@ UT_CASE_BLOCKER = re.compile(r"^UT `[^`]*,[^`]*`: ")
 MAINTAINER_ROLES = {"triage", "write", "maintain", "admin"}
 UNKNOWN_ROLE = "unknown"  # permission lookup failed
 BOT_LOGINS = {"torchxpubot"}
+# Sign-offs that ask for nothing; they do not hold the gate.
+NO_OP_COMMENT = re.compile(r"\W*(lgtm|thanks?|thx|\+1)\W*", re.I)
 BOT_COMMAND = "@torchxpubot"
 MAX_REVIEWERS = 5  # from the description; the author picks them, keep it to a few
 OK = {"success", "skipped", "neutral"}
@@ -272,6 +274,7 @@ def maintainer_logins_since(activity, since, author, role_of):
         if a.get("at") and _ts(a["at"]) > since_t and a["login"] != author
         and a["login"] not in BOT_LOGINS and a.get("type") != "Bot"
         and not (a.get("body") or "").lstrip().startswith(BOT_COMMAND)  # e.g. `rerun failed`
+        and not NO_OP_COMMENT.fullmatch(a.get("body") or "")  # e.g. `LGTM.`
     }
     return sorted(u for u in logins if role_of(u) in MAINTAINER_ROLES | {UNKNOWN_ROLE})
 
@@ -317,7 +320,7 @@ class Repo:
                   for c in api_items(f"{base}/pulls/{pr}/comments?since={since}&per_page=100")]
         items += [item(r, "submitted_at")
                   for r in api_items(f"{base}/pulls/{pr}/reviews?per_page=100")
-                  if r.get("user") and (r["state"] != "APPROVED" or r.get("body"))]
+                  if r.get("user") and r["state"] != "APPROVED"]  # an approval never asks for changes
         return items
 
     def pull_run(self, sha):

@@ -165,8 +165,9 @@ def test_maintainer_activity_since_review():
         {"login": "ci[bot]", "type": "Bot", "at": "2026-11-20T08:00:00Z"},
         {"login": "outsider", "type": "User", "at": "2026-11-20T08:00:00Z"},
         {"login": "maint2", "type": "User", "at": "2026-11-20T08:00:00Z", "body": " @torchxpubot rerun failed"},
+        {"login": "maint3", "type": "User", "at": "2026-11-20T08:00:00Z", "body": "LGTM."},
     ]
-    roles = {"maint": "write", "maint2": "write", "old": "admin", "author": "admin", "outsider": "read"}
+    roles = {"maint": "write", "maint2": "write", "maint3": "write", "old": "admin", "author": "admin", "outsider": "read"}
     got = p.maintainer_logins_since(activity, "2026-11-20T07:00:00Z", "author", lambda u: roles.get(u, ""))
     assert got == ["maint"]
     # a failed lookup fails closed
