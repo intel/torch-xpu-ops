@@ -3455,15 +3455,38 @@ static void batch_norm_backward_elemt_channels_last_1d(
         memory::can_vectorize_up_to<scalar_t>((char*)grad_output_ptr) >= 2 &&
         memory::can_vectorize_up_to<scalar_t>((char*)input_ptr) >= 2 &&
         memory::can_vectorize_up_to<scalar_t>((char*)grad_input_ptr) >= 2;
-    // SLM is used for the same rule as the forward channels-last kernel: the
-    // channel count stays under MAX_SLM_STRIDE and one work-group's staging
-    // footprint fits in local memory.
+    // SLM is only worthwhile if it does not limit occupancy: require that the
+    // SLM footprint of all work-groups that can be resident on one Xe-core
+    // (bounded by XVE threads) fits in the Xe-core local memory.
     const int64_t slm_bytes_per_wg =
         4 * stride * static_cast<int64_t>(sizeof(accscalar_t));
     const bool has_tail = (reduction_size * stride) % 2 != 0;
-    const bool use_slm = stride < MAX_SLM_STRIDE &&
+    bool use_slm = false;
+    if (stride < MAX_SLM_STRIDE &&
         slm_bytes_per_wg <=
-            static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+            static_cast<int64_t>(at::xpu::getDeviceLocalMemSize())) {
+      auto slm_wg_size = [&](auto tail_tag) {
+        constexpr auto kptr = batch_norm_backward_elemt_channels_last_1d_kernel<
+            scalar_t,
+            accscalar_t,
+            layerscalar_t,
+            2,
+            true,
+            USE_COUNTS,
+            decltype(tail_tag)::value,
+            index_t>;
+        return std::min<int64_t>(
+            1024, at::xpu::getKernelMaxWorkGroupSize<kptr>());
+      };
+      const int64_t wg_size = has_tail ? slm_wg_size(std::true_type{})
+                                       : slm_wg_size(std::false_type{});
+      const int64_t max_items_per_xecore =
+          at::xpu::getDeviceMaxWorkItemsPerXeCore();
+      const int64_t active_wgs_per_xecore =
+          std::max<int64_t>(1, max_items_per_xecore / wg_size);
+      use_slm = slm_bytes_per_wg * active_wgs_per_xecore <=
+          static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+    }
     if (can_vec && use_slm) {
       if (has_tail) {
         LAUNCH_BN_BWD_CL_1D(2, true, true);
