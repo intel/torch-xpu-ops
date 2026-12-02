@@ -128,12 +128,15 @@ class InductorSuite(BenchmarkSuite):
 
         # Dynamic shapes are selected via the "dynamic" backend, not a separate flag.
         backend_flags = BACKEND_FLAGS.get(backend, ["--backend=inductor"])
-        # The upstream HuggingFace harness does not consume
-        # emulate_precision_casts yet (timm_models.py does), so translate the
-        # yaml key here for that suite only.
-        model_flags = (
+        # XPU-local: the upstream HuggingFace harness does not read the
+        # emulate_precision_casts yaml key (timm_models.py does), so translate it
+        # here for that suite only. Limited to fp16 inference, the only config
+        # where the failure (#6293) is seen, so other dtypes/training are untouched.
+        emulate_casts_flag = (
             "--inductor-config emulate_precision_casts=True"
             if task.suite == "huggingface"
+            and task.mode == "inference"
+            and task.dt in ("float16", "amp_fp16")
             and task.model in get_emulate_precision_casts(task.suite)
             else ""
         )
@@ -147,7 +150,7 @@ class InductorSuite(BenchmarkSuite):
             mode_flag,
             f"--only {task.model}" if task.model else "",
             " ".join(backend_flags),
-            model_flags,
+            emulate_casts_flag,
             "--cold-start-latency",
             "-n10",
             f"--timeout={config.task_timeout_seconds}",

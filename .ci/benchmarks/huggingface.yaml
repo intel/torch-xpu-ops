@@ -75,9 +75,14 @@ batch_size:
     openai/gpt-oss-20b: 8
 
 
-# Models that need torch._inductor.config.emulate_precision_casts=True to match
-# eager autocast rounding semantics (see timm_models.yaml). The benchmark
-# runner passes this as --inductor-config for each listed model.
+# XPU-local key: not present in upstream PyTorch benchmarks/dynamo/huggingface.yaml,
+# so keep it when re-syncing from upstream. The upstream HuggingFace harness does
+# not read it; the XPU benchmark runner (.github/scripts/run_benchmarks) forwards
+# it as `--inductor-config emulate_precision_casts=True`, only for float16/amp_fp16
+# inference runs of the listed models (accuracy and performance).
+# It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
+# Workaround for intel/torch-xpu-ops#6293 (SDPA math decomposition fp16 rounding);
+# remove the entry once that issue is fixed.
 emulate_precision_casts:
   - openai/whisper-tiny
 
