@@ -6748,6 +6748,52 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                                 xx.grad.cpu().double(), ref_grad, atol=atol, rtol=rtol
                             )
 
+            # Count path: torch.batch_norm_backward_elemt
+            dims = [0, 2, 3]
+            xd = x.double()
+            god = go.double()
+            mean = xd.mean(dims)
+            invstd = 1.0 / torch.sqrt(xd.var(dims, unbiased=False) + 1e-5)
+            sum_dy = god.sum(dims)
+            sum_dy_xmu = (god * (xd - mean.view(1, C, 1, 1))).sum(dims)
+            count = torch.tensor([x.numel() // C] * 2, dtype=torch.int32)
+            total = float(count.sum())
+            c4 = lambda t: t.view(1, C, 1, 1)
+            for weight_kind in ["same", "none", "mixed"]:
+                scale = 1.0 if weight_kind == "none" else w.double()
+                ref = (
+                    god
+                    - c4(sum_dy) / total
+                    - (xd - c4(mean)) * c4(invstd * invstd * sum_dy_xmu / total)
+                ) * c4(scale * invstd)
+                xx = cl_with_offset(x, 0)
+                gx = cl_with_offset(go, 0)
+                f32 = lambda t: t.float().to(device_type)
+                ww = (
+                    None
+                    if weight_kind == "none"
+                    else (
+                        w.float().to(device_type)
+                        if weight_kind == "mixed"
+                        else w.to(dtype).to(device_type)
+                    )
+                )
+                gi = torch.batch_norm_backward_elemt(
+                    gx,
+                    xx,
+                    f32(mean),
+                    f32(invstd),
+                    ww,
+                    f32(sum_dy),
+                    f32(sum_dy_xmu),
+                    count.to(device_type),
+                )
+                atol, rtol = tol(dtype)
+                with self.subTest(
+                    shape=shape, dtype=dtype, path="count", weight=weight_kind
+                ):
+                    self.assertEqual(gi.cpu().double(), ref, atol=atol, rtol=rtol)
+
     def test_pairwise_distance(self):
         input1 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
         input2 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
