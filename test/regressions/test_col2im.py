@@ -136,7 +136,7 @@ class TestCol2Im(TestCase):
         x_view = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
         self._assert_col2im_matches_cpu(x_view, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2))
 
-        # 64-bit stride parameter must fall back to 64-bit baseline (no uint32 truncation/div0)
+        # 64-bit stride parameter must fall back to 64-bit per-image kernel (no uint32 truncation/div0)
         x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
         self._assert_col2im_matches_cpu(
             x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32)
