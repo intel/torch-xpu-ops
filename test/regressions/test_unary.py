@@ -136,7 +136,7 @@ class TestSimpleUnary(TestCase):
         self._test_unary_out_ops("neg", dtype)
 
     def test_neg_full_and_partial_tiles(self):
-        # At WG256, contiguous float32 uses four elements per lane (1024 per tile).
+        # At WG256, contiguous float32 uses four elements per work-item (1024 per tile).
         for numel in (2048, 2049):
             with self.subTest(numel=numel):
                 x = torch.arange(numel, dtype=torch.float32)
