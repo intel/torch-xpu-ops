@@ -1589,8 +1589,8 @@ void layer_norm_backward_kernel_impl(
   // Choose two-stage path when its serial chain of each work-item is shorter.
   // Assumption: the serial row iterations per work-item dominate the cost, so
   // only those are compared. The fixed costs of the two-stage path (two
-  // {num_tile_m, N} scratch allocations, the sum(0) and copy_ launches) are
-  // not modeled, so near the crossover point the two-stage path may be chosen
+  // {num_tile_m, N} scratch allocations, the finalize kernel launch) are not
+  // modeled, so near the crossover point the two-stage path may be chosen
   // even if it is slightly slower end to end.
   int64_t simple_serial_iters_per_item =
       (M + config_w.block_row - 1) / config_w.block_row;
@@ -1755,6 +1755,8 @@ void layer_norm_backward_kernel_impl(
       return;
     }
 
+    // Output pointer is non-null iff its partials buffer was allocated; for
+    // rms_norm dbeta is never written. Do not gate on dbeta->defined().
     const size_t finalize_cols = (N + kGammaBetaFinalizeCols - 1) /
         kGammaBetaFinalizeCols * kGammaBetaFinalizeCols;
     sycl_kernel_submit<gamma_beta_finalize_kernel<accscalar_t, weight_t>>(
