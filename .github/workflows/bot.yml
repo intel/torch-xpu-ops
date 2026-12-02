@@ -1022,7 +1022,6 @@ jobs:
             if (!review || review.state !== 'failure' || !review.description?.startsWith('Blocking issues found')) {
               return reply(`Nothing to dispute: the bot review of ${sha.slice(0, 7)} did not report blocking issues.`);
             }
-            // Keeps "(review started ...)": maintainer comments after it still hold promotion.
             await github.rest.repos.createCommitStatus({
               owner, repo, sha, context: 'bot-review', state: 'success',
               target_url: context.payload.comment.html_url,
