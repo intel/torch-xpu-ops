@@ -21,6 +21,7 @@
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/Im2ColKernel.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +30,7 @@
 namespace at::native::xpu {
 
 // ---------------------------------------------------------------------------
-// Generic per-batch fallback kernel (one work-item per output window)
+// General per-image fallback kernel (one work-item per output window)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -84,7 +85,7 @@ void im2col_kernel_func(
 }
 
 template <typename T>
-static void im2col_launch_baseline(
+static void im2col_per_image_launch(
     const T* data_im,
     const int64_t channels,
     const int64_t height,
@@ -105,9 +106,6 @@ static void im2col_launch_baseline(
   auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   auto total_threads = channels * output_width * output_height;
 
-  auto in_data = data_im;
-  auto out_data = data_col;
-
   int64_t local_range =
       at::xpu::getKernelMaxWorkGroupSize<im2col_kernel_func<T>>();
   int64_t global_range =
@@ -118,7 +116,7 @@ static void im2col_launch_baseline(
       local_range,
       sycl_queue,
       0,
-      in_data,
+      data_im,
       channels,
       height,
       width,
@@ -132,606 +130,881 @@ static void im2col_launch_baseline(
       stride_w,
       dilation_h,
       dilation_w,
-      out_data);
+      data_col);
 }
 
 // ---------------------------------------------------------------------------
 // Fast path: single-launch persistent work-groups over SLM channel-block tiles
 // ---------------------------------------------------------------------------
 
-namespace {
+namespace im2col_detail {
 
-template <int ESZ>
-struct Bits;
+template <int kElemBytes>
+struct RawBits;
 template <>
-struct Bits<2> {
+struct RawBits<2> {
   using type = uint16_t;
 };
 template <>
-struct Bits<4> {
+struct RawBits<4> {
   using type = uint32_t;
 };
 
-enum Loader : int { kChannelsLastVec = 0, kPlaneVec = 1, kGeneric = 2 };
-
-struct Params {
-  int64_t sn, sc, sh, sw; // Input tensor strides for (N, C, H, W)
-  int spix; // Channels-last stride between consecutive spatial pixels
-  int C, H, W, plane, planepad; // Input dims; planepad = round_up(H*W+1, V)
-  int L, OW, KW, K, KL; // Output cols L=OH*OW, K=KH*KW, KL=K*L (KL >= 3*V)
-  int pad_h, pad_w, str_h, str_w, dil_h, dil_w;
-  int CB, nblk,
-      T; // Channels/tile, tiles/image (ceil(C/CB)), total tiles N*nblk
-  // Shifted-row int16 SLM offset table: P = V/g phase rows (g = gcd(KL, V),
-  // gshift = log2(g)), row stride RS = round_up(KL + 2*V, V) so every aligned
-  // V-element gather reads one aligned VecT without channel-wrap branching.
-  int RS, P, gshift;
-  int PIX, CH; // SLM byte strides between adjacent pixels and channels
-  int dq, dr; // Precomputed (WG*V)/KL and (WG*V)%KL for division-free gather
-  int pa, pb; // Precomputed (WG*V)/plane and (WG*V)%plane for plane loader
-  int NL; // Max 16-byte global vector loads per lane in one tile
+enum class LoaderKind : int {
+  kChannelsLastVec = 0,
+  kPlaneVec = 1,
+  kGenericStrided = 2,
 };
 
-template <int ESZ, int LOADER, int MAXLD, bool CVEC>
-struct TileKernel {
-  using U = typename Bits<ESZ>::type;
-  static constexpr int V = 16 / ESZ;
-  static constexpr int LOGV = V == 8 ? 3 : 2;
-  // Clang ext_vector_type ensures 16-byte LLVM vector lowering to single
-  // load.ugm.d32x4 / store.ugm.d32x4 messages with direct element indexing.
-  using VecU __attribute__((ext_vector_type(V))) = U;
-  using VecT __attribute__((ext_vector_type(V))) = uint16_t;
-  using VecW __attribute__((ext_vector_type(4))) = uint32_t;
-
-  struct Tile {
-    int n, c0, cbv;
-  };
-
-  Tile decode(int t) const {
-    Tile r;
-    r.n = t / p.nblk;
-    r.c0 = (t - r.n * p.nblk) * p.CB;
-    r.cbv = sycl::min(p.CB, p.C - r.c0);
-    return r;
-  }
-
-  void issue(
-      const Tile& tt,
-      int lid,
-      int WG,
-      VecW (&v)[MAXLD],
-      int (&so)[MAXLD]) const {
-    const U* src = in + static_cast<int64_t>(tt.n) * p.sn +
-        static_cast<int64_t>(tt.c0) * p.sc;
-    if constexpr (LOADER == kChannelsLastVec) {
-      const int NV = tt.cbv / V;
-      const int total = p.plane * NV;
-      const int a = WG / NV, b = WG - a * NV;
-      int pp = lid / NV;
-      int cq = lid - pp * NV;
-#pragma unroll
-      for (int j = 0; j < MAXLD; ++j) {
-        const int msk = -static_cast<int>(lid + j * WG < total);
-        so[j] = ((pp * p.CB + cq * V) * ESZ) | ~msk;
-        v[j] = *reinterpret_cast<const VecW*>(
-            src + ((pp * p.spix + cq * V) & msk));
-        cq += b;
-        pp += a;
-        const int c = -static_cast<int>(cq >= NV);
-        cq -= NV & c;
-        pp -= c;
-      }
-    } else {
-      const int total = tt.cbv * (p.plane / V);
-      const int sc = static_cast<int>(p.sc);
-      const int m = lid * V;
-      int cc = m / p.plane;
-      int pp = m - cc * p.plane;
-#pragma unroll
-      for (int j = 0; j < MAXLD; ++j) {
-        const int msk = -static_cast<int>(lid + j * WG < total);
-        so[j] = ((cc * p.planepad + pp) * ESZ) | ~msk;
-        v[j] = *reinterpret_cast<const VecW*>(src + ((cc * sc + pp) & msk));
-        pp += p.pb;
-        cc += p.pa;
-        const int c = -static_cast<int>(pp >= p.plane);
-        pp -= p.plane & c;
-        cc -= c;
-      }
-    }
-  }
-
-  void commit(
-      const Tile& tt,
-      int lid,
-      int WG,
-      char* sd,
-      const VecW (&v)[MAXLD],
-      const int (&so)[MAXLD]) const {
-    U* data = reinterpret_cast<U*>(sd);
-    const U* src = in + static_cast<int64_t>(tt.n) * p.sn +
-        static_cast<int64_t>(tt.c0) * p.sc;
-    if constexpr (LOADER == kGeneric) {
-      const int total = tt.cbv * p.plane;
-      for (int m = lid; m < total; m += WG) {
-        const int c = m / p.plane;
-        const int pq = m - c * p.plane;
-        const int h = pq / p.W;
-        const int w = pq - h * p.W;
-        data[c * p.planepad + pq] = src[c * p.sc + h * p.sh + w * p.sw];
-      }
-    } else {
-#pragma unroll
-      for (int j = 0; j < MAXLD; ++j)
-        if (so[j] >= 0)
-          *reinterpret_cast<VecW*>(sd + so[j]) = v[j];
-    }
-  }
-
-  void gather(
-      const Tile& tt,
-      int lid,
-      int WG,
-      const char* sd,
-      const uint16_t* tab) const {
-    const int KL = p.KL;
-    const int64_t A = (static_cast<int64_t>(tt.n) * p.C + tt.c0) * KL;
-    const int64_t E = A + static_cast<int64_t>(tt.cbv) * KL;
-    const int lead = static_cast<int>(A & (V - 1));
-    const int64_t gA = A - lead;
-    const int ng = static_cast<int>(((E + V - 1) >> LOGV) - (A >> LOGV));
-    const int klo = lead ? 1 : 0;
-    const int tail = static_cast<int>(E & (V - 1));
-    const int khi = ng - (tail ? 1 : 0);
-    U* outp = out + gA;
-    int k = klo + lid;
-    const int off = k * V - lead;
-    int crel = off / KL;
-    int r = off - crel * KL;
-    for (; k < khi; k += WG) {
-      const int s = (-r) & (V - 1);
-      const VecT tv =
-          *reinterpret_cast<const VecT*>(tab + (s >> p.gshift) * p.RS + r + s);
-      const char* d = sd + crel * p.CH;
-      VecU o;
-#pragma unroll
-      for (int i = 0; i < V; ++i)
-        o[i] = *reinterpret_cast<const U*>(d + tv[i]);
-      *reinterpret_cast<VecU*>(outp + k * V) = o;
-      r += p.dr;
-      crel += p.dq;
-      if (r >= KL) {
-        r -= KL;
-        ++crel;
-      }
-    }
-    const bool first = lead && lid == 0;
-    const bool last = tail && lid == WG - 1;
-    if (first || last) {
-      const int f0 = first ? 0 : static_cast<int>((E - tail) - A);
-      const int f1 = first ? V - lead : static_cast<int>(E - A);
-      for (int f = f0; f < f1; ++f) {
-        const int c = f / KL;
-        const int rr = f - c * KL;
-        out[A + f] = *reinterpret_cast<const U*>(sd + c * p.CH + tab[rr]);
-      }
-    }
-  }
-
-  void gather_cvec(
-      const Tile& tt,
-      int lid,
-      int WG,
-      const char* sd,
-      const uint16_t* tab) const {
-    const int KL = p.KL;
-    const int nx = KL / V;
-    const int nb = (tt.cbv / V) * nx;
-    U* outt = out + (static_cast<int64_t>(tt.n) * p.C + tt.c0) * KL;
-    for (int b = lid; b < nb; b += WG) {
-      const int cv = b / nx;
-      const int xg = b - cv * nx;
-      const VecT tv = *reinterpret_cast<const VecT*>(tab + xg * V);
-      const char* d = sd + cv * 16;
-      VecU src[V];
-#pragma unroll
-      for (int i = 0; i < V; ++i)
-        src[i] = *reinterpret_cast<const VecU*>(d + tv[i]);
-      U* o = outt + (cv * V) * KL + xg * V;
-#pragma unroll
-      for (int c = 0; c < V; ++c) {
-        VecU r;
-#pragma unroll
-        for (int i = 0; i < V; ++i)
-          r[i] = src[i][c];
-        *reinterpret_cast<VecU*>(o + c * KL) = r;
-      }
-    }
-  }
-
-  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    const int lid = static_cast<int>(it.get_local_id(0));
-    const int WG = static_cast<int>(it.get_local_range(0));
-    const int G = static_cast<int>(it.get_group_range(0));
-    char* sd = reinterpret_cast<char*>(
-        slm_data.template get_multi_ptr<sycl::access::decorated::no>().get());
-    uint16_t* tab = reinterpret_cast<uint16_t*>(
-        slm_tab.template get_multi_ptr<sycl::access::decorated::no>().get());
-
-    int t = static_cast<int>(it.get_group(0));
-    VecW v[MAXLD];
-    int so[MAXLD];
-    Tile cur = decode(t);
-    if constexpr (LOADER != kGeneric)
-      issue(cur, lid, WG, v, so);
-
-    U* data = reinterpret_cast<U*>(sd);
-    if constexpr (LOADER == kChannelsLastVec) {
-      for (int c = lid; c < p.CB; c += WG)
-        data[p.plane * p.CB + c] = U(0);
-    } else {
-      for (int c = lid; c < p.CB; c += WG)
-        data[c * p.planepad + p.plane] = U(0);
-    }
-    for (int l = lid; l < p.L; l += WG) {
-      const int oh = l / p.OW;
-      const int ow = l - oh * p.OW;
-      const int hb = oh * p.str_h - p.pad_h;
-      const int wb = ow * p.str_w - p.pad_w;
-      int i = 0, j = 0;
-      for (int kk = 0; kk < p.K; ++kk) {
-        const int h = hb + i * p.dil_h;
-        const int w = wb + j * p.dil_w;
-        const int e = (static_cast<unsigned>(h) < static_cast<unsigned>(p.H) &&
-                       static_cast<unsigned>(w) < static_cast<unsigned>(p.W))
-            ? (h * p.W + w) * p.PIX
-            : p.plane * p.PIX;
-        const int r = kk * p.L + l;
-        for (int row = 0; row < p.P; ++row) {
-          const int s = row << p.gshift;
-          uint16_t* tr = tab + row * p.RS;
-          tr[r + s] = static_cast<uint16_t>(e);
-          if (r + s + p.KL < p.RS)
-            tr[r + s + p.KL] = static_cast<uint16_t>(e + p.CH);
-          if (r < s)
-            tr[r] = static_cast<uint16_t>(p.plane * p.PIX);
-        }
-        if (++j == p.KW) {
-          j = 0;
-          ++i;
-        }
-      }
-    }
-
-    for (;;) {
-      sycl::group_barrier(it.get_group());
-      commit(cur, lid, WG, sd, v, so);
-      sycl::group_barrier(it.get_group());
-      const int nt = t + G;
-      const Tile nxt = decode(nt < p.T ? nt : t);
-      if constexpr (LOADER != kGeneric)
-        if (nt < p.T)
-          issue(nxt, lid, WG, v, so);
-      if constexpr (CVEC)
-        gather_cvec(cur, lid, WG, sd, tab);
-      else
-        gather(cur, lid, WG, sd, tab);
-      if (nt >= p.T)
-        break;
-      t = nt;
-      cur = nxt;
-    }
-  }
-
-  TileKernel(
-      const U* in_,
-      U* out_,
-      Params p_,
-      sycl::local_accessor<VecU, 1> d_,
-      sycl::local_accessor<VecT, 1> t_)
-      : in(in_), out(out_), p(p_), slm_data(d_), slm_tab(t_) {}
-
- private:
-  const U* in;
-  U* out;
-  Params p;
-  sycl::local_accessor<VecU, 1> slm_data;
-  sycl::local_accessor<VecT, 1> slm_tab;
+struct Im2ColTileParams {
+  int64_t batch_stride;
+  int64_t channel_stride;
+  int64_t height_stride;
+  int64_t width_stride;
+  int pixel_stride; // Channels-last stride between consecutive spatial pixels
+  int channels;
+  int height;
+  int width;
+  int plane_size; // height * width
+  int padded_plane_size; // round_up(plane_size + 1, vec_elems)
+  int out_cols; // out_height * out_width
+  int out_width;
+  int kernel_width;
+  int kernel_area; // kernel_h * kernel_w
+  int channel_out_elems; // kernel_area * out_cols (>= 3 * vec_elems)
+  int pad_h;
+  int pad_w;
+  int stride_h;
+  int stride_w;
+  int dilation_h;
+  int dilation_w;
+  int channels_per_tile;
+  int tiles_per_image; // ceil(channels / channels_per_tile)
+  int total_tiles; // batch_size * tiles_per_image
+  // Shifted-row uint16 SLM offset table:
+  //   num_phase_rows = vec_elems / g, where g = gcd(channel_out_elems,
+  //   vec_elems) and phase_gcd_shift = log2(g). Row stride table_row_stride =
+  //   round_up(channel_out_elems + 2 * vec_elems, vec_elems) lets every aligned
+  //   vec_elems gather read one aligned TableVec without channel-wrap branches.
+  int table_row_stride;
+  int num_phase_rows;
+  int phase_gcd_shift;
+  int slm_pixel_bytes; // Byte stride between adjacent pixels in SLM
+  int slm_channel_bytes; // Byte stride between adjacent channels in SLM
+  // Precomputed step increments for division-free inner loops:
+  //   gather: (wg_size * vec_elems) /% channel_out_elems
+  //   plane loader: (wg_size * vec_elems) /% plane_size
+  int gather_step_channels;
+  int gather_step_offset;
+  int plane_step_channels;
+  int plane_step_pixels;
+  int loads_per_item; // Max 16-byte global vector loads per work-item per tile
 };
 
-inline int64_t round_up(int64_t a, int64_t b) {
-  return (a + b - 1) / b * b;
+struct TileDesc {
+  int batch_idx;
+  int channel_start;
+  int valid_channels;
+};
+
+// Scalar register buffer for 16-byte prefetched vectors to keep IGC from
+// spilling struct-of-array allocations in register-heavy channel-vector paths.
+template <int kMaxLoads>
+struct PrefetchBuffer {
+  uint32_t w0[kMaxLoads];
+  uint32_t w1[kMaxLoads];
+  uint32_t w2[kMaxLoads];
+  uint32_t w3[kMaxLoads];
+  int slm_byte_offset[kMaxLoads];
+};
+
+inline TileDesc decode_tile(const Im2ColTileParams& params, int tile_idx) {
+  TileDesc tile;
+  tile.batch_idx = tile_idx / params.tiles_per_image;
+  tile.channel_start = (tile_idx - tile.batch_idx * params.tiles_per_image) *
+      params.channels_per_tile;
+  tile.valid_channels =
+      sycl::min(params.channels_per_tile, params.channels - tile.channel_start);
+  return tile;
 }
 
-// Approximate Xe-core count from max_compute_units (8 XVEs/Xe-core on
-// Xe2/Xe-HPC; on 16-XVE Xe-HPG this overestimates concurrency by 2x, which
-// only affects tile-splitting heuristics, not correctness).
-inline int xe_cores() {
-  const auto* properties =
-      at::xpu::getDeviceProperties(at::xpu::current_device());
-  return std::max(1, static_cast<int>(properties->max_compute_units) / 8);
+template <int kElemBytes, LoaderKind kLoader, int kMaxLoads>
+inline void prefetch_tile_to_regs(
+    const typename RawBits<kElemBytes>::type* in_ptr,
+    const Im2ColTileParams& params,
+    const TileDesc& tile,
+    int local_id,
+    int wg_size,
+    PrefetchBuffer<kMaxLoads>& buf) {
+  using ElemBits = typename RawBits<kElemBytes>::type;
+  using WordVec = memory::aligned_vector<uint32_t, 4>;
+  constexpr int kVecElems = 16 / kElemBytes;
+
+  const ElemBits* tile_src = in_ptr +
+      static_cast<int64_t>(tile.batch_idx) * params.batch_stride +
+      static_cast<int64_t>(tile.channel_start) * params.channel_stride;
+
+  if constexpr (kLoader == LoaderKind::kChannelsLastVec) {
+    const int ch_vecs = tile.valid_channels / kVecElems;
+    const int total_vecs = params.plane_size * ch_vecs;
+    const int step_pix = wg_size / ch_vecs;
+    const int step_ch_vec = wg_size - step_pix * ch_vecs;
+    int pix_idx = local_id / ch_vecs;
+    int ch_vec_idx = local_id - pix_idx * ch_vecs;
+#pragma unroll
+    for (int j = 0; j < kMaxLoads; ++j) {
+      const int valid_mask =
+          -static_cast<int>(local_id + j * wg_size < total_vecs);
+      buf.slm_byte_offset[j] =
+          ((pix_idx * params.channels_per_tile + ch_vec_idx * kVecElems) *
+           kElemBytes) |
+          ~valid_mask;
+      const int src_offset =
+          (pix_idx * params.pixel_stride + ch_vec_idx * kVecElems) & valid_mask;
+      const WordVec vec =
+          *reinterpret_cast<const WordVec*>(tile_src + src_offset);
+      buf.w0[j] = vec[0];
+      buf.w1[j] = vec[1];
+      buf.w2[j] = vec[2];
+      buf.w3[j] = vec[3];
+
+      ch_vec_idx += step_ch_vec;
+      pix_idx += step_pix;
+      const int wrap = -static_cast<int>(ch_vec_idx >= ch_vecs);
+      ch_vec_idx -= ch_vecs & wrap;
+      pix_idx -= wrap;
+    }
+  } else {
+    const int total_vecs =
+        tile.valid_channels * (params.plane_size / kVecElems);
+    const int ch_stride = static_cast<int>(params.channel_stride);
+    const int elem_linear = local_id * kVecElems;
+    int ch_idx = elem_linear / params.plane_size;
+    int pix_idx = elem_linear - ch_idx * params.plane_size;
+#pragma unroll
+    for (int j = 0; j < kMaxLoads; ++j) {
+      const int valid_mask =
+          -static_cast<int>(local_id + j * wg_size < total_vecs);
+      buf.slm_byte_offset[j] =
+          ((ch_idx * params.padded_plane_size + pix_idx) * kElemBytes) |
+          ~valid_mask;
+      const int src_offset = (ch_idx * ch_stride + pix_idx) & valid_mask;
+      const WordVec vec =
+          *reinterpret_cast<const WordVec*>(tile_src + src_offset);
+      buf.w0[j] = vec[0];
+      buf.w1[j] = vec[1];
+      buf.w2[j] = vec[2];
+      buf.w3[j] = vec[3];
+
+      pix_idx += params.plane_step_pixels;
+      ch_idx += params.plane_step_channels;
+      const int wrap = -static_cast<int>(pix_idx >= params.plane_size);
+      pix_idx -= params.plane_size & wrap;
+      ch_idx -= wrap;
+    }
+  }
 }
 
-template <int ESZ, int LOADER, int MAXLD, bool CVEC>
-void launch(
-    const void* in,
-    void* out,
-    const Params& p,
-    int64_t groups,
-    int WG,
-    int64_t data_bytes,
-    int64_t tab_elems) {
-  using K = TileKernel<ESZ, LOADER, MAXLD, CVEC>;
-  using U = typename K::U;
-  using VecU = typename K::VecU;
-  using VecT = typename K::VecT;
-  constexpr int V = K::V;
-  auto& q = at::xpu::getCurrentSYCLQueue();
-  q.submit([&](sycl::handler& cgh) {
-    sycl::local_accessor<VecU, 1> d(
-        sycl::range<1>((data_bytes + 15) / 16), cgh);
-    sycl::local_accessor<VecT, 1> t(sycl::range<1>(tab_elems / V), cgh);
-    cgh.parallel_for<K>(
-        sycl::nd_range<1>(sycl::range<1>(groups * WG), sycl::range<1>(WG)),
-        K(static_cast<const U*>(in), static_cast<U*>(out), p, d, t));
-  });
+template <int kElemBytes, LoaderKind kLoader, int kMaxLoads>
+inline void store_tile_to_slm(
+    const typename RawBits<kElemBytes>::type* in_ptr,
+    const Im2ColTileParams& params,
+    const TileDesc& tile,
+    int local_id,
+    int wg_size,
+    char* slm_data,
+    const PrefetchBuffer<kMaxLoads>& buf) {
+  using ElemBits = typename RawBits<kElemBytes>::type;
+  using WordVec = memory::aligned_vector<uint32_t, 4>;
+
+  if constexpr (kLoader == LoaderKind::kGenericStrided) {
+    auto* slm_elems = reinterpret_cast<ElemBits*>(slm_data);
+    const ElemBits* tile_src = in_ptr +
+        static_cast<int64_t>(tile.batch_idx) * params.batch_stride +
+        static_cast<int64_t>(tile.channel_start) * params.channel_stride;
+    const int total_elems = tile.valid_channels * params.plane_size;
+    for (int m = local_id; m < total_elems; m += wg_size) {
+      const int ch_idx = m / params.plane_size;
+      const int pix_idx = m - ch_idx * params.plane_size;
+      const int h = pix_idx / params.width;
+      const int w = pix_idx - h * params.width;
+      slm_elems[ch_idx * params.padded_plane_size + pix_idx] = tile_src
+          [ch_idx * params.channel_stride + h * params.height_stride +
+           w * params.width_stride];
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kMaxLoads; ++j) {
+      if (buf.slm_byte_offset[j] >= 0) {
+        WordVec vec;
+        vec[0] = buf.w0[j];
+        vec[1] = buf.w1[j];
+        vec[2] = buf.w2[j];
+        vec[3] = buf.w3[j];
+        *reinterpret_cast<WordVec*>(slm_data + buf.slm_byte_offset[j]) = vec;
+      }
+    }
+  }
 }
 
-template <int ESZ, int LOADER, int MAXLD, bool CVEC>
-int64_t max_wg() {
-  return at::xpu::getKernelMaxWorkGroupSize<
-      TileKernel<ESZ, LOADER, MAXLD, CVEC>>();
+template <int kElemBytes, LoaderKind kLoader>
+inline void init_slm_zero_and_offset_table(
+    const Im2ColTileParams& params,
+    int local_id,
+    int wg_size,
+    char* slm_data,
+    uint16_t* slm_table) {
+  using ElemBits = typename RawBits<kElemBytes>::type;
+  auto* slm_elems = reinterpret_cast<ElemBits*>(slm_data);
+
+  // Initialize the sentinel zero pixel slot used for out-of-bounds padding.
+  if constexpr (kLoader == LoaderKind::kChannelsLastVec) {
+    for (int c = local_id; c < params.channels_per_tile; c += wg_size) {
+      slm_elems[params.plane_size * params.channels_per_tile + c] = ElemBits(0);
+    }
+  } else {
+    for (int c = local_id; c < params.channels_per_tile; c += wg_size) {
+      slm_elems[c * params.padded_plane_size + params.plane_size] = ElemBits(0);
+    }
+  }
+
+  // Build shifted-row uint16 SLM byte-offset table once per persistent WG.
+  const uint16_t zero_byte_offset =
+      static_cast<uint16_t>(params.plane_size * params.slm_pixel_bytes);
+  for (int col_idx = local_id; col_idx < params.out_cols; col_idx += wg_size) {
+    const int out_h = col_idx / params.out_width;
+    const int out_w = col_idx - out_h * params.out_width;
+    const int base_h = out_h * params.stride_h - params.pad_h;
+    const int base_w = out_w * params.stride_w - params.pad_w;
+    int kh = 0;
+    int kw = 0;
+    for (int k_idx = 0; k_idx < params.kernel_area; ++k_idx) {
+      const int in_h = base_h + kh * params.dilation_h;
+      const int in_w = base_w + kw * params.dilation_w;
+      const int slm_offset =
+          (static_cast<unsigned>(in_h) < static_cast<unsigned>(params.height) &&
+           static_cast<unsigned>(in_w) < static_cast<unsigned>(params.width))
+          ? (in_h * params.width + in_w) * params.slm_pixel_bytes
+          : params.plane_size * params.slm_pixel_bytes;
+      const int ch_offset = k_idx * params.out_cols + col_idx;
+      for (int phase_row = 0; phase_row < params.num_phase_rows; ++phase_row) {
+        const int shift = phase_row << params.phase_gcd_shift;
+        uint16_t* row_ptr = slm_table + phase_row * params.table_row_stride;
+        row_ptr[ch_offset + shift] = static_cast<uint16_t>(slm_offset);
+        if (ch_offset + shift + params.channel_out_elems <
+            params.table_row_stride) {
+          row_ptr[ch_offset + shift + params.channel_out_elems] =
+              static_cast<uint16_t>(slm_offset + params.slm_channel_bytes);
+        }
+        if (ch_offset < shift) {
+          row_ptr[ch_offset] = zero_byte_offset;
+        }
+      }
+      if (++kw == params.kernel_width) {
+        kw = 0;
+        ++kh;
+      }
+    }
+  }
 }
 
-bool try_fast_path(
-    const at::Tensor& input,
-    int64_t N,
-    int64_t sn,
-    int64_t C,
-    int64_t sc,
-    int64_t H,
-    int64_t sh,
-    int64_t W,
-    int64_t sw,
-    int64_t KH,
-    int64_t KW,
-    int64_t dil_h,
-    int64_t dil_w,
-    int64_t pad_h,
-    int64_t pad_w,
-    int64_t str_h,
-    int64_t str_w,
-    int64_t OH,
-    int64_t OW,
-    at::Tensor& out) {
-  const auto st = input.scalar_type();
-  if (st != kFloat && st != kHalf && st != kBFloat16) {
+template <int kElemBytes>
+inline void gather_tile_to_output(
+    typename RawBits<kElemBytes>::type* out_ptr,
+    const Im2ColTileParams& params,
+    const TileDesc& tile,
+    int local_id,
+    int wg_size,
+    const char* slm_data,
+    const uint16_t* slm_table) {
+  using ElemBits = typename RawBits<kElemBytes>::type;
+  constexpr int kVecElems = 16 / kElemBytes;
+  constexpr int kLogVecElems = kVecElems == 8 ? 3 : 2;
+  using ElemVec = memory::aligned_vector<ElemBits, kVecElems>;
+  using TableVec = memory::aligned_vector<uint16_t, kVecElems>;
+
+  const int ch_out_elems = params.channel_out_elems;
+  const int64_t out_begin =
+      (static_cast<int64_t>(tile.batch_idx) * params.channels +
+       tile.channel_start) *
+      ch_out_elems;
+  const int64_t out_end =
+      out_begin + static_cast<int64_t>(tile.valid_channels) * ch_out_elems;
+
+  const int head_misalign = static_cast<int>(out_begin & (kVecElems - 1));
+  const int64_t aligned_begin = out_begin - head_misalign;
+  const int num_vec_groups = static_cast<int>(
+      ((out_end + kVecElems - 1) >> kLogVecElems) -
+      (out_begin >> kLogVecElems));
+  const int first_full_vec = head_misalign ? 1 : 0;
+  const int tail_rem = static_cast<int>(out_end & (kVecElems - 1));
+  const int end_full_vec = num_vec_groups - (tail_rem ? 1 : 0);
+
+  ElemBits* aligned_out = out_ptr + aligned_begin;
+  int vec_idx = first_full_vec + local_id;
+  const int rel_elem = vec_idx * kVecElems - head_misalign;
+  int ch_rel = rel_elem / ch_out_elems;
+  int elem_in_ch = rel_elem - ch_rel * ch_out_elems;
+
+  for (; vec_idx < end_full_vec; vec_idx += wg_size) {
+    const int phase_shift = (-elem_in_ch) & (kVecElems - 1);
+    const TableVec offsets = *reinterpret_cast<const TableVec*>(
+        slm_table +
+        (phase_shift >> params.phase_gcd_shift) * params.table_row_stride +
+        elem_in_ch + phase_shift);
+    const char* ch_slm = slm_data + ch_rel * params.slm_channel_bytes;
+    ElemVec out_vec;
+#pragma unroll
+    for (int i = 0; i < kVecElems; ++i) {
+      out_vec[i] = *reinterpret_cast<const ElemBits*>(ch_slm + offsets[i]);
+    }
+    *reinterpret_cast<ElemVec*>(aligned_out + vec_idx * kVecElems) = out_vec;
+
+    elem_in_ch += params.gather_step_offset;
+    ch_rel += params.gather_step_channels;
+    if (elem_in_ch >= ch_out_elems) {
+      elem_in_ch -= ch_out_elems;
+      ++ch_rel;
+    }
+  }
+
+  // Handle unaligned leading / trailing elements with scalar writes.
+  const bool do_head = head_misalign && local_id == 0;
+  const bool do_tail = tail_rem && local_id == wg_size - 1;
+  if (do_head || do_tail) {
+    const int elem_lo =
+        do_head ? 0 : static_cast<int>((out_end - tail_rem) - out_begin);
+    const int elem_hi = do_head ? (kVecElems - head_misalign)
+                                : static_cast<int>(out_end - out_begin);
+    for (int rel = elem_lo; rel < elem_hi; ++rel) {
+      const int c = rel / ch_out_elems;
+      const int r = rel - c * ch_out_elems;
+      out_ptr[out_begin + rel] = *reinterpret_cast<const ElemBits*>(
+          slm_data + c * params.slm_channel_bytes + slm_table[r]);
+    }
+  }
+}
+
+// Register-transposed channel-vector gather when pixel-major SLM layout and
+// channel_out_elems % kVecElems == 0: each work-item loads kVecElems aligned
+// 16-byte vectors from SLM, transposes kVecElems x kVecElems in registers, and
+// emits kVecElems aligned 16-byte global stores.
+template <int kElemBytes>
+inline void gather_channel_vec_to_output(
+    typename RawBits<kElemBytes>::type* out_ptr,
+    const Im2ColTileParams& params,
+    const TileDesc& tile,
+    int local_id,
+    int wg_size,
+    const char* slm_data,
+    const uint16_t* slm_table) {
+  using ElemBits = typename RawBits<kElemBytes>::type;
+  constexpr int kVecElems = 16 / kElemBytes;
+  using ElemVec = memory::aligned_vector<ElemBits, kVecElems>;
+  using TableVec = memory::aligned_vector<uint16_t, kVecElems>;
+
+  const int ch_out_elems = params.channel_out_elems;
+  const int col_vecs = ch_out_elems / kVecElems;
+  const int total_blocks = (tile.valid_channels / kVecElems) * col_vecs;
+  ElemBits* tile_out = out_ptr +
+      (static_cast<int64_t>(tile.batch_idx) * params.channels +
+       tile.channel_start) *
+          ch_out_elems;
+
+  for (int blk = local_id; blk < total_blocks; blk += wg_size) {
+    const int ch_vec_idx = blk / col_vecs;
+    const int col_vec_idx = blk - ch_vec_idx * col_vecs;
+    const TableVec offsets =
+        *reinterpret_cast<const TableVec*>(slm_table + col_vec_idx * kVecElems);
+    const char* ch_slm = slm_data + ch_vec_idx * 16;
+
+    ElemVec loaded[kVecElems];
+#pragma unroll
+    for (int i = 0; i < kVecElems; ++i) {
+      loaded[i] = *reinterpret_cast<const ElemVec*>(ch_slm + offsets[i]);
+    }
+
+    ElemBits* blk_out = tile_out + (ch_vec_idx * kVecElems) * ch_out_elems +
+        col_vec_idx * kVecElems;
+#pragma unroll
+    for (int c = 0; c < kVecElems; ++c) {
+      ElemVec transposed;
+#pragma unroll
+      for (int i = 0; i < kVecElems; ++i) {
+        transposed[i] = loaded[i][c];
+      }
+      *reinterpret_cast<ElemVec*>(blk_out + c * ch_out_elems) = transposed;
+    }
+  }
+}
+
+inline int64_t round_up(int64_t val, int64_t align) {
+  return (val + align - 1) / align * align;
+}
+
+} // namespace im2col_detail
+
+template <
+    int kElemBytes,
+    im2col_detail::LoaderKind kLoader,
+    int kMaxLoads,
+    bool kUseChannelVecGather>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void im2col_tiled_kernel_impl(
+    const void* in_raw,
+    void* out_raw,
+    im2col_detail::Im2ColTileParams params,
+    int slm_table_byte_offset) {
+  using ElemBits = typename im2col_detail::RawBits<kElemBytes>::type;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int local_id = static_cast<int>(item.get_local_id(0));
+  const int wg_size = static_cast<int>(item.get_local_range(0));
+  const int num_groups = static_cast<int>(item.get_group_range(0));
+
+  const auto* in_ptr = static_cast<const ElemBits*>(in_raw);
+  auto* out_ptr = static_cast<ElemBits*>(out_raw);
+
+  auto* slm_raw = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  char* slm_data = sycl::address_space_cast<
+                       sycl::access::address_space::local_space,
+                       sycl::access::decorated::no>(slm_raw)
+                       .get();
+  auto* slm_table =
+      reinterpret_cast<uint16_t*>(slm_data + slm_table_byte_offset);
+
+  int tile_idx = static_cast<int>(item.get_group(0));
+  im2col_detail::PrefetchBuffer<kMaxLoads> prefetch_buf;
+  im2col_detail::TileDesc cur_tile =
+      im2col_detail::decode_tile(params, tile_idx);
+  if constexpr (kLoader != im2col_detail::LoaderKind::kGenericStrided) {
+    im2col_detail::prefetch_tile_to_regs<kElemBytes, kLoader, kMaxLoads>(
+        in_ptr, params, cur_tile, local_id, wg_size, prefetch_buf);
+  }
+
+  im2col_detail::init_slm_zero_and_offset_table<kElemBytes, kLoader>(
+      params, local_id, wg_size, slm_data, slm_table);
+
+  for (;;) {
+    sycl::group_barrier(item.get_group());
+    im2col_detail::store_tile_to_slm<kElemBytes, kLoader, kMaxLoads>(
+        in_ptr, params, cur_tile, local_id, wg_size, slm_data, prefetch_buf);
+    sycl::group_barrier(item.get_group());
+
+    const int next_tile_idx = tile_idx + num_groups;
+    const im2col_detail::TileDesc next_tile = im2col_detail::decode_tile(
+        params, next_tile_idx < params.total_tiles ? next_tile_idx : tile_idx);
+    if constexpr (kLoader != im2col_detail::LoaderKind::kGenericStrided) {
+      if (next_tile_idx < params.total_tiles) {
+        im2col_detail::prefetch_tile_to_regs<kElemBytes, kLoader, kMaxLoads>(
+            in_ptr, params, next_tile, local_id, wg_size, prefetch_buf);
+      }
+    }
+
+    if constexpr (kUseChannelVecGather) {
+      im2col_detail::gather_channel_vec_to_output<kElemBytes>(
+          out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
+    } else {
+      im2col_detail::gather_tile_to_output<kElemBytes>(
+          out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
+    }
+
+    if (next_tile_idx >= params.total_tiles) {
+      break;
+    }
+    tile_idx = next_tile_idx;
+    cur_tile = next_tile;
+  }
+}
+
+namespace {
+
+template <
+    int kElemBytes,
+    im2col_detail::LoaderKind kLoader,
+    int kMaxLoads,
+    bool kUseChannelVecGather>
+bool launch_im2col_tiled(
+    const void* in_ptr,
+    void* out_ptr,
+    const im2col_detail::Im2ColTileParams& params,
+    int64_t num_groups,
+    int64_t wg_size,
+    int64_t slm_table_offset,
+    int64_t slm_total_bytes) {
+  constexpr auto kfn = im2col_tiled_kernel_impl<
+      kElemBytes,
+      kLoader,
+      kMaxLoads,
+      kUseChannelVecGather>;
+  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>()) <
+      wg_size) {
     return false;
   }
-  if (out.scalar_type() != st || !out.is_contiguous() ||
+  sycl_kernel_submit<kfn>(
+      num_groups * wg_size,
+      wg_size,
+      at::xpu::getCurrentSYCLQueue(),
+      static_cast<int>(slm_total_bytes),
+      in_ptr,
+      out_ptr,
+      params,
+      static_cast<int>(slm_table_offset));
+  return true;
+}
+
+bool try_im2col_fast_path(
+    const at::Tensor& input,
+    int64_t batch_size,
+    int64_t batch_stride,
+    int64_t channels,
+    int64_t channel_stride,
+    int64_t height,
+    int64_t height_stride,
+    int64_t width,
+    int64_t width_stride,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t dilation_h,
+    int64_t dilation_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t out_height,
+    int64_t out_width,
+    at::Tensor& out) {
+  using im2col_detail::LoaderKind;
+  using im2col_detail::round_up;
+
+  const auto dtype = input.scalar_type();
+  if (dtype != kFloat && dtype != kHalf && dtype != kBFloat16) {
+    return false;
+  }
+  if (out.scalar_type() != dtype || !out.is_contiguous() ||
       out.is_alias_of(input)) {
     return false;
   }
-  constexpr int64_t kMaxInt = std::numeric_limits<int32_t>::max();
-  if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || OH <= 0 || OW <= 0 || KH <= 0 ||
-      KW <= 0 || pad_h < 0 || pad_w < 0 || str_h <= 0 || str_w <= 0 ||
-      dil_h <= 0 || dil_w <= 0) {
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (batch_size <= 0 || channels <= 0 || height <= 0 || width <= 0 ||
+      out_height <= 0 || out_width <= 0 || kernel_h <= 0 || kernel_w <= 0 ||
+      pad_h < 0 || pad_w < 0 || stride_h <= 0 || stride_w <= 0 ||
+      dilation_h <= 0 || dilation_w <= 0) {
     return false;
   }
-  if (C > kMaxInt || H > kMaxInt || W > kMaxInt || OH > kMaxInt ||
-      OW > kMaxInt || KH > kMaxInt || KW > kMaxInt || pad_h > kMaxInt ||
-      pad_w > kMaxInt || str_h > kMaxInt || str_w > kMaxInt ||
-      dil_h > kMaxInt || dil_w > kMaxInt) {
+  if (channels > kMaxInt32 || height > kMaxInt32 || width > kMaxInt32 ||
+      out_height > kMaxInt32 || out_width > kMaxInt32 || kernel_h > kMaxInt32 ||
+      kernel_w > kMaxInt32 || pad_h > kMaxInt32 || pad_w > kMaxInt32 ||
+      stride_h > kMaxInt32 || stride_w > kMaxInt32 || dilation_h > kMaxInt32 ||
+      dilation_w > kMaxInt32) {
     return false;
   }
-  if ((OH - 1) > kMaxInt / str_h || (OW - 1) > kMaxInt / str_w ||
-      (KH - 1) > kMaxInt / dil_h || (KW - 1) > kMaxInt / dil_w) {
+  if ((out_height - 1) > kMaxInt32 / stride_h ||
+      (out_width - 1) > kMaxInt32 / stride_w ||
+      (kernel_h - 1) > kMaxInt32 / dilation_h ||
+      (kernel_w - 1) > kMaxInt32 / dilation_w) {
     return false;
   }
-  const int64_t max_h_coord = (OH - 1) * str_h + (KH - 1) * dil_h;
-  const int64_t max_w_coord = (OW - 1) * str_w + (KW - 1) * dil_w;
-  if (max_h_coord > kMaxInt || max_w_coord > kMaxInt) {
+  const int64_t max_h_coord =
+      (out_height - 1) * stride_h + (kernel_h - 1) * dilation_h;
+  const int64_t max_w_coord =
+      (out_width - 1) * stride_w + (kernel_w - 1) * dilation_w;
+  if (max_h_coord > kMaxInt32 || max_w_coord > kMaxInt32) {
     return false;
   }
-  if (H > kMaxInt / W || OH > kMaxInt / OW || KH > kMaxInt / KW) {
-    return false;
-  }
-  const int esz = static_cast<int>(input.element_size());
-  const int64_t V = 16 / esz;
-  const int64_t plane = H * W;
-  const int64_t L = OH * OW;
-  const int64_t K = KH * KW;
-  if (K > kMaxInt / L) {
-    return false;
-  }
-  const int64_t KL = K * L;
-  if (C > kMaxInt / KL) {
-    return false;
-  }
-  const uintptr_t ip = reinterpret_cast<uintptr_t>(input.const_data_ptr());
-  const uintptr_t op = reinterpret_cast<uintptr_t>(out.data_ptr());
-  if (op % 16 != 0 || KL < 3 * V || C * KL >= (int64_t(1) << 31)) {
-    return false;
-  }
-  const int64_t asc = std::abs(sc);
-  const int64_t ash = std::abs(sh);
-  const int64_t asw = std::abs(sw);
-  if (asc > kMaxInt / C || ash > kMaxInt / H || asw > kMaxInt / W ||
-      asc * C + ash * H + asw * W >= (int64_t(1) << 31)) {
+  if (height > kMaxInt32 / width || out_height > kMaxInt32 / out_width ||
+      kernel_h > kMaxInt32 / kernel_w) {
     return false;
   }
 
-  int loader = kGeneric;
-  int64_t spix = 0;
-  const bool al16 = ip % 16 == 0 && (N == 1 || (sn * esz) % 16 == 0);
-  if (C > 1 && sc == 1 && C % V == 0 && al16) {
-    spix = W > 1 ? sw : (H > 1 ? sh : C);
-    if (spix > 0 && spix <= kMaxInt && (H == 1 || sh == W * spix) &&
-        (spix * esz) % 16 == 0) {
-      loader = kChannelsLastVec;
+  const int elem_bytes = static_cast<int>(input.element_size());
+  const int64_t vec_elems = 16 / elem_bytes;
+  const int64_t plane_size = height * width;
+  const int64_t out_cols = out_height * out_width;
+  const int64_t kernel_area = kernel_h * kernel_w;
+  if (kernel_area > kMaxInt32 / out_cols) {
+    return false;
+  }
+  const int64_t channel_out_elems = kernel_area * out_cols;
+  if (channels > kMaxInt32 / channel_out_elems) {
+    return false;
+  }
+  const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input.const_data_ptr());
+  const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
+  if (out_addr % 16 != 0 || channel_out_elems < 3 * vec_elems ||
+      channels * channel_out_elems >= (int64_t(1) << 31)) {
+    return false;
+  }
+  const int64_t abs_ch_stride = std::abs(channel_stride);
+  const int64_t abs_h_stride = std::abs(height_stride);
+  const int64_t abs_w_stride = std::abs(width_stride);
+  if (abs_ch_stride > kMaxInt32 / channels ||
+      abs_h_stride > kMaxInt32 / height || abs_w_stride > kMaxInt32 / width ||
+      abs_ch_stride * channels + abs_h_stride * height + abs_w_stride * width >=
+          (int64_t(1) << 31)) {
+    return false;
+  }
+
+  // Classify input memory layout for vectorized zero-copy loading.
+  LoaderKind loader = LoaderKind::kGenericStrided;
+  int64_t pixel_stride = 0;
+  const bool batch_aligned_16b = in_addr % 16 == 0 &&
+      (batch_size == 1 || (batch_stride * elem_bytes) % 16 == 0);
+  if (channels > 1 && channel_stride == 1 && channels % vec_elems == 0 &&
+      batch_aligned_16b) {
+    pixel_stride =
+        width > 1 ? width_stride : (height > 1 ? height_stride : channels);
+    if (pixel_stride > 0 && pixel_stride <= kMaxInt32 &&
+        (height == 1 || height_stride == width * pixel_stride) &&
+        (pixel_stride * elem_bytes) % 16 == 0) {
+      loader = LoaderKind::kChannelsLastVec;
     }
   }
-  if (loader == kGeneric && (W == 1 || sw == 1) && (H == 1 || sh == W) &&
-      plane % V == 0 && al16 && (C == 1 || (sc * esz) % 16 == 0)) {
-    loader = kPlaneVec;
+  if (loader == LoaderKind::kGenericStrided &&
+      (width == 1 || width_stride == 1) &&
+      (height == 1 || height_stride == width) && plane_size % vec_elems == 0 &&
+      batch_aligned_16b &&
+      (channels == 1 || (channel_stride * elem_bytes) % 16 == 0)) {
+    loader = LoaderKind::kPlaneVec;
   }
 
-  const bool pixmajor = loader == kChannelsLastVec;
-  const int64_t planepad = round_up(plane + 1, V);
-  int64_t g = 1;
-  while (g < V && KL % (2 * g) == 0)
-    g *= 2;
-  const int64_t P = V / g;
-  int gshift = 0;
-  while ((int64_t(1) << gshift) < g)
-    ++gshift;
-  const int64_t RS = round_up(KL + 2 * V, V);
-  const int64_t tab_bytes = P * RS * 2;
-  const int64_t unit = pixmajor ? V : 1;
-  const int64_t ch_bytes = (pixmajor ? plane + 1 : planepad) * esz;
-
-  const int64_t dev_slm = static_cast<int64_t>(
-      at::xpu::getDeviceProperties(at::xpu::current_device())->local_mem_size);
-  // Target 4 concurrent WGs/Xe-core at 32 KB SLM (256 lanes), falling back to
-  // 2 WGs/Xe-core at 64 KB SLM (512 lanes), clamped to the device SLM limit.
-  int64_t budget = std::min<int64_t>(32768, dev_slm);
-  int64_t WG = 256;
-  int64_t wgs_per_core = 4;
-  int64_t cbmax =
-      budget > tab_bytes ? (budget - tab_bytes) / ch_bytes / unit * unit : 0;
-  if (cbmax < unit && dev_slm > budget) {
-    budget = std::min<int64_t>(65536, dev_slm);
-    WG = 512;
-    wgs_per_core = 2;
-    cbmax =
-        budget > tab_bytes ? (budget - tab_bytes) / ch_bytes / unit * unit : 0;
+  const bool is_pixel_major = (loader == LoaderKind::kChannelsLastVec);
+  const int64_t padded_plane_size = round_up(plane_size + 1, vec_elems);
+  int64_t gcd_val = 1;
+  while (gcd_val < vec_elems && channel_out_elems % (2 * gcd_val) == 0) {
+    gcd_val *= 2;
   }
-  if (cbmax < unit)
+  const int64_t num_phase_rows = vec_elems / gcd_val;
+  int phase_gcd_shift = 0;
+  while ((int64_t(1) << phase_gcd_shift) < gcd_val) {
+    ++phase_gcd_shift;
+  }
+  const int64_t table_row_stride =
+      round_up(channel_out_elems + 2 * vec_elems, vec_elems);
+  const int64_t table_bytes = num_phase_rows * table_row_stride * 2;
+  const int64_t ch_unit = is_pixel_major ? vec_elems : 1;
+  const int64_t bytes_per_channel =
+      (is_pixel_major ? plane_size + 1 : padded_plane_size) * elem_bytes;
+
+  // Query hardware topology from the current XPU device (matches
+  // TransposeKernel / GroupNormKernels) so concurrency and SLM budgets scale
+  // accurately across Xe-HPG, Xe-HPC, Xe2, and newer architectures.
+  const int64_t num_xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
+  const int64_t dev_slm_bytes =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
+  const int64_t slots_per_core = std::max<int64_t>(
+      1,
+      static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()) *
+          static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+  constexpr int64_t kSubgroupSize = 16;
+
+  auto calc_wgs_per_core = [&](int64_t wg_sz, int64_t slm_cap) -> int64_t {
+    const int64_t by_slots =
+        std::max<int64_t>(1, slots_per_core / (wg_sz / kSubgroupSize));
+    const int64_t by_slm =
+        slm_cap > 0 ? std::max<int64_t>(1, dev_slm_bytes / slm_cap) : by_slots;
+    return std::min(by_slots, by_slm);
+  };
+
+  int64_t slm_budget = std::min<int64_t>(32768, dev_slm_bytes);
+  int64_t wg_size = 256;
+  int64_t wgs_per_core = calc_wgs_per_core(wg_size, slm_budget);
+  int64_t max_ch_per_tile = slm_budget > table_bytes
+      ? (slm_budget - table_bytes) / bytes_per_channel / ch_unit * ch_unit
+      : 0;
+  if (max_ch_per_tile < ch_unit && dev_slm_bytes > slm_budget) {
+    slm_budget = std::min<int64_t>(65536, dev_slm_bytes);
+    wg_size = 512;
+    wgs_per_core = calc_wgs_per_core(wg_size, slm_budget);
+    max_ch_per_tile = slm_budget > table_bytes
+        ? (slm_budget - table_bytes) / bytes_per_channel / ch_unit * ch_unit
+        : 0;
+  }
+  if (max_ch_per_tile < ch_unit) {
     return false;
-  cbmax = std::min(cbmax, round_up(C, unit));
+  }
+  max_ch_per_tile = std::min(max_ch_per_tile, round_up(channels, ch_unit));
 
-  // Cost model tuned on Arc Pro B60: balance wave count against per-tile
-  // synchronization/barrier overhead (~0.68 MB equivalent bandwidth cost).
-  const int64_t conc = static_cast<int64_t>(xe_cores()) * wgs_per_core;
-  const double ovh = 0.68e6 / static_cast<double>(conc) /
-      static_cast<double>((plane + KL) * esz);
-  const int64_t nmin = (C + cbmax - 1) / cbmax;
-  const int64_t nmax = std::min(4 * nmin, (C + unit - 1) / unit);
-  int64_t best_cb = cbmax, best_nb = nmin;
+  // Balance wave count against per-tile synchronization/setup overhead.
+  // Validated on Intel Arc Pro B60 (Xe2, 20 Xe-cores, 128 KB SLM/core).
+  constexpr double kTileOverheadBytes = 0.68e6;
+  const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
+  const double tile_ovh = kTileOverheadBytes /
+      static_cast<double>(max_resident_wgs) /
+      static_cast<double>((plane_size + channel_out_elems) * elem_bytes);
+  const int64_t min_blocks = (channels + max_ch_per_tile - 1) / max_ch_per_tile;
+  const int64_t max_blocks =
+      std::min(4 * min_blocks, (channels + ch_unit - 1) / ch_unit);
+  int64_t best_ch_per_tile = max_ch_per_tile;
+  int64_t best_num_blocks = min_blocks;
   double best_cost = 1e300;
-  for (int64_t nb = nmin; nb <= nmax; ++nb) {
-    const int64_t cb = round_up((C + nb - 1) / nb, unit);
-    const int64_t nbe = (C + cb - 1) / cb;
-    const int64_t waves = (N * nbe + conc - 1) / conc;
+  for (int64_t nb = min_blocks; nb <= max_blocks; ++nb) {
+    const int64_t cb = round_up((channels + nb - 1) / nb, ch_unit);
+    const int64_t nbe = (channels + cb - 1) / cb;
+    const int64_t waves =
+        (batch_size * nbe + max_resident_wgs - 1) / max_resident_wgs;
     const double cost =
-        static_cast<double>(waves) * (static_cast<double>(cb) + ovh);
+        static_cast<double>(waves) * (static_cast<double>(cb) + tile_ovh);
     if (cost < best_cost) {
       best_cost = cost;
-      best_cb = cb;
-      best_nb = nbe;
+      best_ch_per_tile = cb;
+      best_num_blocks = nbe;
     }
   }
-  const int64_t T = N * best_nb;
-  if (T >= (int64_t(1) << 31))
+  const int64_t total_tiles = batch_size * best_num_blocks;
+  if (total_tiles >= (int64_t(1) << 31)) {
     return false;
-
-  const int64_t PIX = pixmajor ? best_cb * esz : esz;
-  const int64_t CH = pixmajor ? esz : planepad * esz;
-  const int64_t data_bytes = pixmajor ? (plane + 1) * best_cb * esz
-                                      : round_up(best_cb * planepad, V) * esz;
-  if (plane * PIX + (best_cb > 1 ? CH : 0) > 65535)
-    return false;
-  if (((data_bytes + 15) / 16) * 16 + tab_bytes > dev_slm)
-    return false;
-
-  Params p;
-  p.sn = sn;
-  p.sc = sc;
-  p.sh = sh;
-  p.sw = sw;
-  p.spix = int(spix);
-  p.C = int(C);
-  p.H = int(H);
-  p.W = int(W);
-  p.plane = int(plane);
-  p.planepad = int(planepad);
-  p.L = int(L);
-  p.OW = int(OW);
-  p.KW = int(KW);
-  p.K = int(K);
-  p.KL = int(KL);
-  p.pad_h = int(pad_h);
-  p.pad_w = int(pad_w);
-  p.str_h = int(str_h);
-  p.str_w = int(str_w);
-  p.dil_h = int(dil_h);
-  p.dil_w = int(dil_w);
-  p.CB = int(best_cb);
-  p.nblk = int(best_nb);
-  p.T = int(T);
-  p.RS = int(RS);
-  p.P = int(P);
-  p.gshift = gshift;
-  p.PIX = int(PIX);
-  p.CH = int(CH);
-  p.dq = int((WG * V) / KL);
-  p.dr = int((WG * V) % KL);
-  p.pa = int((WG * V) / plane);
-  p.pb = int((WG * V) % plane);
-  p.NL = int((best_cb * plane / V + WG - 1) / WG);
-  if (p.NL > 8)
-    return false;
-  const int64_t tab_elems = P * RS;
-  const int64_t groups = std::min(T, conc);
-
-  const void* in = input.const_data_ptr();
-  void* o = out.data_ptr();
-#define IM2COL_LAUNCH_TILE(E, LD, M, CV)                                    \
-  {                                                                         \
-    if (max_wg<E, LD, M, CV>() < WG)                                        \
-      return false;                                                         \
-    launch<E, LD, M, CV>(in, o, p, groups, int(WG), data_bytes, tab_elems); \
-    return true;                                                            \
   }
-  const bool small = p.NL <= 4;
-  const bool cvec = pixmajor && KL % V == 0;
-  if (esz == 2) {
-    if (loader == kChannelsLastVec) {
-      if (cvec && small)
-        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 4, true)
-      if (cvec)
-        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 8, true)
-      if (small)
-        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 4, false)
-      IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 8, false)
-    }
-    if (loader == kPlaneVec) {
-      if (small)
-        IM2COL_LAUNCH_TILE(2, kPlaneVec, 4, false)
-      IM2COL_LAUNCH_TILE(2, kPlaneVec, 8, false)
-    }
-    IM2COL_LAUNCH_TILE(2, kGeneric, 1, false)
-  } else {
-    if (loader == kChannelsLastVec) {
-      if (cvec && small)
-        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 4, true)
-      if (cvec)
-        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 8, true)
-      if (small)
-        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 4, false)
-      IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 8, false)
-    }
-    if (loader == kPlaneVec) {
-      if (small)
-        IM2COL_LAUNCH_TILE(4, kPlaneVec, 4, false)
-      IM2COL_LAUNCH_TILE(4, kPlaneVec, 8, false)
-    }
-    IM2COL_LAUNCH_TILE(4, kGeneric, 1, false)
+
+  const int64_t slm_pixel_bytes =
+      is_pixel_major ? best_ch_per_tile * elem_bytes : elem_bytes;
+  const int64_t slm_channel_bytes =
+      is_pixel_major ? elem_bytes : padded_plane_size * elem_bytes;
+  const int64_t slm_data_bytes = is_pixel_major
+      ? (plane_size + 1) * best_ch_per_tile * elem_bytes
+      : round_up(best_ch_per_tile * padded_plane_size, vec_elems) * elem_bytes;
+  if (plane_size * slm_pixel_bytes +
+          (best_ch_per_tile > 1 ? slm_channel_bytes : 0) >
+      65535) {
+    return false;
   }
-#undef IM2COL_LAUNCH_TILE
+  const int64_t slm_table_offset = round_up(slm_data_bytes, 16);
+  const int64_t slm_total_bytes = slm_table_offset + table_bytes;
+  if (slm_total_bytes > dev_slm_bytes) {
+    return false;
+  }
+
+  im2col_detail::Im2ColTileParams params{};
+  params.batch_stride = batch_stride;
+  params.channel_stride = channel_stride;
+  params.height_stride = height_stride;
+  params.width_stride = width_stride;
+  params.pixel_stride = static_cast<int>(pixel_stride);
+  params.channels = static_cast<int>(channels);
+  params.height = static_cast<int>(height);
+  params.width = static_cast<int>(width);
+  params.plane_size = static_cast<int>(plane_size);
+  params.padded_plane_size = static_cast<int>(padded_plane_size);
+  params.out_cols = static_cast<int>(out_cols);
+  params.out_width = static_cast<int>(out_width);
+  params.kernel_width = static_cast<int>(kernel_w);
+  params.kernel_area = static_cast<int>(kernel_area);
+  params.channel_out_elems = static_cast<int>(channel_out_elems);
+  params.pad_h = static_cast<int>(pad_h);
+  params.pad_w = static_cast<int>(pad_w);
+  params.stride_h = static_cast<int>(stride_h);
+  params.stride_w = static_cast<int>(stride_w);
+  params.dilation_h = static_cast<int>(dilation_h);
+  params.dilation_w = static_cast<int>(dilation_w);
+  params.channels_per_tile = static_cast<int>(best_ch_per_tile);
+  params.tiles_per_image = static_cast<int>(best_num_blocks);
+  params.total_tiles = static_cast<int>(total_tiles);
+  params.table_row_stride = static_cast<int>(table_row_stride);
+  params.num_phase_rows = static_cast<int>(num_phase_rows);
+  params.phase_gcd_shift = phase_gcd_shift;
+  params.slm_pixel_bytes = static_cast<int>(slm_pixel_bytes);
+  params.slm_channel_bytes = static_cast<int>(slm_channel_bytes);
+  params.gather_step_channels =
+      static_cast<int>((wg_size * vec_elems) / channel_out_elems);
+  params.gather_step_offset =
+      static_cast<int>((wg_size * vec_elems) % channel_out_elems);
+  params.plane_step_channels =
+      static_cast<int>((wg_size * vec_elems) / plane_size);
+  params.plane_step_pixels =
+      static_cast<int>((wg_size * vec_elems) % plane_size);
+  params.loads_per_item = static_cast<int>(
+      (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size);
+  if (params.loads_per_item > 8) {
+    return false;
+  }
+
+  const int64_t num_groups = std::min(total_tiles, max_resident_wgs);
+  const void* in_ptr = input.const_data_ptr();
+  void* out_ptr = out.data_ptr();
+  const bool small_prefetch = params.loads_per_item <= 4;
+  const bool use_cvec = is_pixel_major && (channel_out_elems % vec_elems == 0);
+
+  auto dispatch_for_elem_bytes = [&](auto elem_tag) -> bool {
+    constexpr int kE = decltype(elem_tag)::value;
+    if (loader == LoaderKind::kChannelsLastVec) {
+      if (use_cvec && small_prefetch) {
+        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 4, true>(
+            in_ptr,
+            out_ptr,
+            params,
+            num_groups,
+            wg_size,
+            slm_table_offset,
+            slm_total_bytes);
+      }
+      if (use_cvec) {
+        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8, true>(
+            in_ptr,
+            out_ptr,
+            params,
+            num_groups,
+            wg_size,
+            slm_table_offset,
+            slm_total_bytes);
+      }
+      if (small_prefetch) {
+        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 4, false>(
+            in_ptr,
+            out_ptr,
+            params,
+            num_groups,
+            wg_size,
+            slm_table_offset,
+            slm_total_bytes);
+      }
+      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8, false>(
+          in_ptr,
+          out_ptr,
+          params,
+          num_groups,
+          wg_size,
+          slm_table_offset,
+          slm_total_bytes);
+    }
+    if (loader == LoaderKind::kPlaneVec) {
+      if (small_prefetch) {
+        return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 4, false>(
+            in_ptr,
+            out_ptr,
+            params,
+            num_groups,
+            wg_size,
+            slm_table_offset,
+            slm_total_bytes);
+      }
+      return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 8, false>(
+          in_ptr,
+          out_ptr,
+          params,
+          num_groups,
+          wg_size,
+          slm_table_offset,
+          slm_total_bytes);
+    }
+    return launch_im2col_tiled<kE, LoaderKind::kGenericStrided, 1, false>(
+        in_ptr,
+        out_ptr,
+        params,
+        num_groups,
+        wg_size,
+        slm_table_offset,
+        slm_total_bytes);
+  };
+
+  if (elem_bytes == 2) {
+    return dispatch_for_elem_bytes(std::integral_constant<int, 2>{});
+  }
+  return dispatch_for_elem_bytes(std::integral_constant<int, 4>{});
 }
 
-} // anonymous namespace
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -807,22 +1080,17 @@ void im2col_kernel(
 
   output.resize_({batch_size, n_output_plane, output_length});
 
-  // Try fast path (single launch, SLM-staged, no contiguous() copy)
-  const int64_t N = batch_size;
-  const int64_t sn = input.stride(0);
-  const int64_t C = n_input_plane, H = input_height, W = input_width;
-  const int64_t sc = input.stride(1), sh = input.stride(2),
-                sw = input.stride(3);
-  if (try_fast_path(
+  // Try fast path (single launch, SLM-staged, no contiguous() copy).
+  if (try_im2col_fast_path(
           input,
-          N,
-          sn,
-          C,
-          sc,
-          H,
-          sh,
-          W,
-          sw,
+          batch_size,
+          input.stride(0),
+          n_input_plane,
+          input.stride(1),
+          input_height,
+          input.stride(2),
+          input_width,
+          input.stride(3),
           kernel_height,
           kernel_width,
           dilation_height,
@@ -834,12 +1102,13 @@ void im2col_kernel(
           output_height,
           output_width,
           output)) {
-    if (!batched_input)
+    if (!batched_input) {
       output.resize_({n_output_plane, output_length});
+    }
     return;
   }
 
-  // Fallback: baseline path (per-batch launch with contiguous() copy)
+  // Fallback: per-image launch with contiguous input copy.
   Tensor input_contig = input.contiguous();
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
       kHalf, kBFloat16, kBool, input.scalar_type(), "im2col_xpu", [&] {
@@ -848,7 +1117,7 @@ void im2col_kernel(
         for (int64_t elt = 0; elt < batch_size; elt++) {
           input_n = input_contig.select(0, elt);
           output_n = output.select(0, elt);
-          im2col_launch_baseline<scalar_t>(
+          im2col_per_image_launch<scalar_t>(
               input_n.const_data_ptr<scalar_t>(),
               n_input_plane,
               input_height,
@@ -865,8 +1134,9 @@ void im2col_kernel(
               dilation_width,
               output_n.data_ptr<scalar_t>());
         }
-        if (!batched_input)
+        if (!batched_input) {
           output.resize_({n_output_plane, output_length});
+        }
       });
 }
 

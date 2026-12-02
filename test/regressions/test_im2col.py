@@ -179,11 +179,11 @@ class TestIm2Col(TestCase):
         x_small = torch.randn((2, 4, 2, 2), dtype=torch.float16)
         self._assert_im2col_matches_cpu(x_small, (1, 1), (1, 1), (0, 0), (1, 1))
 
-        # Large spatial plane exceeding int16 offset / SLM budget -> baseline fallback
+        # Large spatial plane exceeding int16 offset / SLM budget -> per-image fallback
         x_large = torch.randn((1, 4, 200, 200), dtype=torch.float32)
         self._assert_im2col_matches_cpu(x_large, (3, 3), (1, 1), (1, 1), (2, 2))
 
-        # Misaligned output buffer -> baseline fallback
+        # Misaligned output buffer -> per-image fallback
         x_in = torch.randn((1, 8, 8, 8), dtype=torch.float32, device="xpu")
         raw_out = torch.empty(1 + 1 * 8 * 9 * 36, dtype=torch.float32, device="xpu")
         out_mis = raw_out[1:].view(1, 8 * 9, 36)
@@ -206,7 +206,7 @@ class TestIm2Col(TestCase):
         with self.assertRaises(RuntimeError):
             torch.ops.aten.im2col(x_i32, [1, 1], [1, 1], [0, 0], [1, 1])
 
-        # 64-bit padding/stride must fall back to 64-bit baseline instead of truncating to 0
+        # 64-bit padding/stride must fall back to 64-bit per-image kernel instead of truncating to 0
         x_64 = torch.randn((1, 1, 1, 16), dtype=torch.float32)
         big = 1 << 32
         ref_64 = torch.ops.aten.im2col(x_64, [1, 1], [1, 1], [big, 0], [big, 1])
