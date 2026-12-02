@@ -692,6 +692,43 @@ class Checker:
 
     # -- GitHub ------------------------------------------------------------- #
 
+    def clear_stale_passes(self, failures: list[str]) -> None:
+        """Drop this platform's pass mark from a shared issue whose case fails
+        here again, or a later pass on the other platform would strike it as
+        passed on both."""
+        issues_log = self.path("issues.log")
+        if not issues_log.is_file():
+            return
+        failing = set(failures)
+        stale: dict[str, set[str]] = defaultdict(set)
+        issue_id = ""
+        for raw in issues_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if m := re.match(r"Issue #(\d+)", raw):
+                issue_id = m.group(1)
+            elif ((m := PASSED_MARK.match(raw.strip())) and issue_id
+                  and m.group(1) == self.platform and m.group(2) in failing):
+                stale[issue_id].add(m.group(2))
+        for issue_id, cases in stale.items():
+            view = gh("--repo", REPO, "issue", "view", issue_id, "--json", "body",
+                      "-q", ".body")
+            if view.returncode != 0:
+                warn(f"could not read issue #{issue_id}: {view.stderr.strip()}")
+                continue
+            body = "\n".join(
+                line for line in view.stdout.splitlines()
+                if not ((m := PASSED_MARK.match(line.strip()))
+                        and m.group(1) == self.platform and m.group(2) in cases))
+            body_file = self.path(f"issue-body-{issue_id}.txt")
+            body_file.write_text(body, encoding="utf-8")
+            gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{issue_id}",
+               "-F", f"body=@{body_file}")
+            body_file.unlink(missing_ok=True)
+            gh("--repo", REPO, "issue", "comment", issue_id, "--body",
+               f"⚠️ {' '.join(sorted(cases))} failed again on "
+               f"{PLATFORM_NAME[self.platform]} in{nightly_link() or ' nightly testing'}, "
+               "so its earlier pass there no longer counts.")
+            print(f"✅ Cleared stale pass marks on issue #{issue_id}")
+
     def mark_passed_issues(self, passed: list[str]) -> None:
         """Strike through the cases of an issue that this run passed."""
         issues_log = self.path("issues.log")
@@ -725,11 +762,7 @@ class Checker:
                 per_issue[issue_id].add(line)
         print(f"✅ Done! Found {len(per_issue)} issues with passed items")
 
-        run_url = ""
-        if os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
-            run_url = (f" [nightly testing](https://github.com/"
-                       f"{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
-                       f"{os.environ['GITHUB_RUN_ID']})")
+        run_url = nightly_link()
         label = issue_platform(self.platform, self.runner)
         for issue_id, cases in per_issue.items():
             listed = " ".join(sorted(cases))
@@ -854,6 +887,8 @@ class Checker:
 
         print("\n🔍 Filtered Cases:")
         self.report_filtered(category, failures)
+        if failures and self.may_write_issues():
+            self.clear_stale_passes(failures)
 
         print("\n✅ Passing Known Issues:")
         new_passes = self.report_passing_known_issues(passed)
@@ -1112,6 +1147,15 @@ def collect_job_dir(artifact: Path, job_dir: Path, tag: str = "") -> None:
                 target = job_dir / f"{path.stem}.{tag}{path.suffix}"
             if not target.exists():
                 shutil.copy2(path, target)
+
+
+def nightly_link() -> str:
+    """` [nightly testing](<run url>)` inside a workflow run, else empty."""
+    if os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
+        return (f" [nightly testing](https://github.com/"
+                f"{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
+                f"{os.environ['GITHUB_RUN_ID']})")
+    return ""
 
 
 def live_case_lines(lines: list[str]) -> list[str]:
