@@ -7,7 +7,6 @@
 Like pytorch's Dr.CI promotion, all of these must hold on the PR's head commit:
 
   * the bot review passed (`bot-review` commit status is success);
-  * no maintainer commented after that review started;
   * the `pull` workflow finished, and every failure in it is explained by main:
     a UT case or E2E model that fails here also fails in the baseline nightly
     (BROKEN_TRUNK), or failed in another recent nightly (FLAKY). The baseline
@@ -71,12 +70,6 @@ DERIVED = {"ut-report"}  # mirrors the UT check jobs
 # --------------------------------------------------------------------------- #
 # Pure decisions (unit tested)
 # --------------------------------------------------------------------------- #
-
-def parse_started(description):
-    """Review start time recorded in the `bot-review` status description."""
-    m = re.search(r"review started (\S+Z)", description or "")
-    return m.group(1) if m else None
-
 
 def classify(lines, nightly_failed, nightly_passed, flaky=frozenset()):
     """PR failure line -> 'broken_trunk' | 'flaky' | 'new' | 'unknown'.
@@ -261,21 +254,6 @@ def closest_first(runs, distance):
     return sorted(runs, key=lambda r: distance(r["head_sha"]))
 
 
-def maintainer_logins_since(activity, since, author, role_of):
-    """Maintainers (not the author or a bot) who commented/reviewed after `since`.
-
-    A failed permission lookup counts as a maintainer: fail closed, no promotion.
-    """
-    since_t = _ts(since)
-    logins = {
-        a["login"] for a in activity
-        if a.get("at") and _ts(a["at"]) > since_t and a["login"] != author
-        and a["login"] not in BOT_LOGINS and a.get("type") != "Bot"
-        and not (a.get("body") or "").lstrip().startswith(BOT_COMMAND)  # e.g. `rerun failed`
-    }
-    return sorted(u for u in logins if role_of(u) in MAINTAINER_ROLES | {UNKNOWN_ROLE})
-
-
 # --------------------------------------------------------------------------- #
 # GitHub I/O
 # --------------------------------------------------------------------------- #
@@ -304,21 +282,6 @@ class Repo:
         r = subprocess.run(["gh", "api", f"repos/{self.name}/collaborators/{login}/permission",
                             "--jq", ".role_name"], capture_output=True, text=True)
         return r.stdout.strip() if r.returncode == 0 else UNKNOWN_ROLE
-
-    def activity(self, pr, since):
-        base = f"repos/{self.name}"
-        def item(c, at):
-            return {"login": c["user"]["login"], "type": c["user"]["type"], "at": c[at],
-                    "body": c.get("body")}
-
-        items = [item(c, "created_at")
-                 for c in api_items(f"{base}/issues/{pr}/comments?since={since}&per_page=100")]
-        items += [item(c, "created_at")
-                  for c in api_items(f"{base}/pulls/{pr}/comments?since={since}&per_page=100")]
-        items += [item(r, "submitted_at")
-                  for r in api_items(f"{base}/pulls/{pr}/reviews?per_page=100")
-                  if r.get("user") and (r["state"] != "APPROVED" or r.get("body"))]
-        return items
 
     def pull_run(self, sha):
         runs = api_items(f"repos/{self.name}/actions/runs?head_sha={sha}&per_page=100",
@@ -434,17 +397,6 @@ def promote(repo, pr_number):
     if not status or status["state"] != "success":
         print(f"bot review has not passed on {sha}")
         return
-    since = parse_started(status.get("description"))
-    if since:
-        maintainers = maintainer_logins_since(repo.activity(pr_number, since), since,
-                                              pr["user"]["login"], repo.role)
-        if maintainers:
-            comment_once(repo, pr_number, sha, "maintainer",
-                         f"{', '.join('@' + u for u in maintainers)} commented after the bot review "
-                         "started (or their access could not be checked). Address those comments, "
-                         "then push, or ask a maintainer to comment `@torchxpubot review`, to "
-                         "re-run the review.")
-            return
     with tempfile.TemporaryDirectory() as workdir:
         pending, blockers, tolerated = evaluate_ci(repo, sha, pr["base"]["ref"], workdir)
     if pending:

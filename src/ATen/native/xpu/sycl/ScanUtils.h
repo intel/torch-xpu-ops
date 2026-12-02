@@ -954,6 +954,27 @@ static inline bool dispatch_to_loop_scan_kernel(
   return false;
 }
 
+template <ScanType Type>
+static inline bool dispatch_to_loop_scan_kernel(
+    const int64_t problem,
+    const int64_t stride,
+    const int64_t batch) {
+  if constexpr (Type != INCLUSIVE_TYPE) {
+    return false;
+  }
+  if (stride > 1) {
+    return false;
+  }
+
+  // loop_scan runs 1 subgroup (size 32) per row in a single pass. Once
+  // batch >= xve_count there is at least one subgroup per XVE, and avoiding
+  // segment_scan's multi-pass launches and L3 spills on long rows outweighs
+  // the lower occupancy (tuned on Arc Pro B60).
+  const int64_t xve_count = static_cast<int64_t>(
+      at::xpu::getDeviceXeCoreCount() * at::xpu::getDeviceEUCountPerXeCore());
+  return (batch >= 128 && problem < 16384 /*1024 * 16*/) || batch >= xve_count;
+}
+
 template <class SSConfig, bool TrivialIdxCal = false>
 static inline void accumulate_carrier(const SSConfig& cfg) {
   TORCH_CHECK(
@@ -1221,7 +1242,7 @@ void scan(
   int64_t stride = input_info.innerSize(dim_after_collapse);
   int64_t problem = input_info.sizes[dim_after_collapse];
 
-  if (dispatch_to_loop_scan_kernel(problem, stride, batch)) {
+  if (dispatch_to_loop_scan_kernel<Type>(problem, stride, batch)) {
     using value_t = std::remove_const_t<scalar_t>;
     if constexpr (std::is_same_v<BinaryFunction, std::plus<value_t>>) {
       // Sum in opmath precision; std::plus<value_t> would round each partial
