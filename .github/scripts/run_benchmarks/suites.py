@@ -12,7 +12,6 @@ import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
-from functools import cache
 from pathlib import Path
 
 from packaging import version
@@ -108,34 +107,10 @@ class BenchmarkSuite(ABC):
         ``(test_result, success)``."""
 
 
-@cache
-def _models_needing_precision_cast_emulation(suite: str) -> frozenset[str]:
-    """Return the models listed under ``emulate_precision_casts`` in the suite YAML.
-
-    ``timm_models.py`` applies this per model in-process, but the HuggingFace
-    harness has no equivalent hook, so the runner passes it through the
-    environment when it launches the task.
-    """
-    yaml_file = Path(f"benchmarks/dynamo/{suite}.yaml")
-    if not yaml_file.exists():
-        return frozenset()
-
-    import yaml
-
-    with yaml_file.open(encoding="utf-8") as f:
-        models = (yaml.safe_load(f) or {}).get("emulate_precision_casts") or []
-    return frozenset(str(m).strip() for m in models if m is not None)
-
-
 class InductorSuite(BenchmarkSuite):
     """TorchDynamo inductor suites: huggingface, timm_models, torchbench."""
 
     uses_temp_csv = True
-
-    def env_overrides(self, task):
-        if task.model in _models_needing_precision_cast_emulation(task.suite):
-            return {"TORCHINDUCTOR_EMULATE_PRECISION_CASTS": "1"}
-        return {}
 
     def build_command(self, task, device, backend, dataset_dir, output_csv):
         torch_ver = get_torch_version()
