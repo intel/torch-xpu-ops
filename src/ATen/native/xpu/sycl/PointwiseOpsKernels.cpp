@@ -187,23 +187,6 @@ void addcdiv_kernel(TensorIteratorBase& iter, const Scalar& value) {
 
 namespace mse_bwd_detail {
 
-// Naturally 4-byte-aligned uniform scalar load for 2-byte types to avoid
-// misaligned broadcast splits and narrow sub-dword loads.
-template <typename scalar_t>
-C10_ALWAYS_INLINE scalar_t load_scalar_uniform(const scalar_t* ptr) {
-  if constexpr (sizeof(scalar_t) == 2) {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-    const uint32_t* aligned_ptr =
-        reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3));
-    uint32_t word = *aligned_ptr;
-    uint16_t bits = (addr & 2u) ? static_cast<uint16_t>(word >> 16)
-                                : static_cast<uint16_t>(word & 0xFFFFu);
-    return sycl::bit_cast<scalar_t>(bits);
-  } else {
-    return *ptr;
-  }
-}
-
 template <typename scalar_t>
 C10_ALWAYS_INLINE void unpack_u32_2b(
     uint32_t word,
@@ -270,8 +253,8 @@ C10_ALWAYS_INLINE void eval_transpose_2x2_to_slm(
 
 // Fast Path 1A: 2-byte (BFloat16 / Half) 4D NHWC [N, S, C] -> NCHW [N, C, S]
 // SLM tile-transpose. Tile_S = 128, Tile_C = 128 -> 32 KB XOR-swizzled SLM,
-// work-group size 512 (16 subgroups of size 32), pinned 128 register mode for
-// full Xe-core occupancy. Phase 2 decomposes misaligned rows at 64 B cache-line
+// work-group size 512 (16 subgroups of size 32), 128-register mode for high
+// device occupancy. Phase 2 decomposes misaligned rows at 64 B cache-line
 // boundaries to eliminate partial-line RFO write amplification.
 // GoMode: 0 = scalar grad_output, 1 = NHWC grad_output, 2 = NCHW grad_output.
 template <typename scalar_t, int GoMode, bool VecRead, bool AlignedWrite>
@@ -341,7 +324,7 @@ struct MseBwdClToNchw2BKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
 
     scalar_t c_scalar{};
     if constexpr (GoMode == 0) {
-      c_scalar = load_scalar_uniform(go_ptr_);
+      c_scalar = *go_ptr_;
     }
 
     uint32_t* slm_ptr =
@@ -900,7 +883,7 @@ struct MseBwdDense1DKernel {
 
     scalar_t c_scalar{};
     if constexpr (GoScalar) {
-      c_scalar = load_scalar_uniform(go_ptr_);
+      c_scalar = *go_ptr_;
     }
 
     if constexpr (VecAligned) {
@@ -960,11 +943,6 @@ struct MseBwdDense1DKernel {
   }
 };
 
-template <typename ker_t>
-inline void submit_pinned_128grf(int64_t num_wgs, int64_t wg_size, ker_t ker) {
-  sycl_kernel_submit(num_wgs * wg_size, wg_size, getCurrentSYCLQueue(), ker);
-}
-
 inline bool same_effective_strides(const Tensor& a, const Tensor& b) {
   if (a.dim() != b.dim()) {
     return false;
@@ -1016,7 +994,7 @@ inline bool is_aligned_4b(const void* ptr) {
 }
 
 template <typename scalar_t, int GoMode>
-inline void dispatch_cl_to_nchw(
+inline bool dispatch_cl_to_nchw(
     const scalar_t* in_ptr,
     const scalar_t* tgt_ptr,
     const scalar_t* go_ptr,
@@ -1026,6 +1004,10 @@ inline void dispatch_cl_to_nchw(
     uint32_t S,
     scalar_t alpha) {
   if constexpr (sizeof(scalar_t) == 2) {
+    constexpr int64_t kSlmBytes = 8192 * static_cast<int64_t>(sizeof(uint32_t));
+    if (syclLocalMemSize() < kSlmBytes) {
+      return false;
+    }
     const uint32_t c_tiles = (C + 127u) / 128u;
     const uint32_t s_tiles = (S + 127u) / 128u;
     const uint32_t cs_tiles = c_tiles * s_tiles;
@@ -1038,32 +1020,37 @@ inline void dispatch_cl_to_nchw(
     const bool aligned_write = is_aligned_4b(out_ptr) && ((S & 1u) == 0u) &&
         (GoMode != 2 || is_aligned_4b(go_ptr));
 
+    auto try_launch = [&](auto ker) -> bool {
+      using Ker = decltype(ker);
+      if (syclMaxWorkGroupSize<Ker>() < Ker::kWorkGroupSize) {
+        return false;
+      }
+      sycl_kernel_submit(
+          num_wgs * Ker::kWorkGroupSize,
+          Ker::kWorkGroupSize,
+          getCurrentSYCLQueue(),
+          ker);
+      return true;
+    };
+
     if (vec_read && aligned_write) {
-      submit_pinned_128grf(
-          num_wgs,
-          512,
-          MseBwdClToNchw2BKernel<scalar_t, GoMode, true, true>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchw2BKernel<scalar_t, GoMode, true, true>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     } else if (vec_read && !aligned_write) {
-      submit_pinned_128grf(
-          num_wgs,
-          512,
-          MseBwdClToNchw2BKernel<scalar_t, GoMode, true, false>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchw2BKernel<scalar_t, GoMode, true, false>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     } else if (!vec_read && aligned_write) {
-      submit_pinned_128grf(
-          num_wgs,
-          512,
-          MseBwdClToNchw2BKernel<scalar_t, GoMode, false, true>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchw2BKernel<scalar_t, GoMode, false, true>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     } else {
-      submit_pinned_128grf(
-          num_wgs,
-          512,
-          MseBwdClToNchw2BKernel<scalar_t, GoMode, false, false>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchw2BKernel<scalar_t, GoMode, false, false>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     }
   } else {
+    constexpr int64_t kSlmBytes = 4096 * static_cast<int64_t>(sizeof(float));
+    if (syclLocalMemSize() < kSlmBytes) {
+      return false;
+    }
     const uint32_t c_tiles = (C + 63u) / 64u;
     const uint32_t s_tiles = (S + 63u) / 64u;
     const uint32_t cs_tiles = c_tiles * s_tiles;
@@ -1073,24 +1060,32 @@ inline void dispatch_cl_to_nchw(
 
     const bool vec_read = is_aligned_16b(in_ptr) && is_aligned_16b(tgt_ptr) &&
         ((C & 3u) == 0u) && (GoMode != 1 || is_aligned_16b(go_ptr));
+
+    auto try_launch = [&](auto ker) -> bool {
+      using Ker = decltype(ker);
+      if (syclMaxWorkGroupSize<Ker>() < Ker::kWorkGroupSize) {
+        return false;
+      }
+      sycl_kernel_submit(
+          num_wgs * Ker::kWorkGroupSize,
+          Ker::kWorkGroupSize,
+          getCurrentSYCLQueue(),
+          ker);
+      return true;
+    };
+
     if (vec_read) {
-      submit_pinned_128grf(
-          num_wgs,
-          256,
-          MseBwdClToNchwFp32Kernel<GoMode, true>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchwFp32Kernel<GoMode, true>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     } else {
-      submit_pinned_128grf(
-          num_wgs,
-          256,
-          MseBwdClToNchwFp32Kernel<GoMode, false>(
-              in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
+      return try_launch(MseBwdClToNchwFp32Kernel<GoMode, false>(
+          in_ptr, tgt_ptr, go_ptr, out_ptr, C, S, cs_div, s_div, alpha));
     }
   }
 }
 
 template <typename scalar_t, bool GoScalar>
-inline void dispatch_dense_1d(
+inline bool dispatch_dense_1d(
     const scalar_t* in_ptr,
     const scalar_t* tgt_ptr,
     const scalar_t* go_ptr,
@@ -1098,26 +1093,40 @@ inline void dispatch_dense_1d(
     uint32_t numel,
     scalar_t alpha) {
   constexpr uint32_t kVecElems = 16u / sizeof(scalar_t);
+  const int64_t max_wgs = std::max<int64_t>(1, syclMaxComputeUnitSize() * 8);
   const bool vec_aligned = is_aligned_16b(in_ptr) && is_aligned_16b(tgt_ptr) &&
       is_aligned_16b(out_ptr) && (GoScalar || is_aligned_16b(go_ptr));
   if (vec_aligned) {
+    using Ker = MseBwdDense1DKernel<scalar_t, GoScalar, true>;
+    if (syclMaxWorkGroupSize<Ker>() < Ker::kWorkGroupSize) {
+      return false;
+    }
     const uint32_t elems_per_wg = 512u * kVecElems;
     int64_t num_wgs =
         (static_cast<int64_t>(numel) + elems_per_wg - 1) / elems_per_wg;
-    num_wgs = std::clamp<int64_t>(num_wgs, 1, 1280);
-    submit_pinned_128grf(
-        num_wgs,
-        256,
-        MseBwdDense1DKernel<scalar_t, GoScalar, true>{
-            in_ptr, tgt_ptr, go_ptr, out_ptr, numel, alpha});
+    num_wgs = std::clamp<int64_t>(num_wgs, 1, max_wgs);
+    sycl_kernel_submit(
+        num_wgs * Ker::kWorkGroupSize,
+        Ker::kWorkGroupSize,
+        getCurrentSYCLQueue(),
+        Ker{in_ptr, tgt_ptr, go_ptr, out_ptr, numel, alpha});
+    return true;
   } else {
-    int64_t num_wgs =
-        std::clamp<int64_t>((static_cast<int64_t>(numel) + 255) / 256, 1, 1280);
-    submit_pinned_128grf(
-        num_wgs,
-        256,
-        MseBwdDense1DKernel<scalar_t, GoScalar, false>{
-            in_ptr, tgt_ptr, go_ptr, out_ptr, numel, alpha});
+    using Ker = MseBwdDense1DKernel<scalar_t, GoScalar, false>;
+    if (syclMaxWorkGroupSize<Ker>() < Ker::kWorkGroupSize) {
+      return false;
+    }
+    int64_t num_wgs = std::clamp<int64_t>(
+        (static_cast<int64_t>(numel) + Ker::kWorkGroupSize - 1) /
+            Ker::kWorkGroupSize,
+        1,
+        max_wgs);
+    sycl_kernel_submit(
+        num_wgs * Ker::kWorkGroupSize,
+        Ker::kWorkGroupSize,
+        getCurrentSYCLQueue(),
+        Ker{in_ptr, tgt_ptr, go_ptr, out_ptr, numel, alpha});
+    return true;
   }
 }
 
@@ -1166,9 +1175,8 @@ inline bool try_mse_backward_fast_path(
 
   if (matching_dense &&
       (go_scalar ||
-       (all_contig && grad_output.is_contiguous() &&
-        grad_output.sizes() == grad_input.sizes()) ||
-       same_effective_strides(grad_output, grad_input))) {
+       (!all_contig && same_effective_strides(grad_output, grad_input)))) {
+    bool launched = false;
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
@@ -1182,7 +1190,7 @@ inline bool try_mse_backward_fast_path(
             const auto* go_p = grad_output.const_data_ptr<scalar_t>();
             auto* out_p = grad_input.mutable_data_ptr<scalar_t>();
             if (go_scalar) {
-              dispatch_dense_1d<scalar_t, true>(
+              launched = dispatch_dense_1d<scalar_t, true>(
                   in_p,
                   tgt_p,
                   go_p,
@@ -1190,7 +1198,7 @@ inline bool try_mse_backward_fast_path(
                   static_cast<uint32_t>(numel),
                   alpha);
             } else {
-              dispatch_dense_1d<scalar_t, false>(
+              launched = dispatch_dense_1d<scalar_t, false>(
                   in_p,
                   tgt_p,
                   go_p,
@@ -1200,7 +1208,9 @@ inline bool try_mse_backward_fast_path(
             }
           }
         });
-    return true;
+    if (launched) {
+      return true;
+    }
   }
 
   // Fast Path 1: 4D physical NHWC [N, S, C] input/target -> physical NCHW
@@ -1225,6 +1235,7 @@ inline bool try_mse_backward_fast_path(
 
     if (go_mode >= 0 &&
         static_cast<size_t>(C) * grad_input.element_size() >= 32u) {
+      bool launched = false;
       AT_DISPATCH_FLOATING_TYPES_AND2(
           at::ScalarType::Half,
           at::ScalarType::BFloat16,
@@ -1238,18 +1249,20 @@ inline bool try_mse_backward_fast_path(
               const auto* go_p = grad_output.const_data_ptr<scalar_t>();
               auto* out_p = grad_input.mutable_data_ptr<scalar_t>();
               if (go_mode == 0) {
-                dispatch_cl_to_nchw<scalar_t, 0>(
+                launched = dispatch_cl_to_nchw<scalar_t, 0>(
                     in_p, tgt_p, go_p, out_p, N, C, S, alpha);
               } else if (go_mode == 1) {
-                dispatch_cl_to_nchw<scalar_t, 1>(
+                launched = dispatch_cl_to_nchw<scalar_t, 1>(
                     in_p, tgt_p, go_p, out_p, N, C, S, alpha);
               } else {
-                dispatch_cl_to_nchw<scalar_t, 2>(
+                launched = dispatch_cl_to_nchw<scalar_t, 2>(
                     in_p, tgt_p, go_p, out_p, N, C, S, alpha);
               }
             }
           });
-      return true;
+      if (launched) {
+        return true;
+      }
     }
   }
 
