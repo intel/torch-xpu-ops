@@ -12,8 +12,9 @@ name: bot-review label
 # `in progress`, which re-runs the review (see bot_review_demote.yml).
 # When the `pull` workflow finishes, `promote` re-evaluates CI for the PR
 # (.github/scripts/bot_review_promote.py), which also requests reviewers from
-# the description's `Reviewers:` line on promotion. Review requests made while
-# the PR is still `in progress` are withdrawn (`hold-review-request`).
+# the description's `Reviewers:` line on promotion. Authors may also request
+# reviewers themselves at any time; those requests are kept and not re-sent:
+# reviewers check the label themselves.
 # No PR code is checked out here. Writes use MERGE_TOKEN because GITHUB_TOKEN
 # comments and labels do not trigger other workflows.
 
@@ -96,38 +97,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ github.event.pull_request.number }} --request-reviewers
-
-  # Reviewers are asked when the PR reaches `ready for review` (from the
-  # description's `Reviewers:` line). A request made while the bot review is
-  # still running is withdrawn; GitHub has already notified once, so this
-  # mainly keeps the PR off the reviewer's queue until it is ready.
-  hold-review-request:
-    if: |
-      github.event_name == 'pull_request_target' &&
-      github.repository_owner == 'intel' &&
-      github.event.action == 'review_requested' &&
-      github.event.sender.login != 'torchxpubot' &&
-      contains(github.event.pull_request.labels.*.name, 'in progress') &&
-      !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
-      !contains(github.event.pull_request.labels.*.name, 'no automated review')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const { owner, repo } = context.repo;
-            const pull_number = context.payload.pull_request.number;
-            const pr = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
-            const labels = pr.labels.map(l => l.name);
-            if (!labels.includes('in progress') || labels.includes('ready for review') || labels.includes('no automated review')) return;
-            const user = context.payload.requested_reviewer?.login;
-            const team = context.payload.requested_team?.slug;
-            await github.rest.pulls.removeRequestedReviewers({ owner, repo, pull_number,
-              reviewers: user ? [user] : [], team_reviewers: team ? [team] : [] });
-            const who = user ? `@${user}` : `team ${team}`;
-            await github.rest.issues.createComment({ owner, repo, issue_number: pull_number,
-              body: `Withdrew the review request for ${who}: this PR is still \`in progress\`. Reviewers are requested automatically once it reaches \`ready for review\`. To choose them, add a line like \`Reviewers: @alice @bob\` to the PR description.` });
 
   # Reviewers requested on a PR outside the gate: tell the author, once, to go
   # through the bot review first or opt out if urgent. The request is kept.
