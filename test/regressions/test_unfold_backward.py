@@ -23,6 +23,129 @@ class TestUnfoldBackward(TestCase):
 
         self.assertEqual(x_xpu.grad.cpu(), x_cpu.grad)
 
+    def test_unfold_backward_fast_path_overlapping(self):
+        configs = [
+            ((4, 16, 2, 20, 12), 3, 12, 8),
+            ((4, 16, 20, 20), 2, 12, 8),
+            ((4, 16, 1, 12, 12), 3, 12, 8),
+            ((3, 20), 1, 5, 2),
+            ((30,), 0, 7, 4),
+            ((2, 3, 17, 5), 2, 6, 3),
+        ]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for shape, dim, size, step in configs:
+                x_cpu = torch.randn(shape, dtype=dtype, requires_grad=True)
+                y_cpu = x_cpu.unfold(dim, size, step)
+                grad_cpu = torch.randn_like(y_cpu)
+                y_cpu.backward(grad_cpu)
+
+                x_xpu = x_cpu.detach().to("xpu").requires_grad_()
+                y_xpu = x_xpu.unfold(dim, size, step)
+                y_xpu.backward(grad_cpu.to("xpu"))
+                torch.xpu.synchronize()
+
+                self.assertEqual(x_xpu.grad.cpu(), x_cpu.grad)
+
+    def test_unfold_backward_step_ge_size(self):
+        configs = [
+            ((4, 16, 20, 12), 2, 4, 4),
+            ((4, 16, 20, 12), 2, 4, 6),
+            ((3, 25), 1, 5, 5),
+            ((3, 25), 1, 5, 9),
+            ((31,), 0, 6, 10),
+        ]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for shape, dim, size, step in configs:
+                x_cpu = torch.randn(shape, dtype=dtype, requires_grad=True)
+                y_cpu = x_cpu.unfold(dim, size, step)
+                grad_cpu = torch.randn_like(y_cpu)
+                y_cpu.backward(grad_cpu)
+
+                x_xpu = x_cpu.detach().to("xpu").requires_grad_()
+                y_xpu = x_xpu.unfold(dim, size, step)
+                y_xpu.backward(grad_cpu.to("xpu"))
+                torch.xpu.synchronize()
+
+                self.assertEqual(x_xpu.grad.cpu(), x_cpu.grad)
+
+                ref_direct = torch.ops.aten.unfold_backward(
+                    grad_cpu, list(shape), dim, size, step
+                )
+                out_direct = torch.ops.aten.unfold_backward(
+                    grad_cpu.to("xpu"), list(shape), dim, size, step
+                )
+                torch.xpu.synchronize()
+                self.assertEqual(out_direct.cpu(), ref_direct)
+
+    def test_unfold_backward_expanded_grad_no_oom(self):
+        # Expanded zero-stride grad from .unfold().sum().backward():
+        # materializing grad would require ~16 GB; stride-aware fallback uses O(1) temp memory.
+        x_xpu = torch.randn(
+            1_000_000, device="xpu", dtype=torch.float32, requires_grad=True
+        )
+        x_xpu.unfold(0, 4096, 1).sum().backward()
+        torch.xpu.synchronize()
+        self.assertEqual(x_xpu.grad[0].item(), 1.0)
+        self.assertEqual(x_xpu.grad[4095].item(), 4096.0)
+        self.assertEqual(x_xpu.grad[500_000].item(), 4096.0)
+        self.assertEqual(x_xpu.grad[-1].item(), 1.0)
+
+        # Exact CPU/XPU check on smaller expanded grad
+        x_cpu = torch.randn(128, dtype=torch.float32, requires_grad=True)
+        x_cpu.unfold(0, 12, 5).sum().backward()
+        x_xpu2 = x_cpu.detach().to("xpu").requires_grad_()
+        x_xpu2.unfold(0, 12, 5).sum().backward()
+        torch.xpu.synchronize()
+        self.assertEqual(x_xpu2.grad.cpu(), x_cpu.grad)
+
+    def test_unfold_backward_all_dtypes(self):
+        # Complex autograd + direct int/bool unfold_backward must remain supported
+        x_c = torch.randn(2, 16, dtype=torch.complex64, requires_grad=True)
+        y_c = x_c.unfold(1, 6, 3)
+        g_c = torch.randn_like(y_c)
+        y_c.backward(g_c)
+        x_c_xpu = x_c.detach().to("xpu").requires_grad_()
+        x_c_xpu.unfold(1, 6, 3).backward(g_c.to("xpu"))
+        torch.xpu.synchronize()
+        self.assertEqual(x_c_xpu.grad.cpu(), x_c.grad)
+
+        for dtype in (torch.int32, torch.int64, torch.bool):
+            if dtype == torch.bool:
+                g = torch.randint(0, 2, (2, 4, 6), dtype=dtype)
+            else:
+                g = torch.randint(-5, 6, (2, 4, 6), dtype=dtype)
+            ref = torch.ops.aten.unfold_backward(g, [2, 15], 1, 6, 3)
+            out = torch.ops.aten.unfold_backward(g.to("xpu"), [2, 15], 1, 6, 3)
+            torch.xpu.synchronize()
+            self.assertEqual(out.cpu(), ref)
+
+    def test_unfold_backward_fallbacks(self):
+        # Non-contiguous / permuted grad, misaligned storage offset, and large block (> 8 KB SLM)
+        g_base = torch.randn(4, 6, 3, 4, dtype=torch.float32)
+        g_perm = g_base.permute(0, 2, 1, 3)
+        ref = torch.ops.aten.unfold_backward(g_perm, [4, 10, 6], 1, 4, 3)
+        out = torch.ops.aten.unfold_backward(g_perm.to("xpu"), [4, 10, 6], 1, 4, 3)
+        torch.xpu.synchronize()
+        self.assertEqual(out.cpu(), ref)
+
+        # Misaligned storage offset
+        raw = torch.randn(1000, dtype=torch.float32)
+        g_mis = raw[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
+        ref_m = torch.ops.aten.unfold_backward(g_mis, [2, 15, 5], 1, 6, 3)
+        out_m = torch.ops.aten.unfold_backward(g_mis.to("xpu"), [2, 15, 5], 1, 6, 3)
+        torch.xpu.synchronize()
+        self.assertEqual(out_m.cpu(), ref_m)
+
+        # Block > 8 KB SLM budget (1 * 64 * 128 * 4 B = 32 KB)
+        x_lg = torch.randn(2, 128, 128, dtype=torch.float32, requires_grad=True)
+        y_lg = x_lg.unfold(1, 16, 8)
+        g_lg = torch.randn_like(y_lg)
+        y_lg.backward(g_lg)
+        x_lg_xpu = x_lg.detach().to("xpu").requires_grad_()
+        x_lg_xpu.unfold(1, 16, 8).backward(g_lg.to("xpu"))
+        torch.xpu.synchronize()
+        self.assertEqual(x_lg_xpu.grad.cpu(), x_lg.grad)
+
 
 if __name__ == "__main__":
     run_tests()
