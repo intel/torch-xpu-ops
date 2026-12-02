@@ -576,7 +576,7 @@ INDUCTOR_PYTEST_ARGS = ["-vv", "-rfEX"]
 
 
 def inductor_files(args):
-    return INDUCTOR_PART1 + INDUCTOR_PART2
+    return args.files or INDUCTOR_PART1 + INDUCTOR_PART2
 
 
 def inductor_jobs(args, env, files):
@@ -748,7 +748,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--files",
         nargs="+",
-        help="default/distributed: test files instead of the issue list",
+        help="test files instead of the default/issue list",
     )
     parser.add_argument(
         "--job-timeout",

@@ -114,8 +114,8 @@ def run(test_command):
 
 
 # run pytest with skiplist
-for key in skip_dict:
-    skip_list = skip_dict[key]
+for key in sys.argv[1:] or skip_dict:
+    skip_list = skip_dict.get(key)
     fail = launch_test(key, skip_list, xml_prefix="xpu_distributed")
     res2 += fail
     if fail:
