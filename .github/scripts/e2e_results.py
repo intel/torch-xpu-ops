@@ -286,8 +286,10 @@ def _acc_priority(status: str) -> int:
     return 0
 
 
-def load_e2e_dir(root: Path) -> tuple[dict[tuple, dict], dict[tuple, dict]]:
-    """Load and deduplicate accuracy and performance CSVs under `root`."""
+def load_e2e_dir(
+    root: Path, device: str | None = None
+) -> tuple[dict[tuple, dict], dict[tuple, dict]]:
+    """Load and deduplicate accuracy and performance CSVs under `root`, optionally only `dev == device` rows."""
     acc_map: dict[tuple, dict] = {}
     perf_map: dict[tuple, dict] = {}
     if not root or not root.is_dir():
@@ -320,6 +322,8 @@ def load_e2e_dir(root: Path) -> tuple[dict[tuple, dict], dict[tuple, dict]]:
             row = dict(zip(header, vals))
             model = (row.get("name") or "").strip()
             if not model:
+                continue
+            if device and (row.get("dev") or "").strip() != device:
                 continue
             backend, suite, dtype, mode, scenario = _extract_meta(row, path)
             if not (suite and dtype and mode) or suite == "pt2e":
@@ -3172,6 +3176,7 @@ def run_check_and_report(
     saved_ref_dir: Path | None = None,
     run_type: str = "ci",
     out_dir: Path | None = None,
+    device: str | None = None,
 ) -> dict:
     """Execute E2E accuracy and performance check and write report files."""
     repo_root = Path(__file__).resolve().parent.parent.parent
@@ -3179,7 +3184,7 @@ def run_check_and_report(
     saved_label = resolved_saved_dir.name if resolved_saved_dir else "none"
 
     target_acc, target_perf = load_e2e_dir(target_dir)
-    db_acc, db_perf = load_e2e_dir(baseline_dir)
+    db_acc, db_perf = load_e2e_dir(baseline_dir, device=device)
     saved_acc = load_saved_accuracy_ref(resolved_saved_dir)
 
     acc_log_idx = build_log_index(target_dir, "accuracy")
@@ -3270,6 +3275,7 @@ def run_check_and_report(
 
     verdict = {
         "run_type": run_type,
+        "device": device,
         "saved_ref": saved_label,
         "db_ref": "weekly" if run_type == "weekly" else "nightly",
         "passed": not job_failed,
@@ -3338,6 +3344,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("ci", "nightly", "weekly", "acceptance", "on-demand"),
     )
     parser.add_argument(
+        "--device",
+        default=os.environ.get("E2E_DEVICE") or None,
+        help="target device id (e.g. b60, pvc1550); DB reference rows of other devices are ignored",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("."),
@@ -3365,6 +3376,7 @@ def main(argv: list[str] | None = None) -> int:
         saved_ref_dir=args.saved_ref,
         run_type=args.run_type,
         out_dir=args.out,
+        device=args.device,
     )
     print(
         f"E2E check verdict: {'PASSED' if verdict['passed'] else 'FAILED'} "

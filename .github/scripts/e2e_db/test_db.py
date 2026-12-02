@@ -222,6 +222,26 @@ class TestCreateAndCsvMapping(unittest.TestCase):
                 for q, _ in conn.cur.queries
             )
         )
+        gpu_meta = {
+            **SAMPLE_META,
+            "host": {
+                **SAMPLE_META["host"],
+                "gpu": "8x Intel(R) Arc(TM) Pro B60 Graphics",
+            },
+        }
+        conn_gpu = FakeConn()
+        db_mod.upsert_cases(
+            conn_gpu,
+            "accuracy",
+            run="999",
+            run_type="nightly",
+            meta=gpu_meta,
+            rows=rows,
+        )
+        device_params = [
+            p for q, p in conn_gpu.cur.queries if "INSERT INTO device" in q
+        ]
+        self.assertEqual(device_params, [["b60"]])
 
         bad_meta = {**SAMPLE_META, "python": {"version": "3.12", "bogus": "1"}}
         with self.assertRaises(ValueError):
@@ -233,6 +253,38 @@ class TestCreateAndCsvMapping(unittest.TestCase):
                 meta=bad_meta,
                 rows=rows,
             )
+
+    def test_device_name_from_gpu(self):
+        for gpu, dev in (
+            ("8x Intel(R) Arc(TM) Pro B60 Graphics", "b60"),
+            ("Intel(R) Arc(TM) Pro B70 Graphics", "b70"),
+            ("2x Intel Arc B580", "b580"),
+            ("4x Intel(R) Data Center GPU Max 1100", "pvc1100"),
+            ("8x Intel(R) Data Center GPU Max 1550", "pvc1550"),
+            ("Intel(R) Arc(TM) 140V GPU (16GB)", "arc-140v-gpu"),
+            ("", None),
+            (None, None),
+        ):
+            self.assertEqual(db_mod.device_name(gpu), dev, gpu)
+
+    def test_upsert_cases_falls_back_to_csv_dev_without_gpu(self):
+        conn = FakeConn()
+        meta = {**SAMPLE_META, "host": {**SAMPLE_META["host"], "gpu": None}}
+        row = {
+            "dev": "xpu",
+            "suite": "huggingface",
+            "dtype": "float32",
+            "mode": "inference",
+            "name": "gpt2",
+            "status": "pass",
+            "accuracy": "pass",
+        }
+        db_mod.upsert_cases(
+            conn, "accuracy", run="999", run_type="nightly", meta=meta, rows=[row]
+        )
+        self.assertTrue(
+            any("INSERT INTO device" in q and p == ["xpu"] for q, p in conn.cur.queries)
+        )
 
 
 class TestReadUpdateDelete(unittest.TestCase):
@@ -598,9 +650,7 @@ class TestConnectionAndCli(unittest.TestCase):
             os.environ, {"E2E_DB_PASSWORD": "supersecret"}, clear=False
         ):
             with self.assertRaises(SystemExit) as ctx:
-                db_mod.connect(
-                    "accuracy", psycopg_mod=fake_pg, sleep_fn=sleeps.append
-                )
+                db_mod.connect("accuracy", psycopg_mod=fake_pg, sleep_fn=sleeps.append)
         msg = str(ctx.exception)
         self.assertEqual(fake_pg.connect.call_count, 1)
         self.assertEqual(sleeps, [])
@@ -747,7 +797,9 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             # m_reg_db (fail_to_run -> fails 1b), m_imp (pass -> improvement),
             # m_expected_fail (fail_accuracy -> expected regression);
             # m_reg_null is omitted (null -> fails 1a & 1b)
-            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+            (
+                target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
                 "xpu,m_reg_saved,4,huggingface,bfloat16,inference,accuracy,fail_to_run,fail_to_run\n"
@@ -758,7 +810,9 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             )
             # DB reference accuracy (Check 1b - latest passed cases):
             # m_pass, m_reg_db, m_reg_null passed in DB; m_reg_saved & m_expected_fail not in DB
-            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+            (
+                ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
                 "xpu,m_reg_db,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
@@ -776,7 +830,10 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             # p_new: ind=9.0, eag=13.5 (not in DB ref) -> passed (new pass)
             # p_expected_fail: status=fail_to_run (not in DB ref) -> expected_regression
             # p_null is omitted (in DB ref -> fails 2a)
-            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+            (
+                target_dir
+                / "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
                 "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.4286,10.5,15.0\n"
                 "xpu,p_drop_ind,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n"
@@ -788,7 +845,9 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 "xpu,p_expected_fail,0,huggingface,bfloat16,inference,performance,fail_to_run,0,0,0\n",
                 encoding="utf-8",
             )
-            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+            (
+                ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
                 "xpu,p_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
                 "xpu,p_drop_ind,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n"
@@ -831,7 +890,9 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 "performance_regression=1", gh_out_file.read_text(encoding="utf-8")
             )
 
-            verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
+            verdict = json.loads(
+                (out_dir / "e2e_verdict.json").read_text(encoding="utf-8")
+            )
             self.assertFalse(verdict["passed"])
             # Accuracy regressions: m_reg_saved (1a), m_reg_db (1b), m_reg_null (1a + 1b) = 3
             self.assertEqual(verdict["acc_regressions"], 3)
@@ -893,11 +954,13 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             name = "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
             header = "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
             (drops_target / name).write_text(
-                header + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n",
+                header
+                + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n",
                 encoding="utf-8",
             )
             (drops_ref / name).write_text(
-                header + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
+                header
+                + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
@@ -910,9 +973,21 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 )
             self.assertEqual(drops["perf_drops"], 1)
             self.assertTrue(drops["passed"])
+
+            # Reference rows of another device are ignored.
+            (drops_ref / name).write_text(
+                header
+                + "pvc1550,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,1.0,1.5\n"
+                + "b60,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,12.0,15.0\n",
+                encoding="utf-8",
+            )
+            _, ref_perf = results_mod.load_e2e_dir(drops_ref, device="b60")
+            self.assertEqual([v["inductor_latency"] for v in ref_perf.values()], [12.0])
             self.assertIn("TimeoutError: benchmark timed out after 600s", html_report)
 
-    def test_e2e_results_check_passes_when_only_expected_failures_and_improvements(self):
+    def test_e2e_results_check_passes_when_only_expected_failures_and_improvements(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target_dir = root / "target"
@@ -929,31 +1004,38 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                 "m_xfail,pass,fail_accuracy,pass,pass,pass\n",
                 encoding="utf-8",
             )
-            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+            (
+                target_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n"
                 "xpu,m_xfail,4,huggingface,bfloat16,inference,accuracy,fail_accuracy,fail_accuracy\n",
                 encoding="utf-8",
             )
-            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv").write_text(
+            (
+                ref_dir / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,accuracy\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,accuracy,pass,pass\n",
                 encoding="utf-8",
             )
-            (target_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+            (
+                target_dir
+                / "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,9.5,14.5\n",
                 encoding="utf-8",
             )
-            (ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv").write_text(
+            (
+                ref_dir / "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
+            ).write_text(
                 "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
                 "xpu,m_pass,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
                 encoding="utf-8",
             )
 
-            with mock.patch.dict(
-                os.environ, {"GITHUB_ENV": "", "GITHUB_OUTPUT": ""}
-            ):
+            with mock.patch.dict(os.environ, {"GITHUB_ENV": "", "GITHUB_OUTPUT": ""}):
                 rc = results_mod.main(
                     [
                         "--target",
@@ -968,7 +1050,9 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
-            verdict = json.loads((out_dir / "e2e_verdict.json").read_text(encoding="utf-8"))
+            verdict = json.loads(
+                (out_dir / "e2e_verdict.json").read_text(encoding="utf-8")
+            )
             self.assertTrue(verdict["passed"])
             self.assertEqual(verdict["acc_regressions"], 0)
             self.assertEqual(verdict["perf_regressions"], 0)

@@ -28,8 +28,8 @@ CONNECT_ATTEMPTS = 4
 PERF_DROP_RATIO = 1.1
 PERF_IMPROVE_RATIO = 0.9
 REFERENCE_MAX_AGE_DAYS = 30
-# host.gpu is "<count>x <name>"; compare by name only.
-GPU_NAME_SQL = "regexp_replace({}, '^[0-9]+x ', '')"
+# Generic device names written by the benchmark CSVs before GPU model ids.
+GENERIC_DEVICES = ("xpu", "cuda", "cpu")
 KEY_COLS = (
     "run_id",
     "device_id",
@@ -154,9 +154,7 @@ def _run_safely(db, fn, *args, psycopg_mod=None, **kwargs):
     try:
         return fn(conn, *args, **kwargs)
     except psycopg_mod.Error as exc:
-        sys.exit(
-            f"{db}: database error {type(exc).__name__} (sqlstate {exc.sqlstate})"
-        )
+        sys.exit(f"{db}: database error {type(exc).__name__} (sqlstate {exc.sqlstate})")
     finally:
         conn.close()
 
@@ -236,11 +234,27 @@ def upsert_issue(cur, repo, number, title=None):
     return cur.fetchone()[0]
 
 
-def build_values(cur, db, env_ids, row, cache):
+def device_name(gpu):
+    """Map a GPU name (host.gpu, e.g. '8x Intel(R) Arc(TM) Pro B60 Graphics') to a device id."""
+    name = re.sub(r"^\d+x\s+", "", (gpu or "").strip())
+    if not name:
+        return None
+    m = re.search(r"\bMax\s+(\d{3,4})\b", name)
+    if m:
+        return f"pvc{m.group(1)}"
+    m = re.search(r"\b([AB]\d{2,3})\b", name)
+    if m:
+        return m.group(1).lower()
+    slug = re.sub(r"\(\w+\)|\bIntel\b|\bGraphics\b", "", name, flags=re.I)
+    slug = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+    return slug[:64] or None
+
+
+def build_values(cur, db, env_ids, row, cache, device=None):
     _check_db(db)
     values = {
         **env_ids,
-        "device_id": upsert_name(cur, "device", row["dev"], cache),
+        "device_id": upsert_name(cur, "device", device or row["dev"], cache),
         "backend_id": upsert_name(
             cur, "backend", row.get("backend") or "inductor", cache
         ),
@@ -297,9 +311,7 @@ def load_csv_dir(input_dir):
     return batches, skipped_pt2e
 
 
-def upsert_cases(
-    conn, db, *, run, run_type, meta, rows, started_at=None, run_url=None
-):
+def upsert_cases(conn, db, *, run, run_type, meta, rows, started_at=None, run_url=None):
     """Insert or update a batch of case rows for `run` in `db`."""
     _check_db(db)
     with conn, conn.cursor() as cur:
@@ -319,10 +331,11 @@ def upsert_cases(
                 for table in ENV_COLS
             }
         )
+        device = device_name((meta.get("host") or {}).get("gpu"))
         for row in rows:
             if row.get("suite") == "pt2e":
                 continue
-            values = build_values(cur, db, env_ids, row, cache)
+            values = build_values(cur, db, env_ids, row, cache, device=device)
             cols = list(values)
             updates = [c for c in cols if c not in KEY_COLS]
             placeholders = ", ".join(["%s"] * len(cols))
@@ -334,6 +347,33 @@ def upsert_cases(
                 [values[c] for c in cols],
             )
     return len(rows)
+
+
+def relabel_devices(conn, db):
+    """Replace generic device names on existing rows with ids derived from host.gpu."""
+    _check_db(db)
+    generic = list(GENERIC_DEVICES)
+    total = 0
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT DISTINCT h.id, h.gpu FROM {db} t "
+            "JOIN host h ON h.id = t.host_id "
+            "JOIN device dv ON dv.id = t.device_id "
+            "WHERE dv.name = ANY(%s)",
+            (generic,),
+        )
+        cache = {}
+        for host_id, gpu in cur.fetchall():
+            dev = device_name(gpu)
+            if not dev:
+                continue
+            cur.execute(
+                f"UPDATE {db} SET device_id = %s WHERE host_id = %s "
+                "AND device_id IN (SELECT id FROM device WHERE name = ANY(%s))",
+                (upsert_name(cur, "device", dev, cache), host_id, generic),
+            )
+            total += cur.rowcount
+    return total
 
 
 # --- Read / Query ---
@@ -558,20 +598,16 @@ def compare_runs(
                 if effective_type in ("nightly", "weekly")
                 else f"WHERE ({join_keys}) IN (SELECT {join_keys} FROM t)"
             )
-            gpu_name = GPU_NAME_SQL.format("h.gpu")
             b_cte = (
-                f"tg AS (SELECT {GPU_NAME_SQL.format('h.gpu')} AS gpu FROM t "
-                f"LEFT JOIN host h ON h.id = t.host_id LIMIT 1), "
                 f"b_raw AS ("
                 f"SELECT DISTINCT ON (t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id) "
                 f"t0.*, r.name AS baseline_run "
                 f"FROM {db} t0 "
                 f"JOIN run r ON r.id = t0.run_id "
                 f"JOIN result rs ON rs.id = t0.result_id "
-                f"LEFT JOIN host h ON h.id = t0.host_id "
                 f"WHERE r.type = %s AND r.id != %s AND {pass_cond} "
                 f"AND r.started_at >= now() - make_interval(days => %s) "
-                f"AND ((SELECT gpu FROM tg) IS NULL OR {gpu_name} = (SELECT gpu FROM tg)) "
+                f"AND t0.device_id IN (SELECT DISTINCT device_id FROM t) "
                 f"ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
                 f"r.started_at DESC, r.id DESC"
                 f"), b AS (SELECT * FROM b_raw {scope_clause})"
@@ -696,7 +732,7 @@ def query_reference_cases(
     *,
     run_type="ci",
     exclude_run=None,
-    gpu=None,
+    device=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
     """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for weekly)."""
@@ -713,9 +749,9 @@ def query_reference_cases(
     if exclude_run:
         clauses.append("r.name != %s")
         params.append(exclude_run)
-    if gpu:
-        clauses.append(f"{GPU_NAME_SQL.format('h.gpu')} = {GPU_NAME_SQL.format('%s')}")
-        params.append(gpu)
+    if device:
+        clauses.append("dv.name = %s")
+        params.append(device)
     extra_cols = (
         ""
         if db == "accuracy"
@@ -736,7 +772,6 @@ def query_reference_cases(
         "JOIN mode m ON m.id = t0.mode_id "
         "JOIN model mo ON mo.id = t0.model_id "
         "JOIN result rs ON rs.id = t0.result_id "
-        "LEFT JOIN host h ON h.id = t0.host_id "
         f"WHERE {' AND '.join(clauses)} "
         "ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
         "r.started_at DESC, r.id DESC"
@@ -762,7 +797,7 @@ def export_reference_csvs(
     run_type="ci",
     output_dir,
     exclude_run=None,
-    gpu=None,
+    device=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
     """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`."""
@@ -772,7 +807,7 @@ def export_reference_csvs(
         db,
         run_type=run_type,
         exclude_run=exclude_run,
-        gpu=gpu,
+        device=device,
         max_age_days=max_age_days,
     )
     out_root = Path(output_dir)
@@ -1046,9 +1081,7 @@ def _print_output(data, fmt):
             ""
             if row[h] is None
             else (
-                row[h].isoformat()
-                if isinstance(row[h], datetime.date)
-                else str(row[h])
+                row[h].isoformat() if isinstance(row[h], datetime.date) else str(row[h])
             )
             for h in headers
         ]
@@ -1163,7 +1196,7 @@ def _cmd_reference(args):
                     run_type=args.run_type,
                     output_dir=args.output,
                     exclude_run=args.exclude_run,
-                    gpu=args.gpu,
+                    device=args.device,
                     max_age_days=args.max_age_days,
                 )
             except ValueError as exc:
@@ -1183,12 +1216,29 @@ def _cmd_reference(args):
             args.db,
             run_type=args.run_type,
             exclude_run=args.exclude_run,
-            gpu=args.gpu,
+            device=args.device,
             max_age_days=args.max_age_days,
         )
     except ValueError as exc:
         sys.exit(str(exc))
     _print_output(rows, args.format)
+
+
+def _cmd_device(args):
+    gpu = args.gpu
+    if args.meta:
+        meta = json.loads(args.meta.read_text(encoding="utf-8"))
+        gpu = (meta.get("host") or {}).get("gpu")
+    dev = device_name(gpu)
+    if not dev:
+        sys.exit("unknown GPU")
+    print(dev)
+
+
+def _cmd_relabel_devices(args):
+    for db in DBS if args.db == "all" else (args.db,):
+        count = _run_safely(db, relabel_devices, db)
+        print(f"{db}: relabeled {count} row(s)")
 
 
 def _cmd_update(args):
@@ -1362,7 +1412,8 @@ def build_parser():
     p_ref.add_argument("--run-type", choices=RUN_TYPES, default="ci")
     p_ref.add_argument("--exclude-run", help="exclude target run name from reference")
     p_ref.add_argument(
-        "--gpu", help="only use reference runs on this GPU (host.gpu, count prefix ignored)"
+        "--device",
+        help="only use reference cases of this device id (e.g. b60, pvc1550)",
     )
     p_ref.add_argument(
         "--max-age-days",
@@ -1377,6 +1428,23 @@ def build_parser():
     )
     p_ref.add_argument("--format", choices=("json", "tsv"), default="json")
     p_ref.set_defaults(func=_cmd_reference)
+
+    p_dev = sub.add_parser(
+        "device", help="print the device id for a GPU name or env metadata"
+    )
+    p_dev_src = p_dev.add_mutually_exclusive_group(required=True)
+    p_dev_src.add_argument(
+        "--gpu", help="GPU name, e.g. 'Intel(R) Arc(TM) Pro B60 Graphics'"
+    )
+    p_dev_src.add_argument("--meta", type=Path, help="collect_env.py JSON")
+    p_dev.set_defaults(func=_cmd_device)
+
+    p_rel = sub.add_parser(
+        "relabel-devices",
+        help=f"replace generic device names ({'/'.join(GENERIC_DEVICES)}) with ids from host.gpu",
+    )
+    p_rel.add_argument("--db", choices=(*DBS, "all"), default="all")
+    p_rel.set_defaults(func=_cmd_relabel_devices)
 
     p_upd = sub.add_parser("update", help="update run metadata or case fields")
     p_upd.add_argument("--db", choices=(*DBS, "all"), default="all")

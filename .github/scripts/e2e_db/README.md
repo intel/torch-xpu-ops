@@ -47,10 +47,15 @@ python .github/scripts/e2e_db/db.py load \
 Re-loading a shard updates matching `(run, device, backend, suite, dtype, mode, model)` rows in
 place without duplicating records.
 
+`device` is the GPU model id derived from `host.gpu` in `--meta` (e.g. `b60`, `b70`, `b580`,
+`pvc1100`, `pvc1550`); the CSV `dev` column (`xpu`/`cuda`/`cpu`) is only used when the GPU is
+unknown. Rows loaded before this used `xpu`; relabel them once with
+`python .github/scripts/e2e_db/db.py relabel-devices`.
+
 ### 2. Read (`query`, `reference`, and `compare`)
 
 Reference resolution and classification rules:
-- **CI & Nightly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `nightly` runs (`run.type = 'nightly'`, excluding the target run).
+- **CI & Nightly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `nightly` runs (`run.type = 'nightly'`, excluding the target run) of the last 30 days (`--max-age-days`). Only the target's devices are used; CI/on-demand/acceptance targets only compare the cases they ran.
 - **Weekly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `weekly` runs (`run.type = 'weekly'`, excluding the target run).
 - **Accuracy classification**:
   - **Regressions (`failed`)**: target is `NULL` or does not contain `pass`, while reference contains `pass`.
@@ -71,9 +76,12 @@ python .github/scripts/e2e_db/db.py query --db accuracy --runs --run-type nightl
 python .github/scripts/e2e_db/db.py query \
   --db accuracy --run 123456789 --only-failed --format tsv
 
-# Export latest passed reference CSVs (nightly for CI/nightly, weekly for weekly)
+# Export latest passed reference CSVs of one device (nightly for CI/nightly, weekly for weekly)
 python .github/scripts/e2e_db/db.py reference \
-  --run-type ci --exclude-run 123456789 --output baseline/
+  --run-type ci --device b60 --exclude-run 123456789 --output baseline/
+
+# Device id of a collect_env.py JSON (or --gpu '<name>')
+python .github/scripts/e2e_db/db.py device --meta env.json
 
 # Compare latest nightly run against latest passed nightly reference cases (only regressions & improvements)
 python .github/scripts/e2e_db/db.py compare \
