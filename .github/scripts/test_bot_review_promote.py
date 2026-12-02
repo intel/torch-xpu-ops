@@ -35,11 +35,6 @@ def ut_check(root, categories, new=(), unhealthy=()):
     return root
 
 
-def test_parse_started():
-    assert p.parse_started("No blocking issues (review started 2026-11-20T07:00:00Z)") == "2026-11-20T07:00:00Z"
-    assert p.parse_started("No blocking issues") is None
-
-
 def test_classify_against_nightly():
     got = p.classify([A, B, C], nightly_failed={A}, nightly_passed={B})
     assert got == {A: "broken_trunk", B: "new", C: "unknown"}
@@ -156,26 +151,7 @@ def test_ci_e2e_summary_failure_is_classified():
     assert p.ci_verdict(jobs, no_call, no_call)[1] == ["job `linux-e2e (timm_models, accuracy) / run` failure"]
 
 
-def test_maintainer_activity_since_review():
-    activity = [
-        {"login": "maint", "type": "User", "at": "2026-11-20T08:00:00Z"},
-        {"login": "old", "type": "User", "at": "2026-11-20T06:00:00Z"},
-        {"login": "author", "type": "User", "at": "2026-11-20T08:00:00Z"},
-        {"login": "torchxpubot", "type": "User", "at": "2026-11-20T08:00:00Z"},
-        {"login": "ci[bot]", "type": "Bot", "at": "2026-11-20T08:00:00Z"},
-        {"login": "outsider", "type": "User", "at": "2026-11-20T08:00:00Z"},
-        {"login": "maint2", "type": "User", "at": "2026-11-20T08:00:00Z", "body": " @torchxpubot rerun failed"},
-        {"login": "maint3", "type": "User", "at": "2026-11-20T08:00:00Z", "body": "LGTM."},
-    ]
-    roles = {"maint": "write", "maint2": "write", "maint3": "write", "old": "admin", "author": "admin", "outsider": "read"}
-    got = p.maintainer_logins_since(activity, "2026-11-20T07:00:00Z", "author", lambda u: roles.get(u, ""))
-    assert got == ["maint"]
-    # a failed lookup fails closed
-    failed = p.maintainer_logins_since(activity[:1], "2026-11-20T07:00:00Z", "author", lambda u: p.UNKNOWN_ROLE)
-    assert failed == ["maint"]
-
-
-def run_promote(monkeypatch, labels, status, ci, activity=(), assoc="MEMBER"):
+def run_promote(monkeypatch, labels, status, ci, assoc="MEMBER"):
     calls = []
     pr = {"number": 7, "author_association": assoc, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
           "head": {"sha": "s" * 40}, "base": {"ref": "main"}, "user": {"login": "author"},
@@ -186,9 +162,6 @@ def run_promote(monkeypatch, labels, status, ci, activity=(), assoc="MEMBER"):
     monkeypatch.setattr(p, "evaluate_ci", lambda repo, sha, base, d: ci)
 
     class FakeRepo(p.Repo):
-        def activity(self, pr_number, since):
-            return list(activity)
-
         def role(self, login):
             return "write"
 
@@ -209,7 +182,7 @@ def test_promote_swaps_labels_when_review_and_ci_pass(monkeypatch):
     assert "also fail on main" in calls[-1][-1] and "bot-review-promote:promoted:" in calls[-1][-1]
 
 
-def test_promote_holds_on_ci_review_or_maintainer(monkeypatch):
+def test_promote_holds_on_ci_or_review(monkeypatch):
     blocked = run_promote(monkeypatch, ["in progress"], PASSED, (False, ["job `x` failure"], []))
     assert len(blocked) == 1 and "CI blocks" in blocked[0][-1]          # one explanatory comment
     other = run_promote(monkeypatch, ["in progress"], PASSED, (False, ["job `y` failure"], []))
@@ -218,9 +191,6 @@ def test_promote_holds_on_ci_review_or_maintainer(monkeypatch):
     failed = [{"context": "bot-review", "state": "failure", "description": ""}]
     assert run_promote(monkeypatch, ["in progress"], failed, (False, [], [])) == []
     assert run_promote(monkeypatch, ["ready for review"], PASSED, (False, [], [])) == []
-    late = [{"login": "maint", "type": "User", "at": "2026-11-20T08:00:00Z"}]
-    held = run_promote(monkeypatch, ["in progress"], PASSED, (False, [], []), late)
-    assert len(held) == 1 and "@maint commented after" in held[0][-1]
 
 
 UT_NEW = f"UT `{B}`: passes on main"
