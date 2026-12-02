@@ -1,4 +1,4 @@
-# Copyright 2026 Intel Corporation
+# Copyright 2020-2026 Intel Corporation
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -128,15 +128,16 @@ class TestUnfoldBackward(TestCase):
         torch.xpu.synchronize()
         self.assertEqual(out.cpu(), ref)
 
-        # Misaligned storage offset
-        raw = torch.randn(1000, dtype=torch.float32)
-        g_mis = raw[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
-        ref_m = torch.ops.aten.unfold_backward(g_mis, [2, 15, 5], 1, 6, 3)
-        out_m = torch.ops.aten.unfold_backward(g_mis.to("xpu"), [2, 15, 5], 1, 6, 3)
+        # Misaligned storage offset on device (slice on XPU so data_ptr is unaligned)
+        raw_xpu = torch.randn(1000, dtype=torch.float32, device="xpu")
+        g_mis_xpu = raw_xpu[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
+        self.assertNotEqual(g_mis_xpu.data_ptr() % 16, 0)
+        ref_m = torch.ops.aten.unfold_backward(g_mis_xpu.cpu(), [2, 15, 5], 1, 6, 3)
+        out_m = torch.ops.aten.unfold_backward(g_mis_xpu, [2, 15, 5], 1, 6, 3)
         torch.xpu.synchronize()
         self.assertEqual(out_m.cpu(), ref_m)
 
-        # Block > 8 KB SLM budget (1 * 64 * 128 * 4 B = 32 KB)
+        # Large block (> 8 KB) covered by the no-SLM vectorized fast path
         x_lg = torch.randn(2, 128, 128, dtype=torch.float32, requires_grad=True)
         y_lg = x_lg.unfold(1, 16, 8)
         g_lg = torch.randn_like(y_lg)

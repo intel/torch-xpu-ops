@@ -19,16 +19,16 @@
 #include <c10/core/ScalarType.h>
 #include <comm/xpu_aten.h>
 
+#include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/UnfoldBackwardKernels.h>
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
-#include <numeric>
 
 namespace at::native::xpu {
 
@@ -196,145 +196,103 @@ void _unfold_backward_internal_kernel(
   _launch_unfold_backward_kernel<n_elems_per_work_item>(iter.numel(), loop);
 }
 
-namespace {
-
-// Branchless unsigned division by a runtime constant; valid for n <= INT32_MAX.
-struct Div32 {
-  uint32_t m = 1;
-  uint32_t s = 0;
-  Div32() = default;
-  explicit Div32(uint32_t d) {
-    uint32_t sh = 0;
-    while (sh < 31 && (uint32_t(1) << sh) < d) {
-      ++sh;
-    }
-    s = sh;
-    uint64_t one = 1;
-    m = static_cast<uint32_t>(((one << 32) * ((one << sh) - d)) / d + 1);
-  }
-  inline uint32_t div(uint32_t n) const {
-    return (sycl::mul_hi(n, m) + n) >> s;
-  }
-};
-
-constexpr int kBlockWG = 256;
-constexpr int kSlmU4 = 512; // 8 KB of SLM per work-group
-constexpr int kSlmBytes = kSlmU4 * 16;
-
+// Output-stationary vectorized kernel for overlapping contiguous unfold
+// backward (0 < step < size). Each work-item computes kVecElems (16 bytes) of
+// consecutive grad_out elements, decodes (outer_idx, dim_idx, inner_idx) once
+// per vector using 32-bit IntDivider, reads grad_in directly through L1/L3
+// cache (no SLM staging or work-group barrier, no block-size cap), accumulates
+// overlapping windows in ascending fold order in scalar_t (bitwise identical to
+// the generic fallback), and emits a single 16-byte aligned_vector store.
 template <typename scalar_t>
-struct UnfoldBwdBlockKernel {
-  static constexpr int VO = 16 / sizeof(scalar_t); // elements per 16 B unit
-  static constexpr int LPL = kSlmU4 / kBlockWG; // 16 B loads per work-item
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void unfold_backward_vectorized_kernel_impl(
+    const scalar_t* grad_in,
+    scalar_t* grad_out,
+    uint32_t output_numel,
+    uint32_t num_vec_units,
+    uint32_t dim_size,
+    uint32_t inner_size,
+    uint32_t num_windows,
+    uint32_t window_size,
+    uint32_t window_step,
+    uint32_t grad_outer_stride,
+    uint32_t window_fold_stride,
+    at::detail::IntDivider<uint32_t> div_outer_block,
+    at::detail::IntDivider<uint32_t> div_inner_size,
+    at::detail::IntDivider<uint32_t> div_step) {
+  constexpr int kVecElems = 16 / sizeof(scalar_t);
+  using vec_t = memory::aligned_vector<scalar_t, kVecElems>;
 
-  [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<1> it) const {
-    const int lid = static_cast<int>(it.get_local_id(0));
-    const int64_t o0 = static_cast<int64_t>(it.get_group(0)) * nb_;
-    const int nbk = static_cast<int>(sycl::min<int64_t>(nb_, O_ - o0));
-    const int gelems = nbk * gblk_;
-    const int oelems = nbk * oblk_;
-    const scalar_t* gsrc = grad_ + o0 * gblk_;
-    scalar_t* odst = out_ + o0 * oblk_;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto* grad_out_vec = reinterpret_cast<vec_t*>(grad_out);
+  const uint32_t grid_stride = static_cast<uint32_t>(item.get_global_range(0));
 
-    sycl::uint4* s4 =
-        slm_.template get_multi_ptr<sycl::access::decorated::no>().get();
-    scalar_t* s = reinterpret_cast<scalar_t*>(s4);
+  for (uint32_t unit_idx = static_cast<uint32_t>(item.get_global_linear_id());
+       unit_idx < num_vec_units;
+       unit_idx += grid_stride) {
+    const uint32_t elem_start = unit_idx * kVecElems;
+    const auto outer_dm = div_outer_block.divmod(elem_start);
+    uint32_t outer_idx = outer_dm.div;
+    const auto dim_dm = div_inner_size.divmod(outer_dm.mod);
+    uint32_t dim_idx = dim_dm.div;
+    uint32_t inner_idx = dim_dm.mod;
 
-    // Phase 1: contiguous grad chunk -> SLM, all loads of a work-item before
-    // its SLM stores.
-    {
-      const int g4 = gelems / VO;
-      const sycl::uint4* gsrc4 = reinterpret_cast<const sycl::uint4*>(gsrc);
-      sycl::uint4 v[LPL];
+    uint32_t grad_base =
+        outer_idx * grad_outer_stride + inner_idx * window_size + dim_idx;
+
+    vec_t out_vec;
 #pragma unroll
-      for (int k = 0; k < LPL; ++k) {
-        const int idx = lid + k * kBlockWG;
-        if (idx < g4) {
-          v[k] = gsrc4[idx];
+    for (int v = 0; v < kVecElems; ++v) {
+      scalar_t acc = static_cast<scalar_t>(0);
+      if (elem_start + static_cast<uint32_t>(v) < output_numel) {
+        const int last_fold = sycl::min(
+            static_cast<int>(div_step.div(dim_idx)),
+            static_cast<int>(num_windows) - 1);
+        const int start_offset = static_cast<int>(dim_idx) +
+            static_cast<int>(window_step) - static_cast<int>(window_size);
+        const int first_fold = start_offset >= 0
+            ? static_cast<int>(
+                  div_step.div(static_cast<uint32_t>(start_offset)))
+            : 0;
+        if (first_fold <= last_fold) {
+          uint32_t grad_idx = grad_base +
+              static_cast<uint32_t>(first_fold) * window_fold_stride;
+          for (int fold = first_fold; fold <= last_fold; ++fold) {
+            acc += grad_in[grad_idx];
+            grad_idx += window_fold_stride;
+          }
         }
       }
-#pragma unroll
-      for (int k = 0; k < LPL; ++k) {
-        const int idx = lid + k * kBlockWG;
-        if (idx < g4) {
-          s4[idx] = v[k];
+      out_vec[v] = acc;
+
+      ++inner_idx;
+      grad_base += window_size;
+      if (inner_idx == inner_size) {
+        inner_idx = 0;
+        ++dim_idx;
+        if (dim_idx == dim_size) {
+          dim_idx = 0;
+          ++outer_idx;
         }
-      }
-      const int t =
-          g4 * VO + lid; // element tail of a partial last chunk (< VO elements)
-      if (lid < VO && t < gelems) {
-        s[t] = gsrc[t];
+        grad_base = outer_idx * grad_outer_stride + dim_idx;
       }
     }
-    sycl::group_barrier(it.get_group());
 
-    // Phase 2: each work-item produces VO consecutive grad_input elements per
-    // unit.
-    const int nunits = (oelems + VO - 1) / VO;
-    sycl::uint4* odst4 = reinterpret_cast<sycl::uint4*>(odst);
-    for (int u = lid; u < nunits; u += kBlockWG) {
-      const uint32_t e0 = static_cast<uint32_t>(u) * VO;
-      uint32_t o = div_dj_.div(e0);
-      const uint32_t r = e0 - o * static_cast<uint32_t>(oblk_);
-      uint32_t i = div_j_.div(r);
-      uint32_t j = r - i * static_cast<uint32_t>(J_);
-      int base = static_cast<int>(o) * gblk_ + static_cast<int>(j) * size_ +
-          static_cast<int>(i);
-      scalar_t res[VO];
+    if (elem_start + static_cast<uint32_t>(kVecElems) <= output_numel) {
+      grad_out_vec[unit_idx] = out_vec;
+    } else {
 #pragma unroll
-      for (int v = 0; v < VO; ++v) {
-        int fhi = sycl::min(static_cast<int>(div_step_.div(i)), F_ - 1);
-        const int t = static_cast<int>(i) + step_ - size_;
-        const int flo = t >= 0
-            ? static_cast<int>(div_step_.div(static_cast<uint32_t>(t)))
-            : 0;
-        if (static_cast<int>(e0) + v >= oelems) {
-          fhi = -1;
-        }
-        scalar_t acc = scalar_t(0);
-        int idx = base + flo * fstride_;
-        for (int f = flo; f <= fhi; ++f) {
-          acc += s[idx];
-          idx += fstride_;
-        }
-        res[v] = acc;
-        ++j;
-        base += size_;
-        if (j == static_cast<uint32_t>(J_)) {
-          j = 0;
-          ++i;
-          if (i == static_cast<uint32_t>(D_)) {
-            i = 0;
-            ++o;
-          }
-          base = static_cast<int>(o) * gblk_ + static_cast<int>(i);
-        }
-      }
-      if (static_cast<int>(e0) + VO <= oelems) {
-        sycl::uint4 w;
-        std::memcpy(&w, res, sizeof(w));
-        odst4[u] = w;
-      } else {
-#pragma unroll
-        for (int v = 0; v < VO; ++v) {
-          if (static_cast<int>(e0) + v < oelems) {
-            odst[e0 + v] = res[v];
-          }
+      for (int v = 0; v < kVecElems; ++v) {
+        const uint32_t out_idx = elem_start + static_cast<uint32_t>(v);
+        if (out_idx < output_numel) {
+          grad_out[out_idx] = out_vec[v];
         }
       }
     }
   }
+}
 
-  const scalar_t* grad_;
-  scalar_t* out_;
-  int64_t O_;
-  int nb_;
-  int gblk_; // F*J*size
-  int oblk_; // D*J
-  int J_, D_, F_, size_, step_;
-  int fstride_; // J*size - step
-  Div32 div_dj_, div_j_, div_step_;
-  sycl::local_accessor<sycl::uint4, 1> slm_;
-};
+namespace {
 
 bool try_unfold_backward_fast_path(
     Tensor& grad_out,
@@ -345,8 +303,8 @@ bool try_unfold_backward_fast_path(
   // Fast path handles overlapping windows (0 < step < size) on contiguous,
   // non-aliased floating-point tensors without materializing expanded views.
   // All other cases (step >= size, expanded zero-stride or non-contiguous
-  // grads, integer/bool/complex dtypes, or blocks exceeding SLM) fall back to
-  // the upstream stride-aware implementation.
+  // grads, integer/bool/complex dtypes, or >32-bit indexing) fall back to the
+  // stride-aware TensorIterator kernel.
   if (step <= 0 || size <= 0 || step >= size) {
     return false;
   }
@@ -354,110 +312,107 @@ bool try_unfold_backward_fast_path(
       grad_out.is_alias_of(grad_in)) {
     return false;
   }
-  const auto st = grad_in.scalar_type();
-  if (grad_out.scalar_type() != st ||
-      (st != at::kFloat && st != at::kDouble && st != at::kHalf &&
-       st != at::kBFloat16)) {
+  const auto dtype = grad_in.scalar_type();
+  if (grad_out.scalar_type() != dtype ||
+      (dtype != at::kFloat && dtype != at::kDouble && dtype != at::kHalf &&
+       dtype != at::kBFloat16)) {
     return false;
   }
 
-  const int64_t nd = static_cast<int64_t>(grad_out.dim());
-  if (nd <= 0 || grad_in.dim() != nd + 1) {
+  const int64_t out_ndim = static_cast<int64_t>(grad_out.dim());
+  if (out_ndim <= 0 || grad_in.dim() != out_ndim + 1) {
     return false;
   }
-  const int64_t N = grad_out.numel();
-  if (N == 0) {
+  const int64_t output_numel = grad_out.numel();
+  if (output_numel == 0) {
     return true;
   }
-  const int64_t es = grad_in.element_size();
-  const int64_t vo = 16 / es;
-  const int64_t i32max = std::numeric_limits<int32_t>::max();
-  if (grad_in.numel() > i32max || N > i32max - vo) {
+  const int64_t elem_bytes = grad_in.element_size();
+  const int64_t vec_elems = 16 / elem_bytes;
+  const int64_t max_int32 = std::numeric_limits<int32_t>::max();
+  if (grad_in.numel() > max_int32 || output_numel > max_int32 - vec_elems) {
+    return false;
+  }
+  if (reinterpret_cast<uintptr_t>(grad_out.data_ptr()) % 16 != 0) {
     return false;
   }
 
-  int64_t O = 1;
-  int64_t J = 1;
+  int64_t outer_size = 1;
+  int64_t inner_size = 1;
   for (int64_t d = 0; d < dim; ++d) {
-    O *= grad_out.size(d);
+    outer_size *= grad_out.size(d);
   }
-  for (int64_t d = dim + 1; d < nd; ++d) {
-    J *= grad_out.size(d);
+  for (int64_t d = dim + 1; d < out_ndim; ++d) {
+    inner_size *= grad_out.size(d);
   }
-  const int64_t D = grad_out.size(dim);
-  if (size > D || step > i32max || size > i32max || D > i32max || J > i32max) {
+  const int64_t dim_size = grad_out.size(dim);
+  if (size > dim_size || step > max_int32 || size > max_int32 ||
+      dim_size > max_int32 || inner_size > max_int32) {
     return false;
   }
-  const int64_t F = (D - size) / step + 1;
-  if (F <= 0 || F > i32max || grad_in.size(dim) != F ||
-      grad_in.size(nd) != size) {
+  const int64_t num_windows = (dim_size - size) / step + 1;
+  if (num_windows <= 0 || num_windows > max_int32 ||
+      grad_in.size(dim) != num_windows || grad_in.size(out_ndim) != size) {
     return false;
   }
-  if (J > i32max / size || D > i32max / J) {
+  if (inner_size > max_int32 / size || dim_size > max_int32 / inner_size) {
     return false;
   }
-  const int64_t js = J * size;
-  if (F > i32max / js) {
+  const int64_t window_stride = inner_size * size;
+  if (num_windows > max_int32 / window_stride) {
     return false;
   }
-  const int64_t gblk = F * js;
-  if (gblk <= 0 || grad_in.numel() != O * gblk) {
-    return false;
-  }
-
-  const int64_t gbytes = gblk * es;
-  const int64_t obytes = D * J * es;
-  if (gbytes > kSlmBytes || obytes <= 0) {
-    return false;
-  }
-  const int64_t na = std::max<int64_t>(
-      64 / std::gcd<int64_t>(64, obytes), 16 / std::gcd<int64_t>(16, gbytes));
-  const int64_t nb = (kSlmBytes / gbytes) / na * na;
-  const bool aligned =
-      (reinterpret_cast<uintptr_t>(grad_in.const_data_ptr()) % 16 == 0) &&
-      (reinterpret_cast<uintptr_t>(grad_out.data_ptr()) % 16 == 0);
-  if (nb < 1 || !aligned) {
+  const int64_t grad_outer_stride = num_windows * window_stride;
+  const int64_t outer_block_size = dim_size * inner_size;
+  if (grad_outer_stride <= 0 ||
+      grad_in.numel() != outer_size * grad_outer_stride) {
     return false;
   }
 
-  auto& q = getCurrentSYCLQueue();
-  const int64_t nchunks = (O + nb - 1) / nb;
-  bool launched = false;
+  const int64_t num_vec_units = (output_numel + vec_elems - 1) / vec_elems;
+  const int64_t window_fold_stride = window_stride - step;
+  const auto div_outer_block =
+      at::detail::IntDivider<uint32_t>(static_cast<uint32_t>(outer_block_size));
+  const auto div_inner_size =
+      at::detail::IntDivider<uint32_t>(static_cast<uint32_t>(inner_size));
+  const auto div_step =
+      at::detail::IntDivider<uint32_t>(static_cast<uint32_t>(step));
+
+  auto& queue = getCurrentSYCLQueue();
   AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, st, "unfold_backward_xpu_fast", [&] {
-        using K = UnfoldBwdBlockKernel<scalar_t>;
-        if (at::xpu::getKernelMaxWorkGroupSize<K>() < kBlockWG) {
-          return;
-        }
-        const scalar_t* gp = grad_in.const_data_ptr<scalar_t>();
-        scalar_t* op = grad_out.data_ptr<scalar_t>();
-        q.submit([&](sycl::handler& cgh) {
-          K k;
-          k.grad_ = gp;
-          k.out_ = op;
-          k.O_ = O;
-          k.nb_ = static_cast<int>(nb);
-          k.gblk_ = static_cast<int>(gblk);
-          k.oblk_ = static_cast<int>(D * J);
-          k.J_ = static_cast<int>(J);
-          k.D_ = static_cast<int>(D);
-          k.F_ = static_cast<int>(F);
-          k.size_ = static_cast<int>(size);
-          k.step_ = static_cast<int>(step);
-          k.fstride_ = static_cast<int>(js - step);
-          k.div_dj_ = Div32(static_cast<uint32_t>(D * J));
-          k.div_j_ = Div32(static_cast<uint32_t>(J));
-          k.div_step_ = Div32(static_cast<uint32_t>(step));
-          k.slm_ =
-              sycl::local_accessor<sycl::uint4, 1>(sycl::range<1>(kSlmU4), cgh);
-          cgh.parallel_for<K>(
-              sycl::nd_range<1>(
-                  sycl::range<1>(nchunks * kBlockWG), sycl::range<1>(kBlockWG)),
-              k);
-        });
-        launched = true;
+      at::kHalf, at::kBFloat16, dtype, "unfold_backward_xpu_vectorized", [&] {
+        constexpr auto kfn = unfold_backward_vectorized_kernel_impl<scalar_t>;
+        const int64_t max_wg =
+            static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
+        const int64_t work_group_size = std::min<int64_t>(256, max_wg);
+        // Scale grid cap with device concurrency while bounding launch size.
+        const int64_t max_work_items =
+            static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems()) * 8;
+        const int64_t global_range =
+            xpuKernelLoopGroupRange(
+                num_vec_units, work_group_size, max_work_items) *
+            work_group_size;
+        sycl_kernel_submit<kfn>(
+            global_range,
+            work_group_size,
+            queue,
+            0,
+            grad_in.const_data_ptr<scalar_t>(),
+            grad_out.mutable_data_ptr<scalar_t>(),
+            static_cast<uint32_t>(output_numel),
+            static_cast<uint32_t>(num_vec_units),
+            static_cast<uint32_t>(dim_size),
+            static_cast<uint32_t>(inner_size),
+            static_cast<uint32_t>(num_windows),
+            static_cast<uint32_t>(size),
+            static_cast<uint32_t>(step),
+            static_cast<uint32_t>(grad_outer_stride),
+            static_cast<uint32_t>(window_fold_stride),
+            div_outer_block,
+            div_inner_size,
+            div_step);
       });
-  return launched;
+  return true;
 }
 
 } // namespace
@@ -476,7 +431,7 @@ void unfold_backward_kernel(
 
   // Fallback: upstream stride-aware implementation supporting all dtypes,
   // expanded/non-contiguous gradients without materialization, step >= size,
-  // and blocks exceeding the SLM budget.
+  // and inputs requiring 64-bit indexing.
   auto last_dim = maybe_wrap_dim(-1, grad_in.dim());
 
   auto grad_in_dim_stride = ensure_nonempty_stride(grad_in, dim);
