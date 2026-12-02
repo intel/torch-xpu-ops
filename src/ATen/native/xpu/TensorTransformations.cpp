@@ -17,28 +17,28 @@
 #include <ATen/native/xpu/sycl/TensorTransformationsKernels.h>
 #include <comm/xpu_aten.h>
 
+#include <ATen/ops/roll_native.h>
+
 namespace at {
 namespace native {
 
 REGISTER_XPU_DISPATCH(flip_stub, &xpu::flip_kernel);
 
 Tensor roll_xpu(const Tensor& self, IntArrayRef shifts, IntArrayRef dims) {
-  if (dims.size() != 1 || shifts.size() != 1) {
+  if (dims.empty() || shifts.size() != dims.size()) {
+    // Flattened roll and argument errors.
     return at::native::roll_common(self, shifts, dims);
   }
-
-  auto in_tensor = self;
-  if (!self.is_contiguous()) {
-    in_tensor = self.contiguous();
+  if (self.numel() == 0) {
+    return at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   }
-  auto out_tensor = at::empty_like(in_tensor, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
-  if (out_tensor.numel() == 0) {
-    return out_tensor;
+  auto out = xpu::roll_kernel(self, shifts, dims);
+  if (out.defined()) {
+    return out;
   }
-
-  xpu::roll_kernel(in_tensor, out_tensor, shifts, dims);
-
-  return out_tensor;
+  // The fallback is built on cat, which keeps the input's layout; return the
+  // same contiguous layout as the fast path.
+  return at::native::roll(self, shifts, dims).contiguous();
 }
 
 } // namespace native
