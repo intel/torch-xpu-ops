@@ -456,7 +456,7 @@ def compute_env_diff(
 def render_env_diff_md(env_diff: dict | None) -> list[str]:
     lines = ["### 🧪 Environment: Target vs Reference", ""]
     if not env_diff or not env_diff["columns"]:
-        return lines + ["_No DB reference runs on the same machine._", ""]
+        return lines + ["_No DB reference runs for the same device._", ""]
     if not env_diff["has_target"]:
         lines += ["_Target env is unavailable; showing reference runs only._", ""]
     heads = [
@@ -503,7 +503,7 @@ def _md_cell(val: str) -> str:
 def render_env_diff_html(env_diff: dict | None) -> str:
     title = "<h2>🧪 Environment: Target vs Reference</h2>"
     if not env_diff or not env_diff["columns"]:
-        return f'<div class="prio-sec">{title}<p class="desc">No DB reference runs on the same machine.</p></div>'
+        return f'<div class="prio-sec">{title}<p class="desc">No DB reference runs for the same device.</p></div>'
     heads = "".join(
         f'<th><a href="{esc(c["url"])}">{esc(c["run"])}</a><br><span class="desc">'
         f"{esc(c['run_type'])} {esc(c['started_at'])} · {c['cases']} case(s)</span></th>"

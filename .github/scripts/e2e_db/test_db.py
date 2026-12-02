@@ -562,11 +562,12 @@ class TestReadUpdateDelete(unittest.TestCase):
                 run_type="ci",
                 output_dir=tmp,
                 exclude_run="ci-1",
-                hostname="host-a",
+                device="b60",
             )
             self.assertEqual(n_acc, 1)
-            self.assertEqual(cur_acc.queries[0][1], ["nightly", 30, "ci-1", "host-a"])
-            self.assertIn("h.hostname = %s", cur_acc.queries[0][0])
+            self.assertEqual(cur_acc.queries[0][1], ["nightly", 30, "ci-1", "b60"])
+            self.assertIn("dv.name = %s", cur_acc.queries[0][0])
+            self.assertNotIn("hostname", cur_acc.queries[0][0])
             self.assertIn("r.name = ANY(%s)", cur_acc.queries[1][0])
             self.assertEqual(cur_acc.queries[1][1], [["n1"]])
             self.assertTrue((Path(tmp) / "reference_env.json").is_file())

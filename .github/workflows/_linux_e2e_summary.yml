@@ -73,7 +73,7 @@ jobs:
             *) run_type=ci ;;
           esac
           echo "E2E_RUN_TYPE=${run_type}" >> "${GITHUB_ENV}"
-          # Reference = same machine (hostname) and device id as the target; only the torch env differs.
+          # Reference = same device id (b60, pvc1550, ...) as the target, any machine.
           device=""
           meta="${RUNNER_TEMP}/e2e-target-env.json"
           if [ -f target-env.json.enc ] && [ -n "${E2E_ENV_KEY}" ] && \
@@ -102,7 +102,7 @@ jobs:
           python .github/scripts/e2e_db/db.py reference \
             --run-type "${run_type}" \
             --exclude-run "${GITHUB_RUN_ID}" \
-            --target-meta "${meta}" \
+            --device "${device}" \
             --output baseline/
       - name: Get summary
         id: summary

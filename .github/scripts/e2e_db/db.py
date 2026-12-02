@@ -608,9 +608,6 @@ def compare_runs(
                 f"WHERE r.type = %s AND r.id != %s AND {pass_cond} "
                 f"AND r.started_at >= now() - make_interval(days => %s) "
                 f"AND t0.device_id IN (SELECT DISTINCT device_id FROM t) "
-                # Same machine as the target, so only the torch env differs.
-                f"AND t0.host_id IN (SELECT h.id FROM host h WHERE h.hostname IN "
-                f"(SELECT h2.hostname FROM t JOIN host h2 ON h2.id = t.host_id)) "
                 f"ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
                 f"r.started_at DESC, r.id DESC"
                 f"), b AS (SELECT * FROM b_raw {scope_clause})"
@@ -736,7 +733,6 @@ def query_reference_cases(
     run_type="ci",
     exclude_run=None,
     device=None,
-    hostname=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
     """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for others)."""
@@ -756,9 +752,6 @@ def query_reference_cases(
     if device:
         clauses.append("dv.name = %s")
         params.append(device)
-    if hostname:
-        clauses.append("h.hostname = %s")
-        params.append(hostname)
     extra_cols = (
         ""
         if db == "accuracy"
@@ -779,7 +772,6 @@ def query_reference_cases(
         "JOIN mode m ON m.id = t0.mode_id "
         "JOIN model mo ON mo.id = t0.model_id "
         "JOIN result rs ON rs.id = t0.result_id "
-        "LEFT JOIN host h ON h.id = t0.host_id "
         f"WHERE {' AND '.join(clauses)} "
         "ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
         "r.started_at DESC, r.id DESC"
@@ -842,7 +834,6 @@ def export_reference_csvs(
     output_dir,
     exclude_run=None,
     device=None,
-    hostname=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
     """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`.
@@ -856,7 +847,6 @@ def export_reference_csvs(
         run_type=run_type,
         exclude_run=exclude_run,
         device=device,
-        hostname=hostname,
         max_age_days=max_age_days,
     )
     out_root = Path(output_dir)
@@ -1248,15 +1238,7 @@ def _cmd_compare(args):
 
 def _cmd_reference(args):
     target_dbs = DBS if args.db == "all" else (args.db,)
-    device, hostname = args.device, None
-    if args.target_meta:
-        host = (
-            json.loads(args.target_meta.read_text(encoding="utf-8")).get("host") or {}
-        )
-        hostname = host.get("hostname")
-        device = device or device_name(host.get("gpu"))
-        if not hostname:
-            sys.exit("--target-meta has no host.hostname")
+    device = args.device
     if args.output:
         for db in target_dbs:
             try:
@@ -1268,7 +1250,6 @@ def _cmd_reference(args):
                     output_dir=args.output,
                     exclude_run=args.exclude_run,
                     device=device,
-                    hostname=hostname,
                     max_age_days=args.max_age_days,
                 )
             except ValueError as exc:
@@ -1289,7 +1270,6 @@ def _cmd_reference(args):
             run_type=args.run_type,
             exclude_run=args.exclude_run,
             device=device,
-            hostname=hostname,
             max_age_days=args.max_age_days,
         )
     except ValueError as exc:
@@ -1487,12 +1467,6 @@ def build_parser():
     p_ref.add_argument(
         "--device",
         help="only use reference cases of this device id (e.g. b60, pvc1550)",
-    )
-    p_ref.add_argument(
-        "--target-meta",
-        type=Path,
-        help="collect_env.py JSON of the target; only reference runs on the same machine "
-        "(host.hostname) and device are used",
     )
     p_ref.add_argument(
         "--max-age-days",
