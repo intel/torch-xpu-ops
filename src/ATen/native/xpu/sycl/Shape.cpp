@@ -946,59 +946,51 @@ void cat_gather_kernel(void* out_ptr, CatParams<N> p) {
   }
 }
 
-namespace {
-
 // Stack along the last dim: K inputs each give one unit per output row of K
 // units (cat_dim 0, size[0] == K). A work-item writes R rows (16 bytes) with
 // one R-unit load per input, interleaved in registers; the gather kernel
 // would load unit by unit.
 template <int U, int R, int K>
-struct CatInterleaveFunctor {
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void cat_interleave_kernel(void* out_ptr, CatParams<K> p) {
   using T = OpaqueType<U>;
-
-  void operator()(sycl::nd_item<1> item) const {
-    const uint32_t vid = item.get_global_linear_id();
-    if (vid >= p_.nvec) {
-      return;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t vid = item.get_global_linear_id();
+  if (vid >= p.nvec) {
+    return;
+  }
+  uint32_t c[kCatMaxDims];
+  cat_decompose(p, vid * (R * K), c);
+  memory::aligned_vector<T, R * K> v;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const CatInputMeta& m = p.in[k];
+    int32_t off = 0;
+#pragma unroll
+    for (int d = 1; d < kCatMaxDims; ++d) {
+      if (d < p.ndim) {
+        off += static_cast<int32_t>(c[d]) * m.stride[d];
+      }
     }
-    uint32_t c[kCatMaxDims];
-    cat_decompose(p_, vid * (R * K), c);
-    memory::aligned_vector<T, R * K> v;
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-      const CatInputMeta& m = p_.in[k];
-      int32_t off = 0;
-#pragma unroll
-      for (int d = 1; d < kCatMaxDims; ++d) {
-        if (d < p_.ndim) {
-          off += static_cast<int32_t>(c[d]) * m.stride[d];
-        }
-      }
-      const T* src = reinterpret_cast<const T*>(m.ptr) + off;
-      memory::aligned_vector<T, R> r;
-      if (m.vec_ok) {
-        r = *reinterpret_cast<const memory::aligned_vector<T, R>*>(src);
-      } else {
-#pragma unroll
-        for (int j = 0; j < R; ++j) {
-          r[j] = src[j * m.stride[1]];
-        }
-      }
+    const T* src = reinterpret_cast<const T*>(m.ptr) + off;
+    memory::aligned_vector<T, R> r;
+    if (m.vec_ok) {
+      r = *reinterpret_cast<const memory::aligned_vector<T, R>*>(src);
+    } else {
 #pragma unroll
       for (int j = 0; j < R; ++j) {
-        v[j * K + k] = r[j];
+        r[j] = src[j * m.stride[1]];
       }
     }
-    reinterpret_cast<decltype(v)*>(out_)[vid] = v;
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      v[j * K + k] = r[j];
+    }
   }
+  static_cast<decltype(v)*>(out_ptr)[vid] = v;
+}
 
-  CatInterleaveFunctor(void* out, const CatParams<K>& p)
-      : out_(static_cast<T*>(out)), p_(p) {}
-
- private:
-  T* out_;
-  CatParams<K> p_;
-};
+namespace {
 
 inline int64_t cat_addr(const Tensor& t) {
   return static_cast<int64_t>(reinterpret_cast<uintptr_t>(t.const_data_ptr()));
@@ -1225,16 +1217,17 @@ void launch_cat_interleave(const Tensor& out, const CatLayout& layout) {
       m.vec_ok &= d < 2 || layout.stride[k][d] % R == 0;
     }
   }
-  CatInterleaveFunctor<U, R, K> kfn(out.mutable_data_ptr(), p);
-  sycl_kernel_submit(
-      sycl::range<1>(ceil_div<int64_t>(p.nvec, kCatGroupSize) * kCatGroupSize),
-      sycl::range<1>(kCatGroupSize),
+  sycl_kernel_submit<cat_interleave_kernel<U, R, K>>(
+      ceil_div<int64_t>(p.nvec, kCatGroupSize) * kCatGroupSize,
+      kCatGroupSize,
       getCurrentSYCLQueue(),
-      kfn);
+      0,
+      out.mutable_data_ptr(),
+      p);
 }
 
 // Interleave: every input gives one unit per row (e.g. stack along the last
-// dim). Launches CatInterleaveFunctor and returns true if it applies.
+// dim). Launches cat_interleave_kernel and returns true if it applies.
 bool cat_try_interleave(const Tensor& out, const CatLayout& layout) {
   const int nin = layout.nin;
   const int64_t u = layout.u;
@@ -1335,7 +1328,7 @@ bool cat_dispatch_gather(
 }
 
 // Cat of same-dtype `inputs` along `dim` into the dense `out` with
-// CatInterleaveFunctor or cat_gather_kernel. Returns false if unsupported.
+// cat_interleave_kernel or cat_gather_kernel. Returns false if unsupported.
 bool cat_output_driven(
     const MaterializedITensorListRef& inputs,
     int64_t dim,
