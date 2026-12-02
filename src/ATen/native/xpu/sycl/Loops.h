@@ -623,10 +623,7 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
   // dtype(0)==Float (runtime) guarantees the output pointer is float*
   // as StoreWithCastFP expects.
   constexpr bool fp_result = std::is_same_v<arg0_t, float>;
-  constexpr bool fp_cast_eligible =
-      fp_result && all_float_args<typename traits::ArgsTuple>::value;
-  bool use_fp_cast =
-      fp_cast_eligible && (iter.dtype(0) == at::ScalarType::Float);
+  bool use_fp_cast = fp_result && (iter.dtype(0) == at::ScalarType::Float);
   if (use_fp_cast) {
     for (int i = 1; i < ntensors; i++) {
       auto dt = iter.dtype(i);
@@ -675,7 +672,9 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
     }
     auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
     constexpr int unroll_factor = sizeof(arg0_t) > 4 ? 2 : 4;
-    if (use_fp_cast) {
+    constexpr bool fp_cast_eligible =
+        fp_result && all_float_args<typename traits::ArgsTuple>::value;
+    if (fp_cast_eligible && use_fp_cast) {
       if constexpr (fp_cast_eligible) {
         launch_legacy_group_range_kernel<unroll_factor>(
             numel,
