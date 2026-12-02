@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 
+
 aten = torch.ops.aten
 
 
@@ -144,6 +145,59 @@ class TestMaxPool2dLayouts(TestCase):
         actual, actual_indices = aten.max_pool2d_with_indices(x.to(device), *args)
         self.assertEqual(actual.cpu(), expected.to(dtype), rtol=0, atol=0)
         self.assertEqual(actual_indices.cpu(), expected_indices)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize(
+        "channels,pitch,input_offset,grad_offset",
+        [
+            subtest((8, 8, 0, 0), name="c8_dense"),
+            subtest((16, 16, 0, 0), name="c16_dense"),
+            subtest((24, 32, 0, 0), name="c24_pitch64b"),
+            subtest((26, 30, 0, 0), name="c26_pitch60b"),
+            subtest((40, 40, 0, 0), name="c40_dense"),
+            subtest((32, 32, 0, 0), name="c32_aligned"),
+            subtest((32, 32, 1, 0), name="c32_offset_input"),
+            subtest((32, 32, 0, 1), name="c32_offset_grad"),
+            subtest((32, 34, 0, 0), name="c32_pitch68b"),
+        ],
+    )
+    def test_max_pool2d_channels_last_alignment(
+        self, device, dtype, channels, pitch, input_offset, grad_offset
+    ):
+        def device_view(cpu, pixel_stride, offset):
+            batch, count, height, width = cpu.shape
+            size = batch * height * width * pixel_stride + offset
+            storage = torch.empty(size, device=device, dtype=dtype)
+            pixels = storage[offset:].view(batch, height, width, pixel_stride)
+            view = pixels[..., :count].permute(0, 3, 1, 2)
+            self.assertEqual(view.data_ptr() % 64, offset * view.element_size())
+            self.assertEqual(view.stride(3), pixel_stride)
+            dense = view.is_contiguous(memory_format=torch.channels_last)
+            self.assertEqual(dense, count == pixel_stride)
+            return view.copy_(cpu)
+
+        shape = (2, channels, 17, 17)
+        cpu = torch.testing.make_tensor(shape, device="cpu", dtype=dtype)
+        args = ([3, 3], [2, 2], [0, 0], [1, 1], False)
+        ref_input = cpu.float().requires_grad_()
+        expected, ref_indices = aten.max_pool2d_with_indices(ref_input, *args)
+        x = device_view(cpu, channels, input_offset).requires_grad_()
+        actual, indices = aten.max_pool2d_with_indices(x, *args)
+        self.assertEqual(actual.cpu(), expected.to(dtype), rtol=0, atol=0)
+        self.assertEqual(indices.cpu(), ref_indices)
+        self.assertTrue(indices.is_contiguous(memory_format=torch.channels_last))
+
+        grad_cpu = torch.randint(-2, 3, expected.shape, device="cpu").to(dtype)
+        grad = device_view(grad_cpu, pitch, grad_offset)
+        (expected_grad,) = torch.autograd.grad(expected, ref_input, grad_cpu.float())
+        (eager_grad,) = torch.autograd.grad(actual, x, grad)
+        self.assertTrue(ref_indices.is_contiguous())
+        direct_grad = aten.max_pool2d_with_indices_backward(
+            grad, x.detach(), *args, ref_indices.to(device)
+        )
+        for result in (eager_grad, direct_grad):
+            self.assertEqual(result.cpu(), expected_grad.to(dtype), rtol=0, atol=0)
+            self.assertTrue(result.is_contiguous(memory_format=torch.channels_last))
 
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
