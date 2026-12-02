@@ -13,8 +13,8 @@ on:
         description: Test type, default is for CI tests, others (build or wheel)-(nightly, weekly or ondemand)
       pytorch:
         type: string
-        default: 'main'
-        description: Pytorch main by default, or 'commit/branch', or 'repo@commit/repo@branch'
+        default: 'release/2.16'
+        description: Pytorch release/2.16 by default, or 'commit/branch', or 'repo@commit/repo@branch'
       python:
         type: string
         default: ''
