@@ -19,6 +19,7 @@
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 
+#include <ATen/native/xpu/sycl/BinaryLayoutKernel.h>
 #include <ATen/native/xpu/sycl/ElementwiseInvoke.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
@@ -546,6 +547,11 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
           can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
         auto input_calc = make_input_offset_calculator<traits::arity>(iter);
         launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
+        return;
+      }
+    }
+    if constexpr (traits::arity == 2) {
+      if (!latency_case && try_launch_layout_conflict_binary_kernel(iter, f)) {
         return;
       }
     }
