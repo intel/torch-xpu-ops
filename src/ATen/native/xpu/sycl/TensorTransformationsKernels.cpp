@@ -103,8 +103,9 @@ struct FlipKernelImplLoopFunctor {
  private:
   char* const RESTRICT out_ptr;
   const char* const RESTRICT in_ptr;
-  // Non-const so the functor stays trivially copyable for SYCL set_arg.
-  std::remove_const_t<offset_calc_t> offset_calc;
+  // Not const: icpx treats a class with a const class-type member as not
+  // trivially copyable, which SYCL set_arg requires for free-function args.
+  offset_calc_t offset_calc;
 };
 
 template <typename scalar_t>
@@ -120,8 +121,7 @@ void flip_kernel_impl(TensorIterator& iter) {
   const char* const RESTRICT in_ptr =
       reinterpret_cast<const char*>(iter.data_ptr(1));
 
-  const auto offset_calc =
-      make_offset_calculator<2, /*signed_strides=*/true>(iter);
+  auto offset_calc = make_offset_calculator<2, /*signed_strides=*/true>(iter);
 
   FlipKernelImplLoopFunctor<scalar_t, decltype(offset_calc)> loop(
       out_ptr, in_ptr, offset_calc);
