@@ -29,14 +29,15 @@ Tensor roll_xpu(const Tensor& self, IntArrayRef shifts, IntArrayRef dims) {
     // Flattened roll and argument errors.
     return at::native::roll_common(self, shifts, dims);
   }
-  auto out = at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
-  if (out.numel() == 0 || xpu::roll_kernel(self, out, shifts, dims)) {
+  if (self.numel() == 0) {
+    return at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  }
+  auto out = xpu::roll_kernel(self, shifts, dims);
+  if (out.defined()) {
     return out;
   }
-  // Free the unused output before the fallback allocates its own. The fallback
-  // is built on cat, which keeps the input's layout; return the same
-  // contiguous layout as the fast path.
-  out.reset();
+  // The fallback is built on cat, which keeps the input's layout; return the
+  // same contiguous layout as the fast path.
   return at::native::roll(self, shifts, dims).contiguous();
 }
 

@@ -22,7 +22,6 @@
 #include <comm/xpu_aten.h>
 
 #include <algorithm>
-#include <numeric>
 
 #include <ATen/native/xpu/sycl/TensorTransformationsKernels.h>
 
@@ -168,6 +167,7 @@ namespace {
 
 // Shifted copy used by roll_kernel: out[c] = in[(c + shift) mod size].
 constexpr int kShiftedCopyMaxDims = 6;
+// 256 gave the best overall time among 128/256/512/1024 in our tests.
 constexpr int kShiftedCopyGroupSize = 256;
 
 // Output dims in memory order (dim 0 innermost) after merging neighbours;
@@ -287,28 +287,24 @@ void launch_shifted_copy(
       kfn);
 }
 
-// out[c] = in[(c + shift) mod size] for a dense `output` of the input's
-// sizes; `shift[d]` is in [0, size(d)). Returns false if unsupported.
-bool shifted_copy(const Tensor& input, Tensor& output, IntArrayRef shift) {
-  const int64_t ndim = output.dim();
-  if (ndim == 0 || !output.is_non_overlapping_and_dense() ||
-      !canUse32BitIndexMath(input) || !canUse32BitIndexMath(output)) {
-    return false;
+// Returns the contiguous out[c] = in[(c + shift) mod size], `shift[d]` in
+// [0, size(d)), or an undefined tensor if the shape is unsupported. Support
+// is decided before the output is allocated.
+Tensor shifted_copy(const Tensor& input, IntArrayRef shift) {
+  const int64_t ndim = input.dim();
+  // Also covers the output: same numel, contiguous.
+  if (ndim == 0 || !canUse32BitIndexMath(input)) {
+    return Tensor();
   }
-  c10::SmallVector<int64_t, kShiftedCopyMaxDims> order(ndim);
-  std::iota(order.begin(), order.end(), 0);
-  std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-    return output.stride(a) < output.stride(b);
-  });
 
-  // Walk dims innermost first. A dim is merged into the inner one when that
-  // is not shifted and the input is contiguous across both; shifting the
-  // merged dim by shift * inner size is the same.
+  // Walk the contiguous output's dims innermost first. A dim is merged into
+  // the inner one when that is not shifted and the input is contiguous across
+  // both; shifting the merged dim by shift * inner size is the same.
   int64_t size[kShiftedCopyMaxDims], stride[kShiftedCopyMaxDims],
       sh[kShiftedCopyMaxDims];
   int nd = 0;
-  for (const int64_t d : order) {
-    const int64_t n = output.size(d);
+  for (int64_t d = ndim - 1; d >= 0; --d) {
+    const int64_t n = input.size(d);
     if (n == 1) {
       continue;
     }
@@ -319,7 +315,7 @@ bool shifted_copy(const Tensor& input, Tensor& output, IntArrayRef shift) {
       continue;
     }
     if (nd == kShiftedCopyMaxDims) {
-      return false;
+      return Tensor();
     }
     size[nd] = n;
     stride[nd] = input.stride(d);
@@ -332,6 +328,7 @@ bool shifted_copy(const Tensor& input, Tensor& output, IntArrayRef shift) {
     nd = 1;
   }
 
+  Tensor output = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   // Unit: the largest power of two (<= 16 bytes) dividing every byte offset
   // the kernel forms, so it moves U-byte units instead of elements. Needs a
   // contiguous inner dim.
@@ -387,11 +384,11 @@ bool shifted_copy(const Tensor& input, Tensor& output, IntArrayRef shift) {
     if constexpr (V > 1) {                                 \
       if (wrap) {                                          \
         launch_shifted_copy<U, V, true>(input, output, p); \
-        return true;                                       \
+        return output;                                     \
       }                                                    \
     }                                                      \
     launch_shifted_copy<U, V, false>(input, output, p);    \
-    return true;
+    return output;
   switch (u * 32 + v) {
     SHIFTED_COPY_CASE(1, 1)
     SHIFTED_COPY_CASE(1, 8)
@@ -406,16 +403,12 @@ bool shifted_copy(const Tensor& input, Tensor& output, IntArrayRef shift) {
     SHIFTED_COPY_CASE(16, 1)
   }
 #undef SHIFTED_COPY_CASE
-  return false;
+  TORCH_INTERNAL_ASSERT(false, "shifted_copy: unexpected unit ", u, ", ", v);
 }
 
 } // namespace
 
-bool roll_kernel(
-    const Tensor& input,
-    Tensor& output,
-    IntArrayRef shifts,
-    IntArrayRef dims) {
+Tensor roll_kernel(const Tensor& input, IntArrayRef shifts, IntArrayRef dims) {
   // Rolling dim d by `shift` reads input coordinate (i - shift) mod size.
   c10::SmallVector<int64_t, kShiftedCopyMaxDims> start(input.dim(), 0);
   for (const auto i : c10::irange(dims.size())) {
@@ -423,7 +416,7 @@ bool roll_kernel(
     const int64_t n = input.size(d);
     start[d] = ((start[d] - shifts[i]) % n + n) % n;
   }
-  return shifted_copy(input, output, start);
+  return shifted_copy(input, start);
 }
 
 } // namespace at::native::xpu

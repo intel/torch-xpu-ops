@@ -57,6 +57,18 @@ class TestRoll(TestCase):
         self.assertTrue(res.is_contiguous())
         self.assertEqual(res.cpu(), torch.roll(y, shifts, dims), atol=0, rtol=0)
 
+    def test_roll_empty_and_scalar(self, device):
+        # Rolling a 0-size dim must not reach `% 0` in the kernel setup.
+        for shape, dim in (((0, 3), 0), ((3, 0), 0), ((3, 0), 1)):
+            x = torch.empty(shape, device=device)
+            res = torch.roll(x, 1, dim)
+            self.assertEqual(res.shape, x.shape)
+            self.assertTrue(res.is_contiguous())
+        s = torch.tensor(5.0)
+        self.assertEqual(torch.roll(s.to(device), 1).cpu(), s)
+        with self.assertRaises(IndexError):
+            torch.roll(s.to(device), 1, 0)
+
     def test_roll_errors(self, device):
         x = torch.randn(3, 4, device=device)
         with self.assertRaises(RuntimeError):
