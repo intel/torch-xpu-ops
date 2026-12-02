@@ -73,12 +73,12 @@ jobs:
             *) run_type=ci ;;
           esac
           echo "E2E_RUN_TYPE=${run_type}" >> "${GITHUB_ENV}"
-          # Reference must come from the same device id (b60, pvc1550, ...) as the target.
+          # Reference = same machine (hostname) and device id as the target; only the torch env differs.
           device=""
-          if [ -f target-env.json.enc ] && [ -n "${E2E_ENV_KEY}" ];then
-            meta="$(mktemp)"
-            trap 'rm -f "${meta}"' EXIT
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:E2E_ENV_KEY -in target-env.json.enc -out "${meta}" || true
+          meta="${RUNNER_TEMP}/e2e-target-env.json"
+          if [ -f target-env.json.enc ] && [ -n "${E2E_ENV_KEY}" ] && \
+              openssl enc -d -aes-256-cbc -pbkdf2 -pass env:E2E_ENV_KEY -in target-env.json.enc -out "${meta}";then
+            echo "E2E_TARGET_ENV=${meta}" >> "${GITHUB_ENV}"
             device="$(python .github/scripts/e2e_db/db.py device --meta "${meta}" || true)"
           fi
           echo "E2E_DEVICE=${device}" >> "${GITHUB_ENV}"
@@ -96,13 +96,13 @@ jobs:
             echo "::warning::E2E database socket not found, skip DB reference export"
             exit 0
           elif [ -z "${device}" ];then
-            echo "::warning::Target device is unknown, skip DB reference export"
+            echo "::warning::Target env is unknown, skip DB reference export"
             exit 0
           fi
           python .github/scripts/e2e_db/db.py reference \
             --run-type "${run_type}" \
             --exclude-run "${GITHUB_RUN_ID}" \
-            --device "${device}" \
+            --target-meta "${meta}" \
             --output baseline/
       - name: Get summary
         id: summary
@@ -153,3 +153,6 @@ jobs:
           if [ -f e2e_verdict.json ];then
             python -c 'import json,sys; sys.exit(0 if json.load(open("e2e_verdict.json"))["passed"] else 1)'
           fi
+      - name: Remove decrypted target env
+        if: ${{ always() }}
+        run: rm -f "${RUNNER_TEMP}/e2e-target-env.json"

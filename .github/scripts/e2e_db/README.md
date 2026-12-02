@@ -54,9 +54,17 @@ unknown. Rows loaded before this used `xpu`; relabel them once with
 
 ### 2. Read (`query`, `reference`, and `compare`)
 
-Reference resolution and classification rules:
-- **CI & Nightly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `nightly` runs (`run.type = 'nightly'`, excluding the target run) of the last 30 days (`--max-age-days`). Only the target's devices are used; CI/on-demand/acceptance targets only compare the cases they ran.
-- **Weekly reference**: uses the latest passed case per `(device, backend, suite, dtype, mode, model)` across `weekly` runs (`run.type = 'weekly'`, excluding the target run).
+Reference resolution and classification rules (the goal is the same case on the same machine in a
+different torch env, so regressions/improvements come from the env change only):
+- **Same machine**: reference cases come only from runs on the target's machine (`host.hostname`)
+  and device id, within the last 30 days (`--max-age-days`), excluding the target run.
+- **CI & Nightly targets** use the latest passed case per `(device, backend, suite, dtype, mode, model)`
+  across `nightly` runs.
+- **All other targets (weekly, acceptance, on-demand)** use the latest passed case across `weekly` runs.
+- Nightly/weekly targets compare all reference cases; other targets only compare the cases they ran.
+- `reference --output` also writes `reference_env.json` (env of every reference run). With the
+  target's env (`e2e_results.py --target-env`), the report shows the env fields that differ
+  (hostname, memory and disks are not shown).
 - **Accuracy classification**:
   - **Regressions (`failed`)**: target is `NULL` or does not contain `pass`, while reference contains `pass`.
   - **Improvements (`passed`)**: target contains `pass`, while reference is `NULL` or does not contain `pass`.
@@ -78,7 +86,7 @@ python .github/scripts/e2e_db/db.py query \
 
 # Export latest passed reference CSVs of one device (nightly for CI/nightly, weekly for weekly)
 python .github/scripts/e2e_db/db.py reference \
-  --run-type ci --device b60 --exclude-run 123456789 --output baseline/
+  --run-type ci --target-meta target-env.json --exclude-run 123456789 --output baseline/
 
 # Device id of a collect_env.py JSON (or --gpu '<name>')
 python .github/scripts/e2e_db/db.py device --meta env.json

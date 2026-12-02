@@ -459,10 +459,10 @@ def query_cases(
 
 
 def reference_run_type(run_type):
-    """Return reference source run_type ('weekly' for weekly, else 'nightly')."""
+    """Return reference source run_type ('nightly' for ci/nightly, else 'weekly')."""
     if run_type and run_type not in RUN_TYPES:
         raise ValueError(f"invalid run_type '{run_type}'; expected one of {RUN_TYPES}")
-    return "weekly" if run_type == "weekly" else "nightly"
+    return "nightly" if run_type in (None, "", "ci", "nightly") else "weekly"
 
 
 def is_pass_result(result):
@@ -608,6 +608,9 @@ def compare_runs(
                 f"WHERE r.type = %s AND r.id != %s AND {pass_cond} "
                 f"AND r.started_at >= now() - make_interval(days => %s) "
                 f"AND t0.device_id IN (SELECT DISTINCT device_id FROM t) "
+                # Same machine as the target, so only the torch env differs.
+                f"AND t0.host_id IN (SELECT h.id FROM host h WHERE h.hostname IN "
+                f"(SELECT h2.hostname FROM t JOIN host h2 ON h2.id = t.host_id)) "
                 f"ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
                 f"r.started_at DESC, r.id DESC"
                 f"), b AS (SELECT * FROM b_raw {scope_clause})"
@@ -733,9 +736,10 @@ def query_reference_cases(
     run_type="ci",
     exclude_run=None,
     device=None,
+    hostname=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
-    """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for weekly)."""
+    """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for others)."""
     _check_db(db)
     ref_type = reference_run_type(run_type)
     clauses = [
@@ -752,6 +756,9 @@ def query_reference_cases(
     if device:
         clauses.append("dv.name = %s")
         params.append(device)
+    if hostname:
+        clauses.append("h.hostname = %s")
+        params.append(hostname)
     extra_cols = (
         ""
         if db == "accuracy"
@@ -772,6 +779,7 @@ def query_reference_cases(
         "JOIN mode m ON m.id = t0.mode_id "
         "JOIN model mo ON mo.id = t0.model_id "
         "JOIN result rs ON rs.id = t0.result_id "
+        "LEFT JOIN host h ON h.id = t0.host_id "
         f"WHERE {' AND '.join(clauses)} "
         "ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
         "r.started_at DESC, r.id DESC"
@@ -790,6 +798,42 @@ def query_reference_cases(
     )
 
 
+def query_run_envs(conn, db, runs):
+    """Return {run name: {run_type, started_at, url, host, container, torch, python}} for `runs`."""
+    _check_db(db)
+    if not runs:
+        return {}
+    env_cols = ", ".join(
+        f"{table}_t.{col} AS {table}__{col}"
+        for table, cols in ENV_COLS.items()
+        for col in cols
+    )
+    env_joins = " ".join(
+        f"LEFT JOIN {table} {table}_t ON {table}_t.id = x.{table}_id"
+        for table in ENV_COLS
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT DISTINCT ON (r.id) r.name AS run, r.type AS run_type, "
+            f"r.started_at, r.url, {env_cols} "
+            f"FROM {db} x JOIN run r ON r.id = x.run_id {env_joins} "
+            "WHERE r.name = ANY(%s) ORDER BY r.id",
+            (sorted(runs),),
+        )
+        rows = _rows_as_dicts(cur)
+    envs = {}
+    for row in rows:
+        env = {
+            "run_type": row["run_type"],
+            "started_at": row["started_at"],
+            "url": row["url"],
+        }
+        for table, cols in ENV_COLS.items():
+            env[table] = {col: row[f"{table}__{col}"] for col in cols}
+        envs[row["run"]] = env
+    return envs
+
+
 def export_reference_csvs(
     conn,
     db,
@@ -798,9 +842,13 @@ def export_reference_csvs(
     output_dir,
     exclude_run=None,
     device=None,
+    hostname=None,
     max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
-    """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`."""
+    """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`.
+
+    Also merges the env of every reference run into `output_dir/reference_env.json`.
+    """
     _check_db(db)
     rows = query_reference_cases(
         conn,
@@ -808,10 +856,20 @@ def export_reference_csvs(
         run_type=run_type,
         exclude_run=exclude_run,
         device=device,
+        hostname=hostname,
         max_age_days=max_age_days,
     )
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    env_path = out_root / "reference_env.json"
+    envs = (
+        json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
+    )
+    envs.update(query_run_envs(conn, db, {r["run"] for r in rows if r.get("run")}))
+    env_path.write_text(
+        json.dumps(envs, indent=2, sort_keys=True, default=_json_default) + "\n",
+        encoding="utf-8",
+    )
     grouped = {}
     for row in rows:
         key = (
@@ -848,6 +906,7 @@ def export_reference_csvs(
                         "autograph_rewrites",
                         "cudagraph_skips",
                         "backend",
+                        "run",
                     ]
                 )
                 for item in items:
@@ -870,6 +929,7 @@ def export_reference_csvs(
                             0,
                             0,
                             backend,
+                            item.get("run") or "",
                         ]
                     )
             else:
@@ -889,6 +949,7 @@ def export_reference_csvs(
                         "compilation_latency",
                         "compression_ratio",
                         "backend",
+                        "run",
                     ]
                 )
                 for item in items:
@@ -915,6 +976,7 @@ def export_reference_csvs(
                             0,
                             0,
                             backend,
+                            item.get("run") or "",
                         ]
                     )
     return len(rows)
@@ -1186,6 +1248,15 @@ def _cmd_compare(args):
 
 def _cmd_reference(args):
     target_dbs = DBS if args.db == "all" else (args.db,)
+    device, hostname = args.device, None
+    if args.target_meta:
+        host = (
+            json.loads(args.target_meta.read_text(encoding="utf-8")).get("host") or {}
+        )
+        hostname = host.get("hostname")
+        device = device or device_name(host.get("gpu"))
+        if not hostname:
+            sys.exit("--target-meta has no host.hostname")
     if args.output:
         for db in target_dbs:
             try:
@@ -1196,7 +1267,8 @@ def _cmd_reference(args):
                     run_type=args.run_type,
                     output_dir=args.output,
                     exclude_run=args.exclude_run,
-                    device=args.device,
+                    device=device,
+                    hostname=hostname,
                     max_age_days=args.max_age_days,
                 )
             except ValueError as exc:
@@ -1216,7 +1288,8 @@ def _cmd_reference(args):
             args.db,
             run_type=args.run_type,
             exclude_run=args.exclude_run,
-            device=args.device,
+            device=device,
+            hostname=hostname,
             max_age_days=args.max_age_days,
         )
     except ValueError as exc:
@@ -1414,6 +1487,12 @@ def build_parser():
     p_ref.add_argument(
         "--device",
         help="only use reference cases of this device id (e.g. b60, pvc1550)",
+    )
+    p_ref.add_argument(
+        "--target-meta",
+        type=Path,
+        help="collect_env.py JSON of the target; only reference runs on the same machine "
+        "(host.hostname) and device are used",
     )
     p_ref.add_argument(
         "--max-age-days",

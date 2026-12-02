@@ -349,6 +349,7 @@ def load_e2e_dir(
                         "batch_size": bs,
                         "result": res or None,
                         "prio": prio,
+                        "run": (row.get("run") or "").strip() or None,
                     }
             elif scenario == "performance" or path.name.endswith("performance.csv"):
                 st_val = (row.get("status") or "").strip()
@@ -384,8 +385,156 @@ def load_e2e_dir(
                         "eager_latency": eag_lat,
                         "speedup": speedup,
                         "prio": prio,
+                        "run": (row.get("run") or "").strip() or None,
                     }
     return acc_map, perf_map
+
+
+def ref_run_type(run_type: str) -> str:
+    """DB reference source: nightly for ci/nightly, weekly for everything else."""
+    return "nightly" if run_type in ("ci", "nightly") else "weekly"
+
+
+ENV_TABLES = ("host", "container", "torch", "python")
+# Machine identity / sizing: same for every reference run and not shown publicly.
+ENV_HIDDEN = re.compile(r"^host\.(hostname|memory|disk_.*)$")
+ENV_MAX_REF_COLUMNS = 4
+
+
+def load_json(path: Path | None) -> dict:
+    if not path or not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _flatten_env(env: dict) -> dict[str, str]:
+    flat = {}
+    for table in ENV_TABLES:
+        for col, val in (env.get(table) or {}).items():
+            key = f"{table}.{col}"
+            if not ENV_HIDDEN.match(key):
+                flat[key] = "" if val is None else str(val)
+    return flat
+
+
+def compute_env_diff(
+    target_env: dict, ref_envs: dict[str, dict], ref_counts: dict[str, int]
+) -> dict:
+    """Env fields that differ between the target and the reference runs it is compared with."""
+    runs = sorted(ref_counts, key=lambda r: (-ref_counts[r], r))
+    shown = runs[:ENV_MAX_REF_COLUMNS]
+    target = _flatten_env(target_env)
+    refs = {r: _flatten_env(ref_envs.get(r) or {}) for r in shown}
+    fields = sorted(set(target).union(*refs.values()))
+    rows = []
+    for field in fields:
+        t_val = target.get(field, "")
+        r_vals = [refs[r].get(field, "") for r in shown]
+        if any(v != t_val for v in r_vals):
+            rows.append({"field": field, "target": t_val, "refs": r_vals})
+    columns = [
+        {
+            "run": r,
+            "cases": ref_counts[r],
+            "run_type": (ref_envs.get(r) or {}).get("run_type") or "",
+            "started_at": str((ref_envs.get(r) or {}).get("started_at") or "")[:10],
+            "url": (ref_envs.get(r) or {}).get("url") or "",
+        }
+        for r in shown
+    ]
+    return {
+        "has_target": bool(target),
+        "columns": columns,
+        "hidden_runs": len(runs) - len(shown),
+        "rows": rows,
+    }
+
+
+def render_env_diff_md(env_diff: dict | None) -> list[str]:
+    lines = ["### 🧪 Environment: Target vs Reference", ""]
+    if not env_diff or not env_diff["columns"]:
+        return lines + ["_No DB reference runs on the same machine._", ""]
+    if not env_diff["has_target"]:
+        lines += ["_Target env is unavailable; showing reference runs only._", ""]
+    heads = [
+        f"[{c['run']}]({c['url']})" if c["url"] else f"`{c['run']}`"
+        for c in env_diff["columns"]
+    ]
+    lines.append("| Field | Target | " + " | ".join(heads) + " |")
+    lines.append("|---|---|" + "---|" * len(heads))
+    lines.append(
+        "| _ref run_ | | "
+        + " | ".join(
+            f"{c['run_type']} {c['started_at']} · {c['cases']} case(s)"
+            for c in env_diff["columns"]
+        )
+        + " |"
+    )
+    if not env_diff["rows"]:
+        lines.append(
+            "| _all fields_ | _identical_ | " + " | ".join("" for _ in heads) + " |"
+        )
+    for row in env_diff["rows"]:
+        vals = [
+            f"**{_md_cell(v)}**" if v != row["target"] else _md_cell(v)
+            for v in row["refs"]
+        ]
+        lines.append(
+            f"| `{row['field']}` | {_md_cell(row['target'])} | "
+            + " | ".join(vals)
+            + " |"
+        )
+    if env_diff["hidden_runs"]:
+        lines.append("")
+        lines.append(
+            f"_{env_diff['hidden_runs']} more reference run(s) with fewer cases not shown._"
+        )
+    lines.append("")
+    return lines
+
+
+def _md_cell(val: str) -> str:
+    return (val or "-").replace("|", "\\|").replace("\n", " ")
+
+
+def render_env_diff_html(env_diff: dict | None) -> str:
+    title = "<h2>🧪 Environment: Target vs Reference</h2>"
+    if not env_diff or not env_diff["columns"]:
+        return f'<div class="prio-sec">{title}<p class="desc">No DB reference runs on the same machine.</p></div>'
+    heads = "".join(
+        f'<th><a href="{esc(c["url"])}">{esc(c["run"])}</a><br><span class="desc">'
+        f"{esc(c['run_type'])} {esc(c['started_at'])} · {c['cases']} case(s)</span></th>"
+        if c["url"]
+        else f'<th>{esc(c["run"])}<br><span class="desc">{esc(c["run_type"])} '
+        f"{esc(c['started_at'])} · {c['cases']} case(s)</span></th>"
+        for c in env_diff["columns"]
+    )
+    body = (
+        "".join(
+            f"<tr><td><code>{esc(r['field'])}</code></td><td>{esc(r['target'] or '-')}</td>"
+            + "".join(
+                f"<td><b>{esc(v or '-')}</b></td>"
+                if v != r["target"]
+                else f"<td>{esc(v or '-')}</td>"
+                for v in r["refs"]
+            )
+            + "</tr>"
+            for r in env_diff["rows"]
+        )
+        or f'<tr><td colspan="{2 + len(env_diff["columns"])}">All fields identical</td></tr>'
+    )
+    note = (
+        f'<p class="desc">{env_diff["hidden_runs"]} more reference run(s) with fewer cases not shown.</p>'
+        if env_diff["hidden_runs"]
+        else ""
+    )
+    return (
+        f'<div class="prio-sec">{title}<table><thead><tr><th>Field</th><th>Target</th>'
+        f"{heads}</tr></thead><tbody>{body}</tbody></table>{note}</div>"
+    )
 
 
 def resolve_saved_ref_dir(saved_ref_dir: Path | None, repo_root: Path) -> Path | None:
@@ -864,6 +1013,7 @@ def render_step_summary(
     *,
     run_type: str,
     saved_ref_label: str,
+    env_diff: dict | None = None,
 ) -> str:
     """Render structured GFM-compatible Markdown/HTML step summary ordered by:
     1. Regressions (acc reg + perf failed & drops)
@@ -872,7 +1022,7 @@ def render_step_summary(
     4. Expected Regressions (collapsed by default)
     5. Others / Full Details (collapsed by default)
     """
-    ref_db_label = "weekly" if run_type == "weekly" else "nightly"
+    ref_db_label = ref_run_type(run_type)
     acc_m = _acc_metrics_for_rows(acc_cmp["rows"])
     perf_m = _perf_metrics_for_rows(perf_cmp["rows"])
 
@@ -929,6 +1079,7 @@ def render_step_summary(
         f"· Eager T/B Geomean: **{fmt_num(perf_m['eag_gm'])}x**"
     )
     lines.append("")
+    lines.extend(render_env_diff_md(env_diff))
 
     # =========================================================================
     # 1. REGRESSIONS (Highest Priority)
@@ -2219,9 +2370,10 @@ def render_html_report(
     *,
     run_type: str,
     saved_ref_label: str,
+    env_diff: dict | None = None,
 ) -> str:
     """Render standalone interactive dark-slate HTML report (Acceptance Report style)."""
-    ref_db_label = "weekly" if run_type == "weekly" else "nightly"
+    ref_db_label = ref_run_type(run_type)
     acc_m = _acc_metrics_for_rows(acc_cmp["rows"])
     perf_m = _perf_metrics_for_rows(perf_cmp["rows"])
     acc_reg_cnt = len(acc_cmp["regressions"])
@@ -2750,6 +2902,7 @@ footer {{ text-align:center; color:var(--muted); font-size:12px; padding:24px; }
 <main>
   <section id="overview" class="panel active">
     {ov_cards_html}
+    {render_env_diff_html(env_diff)}
     <div class="prio-sec prio-reg">
       <h2>1. 🔴 Regressions ({total_reg})</h2>
       {"".join(sec1_parts)}
@@ -3177,6 +3330,7 @@ def run_check_and_report(
     run_type: str = "ci",
     out_dir: Path | None = None,
     device: str | None = None,
+    target_env: Path | None = None,
 ) -> dict:
     """Execute E2E accuracy and performance check and write report files."""
     repo_root = Path(__file__).resolve().parent.parent.parent
@@ -3204,17 +3358,31 @@ def run_check_and_report(
         target_log_idx=perf_log_idx,
     )
 
+    ref_counts: dict[str, int] = {}
+    for cmp_rows, ref_map in ((acc_cmp["rows"], db_acc), (perf_cmp["rows"], db_perf)):
+        for row in cmp_rows:
+            run = (ref_map.get(row["key"]) or {}).get("run")
+            if run:
+                ref_counts[run] = ref_counts.get(run, 0) + 1
+    env_diff = compute_env_diff(
+        load_json(target_env),
+        load_json(baseline_dir / "reference_env.json"),
+        ref_counts,
+    )
+
     summary_md = render_step_summary(
         acc_cmp,
         perf_cmp,
         run_type=run_type,
         saved_ref_label=saved_label,
+        env_diff=env_diff,
     )
     html_report = render_html_report(
         acc_cmp,
         perf_cmp,
         run_type=run_type,
         saved_ref_label=saved_label,
+        env_diff=env_diff,
     )
 
     out_root = out_dir or Path(".")
@@ -3277,7 +3445,8 @@ def run_check_and_report(
         "run_type": run_type,
         "device": device,
         "saved_ref": saved_label,
-        "db_ref": "weekly" if run_type == "weekly" else "nightly",
+        "db_ref": ref_run_type(run_type),
+        "env_diff": env_diff,
         "passed": not job_failed,
         "acc_regressions": acc_failed,
         "acc_reg_saved": len(acc_cmp["reg_saved"]),
@@ -3359,6 +3528,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit non-zero on accuracy regressions or performance functionality failures",
     )
+    parser.add_argument(
+        "--target-env",
+        type=Path,
+        default=Path(os.environ["E2E_TARGET_ENV"])
+        if os.environ.get("E2E_TARGET_ENV")
+        else None,
+        help="collect_env.py JSON of the target, compared with <baseline>/reference_env.json",
+    )
     return parser
 
 
@@ -3377,6 +3554,7 @@ def main(argv: list[str] | None = None) -> int:
         run_type=args.run_type,
         out_dir=args.out,
         device=args.device,
+        target_env=args.target_env,
     )
     print(
         f"E2E check verdict: {'PASSED' if verdict['passed'] else 'FAILED'} "

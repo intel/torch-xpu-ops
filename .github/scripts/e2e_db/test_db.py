@@ -320,8 +320,8 @@ class TestReadUpdateDelete(unittest.TestCase):
     def test_reference_type_and_classification_rules(self):
         self.assertEqual(db_mod.reference_run_type("ci"), "nightly")
         self.assertEqual(db_mod.reference_run_type("nightly"), "nightly")
-        self.assertEqual(db_mod.reference_run_type("acceptance"), "nightly")
-        self.assertEqual(db_mod.reference_run_type("on-demand"), "nightly")
+        self.assertEqual(db_mod.reference_run_type("acceptance"), "weekly")
+        self.assertEqual(db_mod.reference_run_type("on-demand"), "weekly")
         self.assertEqual(db_mod.reference_run_type("weekly"), "weekly")
 
         # Accuracy regressions: target is null or not contain pass, reference contains pass -> failed
@@ -562,15 +562,25 @@ class TestReadUpdateDelete(unittest.TestCase):
                 run_type="ci",
                 output_dir=tmp,
                 exclude_run="ci-1",
+                hostname="host-a",
             )
             self.assertEqual(n_acc, 1)
-            self.assertEqual(cur_acc.queries[0][1], ["nightly", 30, "ci-1"])
+            self.assertEqual(cur_acc.queries[0][1], ["nightly", 30, "ci-1", "host-a"])
+            self.assertIn("h.hostname = %s", cur_acc.queries[0][0])
+            self.assertIn("r.name = ANY(%s)", cur_acc.queries[1][0])
+            self.assertEqual(cur_acc.queries[1][1], [["n1"]])
+            self.assertTrue((Path(tmp) / "reference_env.json").is_file())
             acc_csv = (
                 Path(tmp)
                 / "inductor_huggingface_bfloat16_inference"
                 / "inductor-huggingface-bfloat16-inference-xpu-accuracy.csv"
             )
             self.assertTrue(acc_csv.is_file())
+            self.assertTrue(
+                acc_csv.read_text(encoding="utf-8")
+                .splitlines()[1]
+                .endswith(",inductor,n1")
+            )
             batches, _ = db_mod.load_csv_dir(tmp)
             self.assertEqual(len(batches["accuracy"]), 1)
             self.assertEqual(batches["accuracy"][0]["name"], "bert")
@@ -739,6 +749,46 @@ class TestCollectEnv(unittest.TestCase):
 
 
 class TestE2EResultsCheckAndReport(unittest.TestCase):
+    def test_env_diff_shows_only_changed_fields_and_hides_machine_identity(self):
+        target = {
+            "host": {
+                "hostname": "runner-01",
+                "memory": "1T",
+                "gpu": "8x B60",
+                "l0": "1.2",
+            },
+            "torch": {"commit": "new", "version": "2.10"},
+            "python": {"version": "3.12"},
+        }
+        refs = {
+            "n1": {
+                "run_type": "nightly",
+                "started_at": "2026-12-01T00:00:00+00:00",
+                "url": "https://example.invalid/n1",
+                "host": {
+                    "hostname": "runner-01",
+                    "memory": "2T",
+                    "gpu": "8x B60",
+                    "l0": "1.1",
+                },
+                "torch": {"commit": "old", "version": "2.10"},
+                "python": {"version": "3.12"},
+            }
+        }
+        diff = results_mod.compute_env_diff(target, refs, {"n1": 5})
+        self.assertEqual(
+            [(r["field"], r["target"], r["refs"]) for r in diff["rows"]],
+            [("host.l0", "1.2", ["1.1"]), ("torch.commit", "new", ["old"])],
+        )
+        md = "\n".join(results_mod.render_env_diff_md(diff))
+        self.assertIn("nightly 2026-12-01 · 5 case(s)", md)
+        self.assertIn("**old**", md)
+        self.assertNotIn("runner-01", md)
+        self.assertNotIn("runner-01", results_mod.render_env_diff_html(diff))
+        self.assertIn(
+            "No DB reference runs", "\n".join(results_mod.render_env_diff_md(None))
+        )
+
     def test_e2e_results_check_rules_and_priority_ordered_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
