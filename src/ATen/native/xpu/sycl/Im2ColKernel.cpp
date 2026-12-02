@@ -29,7 +29,7 @@
 namespace at::native::xpu {
 
 // ---------------------------------------------------------------------------
-// Baseline: one work-item per output element, per-batch launch (unchanged)
+// Generic per-batch fallback kernel (one work-item per output window)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -136,8 +136,7 @@ static void im2col_launch_baseline(
 }
 
 // ---------------------------------------------------------------------------
-// Candidate: one launch per call, persistent work-groups over SLM channel-block
-// tiles
+// Fast path: single-launch persistent work-groups over SLM channel-block tiles
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -156,17 +155,21 @@ struct Bits<4> {
 enum Loader : int { kChannelsLastVec = 0, kPlaneVec = 1, kGeneric = 2 };
 
 struct Params {
-  int64_t sn, sc, sh, sw;
-  int spix;
-  int C, H, W, plane, planepad;
-  int L, OW, KW, K, KL;
+  int64_t sn, sc, sh, sw; // Input tensor strides for (N, C, H, W)
+  int spix; // Channels-last stride between consecutive spatial pixels
+  int C, H, W, plane, planepad; // Input dims; planepad = round_up(H*W+1, V)
+  int L, OW, KW, K, KL; // Output cols L=OH*OW, K=KH*KW, KL=K*L (KL >= 3*V)
   int pad_h, pad_w, str_h, str_w, dil_h, dil_w;
-  int CB, nblk, T;
+  int CB, nblk,
+      T; // Channels/tile, tiles/image (ceil(C/CB)), total tiles N*nblk
+  // Shifted-row int16 SLM offset table: P = V/g phase rows (g = gcd(KL, V),
+  // gshift = log2(g)), row stride RS = round_up(KL + 2*V, V) so every aligned
+  // V-element gather reads one aligned VecT without channel-wrap branching.
   int RS, P, gshift;
-  int PIX, CH;
-  int dq, dr;
-  int pa, pb;
-  int NL;
+  int PIX, CH; // SLM byte strides between adjacent pixels and channels
+  int dq, dr; // Precomputed (WG*V)/KL and (WG*V)%KL for division-free gather
+  int pa, pb; // Precomputed (WG*V)/plane and (WG*V)%plane for plane loader
+  int NL; // Max 16-byte global vector loads per lane in one tile
 };
 
 template <int ESZ, int LOADER, int MAXLD, bool CVEC>
@@ -174,6 +177,8 @@ struct TileKernel {
   using U = typename Bits<ESZ>::type;
   static constexpr int V = 16 / ESZ;
   static constexpr int LOGV = V == 8 ? 3 : 2;
+  // Clang ext_vector_type ensures 16-byte LLVM vector lowering to single
+  // load.ugm.d32x4 / store.ugm.d32x4 messages with direct element indexing.
   using VecU __attribute__((ext_vector_type(V))) = U;
   using VecT __attribute__((ext_vector_type(V))) = uint16_t;
   using VecW __attribute__((ext_vector_type(4))) = uint32_t;
@@ -438,6 +443,9 @@ inline int64_t round_up(int64_t a, int64_t b) {
   return (a + b - 1) / b * b;
 }
 
+// Approximate Xe-core count from max_compute_units (8 XVEs/Xe-core on
+// Xe2/Xe-HPC; on 16-XVE Xe-HPG this overestimates concurrency by 2x, which
+// only affects tile-splitting heuristics, not correctness).
 inline int xe_cores() {
   const auto* properties =
       at::xpu::getDeviceProperties(at::xpu::current_device());
@@ -582,18 +590,28 @@ bool try_fast_path(
   const int64_t unit = pixmajor ? V : 1;
   const int64_t ch_bytes = (pixmajor ? plane + 1 : planepad) * esz;
 
-  int64_t budget = 32768, WG = 256, wgs_per_core = 4;
-  int64_t cbmax = (budget - tab_bytes) / ch_bytes / unit * unit;
-  if (cbmax < unit) {
-    budget = 65536;
+  const int64_t dev_slm = static_cast<int64_t>(
+      at::xpu::getDeviceProperties(at::xpu::current_device())->local_mem_size);
+  // Target 4 concurrent WGs/Xe-core at 32 KB SLM (256 lanes), falling back to
+  // 2 WGs/Xe-core at 64 KB SLM (512 lanes), clamped to the device SLM limit.
+  int64_t budget = std::min<int64_t>(32768, dev_slm);
+  int64_t WG = 256;
+  int64_t wgs_per_core = 4;
+  int64_t cbmax =
+      budget > tab_bytes ? (budget - tab_bytes) / ch_bytes / unit * unit : 0;
+  if (cbmax < unit && dev_slm > budget) {
+    budget = std::min<int64_t>(65536, dev_slm);
     WG = 512;
     wgs_per_core = 2;
-    cbmax = (budget - tab_bytes) / ch_bytes / unit * unit;
+    cbmax =
+        budget > tab_bytes ? (budget - tab_bytes) / ch_bytes / unit * unit : 0;
   }
   if (cbmax < unit)
     return false;
   cbmax = std::min(cbmax, round_up(C, unit));
 
+  // Cost model tuned on Arc Pro B60: balance wave count against per-tile
+  // synchronization/barrier overhead (~0.68 MB equivalent bandwidth cost).
   const int64_t conc = static_cast<int64_t>(xe_cores()) * wgs_per_core;
   const double ovh = 0.68e6 / static_cast<double>(conc) /
       static_cast<double>((plane + KL) * esz);
@@ -622,6 +640,8 @@ bool try_fast_path(
   const int64_t data_bytes = pixmajor ? (plane + 1) * best_cb * esz
                                       : round_up(best_cb * planepad, V) * esz;
   if (plane * PIX + (best_cb > 1 ? CH : 0) > 65535)
+    return false;
+  if (((data_bytes + 15) / 16) * 16 + tab_bytes > dev_slm)
     return false;
 
   Params p;
@@ -666,7 +686,7 @@ bool try_fast_path(
 
   const void* in = input.const_data_ptr();
   void* o = out.data_ptr();
-#define KB_IM2COL_LAUNCH(E, LD, M, CV)                                      \
+#define IM2COL_LAUNCH_TILE(E, LD, M, CV)                                    \
   {                                                                         \
     if (max_wg<E, LD, M, CV>() < WG)                                        \
       return false;                                                         \
@@ -678,37 +698,37 @@ bool try_fast_path(
   if (esz == 2) {
     if (loader == kChannelsLastVec) {
       if (cvec && small)
-        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, true)
+        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 4, true)
       if (cvec)
-        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 8, true)
+        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 8, true)
       if (small)
-        KB_IM2COL_LAUNCH(2, kChannelsLastVec, 4, false)
-      KB_IM2COL_LAUNCH(2, kChannelsLastVec, 8, false)
+        IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 4, false)
+      IM2COL_LAUNCH_TILE(2, kChannelsLastVec, 8, false)
     }
     if (loader == kPlaneVec) {
       if (small)
-        KB_IM2COL_LAUNCH(2, kPlaneVec, 4, false)
-      KB_IM2COL_LAUNCH(2, kPlaneVec, 8, false)
+        IM2COL_LAUNCH_TILE(2, kPlaneVec, 4, false)
+      IM2COL_LAUNCH_TILE(2, kPlaneVec, 8, false)
     }
-    KB_IM2COL_LAUNCH(2, kGeneric, 1, false)
+    IM2COL_LAUNCH_TILE(2, kGeneric, 1, false)
   } else {
     if (loader == kChannelsLastVec) {
       if (cvec && small)
-        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, true)
+        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 4, true)
       if (cvec)
-        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 8, true)
+        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 8, true)
       if (small)
-        KB_IM2COL_LAUNCH(4, kChannelsLastVec, 4, false)
-      KB_IM2COL_LAUNCH(4, kChannelsLastVec, 8, false)
+        IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 4, false)
+      IM2COL_LAUNCH_TILE(4, kChannelsLastVec, 8, false)
     }
     if (loader == kPlaneVec) {
       if (small)
-        KB_IM2COL_LAUNCH(4, kPlaneVec, 4, false)
-      KB_IM2COL_LAUNCH(4, kPlaneVec, 8, false)
+        IM2COL_LAUNCH_TILE(4, kPlaneVec, 4, false)
+      IM2COL_LAUNCH_TILE(4, kPlaneVec, 8, false)
     }
-    KB_IM2COL_LAUNCH(4, kGeneric, 1, false)
+    IM2COL_LAUNCH_TILE(4, kGeneric, 1, false)
   }
-#undef KB_IM2COL_LAUNCH
+#undef IM2COL_LAUNCH_TILE
 }
 
 } // anonymous namespace

@@ -1,4 +1,4 @@
-# Copyright 2026 Intel Corporation
+# Copyright 2020-2026 Intel Corporation
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -69,7 +69,7 @@ class TestIm2Col(TestCase):
                 (1, 1),
                 (1, 1),
                 (1, 1),
-            ),  # multiple persistent iters
+            ),  # small multi-tile batch
             (
                 (2, 17, 13, 11),
                 "strided",
@@ -86,6 +86,84 @@ class TestIm2Col(TestCase):
                     x = torch.randn((n, h, w, c), dtype=dtype).permute(0, 3, 1, 2)
                 elif layout == "strided":
                     n, c, h, w = shape
+                    x = torch.randn((n, c, h * 2, w * 2), dtype=dtype)[:, :, ::2, ::2]
+                else:
+                    x = torch.randn(shape, dtype=dtype)
+                self._assert_im2col_matches_cpu(x, k, d, p, s)
+
+    def test_im2col_persistent_multitile_and_prefetch(self):
+        # Ensure T = N * nblk >> conc across both B60 (conc=80/40) and PVC
+        # (conc=256/128, up to 512/256 on 2-tile), exercising the persistent
+        # multi-tile loop (t += G), next-tile prefetch issue(nxt, ...), and
+        # SLM reuse when a partial last channel block (cbv < CB) follows full
+        # tiles on the same work-group.
+        persistent_cases = [
+            # WG=256 persistent multi-tile (channels-last, contiguous, generic strided)
+            (
+                (640, 8, 8, 8),
+                "cl",
+                (3, 3),
+                (1, 1),
+                (1, 1),
+                (1, 1),
+                (torch.float16, torch.bfloat16, torch.float32),
+            ),
+            (
+                (640, 8, 8, 8),
+                "contig",
+                (3, 3),
+                (1, 1),
+                (1, 1),
+                (1, 1),
+                (torch.float16, torch.bfloat16, torch.float32),
+            ),
+            (
+                (640, 8, 8, 8),
+                "strided",
+                (3, 3),
+                (1, 1),
+                (1, 1),
+                (1, 1),
+                (torch.float16,),
+            ),
+            # WG=256 persistent multi-tile with partial last channel block (cbv < CB):
+            # prime C=23 (contiguous) and C=88 with CB=48/24 (channels-last)
+            (
+                (320, 23, 28, 28),
+                "contig",
+                (3, 3),
+                (1, 1),
+                (1, 1),
+                (2, 2),
+                (torch.float16, torch.bfloat16, torch.float32),
+            ),
+            (
+                (300, 88, 14, 14),
+                "cl",
+                (3, 3),
+                (1, 1),
+                (1, 1),
+                (2, 2),
+                (torch.float16, torch.bfloat16),
+            ),
+            # WG=512 persistent multi-tile (TNT-like CVEC, 64 KB SLM budget)
+            (
+                (160, 24, 56, 56),
+                "cl",
+                (4, 4),
+                (1, 1),
+                (0, 0),
+                (4, 4),
+                (torch.float16, torch.bfloat16),
+            ),
+            ((160, 12, 56, 56), "cl", (4, 4), (1, 1), (0, 0), (4, 4), (torch.float32,)),
+        ]
+        for shape, layout, k, d, p, s, dtypes in persistent_cases:
+            n, c, h, w = shape
+            for dtype in dtypes:
+                if layout == "cl":
+                    x = torch.randn((n, h, w, c), dtype=dtype).permute(0, 3, 1, 2)
+                elif layout == "strided":
                     x = torch.randn((n, c, h * 2, w * 2), dtype=dtype)[:, :, ::2, ::2]
                 else:
                     x = torch.randn(shape, dtype=dtype)
