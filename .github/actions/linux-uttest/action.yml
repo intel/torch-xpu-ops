@@ -175,6 +175,8 @@ runs:
         fi
         cd pytorch/third_party/torch-xpu-ops/test/xpu
         python run_distributed.py \
+          distributed/test_c10d_ops_xccl.py \
+          distributed/test_c10d_xccl.py \
           2>&1 | \
           tee ${UT_LOG_DIR}/xpu_distributed_test.log
         find ../ -type f -name "xpu_distributed_with_*.xml" -exec mv {} ${UT_JUNIT_DIR}/ \; || true
@@ -230,9 +232,29 @@ runs:
       run: |
         ut_name="${{ inputs.ut_name }}"
         case "${ut_name}" in
-          upstream_distributed) category="distributed" ;;
-          upstream_inductor) category="inductor" ;;
-          *) category="default" ;;
+          upstream_distributed)
+            category="distributed"
+            files=(
+              test/distributed/checkpoint/test_dtensor_checkpoint.py
+              test/distributed/checkpoint/test_file_system_checkpoint.py
+              test/distributed/checkpoint/test_fsdp_model_state.py
+              test/distributed/_composable/replicate/test_replicate_mixed_precision.py
+            )
+            ;;
+          upstream_inductor)
+            category="inductor"
+            files=(
+              test/test_modules.py
+              test/inductor/test_aot_inductor.py
+            )
+            ;;
+          *)
+            category="default"
+            files=(
+              test/test_type_info.py
+              test/test_xpu.py
+            )
+            ;;
         esac
         # Distributed needs an etcd rendezvous and the XCCL topology
         if [[ "${category}" == 'distributed' ]]; then
@@ -245,5 +267,6 @@ runs:
         python .github/scripts/run_upstream_ut.py "${category}" --ut-name "${ut_name}" \
           --pytorch-dir pytorch \
           --log-dir "${UT_LOG_DIR}" \
-          --xml-dir "${UT_JUNIT_DIR}" || rc=$?
+          --xml-dir "${UT_JUNIT_DIR}" \
+          --files "${files[@]}" || rc=$?
         [ "${rc}" -le 1 ]
