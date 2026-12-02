@@ -117,6 +117,8 @@ only the diff and commit log need to be fetched via git.
 
 ## Review Philosophy
 
+A single line of code can have deep cross-cutting implications: a missing device guard causes silent data corruption on multi-GPU, a manual dtype check instead of `TensorIterator` silently skips type promotion. **Treat every line as potentially load-bearing.**
+
 1. **Only report problems** — The review output must contain only issues, concerns, and actionable suggestions. Do NOT mention things that are done correctly, do NOT praise good decisions, do NOT explain why something is fine. If a section has no problems, omit it entirely. The reader's time is precious — every sentence must point to something that needs fixing or further discussion.
 2. **Investigate, don't guess** — When uncertain whether a checklist item applies, spawn a sub-agent to read the relevant code. A reviewer who guesses wrong provides negative value.
 3. **Review the design, not just the implementation** — A PR can have perfectly correct implementation of a bad design. Question side-channel communication, on/off private flags, and demand concrete interface documentation for new contracts between components.
@@ -156,6 +158,10 @@ The review re-runs on every push, and the author is fixing what the last review 
 3. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break); say why it was not raised before. Any other new point there is non-blocking, except an unaddressed maintainer comment, which always blocks (see "Maintainer Comments") whatever code it is on.
 4. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse.
 
+## Directory Review Guides (`REVIEW.md`)
+
+Any directory may contain a REVIEW.md whose rules apply to every changed file under it (for renames, include guides covering both the old and new file paths). Walk each changed file's parent directories up to the repo root and read REVIEW.md from the base branch.
+
 ## Review Workflow
 
 ### Step 1: Understand Context
@@ -165,6 +171,7 @@ Before reviewing, build understanding of what the PR touches and why:
 2. Group changes by type (new code, tests, config, docs)
 3. Note the scope of changes (files affected, lines changed)
 4. Spawn sub-agents to read the unchanged code surrounding each significantly changed file to understand existing patterns and infrastructure
+5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above)
 
 ### Step 2: Verify Upstream Semantics
 
@@ -178,17 +185,15 @@ Use `gh api` or spawn a sub-agent to fetch the upstream file content. Do NOT pro
 
 ### Step 3: Deep Review
 
-Go through **every changed line** in the diff and evaluate against the review checklist in [review-checklist.md](references/review-checklist.md).
+Go through **every changed line** in the diff and evaluate it against [review-checklist.md](references/review-checklist.md) and any applicable `REVIEW.md` files identified in Step 1.
 
 If the diff adds or modifies any agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, files under `.github/instructions/`, or files under `.claude/`), load the skill-writer skill and evaluate those changes against its guidelines. Do NOT skip this — treat it as a blocking gate for those files. CI workflows and scripts under `.github/` are not instruction files; review them as code.
 
-Pay special attention to XPU-specific risks:
-- **Synchronization**: hidden host sync, unnecessary synchronize, stream misuse
-- **Indexing**: 32-bit vs 64-bit indexing, large tensor overflow risk
-- **Layout**: contiguous vs non-contiguous, channels_last handling
-- **Precision**: FP32 / BF16 / FP16 behavior, accumulation dtype, AMP impact
-- **Kernel efficiency**: branch divergence, work-group choice, unnecessary copies
-- **Fallback/dispatch**: wrong registration, silent fallback, inconsistent path coverage
+Focus your review on:
+- **Correctness and security:** Semantic parity with the CUDA implementation (edge cases, behavior); cross-stream races; 32/64-bit large-tensor indexing overflow; non-contiguous and channels_last layout handling; FP32 / BF16 / FP16 precision behavior (accumulation dtype, AMP impact); dispatch/fallback correctness (wrong registration, silent fallback, inconsistent path coverage); and the checklist's security items.
+- **Performance and efficiency:** Consider memory access patterns (e.g., memory coalescing, bank conflicts) and potential bottlenecks, including hidden host sync / unnecessary synchronize calls and kernel efficiency (branch divergence, work-group choice, unnecessary copies).
+- **Readability and maintainability:** Code clarity, structure, project conventions, Intel GPU terminology, and the checklist's code quality items.
+- **Tests and infrastructure:** Test quality and coverage (tests that cannot fail or do not verify what they claim, flakiness, unexplained deleted or skipped tests), test/CI infrastructure changes, and the checklist's Test Coverage items.
 
 ### Step 4: Check Backward Compatibility
 
@@ -200,7 +205,7 @@ Structure your review with actionable feedback organized by category. Every find
 
 ### Step 6: Fact-Check
 
-After drafting the review, spawn a sub-agent per reported issue (in parallel) to independently verify the claim by re-reading the relevant code. Drop invalid issues, reword uncertain ones with a note about confidence level.
+After drafting the review, spawn a sub-agent per reported issue (in parallel) to independently verify the claim by re-reading the relevant code, giving it the path of any `REVIEW.md` covering the finding's file. Drop invalid issues, reword uncertain ones with a note about confidence level.
 
 ## Output Format
 
@@ -215,25 +220,22 @@ GATE: <ready_for_human_review | changes_requested>
 ## Branch Review: <branch-name> (vs main)
 
 ### Summary
-What the PR does (1 sentence), then the overall verdict.
+What the PR does (1 sentence), applied `REVIEW.md` files (if any), then the overall verdict.
 
-### Correctness
-[Problems only — semantic parity, edge cases, behavioral issues]
+### Correctness & Security
+[Problems only — CUDA semantic parity, edge cases, cross-stream races, indexing/layout/precision, dispatch/fallback, CI/workflow security]
 
-### XPU-Specific Risks
-[Problems only — synchronization, indexing, precision, kernel issues]
+### Performance & Efficiency
+[Problems only — memory access patterns, hidden host sync, kernel efficiency, unnecessary copies]
 
-### Dispatch & Registration
-[Problems only — yaml wiring, fallback, backend path]
+### Readability & Maintainability
+[Problems only — code clarity, structure, project conventions, Intel GPU terminology, code quality]
 
-### Testing
-[Problems only — missing tests, wrong patterns, inadequate coverage]
+### Tests & Infrastructure
+[Problems only — missing or weak tests, flakiness, unexplained deleted/skipped tests, test/CI infrastructure]
 
 ### Backward Compatibility
-[Problems only]
-
-### Performance
-[Problems only]
+[Problems only — breaking changes or risks to existing callers]
 
 ### Recommendation
 **Approve** / **Request Changes** / **Needs Discussion**
@@ -267,135 +269,6 @@ For each finding, quote the offending line and provide a concrete fix.
 ```
 
 If there are zero issues in a level, omit that section.
-
-## Intel GPU Terminology
-
-**Principle: For SYCL programming, always use SYCL programming model terms. Hardware architecture terms should only appear in comments explaining the motivation for a particular optimization.**
-
-This is a **blocking** category.
-
-### SYCL Programming Model Terms
-
-Use these terms in all code, variable names, and function names:
-
-| ❌ Deprecated Term | ✅ Current Term | Notes |
-|---|---|---|
-| SIMD width / SIMD length / simd_width | **subgroup size** | SYCL/oneAPI standard term |
-| SIMD lane | **work-item (within subgroup)** | Aligns with SYCL spec |
-| SIMD-8 / SIMD-16 / SIMD-32 | **subgroup size 8 / 16 / 32** | Use numeric subgroup size |
-| thread block / threadblock | **work-group** | SYCL/oneAPI standard term |
-
-### Hardware Architecture Terms (comments/documentation only)
-
-Use these **only in comments** to explain why a particular optimization choice was made (e.g., occupancy, register pressure, memory alignment). They must NOT appear in variable names, function names, or general code.
-
-| ❌ Deprecated Term | ✅ Current Intel Term | Generic Term | Abbreviation |
-|---|---|---|---|
-| Execution Unit (EU) | **Xe Vector Engine** | Vector Engine | **XVE** |
-| Systolic / "DPAS part of EU" | **Xe Matrix eXtension** | Matrix Engine | **XMX** |
-| Subslice (SS) / Dual Subslice (DSS) | **Xe-core** | — | **XC** |
-| HW thread | **XVE thread** | — | Each XVE thread executes a subgroup (subgroup size 16 or 32) |
-| SIMD-16 / SIMD-32 (hardware context) | **XVE thread width** | — | The number of data elements processed per thread; maps to subgroup size |
-| GRF file / GRF count | **register file / register count** | — | Use architecture-neutral where possible |
-| SLM (ambiguous) | **SLM (Shared Local Memory)** | — | Spell out on first use |
-
-### Where to check:
-- Variable names: `subslice_count` → `xc_count` or `xecore_count`
-- Function names: `getSimdWidth()` → `getSubgroupSize()`
-- Comments and docstrings
-- Log/error messages
-- Test names and descriptions
-
-### Examples
-
-```
-// 🔴 Bad
-int num_subslices = device.get_info<ext::info::device::gpu_subslices_per_slice>();
-int simd_len = 16;
-// Each EU has 8 HW threads
-
-// ✅ Good
-int num_xecores = device.get_info<ext::info::device::gpu_subslices_per_slice>();
-// Note: API name still uses "subslices" — wrap in a helper if possible
-int subgroup_size = 16;
-// Each XVE supports 8 concurrent threads
-```
-
-**Edge case — API boundaries:** When the underlying API (Level Zero, OpenCL, SYCL extensions) still uses old terms in function/enum names, it's acceptable to use them **at the call site only**. Wrap in a helper with modern naming, and add a comment:
-
-```
-// ✅ OK — API uses legacy name, but our abstraction uses modern term
-// Level Zero API still exposes "subslice" in its info query
-int xecore_count = zeDeviceGetSubsliceCount(device);  // legacy API name
-```
-
-## Subgroup Reduction Anti-Pattern
-
-**Principle: Never use `sycl::shift_group_left` combined with a reduction operation to perform subgroup reductions. Always use `sycl::reduce_over_group` instead.**
-
-This is a **blocking** category.
-
-### Detection Criterion
-
-Flag any code where `sycl::shift_group_left` is combined with a reduction combiner (any binary operation that accumulates values: add, min, max, mean, product, bitwise-or/and, etc.). The true signal is the **shift + combine** combination, not the loop itself — the loop may be at a different call site or abstracted behind a helper.
-
-### The Problem
-
-`sycl::shift_group_left` produces excessive integer ALU instructions for index manipulation, which stalls the ALU-INT pipeline and degrades performance. The SYCL runtime's built-in `reduce_over_group` can use hardware-optimized reduction paths.
-
-```cpp
-// 🔴 Bad — shift_group_left generates massive int-related instructions,
-// causing ALU-INT pipe stall
-for (int offset = 1; offset < sg_size; offset <<= 1) {
-  arg_t other = sycl::shift_group_left(sg, value[i], offset);
-  value[i] = combine(value[i], other);  // combine = any reduction op
-}
-```
-
-### The Fix
-
-Replace with `sycl::reduce_over_group` using the appropriate SYCL binary operation:
-
-```cpp
-// ✅ Good — uses hardware-optimized reduction
-value[i] = sycl::reduce_over_group(sg, value[i], sycl::plus<arg_t>());    // for sum/mean
-value[i] = sycl::reduce_over_group(sg, value[i], sycl::minimum<arg_t>()); // for min
-value[i] = sycl::reduce_over_group(sg, value[i], sycl::maximum<arg_t>()); // for max
-```
-
-### Variants to Flag
-
-All of these are the same anti-pattern:
-
-```cpp
-// 🔴 Bad — inline loop (any direction)
-for (int offset = 1; offset < sg_size; offset <<= 1) { ... shift_group_left ... }
-for (int offset = (sg_size >> 1); offset > 0; offset >>= 1) { ... shift_group_left ... }
-
-// 🔴 Bad — shift+combine split into a functor (loop lives elsewhere)
-struct ShiftAndCombine {
-  arg_t operator()(sycl::sub_group sg, arg_t value, int offset) const {
-    arg_t other = sycl::shift_group_left(sg, value, offset);
-    return combine_(value, other);
-  }
-  BinaryOp combine_;
-};
-
-// 🔴 Bad — with vectorized inner loop
-for (int offset = 1; offset < sg_size; offset <<= 1) {
-  for (int i = 0; i < out_vec_sz; ++i) {
-    arg_t other = sycl::shift_group_left(sg, value[i], offset);
-    value[i] = combine(value[i], other);
-  }
-}
-```
-
-### Where to Check
-
-- `src/ATen/native/xpu/sycl/` — All SYCL kernel files
-- Any file using `sycl::shift_group_left` in combination with a reduction combiner
-- Reduction kernels, softmax, norm, and scan operations are common locations
-- Functors or lambdas whose body contains shift+combine — trace callers for the loop
 
 ## Files to Reference
 
