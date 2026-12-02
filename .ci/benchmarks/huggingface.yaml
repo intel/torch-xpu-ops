@@ -75,6 +75,17 @@ batch_size:
     openai/gpt-oss-20b: 8
 
 
+# Models that need torch._inductor.config.emulate_precision_casts=True to match
+# eager autocast rounding semantics. The HuggingFace harness has no per-model
+# hook for this (unlike timm_models.py), so the E2E runner sets
+# TORCHINDUCTOR_EMULATE_PRECISION_CASTS=1 for the models listed here. Without
+# it, Inductor pointwise fusion can elide a low-precision round-trip that eager
+# performs; for openai/whisper-tiny fp16 inference this shows up as
+# fail_accuracy on PVC 1100 (issue #6293).
+emulate_precision_casts:
+  - openai/whisper-tiny
+
+
 tolerance:
   higher_training:
     - MT5ForConditionalGeneration
