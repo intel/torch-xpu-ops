@@ -27,6 +27,9 @@ RUN_TYPES = ("ci", "nightly", "weekly", "acceptance", "on-demand")
 CONNECT_ATTEMPTS = 4
 PERF_DROP_RATIO = 1.1
 PERF_IMPROVE_RATIO = 0.9
+REFERENCE_MAX_AGE_DAYS = 30
+# host.gpu is "<count>x <name>"; compare by name only.
+GPU_NAME_SQL = "regexp_replace({}, '^[0-9]+x ', '')"
 KEY_COLS = (
     "run_id",
     "device_id",
@@ -528,6 +531,7 @@ def compare_runs(
     mode=None,
     model=None,
     only_diff=False,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
     """Compare target run against an explicit baseline run or latest passed reference cases in `db`."""
     _check_db(db)
@@ -547,27 +551,32 @@ def compare_runs(
                 if db == "accuracy"
                 else "strpos(rs.name, 'pass') > 0 AND t0.inductor_latency > 0"
             )
+            # Only nightly/weekly cover the full model list; other runs compare
+            # just the cases they ran.
             scope_clause = (
                 ""
                 if effective_type in ("nightly", "weekly")
-                else (
-                    "WHERE (device_id, backend_id, suite_id, dtype_id, mode_id) IN "
-                    "(SELECT DISTINCT device_id, backend_id, suite_id, dtype_id, mode_id FROM t)"
-                )
+                else f"WHERE ({join_keys}) IN (SELECT {join_keys} FROM t)"
             )
+            gpu_name = GPU_NAME_SQL.format("h.gpu")
             b_cte = (
+                f"tg AS (SELECT {GPU_NAME_SQL.format('h.gpu')} AS gpu FROM t "
+                f"LEFT JOIN host h ON h.id = t.host_id LIMIT 1), "
                 f"b_raw AS ("
                 f"SELECT DISTINCT ON (t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id) "
                 f"t0.*, r.name AS baseline_run "
                 f"FROM {db} t0 "
                 f"JOIN run r ON r.id = t0.run_id "
                 f"JOIN result rs ON rs.id = t0.result_id "
+                f"LEFT JOIN host h ON h.id = t0.host_id "
                 f"WHERE r.type = %s AND r.id != %s AND {pass_cond} "
+                f"AND r.started_at >= now() - make_interval(days => %s) "
+                f"AND ((SELECT gpu FROM tg) IS NULL OR {gpu_name} = (SELECT gpu FROM tg)) "
                 f"ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
                 f"r.started_at DESC, r.id DESC"
                 f"), b AS (SELECT * FROM b_raw {scope_clause})"
             )
-            params = [t_id, ref_type, t_id]
+            params = [t_id, ref_type, t_id, int(max_age_days)]
 
         clauses = []
         for val, col in (
@@ -681,17 +690,32 @@ def compare_runs(
     }
 
 
-def query_reference_cases(conn, db, *, run_type="ci", exclude_run=None):
+def query_reference_cases(
+    conn,
+    db,
+    *,
+    run_type="ci",
+    exclude_run=None,
+    gpu=None,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
+):
     """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for weekly)."""
     _check_db(db)
     ref_type = reference_run_type(run_type)
-    clauses = ["r.type = %s", "strpos(rs.name, 'pass') > 0"]
-    params = [ref_type]
+    clauses = [
+        "r.type = %s",
+        "strpos(rs.name, 'pass') > 0",
+        "r.started_at >= now() - make_interval(days => %s)",
+    ]
+    params = [ref_type, int(max_age_days)]
     if db == "performance":
         clauses.append("t0.inductor_latency > 0")
     if exclude_run:
         clauses.append("r.name != %s")
         params.append(exclude_run)
+    if gpu:
+        clauses.append(f"{GPU_NAME_SQL.format('h.gpu')} = {GPU_NAME_SQL.format('%s')}")
+        params.append(gpu)
     extra_cols = (
         ""
         if db == "accuracy"
@@ -712,6 +736,7 @@ def query_reference_cases(conn, db, *, run_type="ci", exclude_run=None):
         "JOIN mode m ON m.id = t0.mode_id "
         "JOIN model mo ON mo.id = t0.model_id "
         "JOIN result rs ON rs.id = t0.result_id "
+        "LEFT JOIN host h ON h.id = t0.host_id "
         f"WHERE {' AND '.join(clauses)} "
         "ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
         "r.started_at DESC, r.id DESC"
@@ -730,11 +755,25 @@ def query_reference_cases(conn, db, *, run_type="ci", exclude_run=None):
     )
 
 
-def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=None):
+def export_reference_csvs(
+    conn,
+    db,
+    *,
+    run_type="ci",
+    output_dir,
+    exclude_run=None,
+    gpu=None,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
+):
     """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`."""
     _check_db(db)
     rows = query_reference_cases(
-        conn, db, run_type=run_type, exclude_run=exclude_run
+        conn,
+        db,
+        run_type=run_type,
+        exclude_run=exclude_run,
+        gpu=gpu,
+        max_age_days=max_age_days,
     )
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -742,16 +781,17 @@ def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=No
     for row in rows:
         key = (
             row.get("device") or "xpu",
+            row.get("backend") or "inductor",
             row.get("suite"),
             row.get("dtype"),
             row.get("mode"),
         )
         grouped.setdefault(key, []).append(row)
 
-    for (dev, suite, dtype, mode), items in sorted(grouped.items()):
+    for (dev, backend, suite, dtype, mode), items in sorted(grouped.items()):
         subdir = out_root / f"inductor_{suite}_{dtype}_{mode}"
         subdir.mkdir(parents=True, exist_ok=True)
-        csv_path = subdir / f"inductor-{suite}-{dtype}-{mode}-{dev}-{db}.csv"
+        csv_path = subdir / f"{backend}-{suite}-{dtype}-{mode}-{dev}-{db}.csv"
         with open(csv_path, "w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh, lineterminator="\n")
             if db == "accuracy":
@@ -772,6 +812,7 @@ def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=No
                         "unique_graph_breaks",
                         "autograph_rewrites",
                         "cudagraph_skips",
+                        "backend",
                     ]
                 )
                 for item in items:
@@ -793,6 +834,7 @@ def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=No
                             0,
                             0,
                             0,
+                            backend,
                         ]
                     )
             else:
@@ -811,6 +853,7 @@ def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=No
                         "eager_latency",
                         "compilation_latency",
                         "compression_ratio",
+                        "backend",
                     ]
                 )
                 for item in items:
@@ -836,6 +879,7 @@ def export_reference_csvs(conn, db, *, run_type="ci", output_dir, exclude_run=No
                             eag_lat,
                             0,
                             0,
+                            backend,
                         ]
                     )
     return len(rows)
@@ -1100,6 +1144,7 @@ def _cmd_compare(args):
             mode=args.mode,
             model=args.model,
             only_diff=args.only_diff,
+            max_age_days=args.max_age_days,
         )
     except ValueError as exc:
         sys.exit(str(exc))
@@ -1118,6 +1163,8 @@ def _cmd_reference(args):
                     run_type=args.run_type,
                     output_dir=args.output,
                     exclude_run=args.exclude_run,
+                    gpu=args.gpu,
+                    max_age_days=args.max_age_days,
                 )
             except ValueError as exc:
                 sys.exit(str(exc))
@@ -1136,6 +1183,8 @@ def _cmd_reference(args):
             args.db,
             run_type=args.run_type,
             exclude_run=args.exclude_run,
+            gpu=args.gpu,
+            max_age_days=args.max_age_days,
         )
     except ValueError as exc:
         sys.exit(str(exc))
@@ -1296,6 +1345,12 @@ def build_parser():
     )
     _add_case_filter_args(p_cmp, result_flag=None)
     p_cmp.add_argument("--only-diff", action="store_true")
+    p_cmp.add_argument(
+        "--max-age-days",
+        type=int,
+        default=REFERENCE_MAX_AGE_DAYS,
+        help="ignore reference cases older than this (default reference only)",
+    )
     p_cmp.add_argument("--format", choices=("json", "tsv"), default="json")
     p_cmp.set_defaults(func=_cmd_compare)
 
@@ -1306,6 +1361,15 @@ def build_parser():
     p_ref.add_argument("--db", choices=(*DBS, "all"), default="all")
     p_ref.add_argument("--run-type", choices=RUN_TYPES, default="ci")
     p_ref.add_argument("--exclude-run", help="exclude target run name from reference")
+    p_ref.add_argument(
+        "--gpu", help="only use reference runs on this GPU (host.gpu, count prefix ignored)"
+    )
+    p_ref.add_argument(
+        "--max-age-days",
+        type=int,
+        default=REFERENCE_MAX_AGE_DAYS,
+        help="ignore reference runs older than this",
+    )
     p_ref.add_argument(
         "--output",
         type=Path,

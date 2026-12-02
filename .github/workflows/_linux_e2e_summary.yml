@@ -21,7 +21,8 @@ defaults:
 
 jobs:
   summary:
-    runs-on: ${{ vars.E2E_DB_RUNNER || 'xpu-e2e-db' }}
+    # Fork PR code must not run on the runner that hosts the E2E database.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-24.04' || (vars.E2E_DB_RUNNER || 'xpu-e2e-db') }}
     permissions:
       actions: read
       contents: read
@@ -33,6 +34,7 @@ jobs:
       E2E_DB_PORT: ${{ vars.E2E_DB_PORT || '5432' }}
       E2E_DB_USER: ${{ vars.E2E_DB_USER || 'e2e_loader' }}
       E2E_DB_PASSWORD: ${{ secrets.E2E_DB_PASSWORD }}
+      E2E_ENV_KEY: ${{ secrets.E2E_ENV_KEY }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -53,6 +55,10 @@ jobs:
           mkdir target/
           cd target/
           gh --repo ${GITHUB_REPOSITORY} run download ${GITHUB_RUN_ID} -p "Inductor-*-XPU-E2E-*"
+          env_enc="$(find Inductor-*-XPU-E2E-*/ -maxdepth 1 -name e2e-env.json.enc |sort -V |head -n 1)"
+          if [ -n "${env_enc}" ];then
+            cp "${env_enc}" ../target-env.json.enc
+          fi
           find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
                   while read line; do rsync -az $line/ $(basename $line)/; done
           rm -rf Inductor-*-XPU-E2E-* || true
@@ -67,16 +73,33 @@ jobs:
             *) run_type=ci ;;
           esac
           echo "E2E_RUN_TYPE=${run_type}" >> "${GITHUB_ENV}"
+          # Reference must come from the same GPU model as the target.
+          gpu=""
+          if [ -f target-env.json.enc ] && [ -n "${E2E_ENV_KEY}" ];then
+            gpu="$(openssl enc -d -aes-256-cbc -pbkdf2 -pass env:E2E_ENV_KEY -in target-env.json.enc |\
+              python -c 'import json,re,sys; g=(json.load(sys.stdin).get("host") or {}).get("gpu") or ""; print(re.sub(r"^[0-9]+x ", "", g))' || true)"
+          fi
+          case "${gpu}" in
+            *Arc*|*B60*|*B70*|*B580*) saved_ref=.github/ci_expected_accuracy/bmg ;;
+            *) saved_ref=.github/ci_expected_accuracy/rolling ;;
+          esac
+          if [ -d "${saved_ref}" ];then
+            echo "E2E_SAVED_REF=${saved_ref}" >> "${GITHUB_ENV}"
+          fi
           if [ -z "${E2E_DB_PASSWORD}" ];then
             echo "::warning::E2E_DB_PASSWORD is not available, skip DB reference export"
             exit 0
           elif [[ "${E2E_DB_HOST}" == /* ]] && [ ! -S "${E2E_DB_HOST}/.s.PGSQL.${E2E_DB_PORT}" ];then
             echo "::warning::E2E database socket not found, skip DB reference export"
             exit 0
+          elif [ -z "${gpu}" ];then
+            echo "::warning::Target GPU is unknown, skip DB reference export"
+            exit 0
           fi
           python .github/scripts/e2e_db/db.py reference \
             --run-type "${run_type}" \
             --exclude-run "${GITHUB_RUN_ID}" \
+            --gpu "${gpu}" \
             --output baseline/
       - name: Get summary
         id: summary
@@ -87,6 +110,7 @@ jobs:
             python .github/scripts/e2e_results.py \
               --target ./target \
               --baseline ./baseline \
+              ${E2E_SAVED_REF:+--saved-ref "${E2E_SAVED_REF}"} \
               --run-type "${E2E_RUN_TYPE:-ci}"
             if [ -e e2e-test-result.html ];then
               cat e2e-test-result.html >> "${GITHUB_STEP_SUMMARY}"
@@ -124,9 +148,5 @@ jobs:
         if: ${{ ! cancelled() }}
         run: |
           if [ -f e2e_verdict.json ];then
-            python .github/scripts/e2e_results.py \
-              --target ./target \
-              --baseline ./baseline \
-              --run-type "${E2E_RUN_TYPE:-ci}" \
-              --check
+            python -c 'import json,sys; sys.exit(0 if json.load(open("e2e_verdict.json"))["passed"] else 1)'
           fi

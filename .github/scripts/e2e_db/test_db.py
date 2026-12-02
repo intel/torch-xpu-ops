@@ -512,7 +512,7 @@ class TestReadUpdateDelete(unittest.TestCase):
                 exclude_run="ci-1",
             )
             self.assertEqual(n_acc, 1)
-            self.assertEqual(cur_acc.queries[0][1], ["nightly", "ci-1"])
+            self.assertEqual(cur_acc.queries[0][1], ["nightly", 30, "ci-1"])
             acc_csv = (
                 Path(tmp)
                 / "inductor_huggingface_bfloat16_inference"
@@ -820,11 +820,13 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
                         str(saved_dir),
                         "--out",
                         str(out_dir),
+                        "--run-type",
+                        "nightly",
                         "--check",
                     ]
                 )
             self.assertEqual(rc, 1)
-            self.assertIn("e2e_failed=7", gh_env_file.read_text(encoding="utf-8"))
+            self.assertIn("e2e_failed=1", gh_env_file.read_text(encoding="utf-8"))
             self.assertIn(
                 "performance_regression=1", gh_out_file.read_text(encoding="utf-8")
             )
@@ -868,6 +870,46 @@ class TestE2EResultsCheckAndReport(unittest.TestCase):
             html_report = (out_dir / "e2e_report.html").read_text(encoding="utf-8")
             self.assertIn("Overview &amp; Priority Report", html_report)
             self.assertIn("UR_RESULT_ERROR_DEVICE_LOST", html_report)
+
+            # CI only compares cases it ran: m_reg_null / p_null are not regressions.
+            with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                ci = results_mod.run_check_and_report(
+                    target_dir,
+                    ref_dir,
+                    saved_ref_dir=saved_dir,
+                    run_type="ci",
+                    out_dir=root / "ci_out",
+                )
+            self.assertEqual(ci["acc_regressions"], 2)
+            self.assertEqual(ci["perf_failed"], 1)
+            self.assertEqual(ci["perf_drops"], 2)
+            self.assertFalse(ci["passed"])
+
+            # Latency drops alone only warn.
+            drops_target = root / "drops_target"
+            drops_ref = root / "drops_ref"
+            drops_target.mkdir()
+            drops_ref.mkdir()
+            name = "inductor-huggingface-bfloat16-inference-xpu-performance.csv"
+            header = "dev,name,batch_size,suite,dtype,mode,scenario,status,speedup,abs_latency,eager_latency\n"
+            (drops_target / name).write_text(
+                header + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.2,12.5,15.0\n",
+                encoding="utf-8",
+            )
+            (drops_ref / name).write_text(
+                header + "xpu,p_drop,4,huggingface,bfloat16,inference,performance,pass,1.5,10.0,15.0\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+                drops = results_mod.run_check_and_report(
+                    drops_target,
+                    drops_ref,
+                    saved_ref_dir=saved_dir,
+                    run_type="ci",
+                    out_dir=root / "drops_out",
+                )
+            self.assertEqual(drops["perf_drops"], 1)
+            self.assertTrue(drops["passed"])
             self.assertIn("TimeoutError: benchmark timed out after 600s", html_report)
 
     def test_e2e_results_check_passes_when_only_expected_failures_and_improvements(self):

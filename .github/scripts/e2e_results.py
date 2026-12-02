@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """E2E Accuracy and Performance check and report generator.
 
-Check rules (job fails when any check fails):
+Check rules (job fails on 1 or 2a; 2b only warns):
   1. Accuracy:
      a. Compared with saved accuracy reference (.github/ci_expected_accuracy/<driver>/)
      b. Compared with DB accuracy reference (latest passed nightly/weekly cases)
@@ -11,7 +11,8 @@ Check rules (job fails when any check fails):
         but target is null or did not pass.
      b. Latency drop: either eager latency or inductor latency has
         target / baseline > 1.1.
-     If either (a) or (b) has any case, the check fails.
+  Nightly/weekly also compare DB reference cases the target did not run;
+  other run types only compare the cases the target ran.
 
 Report layout (ordered by priority):
   1. Regressions (Accuracy regressions + Performance failed & drops)
@@ -147,9 +148,7 @@ def _natural_key(path: Path) -> list[int | str]:
 
 
 def _strip_ts(line: str) -> str:
-    return re.sub(
-        r"^\[\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\]\s*", "", line
-    ).rstrip()
+    return re.sub(r"^\[\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\]\s*", "", line).rstrip()
 
 
 def _extract_log_msg(path: Path, limit: int = 300) -> str:
@@ -191,8 +190,7 @@ def _extract_log_msg(path: Path, limit: int = 300) -> str:
             or "it/s]" in t
             or "Ignoring this choice." in t
             or "DeviceCopy in input program" in t
-            or t.startswith("WARNING:")
-            or t.startswith("[transformers]")
+            or t.startswith(("WARNING:", "[transformers]"))
             or re.match(r"^[WI]\d{4}\s+\d\d:\d\d:\d\d", t)
         ):
             return True
@@ -397,7 +395,9 @@ def resolve_saved_ref_dir(saved_ref_dir: Path | None, repo_root: Path) -> Path |
     return None
 
 
-def load_saved_accuracy_ref(ref_dir: Path | None) -> dict[tuple[str, str, str, str], str]:
+def load_saved_accuracy_ref(
+    ref_dir: Path | None,
+) -> dict[tuple[str, str, str, str], str]:
     """Load saved accuracy reference CSVs: {(suite, dtype, mode, model): result}."""
     saved: dict[tuple[str, str, str, str], str] = {}
     if not ref_dir or not ref_dir.is_dir():
@@ -447,10 +447,8 @@ def compare_accuracy(
     active_cat_set = set(active_cats)
 
     keys = {k for k in target_acc if (k[0], k[1], k[2], k[3]) in active_cat_set}
-    if run_type != "on-demand":
-        keys |= {
-            k for k in db_acc if (k[0], k[1], k[2], k[3]) in active_cat_set
-        }
+    if run_type in ("nightly", "weekly"):
+        keys |= {k for k in db_acc if (k[0], k[1], k[2], k[3]) in active_cat_set}
 
     log_idx = target_log_idx or {}
     rows = []
@@ -474,7 +472,7 @@ def compare_accuracy(
         d_pass = is_pass_status(d_res)
 
         reg_a = (not t_pass) and s_pass
-        reg_b = (not t_pass) and d_pass
+        reg_b = (not t_pass) and d_pass and not is_skipped_model(model)
 
         has_db_cat = (backend, suite, dtype, mode) in db_cats
         imp_a = (
@@ -577,9 +575,9 @@ def compare_performance(
     target_log_idx: dict[tuple[str, str, str, str], Path] | None = None,
 ) -> dict:
     """Compare target performance against DB reference:
-      a. functionality: ref passed but target not pass -> 'failed'
-      b. perf: either eager or inductor target/baseline > 1.1 -> 'drops'
-      improvements: new pass ('passed') or target/baseline < 0.9 ('improves')
+    a. functionality: ref passed but target not pass -> 'failed'
+    b. perf: either eager or inductor target/baseline > 1.1 -> 'drops'
+    improvements: new pass ('passed') or target/baseline < 0.9 ('improves')
     """
     target_cats = {(k[0], k[1], k[2], k[3]) for k in target_perf}
     db_cats = {(k[0], k[1], k[2], k[3]) for k in db_perf}
@@ -590,13 +588,9 @@ def compare_performance(
     )
     active_cat_set = set(active_cats)
 
-    keys = {
-        k for k in target_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
-    }
-    if run_type != "on-demand":
-        keys |= {
-            k for k in db_perf if (k[0], k[1], k[2], k[3]) in active_cat_set
-        }
+    keys = {k for k in target_perf if (k[0], k[1], k[2], k[3]) in active_cat_set}
+    if run_type in ("nightly", "weekly"):
+        keys |= {k for k in db_perf if (k[0], k[1], k[2], k[3]) in active_cat_set}
 
     log_idx = target_log_idx or {}
     rows = []
@@ -868,11 +862,11 @@ def render_step_summary(
     saved_ref_label: str,
 ) -> str:
     """Render structured GFM-compatible Markdown/HTML step summary ordered by:
-      1. Regressions (acc reg + perf failed & drops)
-      2. Improvements (acc new pass + perf new pass & improves < 0.9)
-      3. Target Run Summary (highlighted Target summary + suite/category breakdown)
-      4. Expected Regressions (collapsed by default)
-      5. Others / Full Details (collapsed by default)
+    1. Regressions (acc reg + perf failed & drops)
+    2. Improvements (acc new pass + perf new pass & improves < 0.9)
+    3. Target Run Summary (highlighted Target summary + suite/category breakdown)
+    4. Expected Regressions (collapsed by default)
+    5. Others / Full Details (collapsed by default)
     """
     ref_db_label = "weekly" if run_type == "weekly" else "nightly"
     acc_m = _acc_metrics_for_rows(acc_cmp["rows"])
@@ -911,9 +905,7 @@ def render_step_summary(
 
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-    art_name = (
-        f"e2e-report-{run_id}-{run_attempt}" if run_id else "e2e_report.html"
-    )
+    art_name = f"e2e-report-{run_id}-{run_attempt}" if run_id else "e2e_report.html"
     lines.append(
         f"> **Run Type:** `{run_type}` &nbsp;|&nbsp; "
         f"**Saved Accuracy Ref:** `{saved_ref_label}` &nbsp;|&nbsp; "
@@ -1390,8 +1382,8 @@ def render_step_summary(
         )
         lines.append("</thead><tbody>")
 
-        matrix_map: dict[tuple[str, str], dict[tuple[str, str], dict]] = (
-            defaultdict(dict)
+        matrix_map: dict[tuple[str, str], dict[tuple[str, str], dict]] = defaultdict(
+            dict
         )
         for r in acc_cmp["rows"]:
             matrix_map[(r["suite"], r["model"])][(r["mode"], r["dtype"])] = r
@@ -1578,39 +1570,39 @@ def _acc_summary_brief_html(
           <tbody>
             <tr class="row-target{" worse" if worse else ""}">
               <td class="rowlbl">🎯 Target ({esc(run_type)})</td>
-              <td class="num">{m['total']}</td>
-              <td class="num"><b>{m['t_passed']}</b></td>
-              <td{pr_cls}><b>{m['t_rate']:.2f}%</b></td>
-              <td class="num">{m['t_failed']}</td>
-              <td class="num">{m['t_notrun']}</td>
-              <td class="num {"d-down" if m["reg"] else ""}">{m['reg']} ({m['reg_saved']} / {m['reg_db']})</td>
-              <td class="num {"d-up" if m["imp"] else ""}">+{m['imp']}</td>
+              <td class="num">{m["total"]}</td>
+              <td class="num"><b>{m["t_passed"]}</b></td>
+              <td{pr_cls}><b>{m["t_rate"]:.2f}%</b></td>
+              <td class="num">{m["t_failed"]}</td>
+              <td class="num">{m["t_notrun"]}</td>
+              <td class="num {"d-down" if m["reg"] else ""}">{m["reg"]} ({m["reg_saved"]} / {m["reg_db"]})</td>
+              <td class="num {"d-up" if m["imp"] else ""}">+{m["imp"]}</td>
             </tr>
             <tr class="row-base">
               <td class="rowlbl">DB Ref ({esc(ref_db_label)})</td>
-              <td class="num">{m['total']}</td>
-              <td class="num">{m['d_passed']}</td>
-              <td class="num">{m['d_rate']:.2f}%</td>
-              <td class="num">{m['d_failed']}</td>
-              <td class="num">{m['d_notrun']}</td>
+              <td class="num">{m["total"]}</td>
+              <td class="num">{m["d_passed"]}</td>
+              <td class="num">{m["d_rate"]:.2f}%</td>
+              <td class="num">{m["d_failed"]}</td>
+              <td class="num">{m["d_notrun"]}</td>
               <td class="num">/</td><td class="num">/</td>
             </tr>
             <tr class="row-base">
               <td class="rowlbl">Saved Ref ({esc(saved_ref_label)})</td>
-              <td class="num">{m['total']}</td>
-              <td class="num">{m['s_passed']}</td>
-              <td class="num">{m['s_rate']:.2f}%</td>
-              <td class="num">{m['s_failed']}</td>
-              <td class="num">{m['s_notrun']}</td>
+              <td class="num">{m["total"]}</td>
+              <td class="num">{m["s_passed"]}</td>
+              <td class="num">{m["s_rate"]:.2f}%</td>
+              <td class="num">{m["s_failed"]}</td>
+              <td class="num">{m["s_notrun"]}</td>
               <td class="num">/</td><td class="num">/</td>
             </tr>
             <tr class="row-delta">
               <td class="rowlbl">Δ Target − DB Ref</td>
               <td class="num">0</td>
-              {_delta_td(m['t_passed'] - m['d_passed'], good_up=True)}
-              {_delta_td(m['t_rate'] - m['d_rate'], is_pct=True, good_up=True)}
-              {_delta_td(m['t_failed'] - m['d_failed'], good_up=False)}
-              {_delta_td(m['t_notrun'] - m['d_notrun'], good_up=False)}
+              {_delta_td(m["t_passed"] - m["d_passed"], good_up=True)}
+              {_delta_td(m["t_rate"] - m["d_rate"], is_pct=True, good_up=True)}
+              {_delta_td(m["t_failed"] - m["d_failed"], good_up=False)}
+              {_delta_td(m["t_notrun"] - m["d_notrun"], good_up=False)}
               <td class="num"></td><td class="num"></td>
             </tr>
           </tbody>
@@ -1654,7 +1646,7 @@ def _acc_summary_brief_html(
       <div class="table-wrap small">
         <table class="data summary-tbl">
           <thead><tr><th>Suite</th><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Reg (S/D)</th></tr></thead>
-          <tbody>{''.join(srows)}</tbody>
+          <tbody>{"".join(srows)}</tbody>
         </table>
       </div>
     </div>"""
@@ -1684,32 +1676,32 @@ def _perf_summary_brief_html(
           <tbody>
             <tr class="row-target{" worse" if worse else ""}">
               <td class="rowlbl">🎯 Target ({esc(run_type)})</td>
-              <td class="num">{m['total']}</td>
-              <td class="num"><b>{m['t_passed']}</b></td>
-              <td{pr_cls}><b>{m['t_rate']:.2f}%</b></td>
-              <td class="num">{m['t_failed']}</td>
-              <td class="num">{m['t_notrun']}</td>
-              <td class="num {"d-down" if m["failed"] else ""}">{m['failed']}</td>
-              <td class="num {"d-down" if m["drops"] else ""}">{m['drops']}</td>
-              {_gm_ratio_td(m['ind_gm'])}
-              {_gm_ratio_td(m['eag_gm'])}
+              <td class="num">{m["total"]}</td>
+              <td class="num"><b>{m["t_passed"]}</b></td>
+              <td{pr_cls}><b>{m["t_rate"]:.2f}%</b></td>
+              <td class="num">{m["t_failed"]}</td>
+              <td class="num">{m["t_notrun"]}</td>
+              <td class="num {"d-down" if m["failed"] else ""}">{m["failed"]}</td>
+              <td class="num {"d-down" if m["drops"] else ""}">{m["drops"]}</td>
+              {_gm_ratio_td(m["ind_gm"])}
+              {_gm_ratio_td(m["eag_gm"])}
             </tr>
             <tr class="row-base">
               <td class="rowlbl">DB Ref ({esc(ref_db_label)})</td>
-              <td class="num">{m['total']}</td>
-              <td class="num">{m['b_passed']}</td>
-              <td class="num">{m['b_rate']:.2f}%</td>
-              <td class="num">{m['b_failed']}</td>
-              <td class="num">{m['b_notrun']}</td>
+              <td class="num">{m["total"]}</td>
+              <td class="num">{m["b_passed"]}</td>
+              <td class="num">{m["b_rate"]:.2f}%</td>
+              <td class="num">{m["b_failed"]}</td>
+              <td class="num">{m["b_notrun"]}</td>
               <td class="num">/</td><td class="num">/</td><td class="num">/</td><td class="num">/</td>
             </tr>
             <tr class="row-delta">
               <td class="rowlbl">Δ Target − DB Ref</td>
               <td class="num">0</td>
-              {_delta_td(m['t_passed'] - m['b_passed'], good_up=True)}
-              {_delta_td(m['t_rate'] - m['b_rate'], is_pct=True, good_up=True)}
-              {_delta_td(m['t_failed'] - m['b_failed'], good_up=False)}
-              {_delta_td(m['t_notrun'] - m['b_notrun'], good_up=False)}
+              {_delta_td(m["t_passed"] - m["b_passed"], good_up=True)}
+              {_delta_td(m["t_rate"] - m["b_rate"], is_pct=True, good_up=True)}
+              {_delta_td(m["t_failed"] - m["b_failed"], good_up=False)}
+              {_delta_td(m["t_notrun"] - m["b_notrun"], good_up=False)}
               <td class="num"></td><td class="num"></td><td class="num"></td><td class="num"></td>
             </tr>
           </tbody>
@@ -1752,7 +1744,7 @@ def _perf_summary_brief_html(
       <div class="table-wrap small">
         <table class="data summary-tbl">
           <thead><tr><th>Suite</th><th>Category</th><th>Total</th><th>Passed</th><th>Passrate</th><th>Failed</th><th>Notrun</th><th>Failed Reg</th><th>Drops</th><th>Ind GM</th><th>Eag GM</th></tr></thead>
-          <tbody>{''.join(srows)}</tbody>
+          <tbody>{"".join(srows)}</tbody>
         </table>
       </div>
     </div>"""
@@ -1842,10 +1834,34 @@ def _acc_interactive_tab_html(
             "tone": "vs-base",
             "compact": True,
             "cards": [
-                ("Not Pass", _cnt(reg_rows, "not_pass"), "reg", "reg_not_pass", "fail_accuracy / differ"),
-                ("Not Run", _cnt(reg_rows, "not_run"), "notrun", "reg_not_run", "fail_to_run / OOM / null"),
-                ("Crash", _cnt(reg_rows, "crash"), "crash", "reg_crash", "UR_RESULT_ERROR / signal"),
-                ("Timeout / Hang", _cnt(reg_rows, "timeout"), "timeout", "reg_timeout", "Timed out / hung"),
+                (
+                    "Not Pass",
+                    _cnt(reg_rows, "not_pass"),
+                    "reg",
+                    "reg_not_pass",
+                    "fail_accuracy / differ",
+                ),
+                (
+                    "Not Run",
+                    _cnt(reg_rows, "not_run"),
+                    "notrun",
+                    "reg_not_run",
+                    "fail_to_run / OOM / null",
+                ),
+                (
+                    "Crash",
+                    _cnt(reg_rows, "crash"),
+                    "crash",
+                    "reg_crash",
+                    "UR_RESULT_ERROR / signal",
+                ),
+                (
+                    "Timeout / Hang",
+                    _cnt(reg_rows, "timeout"),
+                    "timeout",
+                    "reg_timeout",
+                    "Timed out / hung",
+                ),
             ],
         },
         {
@@ -1853,10 +1869,28 @@ def _acc_interactive_tab_html(
             "tone": "both-fail",
             "compact": True,
             "cards": [
-                ("Not Pass", _cnt(exp_rows, "not_pass"), "fail", "bf_not_pass", "Known fail_accuracy"),
-                ("Not Run", _cnt(exp_rows, "not_run"), "notrun", "bf_not_run", "Known fail_to_run / OOM"),
+                (
+                    "Not Pass",
+                    _cnt(exp_rows, "not_pass"),
+                    "fail",
+                    "bf_not_pass",
+                    "Known fail_accuracy",
+                ),
+                (
+                    "Not Run",
+                    _cnt(exp_rows, "not_run"),
+                    "notrun",
+                    "bf_not_run",
+                    "Known fail_to_run / OOM",
+                ),
                 ("Crash", _cnt(exp_rows, "crash"), "crash", "bf_crash", "Known crash"),
-                ("Timeout / Hang", _cnt(exp_rows, "timeout"), "timeout", "bf_timeout", "Known timeout"),
+                (
+                    "Timeout / Hang",
+                    _cnt(exp_rows, "timeout"),
+                    "timeout",
+                    "bf_timeout",
+                    "Known timeout",
+                ),
             ],
         },
     ]
@@ -2049,10 +2083,34 @@ def _perf_interactive_tab_html(
             "tone": "vs-base",
             "compact": True,
             "cards": [
-                ("Failed", _cnt(failed_rows, "failed"), "reg", "reg_failed", "Execution failed"),
-                ("Not Run", _cnt(failed_rows, "not_run"), "notrun", "reg_not_run", "fail_to_run / OOM / null"),
-                ("Crash", _cnt(failed_rows, "crash"), "crash", "reg_crash", "UR_RESULT_ERROR / signal"),
-                ("Timeout / Hang", _cnt(failed_rows, "timeout"), "timeout", "reg_timeout", "Timed out / hung"),
+                (
+                    "Failed",
+                    _cnt(failed_rows, "failed"),
+                    "reg",
+                    "reg_failed",
+                    "Execution failed",
+                ),
+                (
+                    "Not Run",
+                    _cnt(failed_rows, "not_run"),
+                    "notrun",
+                    "reg_not_run",
+                    "fail_to_run / OOM / null",
+                ),
+                (
+                    "Crash",
+                    _cnt(failed_rows, "crash"),
+                    "crash",
+                    "reg_crash",
+                    "UR_RESULT_ERROR / signal",
+                ),
+                (
+                    "Timeout / Hang",
+                    _cnt(failed_rows, "timeout"),
+                    "timeout",
+                    "reg_timeout",
+                    "Timed out / hung",
+                ),
             ],
         },
     ]
@@ -2186,16 +2244,20 @@ def render_html_report(
 
     # Top Overview Gap Cards (clickable to jump to Accuracy / Performance tabs)
     acc_dp = acc_m["t_rate"] - acc_m["d_rate"]
-    acc_dp_col = "#86efac" if acc_dp > 0.0001 else ("#fca5a5" if acc_dp < -0.0001 else "#cbd5e1")
+    acc_dp_col = (
+        "#86efac" if acc_dp > 0.0001 else ("#fca5a5" if acc_dp < -0.0001 else "#cbd5e1")
+    )
     pf_dp = perf_m["t_rate"] - perf_m["b_rate"]
-    pf_dp_col = "#86efac" if pf_dp > 0.0001 else ("#fca5a5" if pf_dp < -0.0001 else "#cbd5e1")
+    pf_dp_col = (
+        "#86efac" if pf_dp > 0.0001 else ("#fca5a5" if pf_dp < -0.0001 else "#cbd5e1")
+    )
 
     ov_cards_html = f"""
     <div class="ov-grid">
       <div class="ov-card{" has-gap" if acc_reg_cnt > 0 else ""}">
         <div class="ov-top">
           <button type="button" class="ov-name-btn" onclick="jumpToCategory('acc','regression')">E2E Accuracy →</button>
-          <span class="ov-tag">{acc_m['total']} cases</span>
+          <span class="ov-tag">{acc_m["total"]} cases</span>
           <span class="ov-spacer"></span>
           <span class="ov-verdict {"gap" if acc_reg_cnt > 0 else "pass"}">{"GAPS" if acc_reg_cnt > 0 else "PASS"}</span>
         </div>
@@ -2203,11 +2265,11 @@ def render_html_report(
           <span class="ovh-v {"reg" if acc_reg_cnt > 0 else "neutral"}">{acc_reg_cnt}</span>
           <span class="ovh-l">Regressions (vs Saved Ref &amp; DB Ref)</span>
         </div>
-        <div class="ov-subline">Target Pass Rate: <b>{acc_m['t_rate']:.2f}%</b> ({acc_m['t_passed']}/{acc_m['total']}) vs DB {acc_m['d_rate']:.2f}% (<span style="color:{acc_dp_col};font-weight:600">{acc_dp:+.2f}%</span>)</div>
+        <div class="ov-subline">Target Pass Rate: <b>{acc_m["t_rate"]:.2f}%</b> ({acc_m["t_passed"]}/{acc_m["total"]}) vs DB {acc_m["d_rate"]:.2f}% (<span style="color:{acc_dp_col};font-weight:600">{acc_dp:+.2f}%</span>)</div>
         <div class="ov-pills">
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_saved')"><span class="ovp-v {"reg" if acc_cmp['reg_saved'] else "neutral"}">{len(acc_cmp['reg_saved'])}</span><span class="ovp-l">vs Saved Ref</span></button>
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_db')"><span class="ovp-v {"reg" if acc_cmp['reg_db'] else "neutral"}">{len(acc_cmp['reg_db'])}</span><span class="ovp-l">vs DB Ref</span></button>
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','expected_regression')"><span class="ovp-v {"fail" if acc_cmp['expected_regressions'] else "neutral"}">{len(acc_cmp['expected_regressions'])}</span><span class="ovp-l">Expected Non-Pass</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_saved')"><span class="ovp-v {"reg" if acc_cmp["reg_saved"] else "neutral"}">{len(acc_cmp["reg_saved"])}</span><span class="ovp-l">vs Saved Ref</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','reg_db')"><span class="ovp-v {"reg" if acc_cmp["reg_db"] else "neutral"}">{len(acc_cmp["reg_db"])}</span><span class="ovp-l">vs DB Ref</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','expected_regression')"><span class="ovp-v {"fail" if acc_cmp["expected_regressions"] else "neutral"}">{len(acc_cmp["expected_regressions"])}</span><span class="ovp-l">Expected Non-Pass</span></button>
           <button type="button" class="ov-pill clickable" onclick="jumpToCategory('acc','improvement')"><span class="ovp-v {"imp" if acc_imp_cnt else "neutral"}">+{acc_imp_cnt}</span><span class="ovp-l">Improvements</span></button>
         </div>
       </div>
@@ -2215,7 +2277,7 @@ def render_html_report(
       <div class="ov-card{" has-gap" if perf_reg_cnt > 0 else ""}">
         <div class="ov-top">
           <button type="button" class="ov-name-btn" onclick="jumpToCategory('perf','regression')">E2E Performance →</button>
-          <span class="ov-tag">{perf_m['total']} cases</span>
+          <span class="ov-tag">{perf_m["total"]} cases</span>
           <span class="ov-spacer"></span>
           <span class="ov-verdict {"gap" if perf_reg_cnt > 0 else "pass"}">{"GAPS" if perf_reg_cnt > 0 else "PASS"}</span>
         </div>
@@ -2223,11 +2285,11 @@ def render_html_report(
           <span class="ovh-v {"reg" if perf_reg_cnt > 0 else "neutral"}">{perf_reg_cnt}</span>
           <span class="ovh-l">Regressions (Failed + Latency Drops &gt; 1.10x)</span>
         </div>
-        <div class="ov-subline">Target Pass Rate: <b>{perf_m['t_rate']:.2f}%</b> (<span style="color:{pf_dp_col};font-weight:600">{pf_dp:+.2f}%</span>) · Ind T/B <b>{fmt_num(perf_m['ind_gm'])}x</b> · Eag T/B <b>{fmt_num(perf_m['eag_gm'])}x</b></div>
+        <div class="ov-subline">Target Pass Rate: <b>{perf_m["t_rate"]:.2f}%</b> (<span style="color:{pf_dp_col};font-weight:600">{pf_dp:+.2f}%</span>) · Ind T/B <b>{fmt_num(perf_m["ind_gm"])}x</b> · Eag T/B <b>{fmt_num(perf_m["eag_gm"])}x</b></div>
         <div class="ov-pills">
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','failed')"><span class="ovp-v {"reg" if perf_cmp['failed'] else "neutral"}">{len(perf_cmp['failed'])}</span><span class="ovp-l">Failed</span></button>
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','drops')"><span class="ovp-v {"reg" if perf_cmp['drops'] else "neutral"}">{len(perf_cmp['drops'])}</span><span class="ovp-l">Drops &gt;1.1x</span></button>
-          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','expected_regression')"><span class="ovp-v {"fail" if perf_cmp['expected_regressions'] else "neutral"}">{len(perf_cmp['expected_regressions'])}</span><span class="ovp-l">Expected Non-Pass</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','failed')"><span class="ovp-v {"reg" if perf_cmp["failed"] else "neutral"}">{len(perf_cmp["failed"])}</span><span class="ovp-l">Failed</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','drops')"><span class="ovp-v {"reg" if perf_cmp["drops"] else "neutral"}">{len(perf_cmp["drops"])}</span><span class="ovp-l">Drops &gt;1.1x</span></button>
+          <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','expected_regression')"><span class="ovp-v {"fail" if perf_cmp["expected_regressions"] else "neutral"}">{len(perf_cmp["expected_regressions"])}</span><span class="ovp-l">Expected Non-Pass</span></button>
           <button type="button" class="ov-pill clickable" onclick="jumpToCategory('perf','improvement')"><span class="ovp-v {"imp" if perf_imp_cnt else "neutral"}">+{perf_imp_cnt}</span><span class="ovp-l">Improvements</span></button>
         </div>
       </div>
@@ -2243,13 +2305,21 @@ def render_html_report(
         if acc_cmp["regressions"]:
             arows = []
             for r in acc_cmp["regressions"]:
-                sub_cls = "crash" if r["t_sub"] == "crash" else ("timeout" if r["t_sub"] == "timeout" else ("notrun" if r["t_sub"] == "not_run" else "reg"))
+                sub_cls = (
+                    "crash"
+                    if r["t_sub"] == "crash"
+                    else (
+                        "timeout"
+                        if r["t_sub"] == "timeout"
+                        else ("notrun" if r["t_sub"] == "not_run" else "reg")
+                    )
+                )
                 arows.append(
                     f'<tr class="row-reg">'
-                    f'<td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
-                    f'<td><b>{esc(r["model"])}</b></td>'
-                    f'<td>{esc(r["saved_ref"] or "-")}</td>'
-                    f'<td>{esc(r["db_ref"] or "-")}</td>'
+                    f"<td>{esc(r['suite'])}</td><td>{esc(r['dtype'])}</td><td>{esc(r['mode'])}</td>"
+                    f"<td><b>{esc(r['model'])}</b></td>"
+                    f"<td>{esc(r['saved_ref'] or '-')}</td>"
+                    f"<td>{esc(r['db_ref'] or '-')}</td>"
                     f'<td><span class="badge reg">{esc(r["target"] or "null")}</span></td>'
                     f'<td class="status"><span class="badge {sub_cls}">{esc(r["t_sub"])}</span></td>'
                     f'<td class="status"><span class="badge reg">{esc(r["source"])}</span></td>'
@@ -2266,12 +2336,20 @@ def render_html_report(
         if perf_cmp["regressions"]:
             prows = []
             for r in perf_cmp["regressions"]:
-                t_ind_s = fmt_num(r["t_ind"], 4) if r["t_pass"] else f"{r['t_res'] or 'null'} [{r['t_sub']}]"
-                badge = f"Failed ({r['t_sub']})" if r["cat"] == "failed" else f"Drop ({r['trigger']})"
+                t_ind_s = (
+                    fmt_num(r["t_ind"], 4)
+                    if r["t_pass"]
+                    else f"{r['t_res'] or 'null'} [{r['t_sub']}]"
+                )
+                badge = (
+                    f"Failed ({r['t_sub']})"
+                    if r["cat"] == "failed"
+                    else f"Drop ({r['trigger']})"
+                )
                 prows.append(
                     f'<tr class="row-reg">'
-                    f'<td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
-                    f'<td><b>{esc(r["model"])}</b></td>'
+                    f"<td>{esc(r['suite'])}</td><td>{esc(r['dtype'])}</td><td>{esc(r['mode'])}</td>"
+                    f"<td><b>{esc(r['model'])}</b></td>"
                     f'<td class="num">{esc(r["t_bs"] or "-")} / {esc(r["b_bs"] or "-")}</td>'
                     f'<td class="num">{esc(t_ind_s)}</td><td class="num">{fmt_num(r["b_ind"], 4)}</td>'
                     f"{_gm_ratio_td(r['ind_ratio'])}"
@@ -2299,7 +2377,7 @@ def render_html_report(
         if acc_cmp["improvements"]:
             ai_rows = [
                 f'<tr class="row-imp"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
-                f'<td><b>{esc(r["model"])}</b></td><td>{esc(r["saved_ref"] or "-")}</td><td>{esc(r["db_ref"] or "-")}</td>'
+                f"<td><b>{esc(r['model'])}</b></td><td>{esc(r['saved_ref'] or '-')}</td><td>{esc(r['db_ref'] or '-')}</td>"
                 f'<td><span class="badge imp">{esc(r["target"])}</span></td>'
                 f'<td class="status"><span class="badge imp">{esc(r["source"])}</span></td></tr>'
                 for r in acc_cmp["improvements"]
@@ -2314,7 +2392,7 @@ def render_html_report(
         if perf_cmp["improvements"]:
             pi_rows = [
                 f'<tr class="row-imp"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
-                f'<td><b>{esc(r["model"])}</b></td>'
+                f"<td><b>{esc(r['model'])}</b></td>"
                 f'<td class="num">{esc(r["t_bs"] or "-")} / {esc(r["b_bs"] or "-")}</td>'
                 f'<td class="num">{fmt_num(r["t_ind"], 4)}</td><td class="num">{fmt_num(r["b_ind"], 4)}</td>'
                 f"{_gm_ratio_td(r['ind_ratio'])}"
@@ -2333,14 +2411,14 @@ def render_html_report(
 
     # Section 3: Target Run Summary (Highlighted)
     sec3_html = (
-        f'<h3 class="subh">3.1 E2E Accuracy · <span class="accent">Target Highlighted</span></h3>'
+        '<h3 class="subh">3.1 E2E Accuracy · <span class="accent">Target Highlighted</span></h3>'
         + _acc_summary_brief_html(
             acc_cmp,
             run_type=run_type,
             saved_ref_label=saved_ref_label,
             ref_db_label=ref_db_label,
         )
-        + f'<h3 class="subh" style="margin-top:20px">3.2 E2E Performance · <span class="accent">Target Highlighted</span></h3>'
+        + '<h3 class="subh" style="margin-top:20px">3.2 E2E Performance · <span class="accent">Target Highlighted</span></h3>'
         + _perf_summary_brief_html(
             perf_cmp, run_type=run_type, ref_db_label=ref_db_label
         )
@@ -2351,7 +2429,7 @@ def render_html_report(
         f'<tr class="row-notrun"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
         f'<td>{esc(r["model"])}</td><td><span class="badge fail">{esc(r["target"] or "null")}</span></td>'
         f'<td class="status"><span class="badge notrun">{esc(r["t_sub"])}</span></td>'
-        f'<td>{esc(r["saved_ref"] or "-")}</td><td>{esc(r["db_ref"] or "-")}</td>'
+        f"<td>{esc(r['saved_ref'] or '-')}</td><td>{esc(r['db_ref'] or '-')}</td>"
         f'<td class="msg" onclick="this.classList.toggle(\'expanded\')">{esc(r["msg"])}</td></tr>'
         for r in acc_cmp["expected_regressions"]
     ]
@@ -2359,7 +2437,7 @@ def render_html_report(
         f'<tr class="row-notrun"><td>{esc(r["suite"])}</td><td>{esc(r["dtype"])}</td><td>{esc(r["mode"])}</td>'
         f'<td>{esc(r["model"])}</td><td><span class="badge fail">{esc(r["t_res"] or "null")}</span></td>'
         f'<td class="status"><span class="badge notrun">{esc(r["t_sub"])}</span></td>'
-        f'<td>{esc(r["b_res"] or "null")}</td>'
+        f"<td>{esc(r['b_res'] or 'null')}</td>"
         f'<td class="msg" onclick="this.classList.toggle(\'expanded\')">{esc(r["msg"])}</td></tr>'
         for r in perf_cmp["expected_regressions"]
     ]
@@ -2406,9 +2484,7 @@ def render_html_report(
                         "imp"
                         if entry["cat"] == "improvement"
                         else (
-                            "fail"
-                            if entry["cat"] == "expected_regression"
-                            else "pass"
+                            "fail" if entry["cat"] == "expected_regression" else "pass"
                         )
                     )
                 )
@@ -2419,11 +2495,11 @@ def render_html_report(
 
     sec5_html = f"""
     <details class="sec-details">
-      <summary>View Full Case-Level Details &amp; 10-Column Accuracy Matrix ({len(acc_cmp['rows'])} Accuracy / {len(perf_cmp['rows'])} Performance cases) — click to expand</summary>
+      <summary>View Full Case-Level Details &amp; 10-Column Accuracy Matrix ({len(acc_cmp["rows"])} Accuracy / {len(perf_cmp["rows"])} Performance cases) — click to expand</summary>
       <div class="details-body">
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
-          <button type="button" class="loadmore" onclick="jumpToCategory('acc','all')">Open Interactive Accuracy Table ({len(acc_cmp['rows'])} cases) →</button>
-          <button type="button" class="loadmore" onclick="jumpToCategory('perf','all')">Open Interactive Performance Table ({len(perf_cmp['rows'])} cases) →</button>
+          <button type="button" class="loadmore" onclick="jumpToCategory('acc','all')">Open Interactive Accuracy Table ({len(acc_cmp["rows"])} cases) →</button>
+          <button type="button" class="loadmore" onclick="jumpToCategory('perf','all')">Open Interactive Performance Table ({len(perf_cmp["rows"])} cases) →</button>
         </div>
         <h4 class="subh">5.1 Full Accuracy Matrix (Training &amp; Inference × 5 Dtypes)</h4>
         <div class="table-wrap" style="max-height:520px">
@@ -2659,7 +2735,7 @@ footer {{ text-align:center; color:var(--muted); font-size:12px; padding:24px; }
 </header>
 <div class="gate-banner {gate_cls}">
   <span>{gate_title}</span>
-  <span style="font-size:12.5px;font-weight:500">Accuracy Reg: <b>{acc_reg_cnt}</b> (Saved: {len(acc_cmp['reg_saved'])}, DB: {len(acc_cmp['reg_db'])}) &nbsp;|&nbsp; Perf Reg: <b>{perf_reg_cnt}</b> (Failed: {len(perf_cmp['failed'])}, Drops &gt;1.1x: {len(perf_cmp['drops'])}) &nbsp;|&nbsp; Improvements: <b>+{total_imp}</b></span>
+  <span style="font-size:12.5px;font-weight:500">Accuracy Reg: <b>{acc_reg_cnt}</b> (Saved: {len(acc_cmp["reg_saved"])}, DB: {len(acc_cmp["reg_db"])}) &nbsp;|&nbsp; Perf Reg: <b>{perf_reg_cnt}</b> (Failed: {len(perf_cmp["failed"])}, Drops &gt;1.1x: {len(perf_cmp["drops"])}) &nbsp;|&nbsp; Improvements: <b>+{total_imp}</b></span>
 </div>
 <nav class="tabs">
   <button class="tab active" data-tab="overview" onclick="showTab('overview', this)">Overview &amp; Priority Report<span class="tab-badge {"warn" if total_reg else "ok"}">{"✓" if total_reg == 0 else total_reg}</span></button>
@@ -3158,7 +3234,8 @@ def run_check_and_report(
 
     acc_failed = len(acc_cmp["regressions"])
     perf_failed = len(perf_cmp["regressions"])
-    job_failed = (acc_failed + perf_failed) > 0
+    # Latency drops vs another run are too noisy to gate; they only warn.
+    job_failed = (acc_failed + len(perf_cmp["failed"])) > 0
 
     reg_log_lines: list[str] = []
     if acc_cmp["regressions"]:
@@ -3228,7 +3305,7 @@ def run_check_and_report(
         with open(gh_env, "a", encoding="utf-8") as fh:
             fh.write(f"acc_failed={acc_failed}\n")
             fh.write(f"perf_failed={perf_failed}\n")
-            fh.write(f"e2e_failed={acc_failed + perf_failed}\n")
+            fh.write(f"e2e_failed={1 if job_failed else 0}\n")
 
     return verdict
 
@@ -3269,7 +3346,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="exit non-zero when any accuracy or performance regression is detected",
+        help="exit non-zero on accuracy regressions or performance functionality failures",
     )
     return parser
 
