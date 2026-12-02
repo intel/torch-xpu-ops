@@ -198,7 +198,7 @@ how CI ran that case, never from the failure text:
 3. Leave out what only serves CI: junit, logs, `tee`, timeouts, xdist, reruns,
    `PATH`, `PYTEST_ADDOPTS`.
 
-Allowed: `cd <dir>`, `export NAME=value`, `# comment`, and
+Allowed, POSIX-style even for a Windows run: `cd <dir>`, `export NAME=value`, `# comment`, and
 `[NAME=value ...] python -m pytest ...` or `pytest ...`; no `;&|<>`,
 backticks, `$(` or `\`; no plugin, config or file-writing pytest options;
 at most 20 lines and 2000 characters; a pytest line must contain `test_name`

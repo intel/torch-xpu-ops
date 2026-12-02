@@ -18,11 +18,14 @@ labels: ["skipped"]
 # `persistent` or `unknown` failure deliberately has no classification label.
 #
 # An issue with both `skipped` and `skipped_windows` mutes on both platforms.
-# The bot files one when a case already muted on one platform fails on the
-# other, moving the case out of the first issue. A case of such an issue is
-# struck only once it has passed on both (a pass is recorded in a hidden
-# `ut-passed` mark and dropped if the case fails there again); when every case
-# has passed on one platform, that platform's label is removed instead.
+# When cases muted on one platform fail on the other too, the bot adds the
+# other platform's label to the issue if every case it mutes fails there;
+# otherwise it moves them out into a new issue with both labels, but only out
+# of an issue it filed itself (one with the `cases:begin` marker). A case of
+# such an issue is struck only once it has passed on both (a pass is recorded
+# in a hidden `ut-passed` mark and dropped if the case fails there again);
+# when every case has passed on one platform, that platform's label is
+# removed instead.
 #
 # bot-label bmg-runner: skipped_bmg
 # bot-label windows-platform: skipped_windows

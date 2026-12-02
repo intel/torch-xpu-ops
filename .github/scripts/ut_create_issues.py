@@ -198,29 +198,47 @@ def muted_by(issues: dict[int, tuple[set[str], str]],
     return here, elsewhere
 
 
-def release(number: int, body: str, lines: list[str], to: int, platform: str,
-            work: Path) -> str:
-    """Take the lines moved to `to` out of issue `number`, closing it once it
-    has nothing left to mute. Returns its new body.
+def is_bot_filed(body: str) -> bool:
+    """Only these does the bot rewrite; a hand-written body is left alone."""
+    return CASES_BEGIN in body and CASES_END in body
 
-    Only after `to` exists, so the cases are never unmuted in between.
+
+def issue_field(number: int, field: str) -> str:
+    """One field of the issue as it is now, not as it was at the start of the run."""
+    return run(["gh", "api", f"repos/{REPO}/issues/{number}", "--jq",
+                f".{field} // \"\""]).rstrip("\n")
+
+
+def release(number: int, lines: list[str], to: int, platform: str,
+            work: Path) -> None:
+    """Take the lines moved to `to` out of bot-filed issue `number`.
+
+    Only after `to` exists, so the cases are never unmuted in between. The
+    body is re-read first: a check job may have struck or marked it since.
     """
-    rest = drop_case_lines(body, set(lines))
+    rest = drop_case_lines(issue_field(number, "body"), set(lines))
     path = work / f"issue-{number}.md"
     path.write_text(rest, encoding="utf-8")
     # REST, not `gh issue edit`: its GraphQL path fails on this repo's classic projects.
     run(["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{number}",
          "-F", f"body=@{path}"])
-    note = (f"{len(lines)} case(s) also fail on {PLATFORM_NAME[platform]} and "
-            f"moved to #{to}, which mutes them on both platforms:\n\n"
-            + "\n".join(f"- `{line}`" for line in lines))
-    if parse_cases_block(rest):
-        comment(number, note)
-    else:
-        comment(number, note + "\n\nNothing is left here to mute, so closing.")
+    comment(number, f"{len(lines)} case(s) also fail on {PLATFORM_NAME[platform]} and "
+                    f"moved to #{to}, which mutes them on both platforms:\n\n"
+                    + "\n".join(f"- `{line}`" for line in lines))
+
+
+def adopt(number: int, add: list[str], lines: list[str], platform: str) -> None:
+    """Every case issue `number` mutes also fails here: give it this platform's
+    labels rather than file a copy, so its assignee and history stay with it."""
+    run(["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{number}/labels",
+         *[arg for label in add for arg in ("-f", f"labels[]={label}")]])
+    title = issue_field(number, "title")
+    if WINDOWS_PREFIX in title:
         run(["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{number}",
-             "-f", "state=closed", "-f", "state_reason=not_planned"])
-    return rest
+             "-f", f"title={title.replace(WINDOWS_PREFIX, '', 1)}"])
+    comment(number, f"All {len(lines)} case(s) also fail on {PLATFORM_NAME[platform]}, "
+                    f"so added {', '.join(f'`{label}`' for label in add)}: this "
+                    "issue now mutes them on both platforms.")
 
 
 # --------------------------------------------------------------------------- #
@@ -730,7 +748,7 @@ def main() -> int:
     report = {"run_id": run_json["run_id"], "platform": platform,
               "dry_run": args.dry_run,
               "created": [], "skipped": [], "rejected": [], "misquoted": [],
-              "reproduce_dropped": [], "unplaced": [], "moved": []}
+              "reproduce_dropped": [], "unplaced": [], "moved": [], "adopted": []}
     report_dir = Path(args.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
@@ -774,6 +792,26 @@ def main() -> int:
     muted, elsewhere = muted_by(issues, platform)
     created: list[tuple[dict, list[int]]] = []
 
+    # An issue muting on the other platform only whose every case fails here
+    # too gets this platform's labels instead of being split or copied.
+    filed = {line for d in drafts_doc["drafts"]
+             if d.get("file") and not check_draft(d, index)[1]
+             for line in d["cases"]}
+    for source in sorted({elsewhere[line] for line in filed if line in elsewhere}):
+        live = parse_cases_block(issues[source][1])
+        if not live <= filed:
+            continue
+        runner = index[next(iter(live))]["runner_name"]
+        add = [label for label in labels_for("", runner, platform, base_labels,
+                                             extra_labels)
+               if label in SKIP_LABELS and label not in issues[source][0]]
+        report["adopted"].append({"issue": source, "labels": add, "cases": len(live)})
+        if not args.dry_run:
+            adopt(source, add, sorted(live), platform)
+        for line in live:
+            muted[line] = source
+            elsewhere.pop(line, None)
+
     for draft in drafts_doc.get("drafts", []):
         name = draft.get("id") or draft.get("title_text", "?")
         if not draft.get("file"):
@@ -814,15 +852,23 @@ def main() -> int:
                 report["reproduce_dropped"].append({"draft": name, "reason": problem})
                 warn(f"draft {name}: {problem}; filing without it")
 
-        # A case another platform's issue already mutes fails on both, so it is
-        # split out of that issue into one carrying both platforms' labels; 0
-        # keys the cases no other issue holds.
+        # A case another platform's issue mutes, alongside cases that do not
+        # fail here, is split out of it into one carrying both platforms'
+        # labels; 0 keys the cases no other issue holds.
         groups: dict[int, list[dict]] = {}
         for case in cases:
             groups.setdefault(elsewhere.get(case["line"], 0), []).append(case)
 
         numbers: list[int] = []
         for source, group in sorted(groups.items()):
+            if source and not is_bot_filed(issues[source][1]):
+                report["skipped"].append(
+                    {"draft": name,
+                     "reason": f"{len(group)} case(s) are muted on "
+                               f"{PLATFORM_NAME[other_platform(platform)]} only by "
+                               f"hand-written #{source}, which the bot does not "
+                               "rewrite; split it or label it by hand"})
+                continue
             if len(report["created"]) >= MAX_ISSUES_PER_RUN:
                 report["skipped"].append(
                     {"draft": name,
@@ -846,11 +892,13 @@ def main() -> int:
                                                 draft.get("error_case", "")))
                 collect_env = run_json["collect_env"].get(
                     cases[0]["ut_job"], "collect_env was not captured.")
+                # A drafted reproduce is POSIX-style whatever the platform.
+                fence = "bat" if platform == "windows" and reproduce.get(category) else "bash"
                 return render_body(fields, {
                     "cases": cases_section([c["line"] for c in chunk]),
                     "summary": summary,
                     "error_log": error_log,
-                    "reproduce": (f"```{'bat' if platform == 'windows' else 'bash'}\n"
+                    "reproduce": (f"```{fence}\n"
                                   f"{reproduce_for(chunk[0], reproduce, drafted)}\n```"),
                     "pytorch_version": evidence_block(
                         run_json, category, cls, cases[0].get("cls_reason", ""),
@@ -894,9 +942,7 @@ def main() -> int:
                 report["moved"].append({"draft": name, "from": source,
                                         "to": group_numbers, "cases": len(lines)})
                 if not args.dry_run:
-                    labels_of, body = issues[source]
-                    issues[source] = (labels_of, release(
-                        source, body, lines, group_numbers[0], platform, work))
+                    release(source, lines, group_numbers[0], platform, work)
             numbers += group_numbers
         if placed and numbers:
             report["created"][-1]["already_muted"] = len(placed)
@@ -942,6 +988,10 @@ def finish(report: dict, report_dir: Path) -> int:
         lines.append("")
     for item in report["skipped"]:
         lines.append(f"- Not filed, `{item['draft']}`: {item['reason']}")
+    for item in report.get("adopted", []):
+        lines.append(f"- Labelled #{item['issue']} with "
+                     + ", ".join(f"`{label}`" for label in item["labels"])
+                     + f": all {item['cases']} of its case(s) fail on both platforms")
     for item in report.get("moved", []):
         lines.append(f"- Split `{item['draft']}`: {item['cases']} case(s) failing on "
                      f"both platforms moved out of #{item['from']} into "

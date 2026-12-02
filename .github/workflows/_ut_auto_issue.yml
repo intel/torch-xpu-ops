@@ -46,7 +46,9 @@ permissions:
 
 # Neither nightly_ondemand.yml nor _linux_ut.yml declares concurrency, so two
 # attempts against the same run must serialise rather than race each other into
-# duplicate issues. Per platform: the two platforms file disjoint label sets.
+# duplicate issues. Per platform, so neither waits for the other's UT. The two
+# may still touch one issue - labelling it, or moving cases out of it - so
+# ut_create_issues.py re-reads an issue right before it edits one.
 concurrency:
   group: ut-auto-issue-${{ inputs.run_id }}-${{ inputs.platform }}
   cancel-in-progress: false

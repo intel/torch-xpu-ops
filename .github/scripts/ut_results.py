@@ -800,35 +800,43 @@ class Checker:
         """
         me = self.platform
         other = "linux" if me == "windows" else "windows"
-        lines, marks = [], set()
+        # Only the labels this runner reads: a non-BMG pass says nothing about BMG.
+        honored = ({"skipped"} if me == "linux" and "bmg" not in self.runner.lower()
+                   else set(SKIP_LABELS[me]))
+        lines, old = [], set()
         for raw in issue["body"].splitlines():
             if m := PASSED_MARK.match(raw.strip()):
-                marks.add((m.group(1), m.group(2)))
+                old.add((m.group(1), m.group(2)))
             else:
                 lines.append(raw)
-        both = {case for case in cases if (other, case) in marks}
-        marks = {(p, c) for p, c in marks if c not in both} | {(me, c) for c in cases - both}
+        both = {case for case in cases if (other, case) in old}
+        marks = {(p, c) for p, c in old if c not in both} | {(me, c) for c in cases - both}
         lines = [f"~~{line}~~" if line.strip() in both else line for line in lines]
+        live = set(live_case_lines(lines))
+        drop = (sorted(labels & honored)
+                if live and live <= {c for p, c in marks if p == me} else [])
+        if not both and not drop and marks == old:
+            print(f"ℹ️  Shared issue #{issue_id}: these passes are already recorded")
+            return
 
         where = f" in{run_url or ' nightly testing'}"
-        live = set(live_case_lines(lines))
-        all_passed = bool(live) and live <= {c for p, c in marks if p == me}
+        newly = cases - both - {c for p, c in old if p == me}
         notes = []
         if both:
             notes.append(f"✅ {' '.join(sorted(both))} passed on both Linux and "
                          f"Windows{where}, so it is struck.")
-        if cases - both:
-            notes.append(f"✅ {' '.join(sorted(cases - both))} passed on "
+        if newly:
+            notes.append(f"✅ {' '.join(sorted(newly))} passed on "
                          f"{PLATFORM_NAME[me]}{where}. ⏳ Not yet passed on "
                          f"{PLATFORM_NAME[other]}"
-                         + ("." if all_passed else ", so it stays muted on both."))
-        drop: list[str] = []
-        if all_passed:
-            drop = sorted(labels & set(SKIP_LABELS[me]))
-            # No longer shared: what already passed on the other platform is done.
-            done = {c for p, c in marks if p == other}
-            lines = [f"~~{line}~~" if line.strip() in done else line for line in lines]
-            marks = set()
+                         + ("." if drop else ", so it stays muted on both."))
+        remaining = labels - set(drop)
+        if drop:
+            if not all(remaining & set(names) for names in SKIP_LABELS.values()):
+                # No longer shared: what already passed on the other platform is done.
+                done = {c for p, c in marks if p == other}
+                lines = [f"~~{line}~~" if line.strip() in done else line for line in lines]
+                marks = set()
             notes.append(f"All cases pass on {PLATFORM_NAME[me]}, so removed "
                          + ", ".join(f"`{name}`" for name in drop)
                          + f"; still muted on {PLATFORM_NAME[other]}.")
@@ -847,10 +855,11 @@ class Checker:
             gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_id}/labels/{name}")
         if drop:
             title = issue["title"].replace(WINDOWS_PREFIX, "")
-            if me == "linux":
+            if not remaining & set(SKIP_LABELS["linux"]):
                 title = (title.replace(TITLE_PREFIX, TITLE_PREFIX + WINDOWS_PREFIX, 1)
                          if title.startswith(TITLE_PREFIX) else WINDOWS_PREFIX + title)
-            gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{issue_id}", "-f", f"title={title}")
+            if title != issue["title"]:
+                gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{issue_id}", "-f", f"title={title}")
         gh("--repo", REPO, "issue", "comment", issue_id, "--body", "\n\n".join(notes))
         print(f"✅ Updated shared issue #{issue_id}")
 
