@@ -24,6 +24,8 @@ packages=(
     numactl pciutils clinfo
     # Compiler toolchain for Inductor / Triton / C++ extensions
     make "gcc-${GCC_VERSION}" "g++-${GCC_VERSION}"
+    # Triton locates the dpclang SYCL runtime via pkg-config (sycl-dpcpp-N.pc)
+    pkg-config
     # Runtime shared libraries for OpenCV in UT/E2E
     libgl1 libglib2.0-0
 )
