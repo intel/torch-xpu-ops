@@ -317,7 +317,7 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/_linux_reproducer.yml
     with:
-      runner: build
+      runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
       pr_body_cmd: ${{ needs.preci-lint-check.outputs.pr_body_cmd }}

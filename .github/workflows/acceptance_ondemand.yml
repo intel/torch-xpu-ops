@@ -274,7 +274,7 @@ jobs:
       - name: Download target E2E logs
         uses: actions/download-artifact@v8
         with:
-          pattern: 'Inductor-*-LTS2-XPU-E2E-Data-*-target'
+          pattern: 'Inductor-*-BMG-XPU-E2E-Data-*-target'
           path: ${{ github.workspace }}/results/target/e2e
 
       - name: Download target UT logs
@@ -286,7 +286,7 @@ jobs:
       - name: Download baseline E2E logs
         uses: actions/download-artifact@v8
         with:
-          pattern: 'Inductor-*-LTS2-XPU-E2E-Data-*-baseline'
+          pattern: 'Inductor-*-BMG-XPU-E2E-Data-*-baseline'
           path: ${{ github.workspace }}/results/baseline/e2e
 
       - name: Download baseline UT logs

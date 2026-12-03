@@ -359,29 +359,7 @@ process_performance() {
         performance_regression=1
     fi
 
-    update_best_performance "$results_dir" "$reference_dir"
-}
-
-update_best_performance() {
-    local results_dir="$1" reference_dir="$2"
-    local best_file="$results_dir/best.csv"
-    local output_file="${GITHUB_OUTPUT:-/dev/null}"
-
-    cp "$reference_dir/best.csv" "$best_file" 2>/dev/null || true
-
-    python "$SCRIPT_DIR/calculate_best_perf.py" \
-        --new "$results_dir" \
-        --best "$best_file" \
-        --device PVC1100 \
-        --os "${OS_PRETTY_NAME:-}" \
-        --driver "${DRIVER_VERSION:-}" \
-        --oneapi "${BUNDLE_VERSION:-}" \
-        --gcc "${GCC_VERSION:-}" \
-        --python "${python:-}" \
-        --pytorch "${TORCH_BRANCH_ID:-}/${TORCH_COMMIT_ID:-}" \
-        --torch-xpu-ops "${TORCH_XPU_OPS_COMMIT:-${GITHUB_SHA:-}}" || true
-
-    echo "performance_regression=$performance_regression" >> "$output_file"
+    echo "performance_regression=$performance_regression" >> "${GITHUB_OUTPUT:-/dev/null}"
 }
 
 # Report Generation

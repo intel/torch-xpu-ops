@@ -29,7 +29,7 @@ on:
       runner:
         type: string
         default: ''
-        description: Linux test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml
+        description: Linux BMG test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml
       ut:
         type: string
         default: ''
