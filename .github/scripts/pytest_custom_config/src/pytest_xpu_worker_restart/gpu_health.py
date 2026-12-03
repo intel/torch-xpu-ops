@@ -24,6 +24,15 @@ _PROBE = (
 )
 DEFAULT_RECOVERY_WAITS = (0.0, 30.0, 90.0)
 DEFAULT_PROBE_TIMEOUT = 120.0
+DEFAULT_MAX_CONSECUTIVE_CRASHES = 10
+
+
+def max_consecutive_crashes():
+    """Crashes in a row (no passing case between) after which a GPU goes offline."""
+    try:
+        return max(1, int(os.environ.get("XPU_GPU_MAX_CRASHES", DEFAULT_MAX_CONSECUTIVE_CRASHES)))
+    except ValueError:
+        return DEFAULT_MAX_CONSECUTIVE_CRASHES
 
 
 def recovery_waits():

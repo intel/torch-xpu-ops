@@ -26,6 +26,7 @@ if "pytest" not in sys.modules:
         fake_pytest.hookimpl = lambda **_kw: (lambda fn: fn)  # type: ignore[attr-defined]
         sys.modules["pytest"] = fake_pytest
 
+import run_upstream_ut  # noqa: E402
 import ut_results  # noqa: E402
 from pytest_xpu_worker_restart import gpu_health  # noqa: E402
 from pytest_xpu_worker_restart import plugin as restart_plugin  # noqa: E402
@@ -217,6 +218,55 @@ class BenchmarkRunnerCrashRecoveryTests(unittest.TestCase):
         self.assertEqual(failed, 4)
         # Model0 was put back for a rerun, so it is not run either.
         self.assertEqual(len(events["not_run"]), 4)
+
+    def test_gpu_killing_every_task_goes_offline_even_if_probes_pass(self) -> None:
+        def fake_run_single(task, card, **_kwargs):
+            if card == 0:
+                return -9, False, "killed", "UR_RESULT_ERROR"
+            time.sleep(0.01)
+            return 0, True, "pass", None
+
+        with mock.patch.dict(os.environ, {"XPU_GPU_MAX_CRASHES": "2"}):
+            failed, events = self._run_all(fake_run_single, healthy=lambda _c: True, n_tasks=8)
+        self.assertEqual(failed, 0)
+        (offline,) = events["gpu_offline"]
+        self.assertEqual(offline["card"], 0)
+        self.assertIn("in a row", offline["detail"])
+
+
+class PluginGpuCrashCapTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        restart_plugin._offline_cards.clear()
+        restart_plugin._crash_streak.clear()
+        restart_plugin._events.clear()
+
+    def test_crash_loop_offlines_gpu_without_probing_and_pass_resets(self) -> None:
+        node = types.SimpleNamespace(gateway=types.SimpleNamespace(
+            id="gw3", spec=types.SimpleNamespace(env={"ZE_AFFINITY_MASK": "3"})))
+        healthy = {"card": "3", "healthy": True, "recovered": False, "attempts": 1, "detail": "ok"}
+        with (
+            mock.patch.dict(os.environ, {"XPU_GPU_MAX_CRASHES": "3"}),
+            mock.patch.object(restart_plugin.gpu_health, "check_gpu", return_value=healthy) as probe,
+            mock.patch.object(sys.stderr, "write"),
+        ):
+            restart_plugin._check_node_gpus(node)
+            restart_plugin._crash_streak.pop("3")  # a passing case on GPU 3
+            for _ in range(2):
+                restart_plugin._check_node_gpus(node)
+            self.assertNotIn("3", restart_plugin._offline_cards)
+            restart_plugin._check_node_gpus(node)
+        self.assertIn("3", restart_plugin._offline_cards)
+        self.assertEqual(probe.call_count, 3)
+
+
+class RunUpstreamUtTests(unittest.TestCase):
+    def test_single_worker_keeps_default_device_unless_gpus_given(self) -> None:
+        env = {"ZE_AFFINITY_MASK": "0,1,2,3", "PYTEST_ADDOPTS": "-n 4 --dist worksteal -v"}
+        serial_env, args = run_upstream_ut.single_worker(env)
+        self.assertEqual(serial_env["ZE_AFFINITY_MASK"], "0,1,2,3")
+        self.assertEqual(args[:2], ["-n", "1"])
+        dist_env, _ = run_upstream_ut.single_worker(env, ["4", "5"])
+        self.assertEqual(dist_env["ZE_AFFINITY_MASK"], "4,5")
 
 
 class GpuHealthTests(unittest.TestCase):
