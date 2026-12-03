@@ -325,11 +325,11 @@ jobs:
         suite: [huggingface, timm_models, torchbench]
         scenario: [accuracy, performance]
         include:
-          - suite: kpi_models
+          - suite: key_models
             scenario: performance
     uses: ./.github/workflows/_linux_e2e.yml
     with:
-      runner: ${{ matrix.suite == 'kpi_models' && 'bmg-b70' || (matrix.scenario == 'performance' && 'pvc-1550' || 'pvc') }}
+      runner: ${{ matrix.suite == 'key_models' && 'bmg-b70' || (matrix.scenario == 'performance' && 'pvc-1550' || 'pvc') }}
       test_type: ${{ contains(github.event.pull_request.labels.*.name, 'disable_build') && 'wheel-cicd' || 'build-cicd' }}
       pytorch: ${{ contains(github.event.pull_request.labels.*.name, 'disable_build') && 'nightly_wheel' || github.base_ref }}
       torch_xpu_ops: ${{ github.sha }}

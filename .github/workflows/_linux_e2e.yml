@@ -26,7 +26,7 @@ on:
       suite:
         type: string
         default: 'huggingface'
-        description: Dynamo benchmarks test suite. `huggingface,timm_models,torchbench,pt2e,kpi_models`. Delimiter is comma
+        description: Dynamo benchmarks test suite. `huggingface,timm_models,torchbench,pt2e,key_models`. Delimiter is comma
       dt:
         type: string
         default: 'float32'
@@ -102,7 +102,7 @@ jobs:
 
       # CICD launch
       - name: CICD Test (p0)
-        if: ${{ contains(github.event_name, 'pull_request') && inputs.suite != 'kpi_models' }}
+        if: ${{ contains(github.event_name, 'pull_request') && inputs.suite != 'key_models' }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
@@ -155,17 +155,17 @@ jobs:
 
       # Acceptance test launch
       - name: Acceptance Test (p0, ${{ inputs.suite }})
-        if: ${{ contains(inputs.test_type, 'acceptance') && inputs.suite != 'kpi_models' }}
+        if: ${{ contains(inputs.test_type, 'acceptance') && inputs.suite != 'key_models' }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
           scenario: ${{ inputs.scenario }}
           test_scope: p0
 
-      # KPI models launch, every test type
-      - name: KPI Models Test
-        if: ${{ inputs.suite == 'kpi_models' }}
-        uses: ./.github/actions/kpi-models
+      # Key models launch, every test type
+      - name: Key Models Test
+        if: ${{ inputs.suite == 'key_models' }}
+        uses: ./.github/actions/key-models
         with:
           test_scope: ${{ contains(github.event_name, 'pull_request') && 'p0' || 'full' }}
 
@@ -186,9 +186,9 @@ jobs:
             artifact_name+="-${{ inputs.category }}"
           fi
           echo "name=${artifact_name}" >> "${GITHUB_OUTPUT}"
-      # PT2E and KPI models results are not stored in the database.
+      # PT2E and Key models results are not stored in the database.
       - name: Collect test environment
-        if: ${{ ! cancelled() && inputs.suite != 'pt2e' && inputs.suite != 'kpi_models' }}
+        if: ${{ ! cancelled() && inputs.suite != 'pt2e' && inputs.suite != 'key_models' }}
         continue-on-error: true
         env:
           E2E_ENV_KEY: ${{ secrets.E2E_ENV_KEY }}
@@ -218,7 +218,7 @@ jobs:
   database:
     name: Upload results to E2E database
     needs: test
-    if: ${{ ! cancelled() && needs.test.outputs.artifact != '' && inputs.suite != 'pt2e' && inputs.suite != 'kpi_models' }}
+    if: ${{ ! cancelled() && needs.test.outputs.artifact != '' && inputs.suite != 'pt2e' && inputs.suite != 'key_models' }}
     runs-on: ${{ vars.E2E_DB_RUNNER || 'xpu-e2e-db' }}
     timeout-minutes: 30
     continue-on-error: true

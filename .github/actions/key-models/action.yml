@@ -1,5 +1,5 @@
-name: Linux KPI Models Test
-description: Benchmark the KPI models (LeRobot VLA policies) as fresh action-chunk inference, eager and compile.
+name: Linux Key Models Test
+description: Benchmark the Key models (LeRobot VLA policies) as fresh action-chunk inference, eager and compile.
 
 inputs:
   test_scope:
@@ -10,7 +10,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: KPI Models Test
+    - name: Key Models Test
       shell: bash -xe {0}
       run: |
         if [ "${{ inputs.test_scope }}" == "p0" ];then
@@ -18,9 +18,9 @@ runs:
         else
           iters=(--warmup 10 --repeats 100)
         fi
-        output_dir="${GITHUB_WORKSPACE}/pytorch/inductor_log/kpi_models"
+        output_dir="${GITHUB_WORKSPACE}/pytorch/inductor_log/key_models"
         rm -rf "${output_dir}"
         # MODEL_ONLY_NAME (job env) narrows the run to the requested models
-        python ${GITHUB_WORKSPACE}/.ci/benchmarks/kpi_models/run_kpi_models.py \
+        python ${GITHUB_WORKSPACE}/.ci/benchmarks/key_models/run_key_models.py \
           "${iters[@]}" --output-dir "${output_dir}"
         cat "${output_dir}/summary.md" >> "${GITHUB_STEP_SUMMARY}"

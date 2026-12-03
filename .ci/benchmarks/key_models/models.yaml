@@ -1,4 +1,4 @@
-# KPI models: LeRobot VLA policies timed as fresh action-chunk inference on XPU.
+# Key models: LeRobot VLA policies timed as fresh action-chunk inference on XPU.
 #
 #   name:            display name, also accepted by --models (case-insensitive)
 #   repo:            LeRobot-format checkpoint on the Hugging Face Hub

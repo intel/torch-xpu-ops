@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark the KPI models (LeRobot VLA policies) on XPU.
+"""Benchmark the Key models (LeRobot VLA policies) on XPU.
 
 Each (model, mode) runs in its own process so a crash, hang or recompile storm
 only costs that one case. A timed iteration is one fresh
@@ -10,7 +10,7 @@ latency per action chunk.
 Outputs under --output-dir:
   raw/<model>-<mode>.json       per-iteration samples and statistics
   logs/<model>-<mode>.log       worker stdout/stderr
-  kpi_models_performance.csv    one row per model with eager/compile results
+  key_models_performance.csv    one row per model with eager/compile results
   summary.md                    the same table in markdown
 """
 
@@ -68,7 +68,7 @@ def select_models(models: dict[str, dict], names: str) -> list[str]:
         if not name:
             continue
         if name.lower() not in lookup:
-            raise SystemExit(f"Unknown KPI model '{name}'. Known: {', '.join(m['name'] for m in models.values())}")
+            raise SystemExit(f"Unknown key model '{name}'. Known: {', '.join(m['name'] for m in models.values())}")
         selected.append(lookup[name.lower()])
     return list(dict.fromkeys(selected))
 
@@ -262,12 +262,12 @@ def fmt(value, digits: int = 3) -> str:
 
 
 def write_reports(rows: list[dict], args: argparse.Namespace) -> None:
-    with open(args.output_dir / "kpi_models_performance.csv", "w", newline="") as f:
+    with open(args.output_dir / "key_models_performance.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
     lines = [
-        f"### KPI models (median ms per action chunk, warmup {args.warmup}, repeats {args.repeats})",
+        f"### Key models (median ms per action chunk, warmup {args.warmup}, repeats {args.repeats})",
         "",
         "| Model | Eager | Compile | Speedup | Status |",
         "|---|---:|---:|---:|---|",
@@ -287,7 +287,7 @@ def read_results(root: Path | None) -> dict[str, dict]:
     if root is None:
         return {}
     rows = {}
-    for path in sorted(root.rglob("kpi_models_performance.csv")):
+    for path in sorted(root.rglob("key_models_performance.csv")):
         with open(path, newline="") as f:
             rows.update({row["model"]: row for row in csv.DictReader(f)})
     return rows
@@ -299,7 +299,7 @@ def compare(target_dir: Path, baseline_dir: Path | None, threshold: float) -> No
     if not target:
         return
     lines = [
-        "### KPI models (median ms per action chunk; ratio = baseline / target, < 1 is slower)",
+        "### Key models (median ms per action chunk; ratio = baseline / target, < 1 is slower)",
         "",
         "| Model | Eager | Eager baseline | Eager ratio | Compile | Compile baseline | Compile ratio | Speedup |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -360,7 +360,7 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=100)
     parser.add_argument("--timeout", type=int, default=3600, help="Seconds per (model, mode).")
-    parser.add_argument("--output-dir", type=Path, default=Path("kpi_models"))
+    parser.add_argument("--output-dir", type=Path, default=Path("key_models"))
     parser.add_argument("--compare", type=Path, metavar="TARGET_DIR",
                         help="Print a target vs --baseline markdown table instead of running.")
     parser.add_argument("--baseline", type=Path, metavar="BASELINE_DIR")
