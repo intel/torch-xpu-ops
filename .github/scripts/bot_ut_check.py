@@ -257,7 +257,7 @@ def parse_diff_tests(diff, test_files):
         class_match = re.match(r"[+ ]class\s+(\w+)", line)
         if class_match:
             current_class = class_match.group(1)
-        test_match = re.match(r"\+\s+def\s+(test_\w+)", line)
+        test_match = re.match(r"\+\s*(?:async\s+)?def\s+(test_\w+)", line)
         if test_match:
             found.append((current_file, line_no, current_class, test_match.group(1)))
         line_no += 1
@@ -283,17 +283,15 @@ def parse_test_defs(source):
     funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
     defs = {}
 
-    def visit(body):
+    def visit(body, cls=None):
         for node in body:
-            if isinstance(node, ast.ClassDef):
-                for item in node.body:
-                    if isinstance(item, funcs) and item.name.startswith("test_"):
-                        defs.setdefault(node.name, {})[item.name] = item.lineno
+            if isinstance(node, ast.ClassDef) and cls is None:
+                visit(node.body, node.name)
             elif isinstance(node, funcs) and node.name.startswith("test_"):
-                defs.setdefault(None, {})[node.name] = node.lineno
+                defs.setdefault(cls, {})[node.name] = node.lineno
             elif isinstance(node, ast.If):
-                visit(node.body)
-                visit(node.orelse)
+                visit(node.body, cls)
+                visit(node.orelse, cls)
 
     visit(tree.body)
     return defs
@@ -307,7 +305,7 @@ def fetch_file(repo, ref, path):
             "api",
             "-H",
             "Accept: application/vnd.github.raw",
-            f"repos/{repo}/contents/{quote(path, safe='/')}?ref={quote(ref)}",
+            f"repos/{repo}/contents/{quote(path, safe='/')}?ref={quote(ref, safe='')}",
         ],
         capture_output=True,
         text=True,
@@ -429,21 +427,19 @@ def _test_matches(new_test, result_keys, test_defs=None):
     mod_defs = (test_defs or {}).get(module, {})
     if ncls:
         siblings = mod_defs.get(ncls, ())
-        cls_pattern = re.compile(re.escape(ncls) + r"(?:XPU)?")
+        allowed_cls = (ncls, ncls + "XPU")
     else:
         siblings = set().union(*mod_defs.values())
-        cls_pattern = None
+        allowed_cls = None
     for key in result_keys:
         fcls, _, ftest = key.partition("::")
         if not _name_matches(ftest, ntest, siblings):
             continue
         parts = fcls.split(".")
-        if cls_pattern is None:
+        if allowed_cls is None:
             if module in parts[-2:]:
                 return True
-        elif (
-            len(parts) >= 2 and parts[-2] == module and cls_pattern.fullmatch(parts[-1])
-        ):
+        elif len(parts) >= 2 and parts[-2] == module and parts[-1] in allowed_cls:
             return True
     return False
 

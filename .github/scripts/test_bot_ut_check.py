@@ -82,9 +82,29 @@ def test_other_class_or_module_does_not_match():
     }
 
 
+def test_skipped_and_mixed_variants():
+    got = summarize(
+        ["test_cat.TestFoo::test_all_skip", "test_cat.TestFoo::test_partial_skip"],
+        passed=[f"{MOD}.TestFooXPU::test_partial_skip_xpu_float32"],
+        skipped=[
+            f"{MOD}.TestFooXPU::test_all_skip_xpu_float64",
+            f"{MOD}.TestFooXPU::test_partial_skip_xpu_float64",
+        ],
+    )
+    assert got == {
+        "test_cat.TestFoo::test_all_skip": "skipped",
+        "test_cat.TestFoo::test_partial_skip": "passed",
+    }
+
+
 def test_pytest_parametrize_variants_pass():
-    passed = [f"{MOD}.TestFoo::test_cat[0-True-xpu]"]
-    assert summarize(["test_cat.TestFoo::test_cat"], passed) == {
+    defs = {"test_cat": {"TestFoo": {"test_cat", "test_cat_out"}}}
+    passed = [f"{MOD}.TestFoo::test_cat_out[0-True-xpu]"]
+    assert summarize(["test_cat.TestFoo::test_cat"], passed, defs=defs) == {
+        "test_cat.TestFoo::test_cat": "not_run"
+    }
+    passed.append(f"{MOD}.TestFoo::test_cat[0-True-xpu]")
+    assert summarize(["test_cat.TestFoo::test_cat"], passed, defs=defs) == {
         "test_cat.TestFoo::test_cat": "passed"
     }
 
@@ -103,8 +123,9 @@ class TestInString(TestCase):
     def test_fake(self):
         pass
 '''
-    def test_cat_array_2(self, device):
-        pass
+    if True:
+        def test_cat_array_2(self, device):
+            pass
 instantiate_device_type_tests(TestFoo, globals())
 """
 
@@ -112,7 +133,7 @@ instantiate_device_type_tests(TestFoo, globals())
 def test_parse_test_defs():
     assert u.parse_test_defs(SOURCE) == {
         None: {"test_top": 1},
-        "TestFoo": {"test_cat": 4, "test_cat_array": 8, "test_cat_array_2": 14},
+        "TestFoo": {"test_cat": 4, "test_cat_array": 8, "test_cat_array_2": 15},
     }
     assert u.parse_test_defs("def broken(:") is None
 
@@ -122,6 +143,9 @@ def test_appended_test_gets_class_from_source():
         "diff --git a/test/regressions/test_cat.py b/test/regressions/test_cat.py\n"
         "--- a/test/regressions/test_cat.py\n"
         "+++ b/test/regressions/test_cat.py\n"
+        "@@ -1,3 +1,5 @@\n"
+        "+def test_top():\n"
+        "+    pass\n"
         "@@ -4,6 +4,10 @@ class TestFoo(TestCase):\n"
         "     def test_cat(self, device):\n"
         "+        def test_helper():\n"
@@ -132,12 +156,33 @@ def test_appended_test_gets_class_from_source():
     path = "test/regressions/test_cat.py"
     diff_tests = u.parse_diff_tests(diff, [path])
     assert diff_tests == [
+        (path, 1, None, "test_top"),
         (path, 5, None, "test_helper"),
         (path, 8, None, "test_cat_array"),
     ]
     new_tests, defs = u.resolve_new_tests(diff_tests, {path: SOURCE})
-    assert new_tests == ["test_cat.TestFoo::test_cat_array"]
-    passed = [f"{MOD}.TestFooXPU::test_cat_array_2_xpu"]
+    assert new_tests == ["test_cat::test_top", "test_cat.TestFoo::test_cat_array"]
+    passed = [f"{MOD}.TestFooXPU::test_cat_array_2_xpu", f"{MOD}::test_top"]
     assert summarize(new_tests, passed, defs=defs) == {
-        "test_cat.TestFoo::test_cat_array": "not_run"
+        "test_cat::test_top": "passed",
+        "test_cat.TestFoo::test_cat_array": "not_run",
+    }
+
+
+def test_source_fetch_failure_falls_back_to_diff():
+    path = "test/regressions/test_cat.py"
+    diff_tests = [
+        (path, 4, "TestFoo", "test_cat"),
+        (path, 8, None, "test_cat_array"),
+    ]
+    new_tests, defs = u.resolve_new_tests(diff_tests, {path: None})
+    assert new_tests == ["test_cat.TestFoo::test_cat", "test_cat::test_cat_array"]
+    assert defs == {}
+    passed = [
+        f"{MOD}.TestFooXPU::test_cat_xpu",
+        f"{MOD}.TestFooXPU::test_cat_array_xpu",
+    ]
+    assert summarize(new_tests, passed, defs=defs) == {
+        "test_cat.TestFoo::test_cat": "passed",
+        "test_cat::test_cat_array": "passed",
     }
