@@ -26,6 +26,18 @@ test_shapes = [
 
 
 class TestLoopsKernel(TestCase):
+    def test_add_cpu_scalar_partial_tile(self):
+        x = torch.arange(2049, dtype=torch.float32)
+        x_xpu = x.xpu()
+        scalar = torch.tensor(2.0)
+        self.assertEqual(torch.add(x_xpu, scalar, alpha=3).cpu(), x + 6)
+        self.assertEqual(torch.add(scalar, x_xpu, alpha=3).cpu(), 2 + 3 * x)
+
+    def test_add_broadcast_partial_tile(self):
+        x = torch.arange(257 * 4, dtype=torch.float32).view(257, 4)
+        row = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
+
     def _test_loops(self, dtype=torch.float):
         for shape in test_shapes:
             if len(shape) == 2:
