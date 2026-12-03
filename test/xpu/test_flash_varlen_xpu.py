@@ -153,6 +153,13 @@ class TestFlashVarlen(TestCase):
         # Causal is bottom-right per document. lq > lk leaves fully masked rows.
         self._run(device, [5, 300, 64], lens_k=[17, 300, 30], is_causal=is_causal)
 
+    @parametrize("is_causal", [False, True])
+    def test_doc_without_keys(self, device, is_causal):
+        # One document has queries but no keys while max_seqlen_k > 0, so the
+        # host does not short-circuit: its rows must still get out = 0, lse = +inf.
+        self._run(device, [5, 10], lens_k=[0, 20], is_causal=is_causal)
+        self._run(device, [5, 300, 7], lens_k=[17, 0, 30], is_causal=is_causal)
+
     def test_decode_one_query(self, device):
         # max_seqlen_q == 1 turns causal off, as in FA2.
         self._run(device, [1, 1, 1], lens_k=[50, 200, 1])

@@ -265,10 +265,11 @@ class XeFMHAFwdKernel {
           : seq_len_kv;
       const int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
 
-      // Optimization - Skip the main loop when the causal mask rejects every
-      // column of this tile. The epilogue still runs, so that O and LSE are
-      // written for these rows instead of being left uninitialized.
-      const bool fully_masked = CollectiveMainloop::CausalMask && seq_len == 0;
+      // Skip the main loop when this tile sees no key: the causal mask rejects
+      // every column, or (varlen) the document has no keys. The epilogue still
+      // runs, so that O and LSE are written for these rows instead of being
+      // left uninitialized.
+      const bool fully_masked = seq_len == 0;
 
       int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
       if constexpr (is_var_len) {
