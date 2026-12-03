@@ -62,6 +62,7 @@ _rerun_counts = {}
 _pattern_hits = {}
 _final_outcomes = {}
 _offline_cards = set()
+_crash_streak = {}
 _nodes_by_cards = {}
 _events = []
 
@@ -586,9 +587,15 @@ def _check_node_gpus(node):
     for card in _node_cards(node):
         if card in _offline_cards:
             continue
-        result = gpu_health.check_gpu(
-            card, log=lambda msg: sys.stderr.write(f"\n[xpu] {msg}\n")
-        )
+        _crash_streak[card] = _crash_streak.get(card, 0) + 1
+        if _crash_streak[card] >= gpu_health.max_consecutive_crashes():
+            # Probes pass but every case crashes: stop the reset storm on this GPU.
+            result = {"card": card, "healthy": False, "recovered": False, "attempts": 0,
+                      "detail": f"{_crash_streak[card]} worker crashes in a row with no passing case"}
+        else:
+            result = gpu_health.check_gpu(
+                card, log=lambda msg: sys.stderr.write(f"\n[xpu] {msg}\n")
+            )
         _record("gpu_check", worker=name, **result)
         if result["healthy"]:
             if result["recovered"]:
@@ -863,6 +870,9 @@ class _ControllerRerunPlugin:
     @pytest.hookimpl(trylast=True)
     def pytest_runtest_logreport(self, report):
         nodeid = report.nodeid
+        if report.passed and report.when == "call":
+            for card in _node_cards(getattr(report, "node", None)):
+                _crash_streak.pop(card, None)
         xml = _config.stash.get(_xml_key(), None) if _config else None
         if report.outcome == "rerun":
             # junitxml opened a <testcase> for this attempt's duration; drop it

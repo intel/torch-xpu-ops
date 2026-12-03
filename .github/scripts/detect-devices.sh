@@ -4,8 +4,9 @@ set -euo pipefail
 # need pytest-timeout for timeout options
 # and pytest-rerunfailures for rerun options
 # and pytest-xdist for dist options, worksteal is used to minimize idle time of workers when some tests are slower than others
-# Cap --max-worker-restart so a deterministic GPU kernel fault cannot trigger thousands of back-to-back GT resets.
-readonly DEFAULT_PYTEST_ADDOPTS=' --timeout 600 --timeout_method=thread --max-worker-restart 64 --dist worksteal '
+# Worker restarts are bounded per GPU by the pytest XPU plugin (XPU_GPU_MAX_CRASHES), which
+# takes a crash-looping GPU offline, so the xdist-wide cap is not the guard.
+readonly DEFAULT_PYTEST_ADDOPTS=' --timeout 600 --timeout_method=thread --max-worker-restart 1000000 --dist worksteal '
 
 env_file="${GITHUB_ENV:-}"
 output_file="${GITHUB_OUTPUT:-}"

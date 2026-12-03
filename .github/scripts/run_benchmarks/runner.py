@@ -26,10 +26,10 @@ from .monitor import (
 
 try:
     # Staged next to the runner by the E2E action; same check as the UT plugin.
-    from .gpu_health import check_gpu
+    from .gpu_health import check_gpu, max_consecutive_crashes
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pytest_custom_config" / "src"))
-    from pytest_xpu_worker_restart.gpu_health import check_gpu
+    from pytest_xpu_worker_restart.gpu_health import check_gpu, max_consecutive_crashes
 
 
 def _terminate_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> None:
@@ -385,6 +385,7 @@ def run_all(
     threads_lock = threading.Lock()
     live_cards: dict[int, int] = {}
     offline_cards: set[int] = set()
+    crash_streak: dict[int, int] = {}
     events: dict[str, list] = {"pattern_hits": [], "gpu_checks": [], "gpu_offline": [], "not_run": []}
     final_results: dict[str, dict] = {}
     events_lock = threading.Lock()
@@ -505,6 +506,9 @@ def run_all(
                         worker=worker_id,
                     )
                 results.put((task, success, test_result, kill_reason))
+                if success:
+                    with threads_lock:
+                        crash_streak.pop(card, None)
                 if attempt > 0 or kill_reason:
                     with events_lock:
                         final_results[model_info] = {
@@ -522,6 +526,13 @@ def run_all(
                 if cooldown > 0:
                     time.sleep(cooldown)
                 health = _gpu_health(card, device)
+                with threads_lock:
+                    crash_streak[card] = crash_streak.get(card, 0) + 1
+                    streak = crash_streak[card]
+                if health["healthy"] and streak >= max_consecutive_crashes():
+                    # Probes pass but every task is killed: stop the reset storm on this GPU.
+                    health = {**health, "healthy": False,
+                              "detail": f"{streak} kills in a row with no passing task"}
                 with events_lock:
                     events["gpu_checks"].append({"worker": worker_id, **health})
                 if not health["healthy"]:
