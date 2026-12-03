@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
+from urllib.parse import quote
 
 
 def run(cmd, check=True):
@@ -223,74 +225,127 @@ def get_pr_changed_files(repo, pr_number):
     return classified
 
 
-def extract_new_test_names(repo, pr_number, test_files):
-    """Extract new/modified test method names from the PR diff for test files."""
-    if not test_files:
-        return []
+def parse_diff_tests(diff, test_files):
+    """List (path, line, class, name) for each test def added in the diff.
 
-    diff = run(f"gh pr diff {pr_number} --repo {repo}")
-    new_tests = []
-
+    `line` is the def's line number in the new file. `class` is the class
+    seen in the diff context, or None when the class line is outside it.
+    """
+    found = []
     current_file = None
     current_class = None
+    in_header = False
+    line_no = 0
     for line in diff.split("\n"):
-        if line.startswith("+++ b/"):
-            current_file = line[6:]
-            current_class = None
-        elif current_file in test_files:
-            class_match = re.match(r"[+ ]class\s+(\w+)", line)
-            if class_match:
-                current_class = class_match.group(1)
-            if line.startswith("+") and not line.startswith("+++"):
-                test_match = re.match(r"\+\s+def\s+(test_\w+)", line)
-                if test_match:
-                    test_name = test_match.group(1)
-                    if current_class:
-                        new_tests.append(f"{current_class}::{test_name}")
-                    else:
-                        new_tests.append(test_name)
+        if line.startswith("diff --git "):
+            current_file = None
+            in_header = True
+            continue
+        if in_header:
+            if line.startswith("+++ "):
+                current_file = line[6:] if line.startswith("+++ b/") else None
+                current_class = None
+            if not line.startswith("@@"):
+                continue
+            in_header = False
+        if line.startswith("@@"):
+            hunk = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line)
+            line_no = int(hunk.group(1)) if hunk else 0
+            continue
+        if current_file not in test_files or line[:1] not in ("+", " "):
+            continue
+        class_match = re.match(r"[+ ]class\s+(\w+)", line)
+        if class_match:
+            current_class = class_match.group(1)
+        test_match = re.match(r"\+\s+def\s+(test_\w+)", line)
+        if test_match:
+            found.append((current_file, line_no, current_class, test_match.group(1)))
+        line_no += 1
+    return found
 
-    # De-duplicate while preserving order.
-    seen = set()
-    unique = []
-    for t in new_tests:
-        if t not in seen:
-            seen.add(t)
-            unique.append(t)
-    return unique
+
+def extract_new_test_names(repo, pr_number, test_files):
+    """Extract new/modified test defs from the PR diff for test files."""
+    if not test_files:
+        return []
+    return parse_diff_tests(run(f"gh pr diff {pr_number} --repo {repo}"), test_files)
 
 
 def parse_test_defs(source):
-    """Map each class (None for module level) to the test methods it defines."""
+    """Map each class (None for module level) to {test name: def line}.
+
+    Returns None if the source does not parse.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    funcs = (ast.FunctionDef, ast.AsyncFunctionDef)
     defs = {}
-    current_class = None
-    for line in source.splitlines():
-        class_match = re.match(r"class\s+(\w+)", line)
-        if class_match:
-            current_class = class_match.group(1)
-            continue
-        method_match = re.match(r"\s+def\s+(test_\w+)", line)
-        if method_match and current_class:
-            defs.setdefault(current_class, set()).add(method_match.group(1))
-            continue
-        func_match = re.match(r"def\s+(test_\w+)", line)
-        if func_match:
-            defs.setdefault(None, set()).add(func_match.group(1))
+
+    def visit(body):
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, funcs) and item.name.startswith("test_"):
+                        defs.setdefault(node.name, {})[item.name] = item.lineno
+            elif isinstance(node, funcs) and node.name.startswith("test_"):
+                defs.setdefault(None, {})[node.name] = node.lineno
+            elif isinstance(node, ast.If):
+                visit(node.body)
+                visit(node.orelse)
+
+    visit(tree.body)
     return defs
 
 
-def collect_test_defs(repo, ref, test_files):
-    """Test methods per class defined in the PR's test files at `ref`."""
-    defs = {}
-    for path in test_files:
-        source = run(
-            f"gh api -H 'Accept: application/vnd.github.raw' "
-            f"'repos/{repo}/contents/{path}?ref={ref}'",
-            check=False,
-        )
-        for cls, names in parse_test_defs(source).items():
-            defs.setdefault(cls, set()).update(names)
-    return defs
+def fetch_file(repo, ref, path):
+    """Return the content of `path` at `ref`, or None if it cannot be read."""
+    result = subprocess.run(
+        [
+            "gh",
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw",
+            f"repos/{repo}/contents/{quote(path, safe='/')}?ref={quote(ref)}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def resolve_new_tests(diff_tests, sources):
+    """Name each new test 'module.Class::test' (or 'module::test').
+
+    The class is taken from the PR-head source, so tests appended to an
+    existing class get it even when the diff does not show the class line,
+    and defs that are not test methods (nested helpers) are dropped. Returns
+    (new_tests, test_defs) with test_defs = {module: {class: {test names}}}.
+    """
+    parsed = {}
+    for path in {p for p, _, _, _ in diff_tests}:
+        source = sources.get(path)
+        parsed[path] = parse_test_defs(source) if source is not None else None
+
+    new_tests = []
+    test_defs = {}
+    for path, line, cls, name in diff_tests:
+        module = Path(path).stem
+        defs = parsed[path]
+        if defs is not None:
+            owners = [c for c, names in defs.items() if names.get(name) == line]
+            if not owners:
+                continue
+            cls = owners[0]
+            mod_defs = test_defs.setdefault(module, {})
+            for c, names in defs.items():
+                mod_defs.setdefault(c, set()).update(names)
+        test = f"{module}.{cls}::{name}" if cls else f"{module}::{name}"
+        if test not in new_tests:
+            new_tests.append(test)
+    return new_tests, test_defs
 
 
 def _module_of(class_path):
@@ -345,43 +400,50 @@ def _name_matches(ftest, ntest, siblings):
     """True if result `ftest` is `ntest` or one of its generated variants.
 
     instantiate_device_type_tests and @parametrize append suffixes
-    ('test_bar' -> 'test_bar_xpu_float32'). A suffixed name belongs to the
-    longest test defined in the class that it extends, so 'test_bar_out_xpu'
-    is not counted for 'test_bar' when the class also defines 'test_bar_out'.
+    ('test_bar' -> 'test_bar_xpu_float32'), pytest parametrize appends
+    '[...]'. A suffixed name belongs to the longest test defined in the class
+    that it extends, so 'test_bar_out_xpu' is not counted for 'test_bar' when
+    the class also defines 'test_bar_out'.
     """
-    if ftest == ntest:
+    if ftest == ntest or ftest.startswith(ntest + "["):
         return True
     if not ftest.startswith(ntest + "_"):
         return False
     return not any(
-        len(s) > len(ntest) and (ftest == s or ftest.startswith(s + "_"))
+        len(s) > len(ntest) and (ftest == s or ftest.startswith((s + "_", s + "[")))
         for s in siblings
     )
 
 
 def _test_matches(new_test, result_keys, test_defs=None):
-    """Match a short 'Class::test' new test against full-path result keys.
+    """Match a 'module.Class::test' new test against full-path result keys.
 
-    passed/skipped keys use the full class path
-    ('a.b.TestFoo::test_bar'), while diff-derived new tests only carry the
-    short class name ('TestFoo::test_bar'). Match by test name plus a class
-    suffix so the two representations line up. Tests instantiated per device
-    are reported as 'a.b.TestFooXPU::test_bar_xpu[_<dtype>]'; test_defs maps
-    each class to its defined test names to attribute suffixed names.
+    Result keys use the full class path ('a.b.test_foo.TestFoo::test_bar').
+    The module must match and the class must be the same or its per-device
+    'XPU' instance; with no class, any class of the module matches. Tests
+    instantiated per device are reported as 'TestFooXPU::test_bar_xpu[_<dtype>]';
+    test_defs ({module: {class: {test names}}}) attributes suffixed names.
     """
-    if "::" in new_test:
-        ncls, ntest = new_test.split("::", 1)
+    head, _, ntest = new_test.rpartition("::")
+    module, _, ncls = head.partition(".")
+    mod_defs = (test_defs or {}).get(module, {})
+    if ncls:
+        siblings = mod_defs.get(ncls, ())
+        cls_pattern = re.compile(re.escape(ncls) + r"(?:XPU)?")
     else:
-        ncls, ntest = None, new_test
-    siblings = (test_defs or {}).get(ncls, ())
-    cls_pattern = None
-    if ncls is not None:
-        cls_pattern = re.compile(re.escape(ncls) + r"(?:XPU|CPU|CUDA)?")
+        siblings = set().union(*mod_defs.values())
+        cls_pattern = None
     for key in result_keys:
         fcls, _, ftest = key.partition("::")
         if not _name_matches(ftest, ntest, siblings):
             continue
-        if cls_pattern is None or cls_pattern.fullmatch(fcls.rsplit(".", 1)[-1]):
+        parts = fcls.split(".")
+        if cls_pattern is None:
+            if module in parts[-2:]:
+                return True
+        elif (
+            len(parts) >= 2 and parts[-2] == module and cls_pattern.fullmatch(parts[-1])
+        ):
             return True
     return False
 
@@ -392,10 +454,14 @@ def summarize_new_tests(new_tests, passed, skipped, failures, test_defs=None):
     A test generated as several variants is FAILED if any variant failed,
     else PASSED if any passed, else SKIPPED if any was skipped.
     """
-    defs = {cls: set(names) for cls, names in (test_defs or {}).items()}
+    defs = {
+        module: {cls: set(names) for cls, names in classes.items()}
+        for module, classes in (test_defs or {}).items()
+    }
     for t in new_tests:
-        cls, _, name = t.rpartition("::")
-        defs.setdefault(cls or None, set()).add(name)
+        head, _, name = t.rpartition("::")
+        module, _, cls = head.partition(".")
+        defs.setdefault(module, {}).setdefault(cls or None, set()).add(name)
     failed_keys = {f"{f['class']}::{f['test']}" for f in failures}
     result = {"passed": [], "failed": [], "skipped": [], "not_run": []}
     for t in new_tests:
@@ -568,13 +634,14 @@ def collect_data(repo, pr_number, run_id_arg):
     totals = parse_totals(download_dir)
 
     changed_files = get_pr_changed_files(repo, pr_number)
-    new_tests = extract_new_test_names(repo, pr_number, changed_files["test_files"])
+    diff_tests = extract_new_test_names(repo, pr_number, changed_files["test_files"])
+    sources = {
+        path: fetch_file(repo, head_sha, path)
+        for path in {p for p, _, _, _ in diff_tests}
+        if path.endswith(".py")
+    }
+    new_tests, test_defs = resolve_new_tests(diff_tests, sources)
     skipped_tests = parse_skipped_tests(download_dir) if new_tests else set()
-    test_defs = (
-        collect_test_defs(repo, head_sha, changed_files["test_files"])
-        if new_tests
-        else {}
-    )
 
     changed_test_modules = _changed_test_modules(changed_files)
     op_stems = _op_stems(changed_files)

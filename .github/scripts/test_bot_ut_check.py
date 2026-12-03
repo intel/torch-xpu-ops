@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import bot_ut_check as u  # noqa: E402
 
-MOD = "third_party.torch-xpu-ops.test.regressions.test_cat"
+PKG = "third_party.torch-xpu-ops.test.regressions"
+MOD = f"{PKG}.test_cat"
 
 
 def summarize(new_tests, passed=(), skipped=(), failed=(), defs=None):
@@ -29,61 +30,114 @@ def test_device_and_dtype_variants_pass():
         f"{MOD}.TestTorchMethodXPU::test_errors_xpu",
     ]
     got = summarize(
-        ["TestTorchMethod::test_cat_layouts", "TestTorchMethod::test_errors"],
+        [
+            "test_cat.TestTorchMethod::test_cat_layouts",
+            "test_cat.TestTorchMethod::test_errors",
+        ],
         passed,
     )
     assert got == {
-        "TestTorchMethod::test_cat_layouts": "passed",
-        "TestTorchMethod::test_errors": "passed",
+        "test_cat.TestTorchMethod::test_cat_layouts": "passed",
+        "test_cat.TestTorchMethod::test_errors": "passed",
     }
 
 
 def test_parametrized_variants_pass():
     passed = [f"{MOD}.TestLayerNorm::test_ln_float16_M_6272_N_64"]
-    assert summarize(["TestLayerNorm::test_ln"], passed) == {
-        "TestLayerNorm::test_ln": "passed"
+    assert summarize(["test_cat.TestLayerNorm::test_ln"], passed) == {
+        "test_cat.TestLayerNorm::test_ln": "passed"
     }
 
 
 def test_longer_sibling_name_is_not_a_variant():
     passed = [f"{MOD}.TestFooXPU::test_cat_out_xpu_float32"]
-    defs = {"TestFoo": {"test_cat", "test_cat_out"}}
-    assert summarize(["TestFoo::test_cat"], passed, defs=defs) == {
-        "TestFoo::test_cat": "not_run"
+    defs = {"test_cat": {"TestFoo": {"test_cat", "test_cat_out"}}}
+    assert summarize(["test_cat.TestFoo::test_cat"], passed, defs=defs) == {
+        "test_cat.TestFoo::test_cat": "not_run"
     }
     passed.append(f"{MOD}.TestFooXPU::test_cat_xpu_float32")
-    assert summarize(["TestFoo::test_cat"], passed, defs=defs) == {
-        "TestFoo::test_cat": "passed"
+    assert summarize(["test_cat.TestFoo::test_cat"], passed, defs=defs) == {
+        "test_cat.TestFoo::test_cat": "passed"
     }
 
 
 def test_one_failed_variant_fails_the_test():
     got = summarize(
-        ["TestFoo::test_cat"],
+        ["test_cat.TestFoo::test_cat"],
         passed=[f"{MOD}.TestFooXPU::test_cat_xpu_float32"],
         failed=[f"{MOD}.TestFooXPU::test_cat_xpu_bfloat16"],
     )
-    assert got == {"TestFoo::test_cat": "failed"}
+    assert got == {"test_cat.TestFoo::test_cat": "failed"}
 
 
-def test_other_class_does_not_match():
-    passed = [f"{MOD}.TestFooBar::test_cat", f"{MOD}.TestBarXPU::test_cat_xpu"]
-    assert summarize(["TestFoo::test_cat"], passed) == {"TestFoo::test_cat": "not_run"}
+def test_other_class_or_module_does_not_match():
+    passed = [
+        f"{MOD}.TestFooBar::test_cat",
+        f"{MOD}.TestBarXPU::test_cat_xpu",
+        f"{MOD}.TestFooCPU::test_cat_cpu",
+        f"{PKG}.test_stack.TestFoo::test_cat",
+    ]
+    assert summarize(["test_cat.TestFoo::test_cat"], passed) == {
+        "test_cat.TestFoo::test_cat": "not_run"
+    }
+
+
+def test_pytest_parametrize_variants_pass():
+    passed = [f"{MOD}.TestFoo::test_cat[0-True-xpu]"]
+    assert summarize(["test_cat.TestFoo::test_cat"], passed) == {
+        "test_cat.TestFoo::test_cat": "passed"
+    }
+
+
+SOURCE = """\
+def test_top():
+    pass
+class TestFoo(TestCase):
+    def test_cat(self, device):
+        def test_helper():
+            pass
+    @dtypes(torch.float)
+    def test_cat_array(self, device, dtype):
+        script = '''
+class TestInString(TestCase):
+    def test_fake(self):
+        pass
+'''
+    def test_cat_array_2(self, device):
+        pass
+instantiate_device_type_tests(TestFoo, globals())
+"""
 
 
 def test_parse_test_defs():
-    source = (
-        "def test_top():\n"
-        "    pass\n"
-        "class TestFoo(TestCase):\n"
-        "    @dtypes(torch.float)\n"
-        "    def test_a(self, device, dtype):\n"
-        "        pass\n"
-        "    def helper(self):\n"
-        "        pass\n"
-        "instantiate_device_type_tests(TestFoo, globals())\n"
+    assert u.parse_test_defs(SOURCE) == {
+        None: {"test_top": 1},
+        "TestFoo": {"test_cat": 4, "test_cat_array": 8, "test_cat_array_2": 14},
+    }
+    assert u.parse_test_defs("def broken(:") is None
+
+
+def test_appended_test_gets_class_from_source():
+    diff = (
+        "diff --git a/test/regressions/test_cat.py b/test/regressions/test_cat.py\n"
+        "--- a/test/regressions/test_cat.py\n"
+        "+++ b/test/regressions/test_cat.py\n"
+        "@@ -4,6 +4,10 @@ class TestFoo(TestCase):\n"
+        "     def test_cat(self, device):\n"
+        "+        def test_helper():\n"
+        "+            pass\n"
+        "     @dtypes(torch.float)\n"
+        "+    def test_cat_array(self, device, dtype):\n"
     )
-    assert u.parse_test_defs(source) == {
-        None: {"test_top"},
-        "TestFoo": {"test_a"},
+    path = "test/regressions/test_cat.py"
+    diff_tests = u.parse_diff_tests(diff, [path])
+    assert diff_tests == [
+        (path, 5, None, "test_helper"),
+        (path, 8, None, "test_cat_array"),
+    ]
+    new_tests, defs = u.resolve_new_tests(diff_tests, {path: SOURCE})
+    assert new_tests == ["test_cat.TestFoo::test_cat_array"]
+    passed = [f"{MOD}.TestFooXPU::test_cat_array_2_xpu"]
+    assert summarize(new_tests, passed, defs=defs) == {
+        "test_cat.TestFoo::test_cat_array": "not_run"
     }
