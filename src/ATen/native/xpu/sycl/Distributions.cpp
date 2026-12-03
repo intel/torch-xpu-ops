@@ -237,7 +237,7 @@ struct DirichletKernelFunctor {
     float g = gamma;
     float s = gamma_sum;
     float q = g / s;
-    float diff  = sycl::fma(-s, q, g);
+    float diff = sycl::fma(-s, q, g);
     float correction = 1.0f / s;
     // corrected division reduces normalization noise
     q = sycl::fma(diff, correction, q);
