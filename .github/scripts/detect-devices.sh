@@ -137,7 +137,7 @@ detect_available_gpu_ids() {
   local joined_ids=""
 
   for ((gpu_id = 0; gpu_id < total_count; gpu_id++)); do
-    probe_output="$(ZE_AFFINITY_MASK=${gpu_id} clinfo --list | grep 'Graphics' || true)"
+    probe_output="$(ZE_AFFINITY_MASK=${gpu_id} timeout 30 clinfo --list | grep 'Graphics' || true)"
     if [ -n "${probe_output}" ] && [[ "${probe_output}" != *" UHD "* ]]; then
       gpu_ids+=("${gpu_id}")
     fi

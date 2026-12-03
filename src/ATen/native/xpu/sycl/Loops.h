@@ -833,10 +833,7 @@ static inline bool try_launch_strided_binary(
 
 // Packed-strided unary dispatch is independent of contiguous launch geometry.
 // Captured CPU-scalar functors are unary here too.
-template <
-    typename func_t,
-    bool enable_broadcast_vec = true,
-    bool packed_strided_unary = false>
+template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   using traits = function_traits<func_t>;
   using arg0_t = typename traits::result_type;
@@ -868,8 +865,6 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
     return;
   } else {
-    const bool dense_output = (packed_strided_unary || traits::arity == 2) &&
-        has_dense_output(iter, sizeof(arg0_t));
     // Keep the legacy row-vector restrictions for split iterators. Packed
     // strided paths validate their own geometry and also serve split iterators.
     if constexpr (enable_broadcast_vec) {
@@ -880,15 +875,17 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
         return;
       }
     }
-    if constexpr (traits::arity == 2) {
-      if (!latency_case &&
-          try_launch_strided_binary(iter, f, data, dense_output)) {
-        return;
-      }
-    } else if constexpr (packed_strided_unary) {
-      if (!latency_case &&
-          try_launch_strided_unary(iter, f, data, dense_output)) {
-        return;
+    if (!latency_case) {
+      if constexpr (traits::arity == 1) {
+        if (try_launch_strided_unary(
+                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
+          return;
+        }
+      } else if constexpr (traits::arity == 2) {
+        if (try_launch_strided_binary(
+                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
+          return;
+        }
       }
     }
   }
@@ -903,16 +900,10 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
           func_t>(data, offset_calc, f));
 }
 
-template <
-    typename func_t,
-    bool enable_broadcast_vec = true,
-    bool packed_strided_unary = false>
+template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
   if (!needs_dynamic_casting<func_t>::check(iter)) {
-    return gpu_kernel_impl_nocast<
-        func_t,
-        enable_broadcast_vec,
-        packed_strided_unary>(iter, f);
+    return gpu_kernel_impl_nocast<func_t, enable_broadcast_vec>(iter, f);
   }
   using traits = function_traits<func_t>;
   using arg0_t = typename traits::result_type;
@@ -1021,8 +1012,6 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f) {
   gpu_kernel_impl_nocast(iter, f);
 }
 
-// Unary functors, including captured CPU scalars, enable packed-strided
-// dispatch. Contiguous work uses the common vectorized launcher.
 template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
   for (int arg = 0; arg < iter.ntensors(); arg++) {
@@ -1049,10 +1038,7 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     return;
   }
 
-  gpu_kernel_impl<
-      func_t,
-      enable_broadcast_vec,
-      function_traits<func_t>::arity == 1>(iter, f);
+  gpu_kernel_impl<func_t, enable_broadcast_vec>(iter, f);
 }
 
 template <typename arg1_t, typename arg2_t, typename return_t, typename func_t>
