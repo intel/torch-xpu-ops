@@ -709,10 +709,7 @@ static inline bool try_launch_strided_unary(
 
 // Packed-strided unary dispatch is independent of contiguous launch geometry.
 // Captured CPU-scalar functors are unary here too.
-template <
-    typename func_t,
-    bool enable_broadcast_vec = true,
-    bool packed_strided_unary = false>
+template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   using traits = function_traits<func_t>;
   using arg0_t = typename traits::result_type;
@@ -754,7 +751,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
         return;
       }
     }
-    if constexpr (packed_strided_unary) {
+    if constexpr (traits::arity == 1) {
       if (!latency_case &&
           try_launch_strided_unary(
               iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
@@ -773,16 +770,10 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
           func_t>(data, offset_calc, f));
 }
 
-template <
-    typename func_t,
-    bool enable_broadcast_vec = true,
-    bool packed_strided_unary = false>
+template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
   if (!needs_dynamic_casting<func_t>::check(iter)) {
-    return gpu_kernel_impl_nocast<
-        func_t,
-        enable_broadcast_vec,
-        packed_strided_unary>(iter, f);
+    return gpu_kernel_impl_nocast<func_t, enable_broadcast_vec>(iter, f);
   }
   using traits = function_traits<func_t>;
   using arg0_t = typename traits::result_type;
@@ -891,8 +882,6 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f) {
   gpu_kernel_impl_nocast(iter, f);
 }
 
-// Unary functors, including captured CPU scalars, enable packed-strided
-// dispatch. Contiguous work uses the common vectorized launcher.
 template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
   for (int arg = 0; arg < iter.ntensors(); arg++) {
@@ -919,10 +908,7 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     return;
   }
 
-  gpu_kernel_impl<
-      func_t,
-      enable_broadcast_vec,
-      function_traits<func_t>::arity == 1>(iter, f);
+  gpu_kernel_impl<func_t, enable_broadcast_vec>(iter, f);
 }
 
 template <typename arg1_t, typename arg2_t, typename return_t, typename func_t>
