@@ -737,7 +737,7 @@ struct BroadcastLaunchConfig {
       const array_t& data,
       int64_t numel) {
     if (!check_vector_alignment<vec_size>(iter, data)) {
-      if constexpr (vec_size > min_vec) {
+      if constexpr (vec_size > 2 && vec_size > min_vec) {
         return launch_vector<vec_size / 2>(iter, f, data, numel);
       }
       return false;
@@ -760,7 +760,7 @@ struct BroadcastLaunchConfig {
       const func_t& f,
       const array_t& data,
       int64_t numel) {
-    if constexpr (!single_element && !vectorize_rows) {
+    if constexpr (max_vec < 2 || (!single_element && !vectorize_rows)) {
       return false;
     } else {
       // A broadcast input stored in the output would be read while written.
