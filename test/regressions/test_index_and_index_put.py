@@ -9,7 +9,7 @@
 # Owner(s): ["module: intel"]
 import numpy as np
 import torch
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_utils import DeterministicGuard, TestCase
 
 np.set_printoptions(threshold=np.inf)
 
@@ -97,6 +97,35 @@ class TestTorchMethod(TestCase):
         torch.ops.aten._index_put_impl_(a_cpu, idx_cpu, values_cpu, True)
         self.assertEqual(a_cpu, a.cpu())
         torch.use_deterministic_algorithms(False)
+
+    def test_index_put_sorted_contiguous_size_one_stride(self):
+        # A contiguous tensor may carry an arbitrary stride on a size-1 dim.
+        # The sort-based (deterministic) index_put_ kernel indexes densely, so
+        # strideBefore in computeLinearIndex must use the dense stride rather
+        # than src.stride(). Port of pytorch/pytorch#203889.
+        for accumulate in (False, True):
+            base = torch.zeros(128, dtype=torch.float, device=xpu_device)
+            # size-1 dim 1 has stride 128 instead of the dense 32
+            t = base.as_strided((2, 1, 4, 8), (32, 128, 8, 1))
+            self.assertTrue(t.is_contiguous())
+            idx = torch.tensor([0, 2], dtype=torch.long, device=xpu_device)
+            value = torch.arange(1, 2 * 1 * 2 * 8 + 1, dtype=torch.float).view(
+                2, 1, 2, 8
+            )
+
+            expected = torch.zeros(2, 1, 4, 8, dtype=torch.float)
+            torch.ops.aten.index_put_(
+                expected, [None, None, idx.cpu()], value, accumulate
+            )
+
+            with DeterministicGuard(True):
+                torch.ops.aten.index_put_(
+                    t, [None, None, idx], value.to(xpu_device), accumulate
+                )
+
+            self.assertEqual(t.cpu(), expected)
+            # Nothing must be written outside the tensor's dense footprint.
+            self.assertEqual(base[64:].cpu(), torch.zeros(64))
 
     def test_index_put_with_zero_shape_dim(self, dtype=torch.bfloat16):
         torch.use_deterministic_algorithms(True)
@@ -207,3 +236,19 @@ class TestTorchMethod(TestCase):
         self.assertEqual(x.dtype, torch.bcomplex32)
         self.assertEqual(x[1], vals[0])
         self.assertEqual(x[3], vals[1])
+
+    def test_masked_scatter_non_standard_bool_mask(self):
+        # A bool mask whose storage holds values other than 0/1 (here a uint8
+        # tensor viewed as bool) must count each true element once, including
+        # the last one, which is read directly by the size check.
+        src = torch.arange(1, 5, dtype=torch.float)
+        for byte in (2, 200, 255):
+            for pattern in ([1, 0, 1, 0, 1, 0, 1, 0], [1, 0, 1, 0, 1, 0, 0, 1]):
+                mask = (torch.tensor(pattern, dtype=torch.uint8) * byte).view(
+                    torch.bool
+                )
+                expected = torch.zeros(8).masked_scatter(mask, src)
+                actual = torch.zeros(8, device=xpu_device).masked_scatter(
+                    mask.to(xpu_device), src.to(xpu_device)
+                )
+                self.assertEqual(actual.cpu(), expected)

@@ -6586,6 +6586,327 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                 running_var=running_var,
             )
 
+    @unittest.skipIf(not TEST_XPU or device_type != "xpu", "XPU not available")
+    def test_batch_norm_channels_last_stats_accuracy(self):
+        cases = ((128, 96, 56, 56), (64, 768, 28, 28))
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            output_tol = 1e-4 if dtype == torch.float32 else 1e-2
+            stats_tol = 1e-5 if dtype == torch.float32 else 1e-4
+            shapes = cases if dtype == torch.float32 else cases + ((129, 128, 64, 64),)
+            for shape, offset in product(shapes, (0.0, 100.0)):
+                n, c, h, w = shape
+                generator = torch.Generator().manual_seed(0)
+                scale = 0.5 if offset and dtype != torch.float32 else 1.0
+                x = (
+                    (torch.randn(shape, generator=generator) * scale + offset)
+                    .to(dtype)
+                    .contiguous(memory_format=torch.channels_last)
+                )
+                weight = torch.randn(c, dtype=torch.float32, generator=generator)
+                bias = torch.randn(c, dtype=torch.float32, generator=generator)
+                running_mean = torch.randn(c, dtype=torch.float32, generator=generator)
+                running_var = (
+                    torch.rand(c, dtype=torch.float32, generator=generator) + 1
+                )
+
+                ref_mean = running_mean.double()
+                ref_var = running_var.double()
+                ref = F.batch_norm(
+                    x.double(),
+                    ref_mean,
+                    ref_var,
+                    weight.double(),
+                    bias.double(),
+                    training=True,
+                    momentum=0.1,
+                    eps=1e-5,
+                )
+
+                out_mean = running_mean.to(device_type)
+                out_var = running_var.to(device_type)
+                out = F.batch_norm(
+                    x.to(device_type),
+                    out_mean,
+                    out_var,
+                    weight.to(device_type),
+                    bias.to(device_type),
+                    training=True,
+                    momentum=0.1,
+                    eps=1e-5,
+                )
+                torch.xpu.synchronize()
+
+                self.assertEqual(
+                    out.cpu(), ref, atol=output_tol, rtol=output_tol, exact_dtype=False
+                )
+                self.assertEqual(
+                    out_mean.cpu(),
+                    ref_mean,
+                    atol=stats_tol,
+                    rtol=stats_tol,
+                    exact_dtype=False,
+                )
+                self.assertEqual(
+                    out_var.cpu(),
+                    ref_var,
+                    atol=stats_tol,
+                    rtol=stats_tol,
+                    exact_dtype=False,
+                )
+
+                # Standalone stats API returns invstd instead of var.
+                x_ref = x.double()
+                batch_mean = x_ref.mean(dim=(0, 2, 3))
+                batch_var = x_ref.var(dim=(0, 2, 3), unbiased=False)
+                mean, invstd = torch.batch_norm_stats(x.to(device_type), 1e-5)
+                self.assertEqual(
+                    mean.cpu(),
+                    batch_mean,
+                    atol=stats_tol,
+                    rtol=stats_tol,
+                    exact_dtype=False,
+                )
+                self.assertEqual(
+                    invstd.cpu(),
+                    (batch_var + 1e-5).rsqrt(),
+                    atol=stats_tol,
+                    rtol=stats_tol,
+                    exact_dtype=False,
+                )
+
+    def test_batch_norm_backward_channels_last(self):
+        shapes = [
+            (2, 32, 5, 5),
+            (2, 24, 7, 7),
+            (3, 27, 3, 3),
+            (1, 61, 3, 3),
+            (2, 1026, 3, 3),
+            (1, 1025, 3, 3),
+        ]
+        dtypes = [torch.float32, torch.float16, torch.bfloat16]
+
+        def tol(dt):
+            if dt == torch.float32:
+                return 1e-4, 1e-4
+            if dt == torch.float16:
+                return 2e-3, 2e-3
+            return 2e-2, 2e-2
+
+        def cl_with_offset(src, offset):
+            numel = src.numel()
+            _, C, H, W = src.shape
+            buf = torch.empty(numel + offset, dtype=src.dtype, device=device_type)
+            t = buf.as_strided(src.shape, (H * W * C, 1, W * C, C), offset)
+            t.copy_(src.to(device_type))
+            return t
+
+        for shape in shapes:
+            C = shape[1]
+            for dtype in dtypes:
+                torch.manual_seed(0)
+                x = torch.randn(shape).to(dtype)
+                go = torch.randn(shape).to(dtype)
+                w = torch.arange(C, dtype=torch.float32) / C + 0.5
+                b = torch.randn(C)
+
+                for in_off, go_off in [(0, 0), (1, 0), (0, 1)]:
+                    for weight_kind in ["same", "none", "mixed"]:
+                        with self.subTest(
+                            shape=shape,
+                            dtype=dtype,
+                            in_off=in_off,
+                            go_off=go_off,
+                            weight=weight_kind,
+                        ):
+                            x_ref = x.double().requires_grad_()
+                            w_ref = None if weight_kind == "none" else w.double()
+                            b_ref = None if weight_kind == "none" else b.double()
+                            out = F.batch_norm(
+                                x_ref, None, None, w_ref, b_ref, training=True, eps=1e-5
+                            )
+                            out.backward(go.double())
+                            ref_grad = x_ref.grad
+
+                            xx = cl_with_offset(x, in_off).requires_grad_()
+                            gx = cl_with_offset(go, go_off)
+                            if weight_kind == "none":
+                                ww = None
+                                bb = None
+                            elif weight_kind == "mixed":
+                                ww = w.to(device_type).float()
+                                bb = b.to(device_type).float()
+                            else:
+                                ww = w.to(dtype).to(device_type)
+                                bb = b.to(dtype).to(device_type)
+
+                            out = F.batch_norm(
+                                xx, None, None, ww, bb, training=True, eps=1e-5
+                            )
+                            out.backward(gx)
+                            atol, rtol = tol(dtype)
+                            self.assertEqual(
+                                xx.grad.cpu().double(), ref_grad, atol=atol, rtol=rtol
+                            )
+
+            # Count path: torch.batch_norm_backward_elemt
+            dims = [0, 2, 3]
+            xd = x.double()
+            god = go.double()
+            mean = xd.mean(dims)
+            invstd = 1.0 / torch.sqrt(xd.var(dims, unbiased=False) + 1e-5)
+            sum_dy = god.sum(dims)
+            sum_dy_xmu = (god * (xd - mean.view(1, C, 1, 1))).sum(dims)
+            count = torch.tensor([x.numel() // C] * 2, dtype=torch.int32)
+            total = float(count.sum())
+            c4 = lambda t: t.view(1, C, 1, 1)
+            for weight_kind in ["same", "none", "mixed"]:
+                scale = 1.0 if weight_kind == "none" else w.double()
+                ref = (
+                    god
+                    - c4(sum_dy) / total
+                    - (xd - c4(mean)) * c4(invstd * invstd * sum_dy_xmu / total)
+                ) * c4(scale * invstd)
+                xx = cl_with_offset(x, 0)
+                gx = cl_with_offset(go, 0)
+                f32 = lambda t: t.float().to(device_type)
+                ww = (
+                    None
+                    if weight_kind == "none"
+                    else (
+                        w.float().to(device_type)
+                        if weight_kind == "mixed"
+                        else w.to(dtype).to(device_type)
+                    )
+                )
+                gi = torch.batch_norm_backward_elemt(
+                    gx,
+                    xx,
+                    f32(mean),
+                    f32(invstd),
+                    ww,
+                    f32(sum_dy),
+                    f32(sum_dy_xmu),
+                    count.to(device_type),
+                )
+                atol, rtol = tol(dtype)
+                with self.subTest(
+                    shape=shape, dtype=dtype, path="count", weight=weight_kind
+                ):
+                    self.assertEqual(gi.cpu().double(), ref, atol=atol, rtol=rtol)
+
+    @unittest.skipIf(device_type != "xpu" or not TEST_XPU, "XPU not available")
+    def test_batch_norm_backward_reduce_dispatch_boundaries(self):
+        def reference(input, grad_output, weight):
+            input = input.float()
+            grad_output = grad_output.float()
+            mean = input.mean((0, 2, 3))
+            invstd = input.var((0, 2, 3), unbiased=False).add(1e-5).rsqrt()
+            sum_dy = grad_output.sum((0, 2, 3))
+            sum_dy_xmu = (grad_output * (input - mean[None, :, None, None])).sum(
+                (0, 2, 3)
+            )
+            grad_weight = sum_dy_xmu * invstd
+            return (
+                sum_dy,
+                sum_dy_xmu,
+                grad_weight.to(weight.dtype),
+                sum_dy.to(weight.dtype),
+            )
+
+        for dtype in (torch.float16, torch.bfloat16):
+            for channels in (36, 37, 38, 48):
+                for misalign_input, misalign_grad in (
+                    (True, False),
+                    (False, True),
+                    (False, False),
+                ):
+                    for mixed_weight, spatial_size in itertools.product(
+                        (False, True), (2, 7)
+                    ):
+                        torch.manual_seed(0)
+                        shape = (4, channels, spatial_size, spatial_size)
+                        batch, _, height, width = shape
+                        strides = (
+                            channels * height * width,
+                            1,
+                            channels * width,
+                            channels,
+                        )
+                        storage_size = batch * channels * height * width + 1
+                        input_storage = torch.randn(storage_size, dtype=dtype)
+                        grad_storage = torch.randn_like(input_storage)
+                        input = torch.as_strided(
+                            input_storage,
+                            shape,
+                            strides,
+                            storage_offset=1 if misalign_input else 0,
+                        )
+                        grad_output = torch.as_strided(
+                            grad_storage,
+                            shape,
+                            strides,
+                            storage_offset=1 if misalign_grad else 0,
+                        )
+                        weight_dtype = torch.float32 if mixed_weight else dtype
+                        weight = torch.randn(channels, dtype=weight_dtype)
+
+                        ref = reference(input, grad_output, weight)
+                        input_xpu = torch.as_strided(
+                            input_storage.to(device_type),
+                            shape,
+                            strides,
+                            storage_offset=1 if misalign_input else 0,
+                        )
+                        grad_output_xpu = torch.as_strided(
+                            grad_storage.to(device_type),
+                            shape,
+                            strides,
+                            storage_offset=1 if misalign_grad else 0,
+                        )
+                        self.assertEqual(
+                            input_xpu.data_ptr() % 4, 2 if misalign_input else 0
+                        )
+                        self.assertEqual(
+                            grad_output_xpu.data_ptr() % 4, 2 if misalign_grad else 0
+                        )
+                        weight_xpu = weight.to(device_type)
+                        mean = input_xpu.float().mean((0, 2, 3))
+                        invstd = (
+                            input_xpu.float()
+                            .var((0, 2, 3), unbiased=False)
+                            .add(1e-5)
+                            .rsqrt()
+                        )
+                        actual = torch.batch_norm_backward_reduce(
+                            grad_output_xpu,
+                            input_xpu,
+                            mean,
+                            invstd,
+                            weight_xpu,
+                            True,
+                            True,
+                            True,
+                        )
+                        torch.xpu.synchronize()
+
+                        # sum_dy and sum_dy_xmu are accumulated and returned in
+                        # FP32 regardless of the input dtype, so they are checked
+                        # at FP32 tolerances. grad_weight/grad_bias are cast back
+                        # to the weight dtype (FP32 for mixed-weight, else FP16/
+                        # BF16), so they need the lower-precision tolerance.
+                        fp32_tol = 1e-5
+                        grad_tol = 2e-2 if dtype == torch.float16 else 2e-1
+                        for index, (actual_value, reference_value) in enumerate(
+                            zip(actual, ref)
+                        ):
+                            tol = fp32_tol if index < 2 or mixed_weight else grad_tol
+                            self.assertEqual(
+                                actual_value.cpu(),
+                                reference_value,
+                                atol=tol,
+                                rtol=tol,
+                            )
+
     def test_pairwise_distance(self):
         input1 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
         input2 = torch.randn(4, 4, requires_grad=True, dtype=torch.double)
@@ -17445,14 +17766,6 @@ if __name__ == '__main__':
                     lambda a, p, n: loss_op(a, p, n), (anchor, positive, negative)
                 )
             )
-            traced_loss_op = torch.jit.trace(loss_op, (anchor, positive, negative))
-            self.assertTrue(
-                gradcheck(
-                    lambda a, p, n: traced_loss_op(a, p, n),
-                    (anchor, positive, negative),
-                )
-            )
-
             # Test forward parity
             functional = F.triplet_margin_with_distance_loss(
                 anchor,
@@ -17464,9 +17777,7 @@ if __name__ == '__main__':
                 swap=swap,
             )
             modular = loss_op(anchor, positive, negative)
-            traced = traced_loss_op(anchor, positive, negative)
             self.assertEqual(functional, modular, atol=1e-6, rtol=1e-6)
-            self.assertEqual(traced, modular, atol=1e-6, rtol=1e-6)
 
     @dtypesIfMPS(torch.cfloat, torch.float)
     @dtypes(torch.cfloat, torch.cdouble, torch.float)

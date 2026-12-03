@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#include <algorithm>
+
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
@@ -23,8 +25,15 @@
 
 namespace at::native::xpu {
 
+bool is_sg32_supported() {
+  const auto* device_prop =
+      at::xpu::getDeviceProperties(at::xpu::current_device());
+  const auto& sub_group_sizes = device_prop->sub_group_sizes;
+  return std::find(sub_group_sizes.begin(), sub_group_sizes.end(), 32) !=
+      sub_group_sizes.end();
+}
+
 enum class NormType { L1, L2, LInf };
-#define SIMD16 16
 #define SIMD32 32
 
 template <
@@ -125,7 +134,31 @@ struct LpNormFunctor {
   }
 };
 
-template <typename out_t, NormType norm_type, typename opmath_t, int SIMD>
+template <
+    typename T,
+    NormType norm_type,
+    typename opmath_t,
+    int SIMD,
+    int depth,
+    int r_args_depth,
+    int res_arg_index>
+struct CallableSubGroupSize<
+    LpNormFunctor<
+        T,
+        norm_type,
+        opmath_t,
+        SIMD,
+        depth,
+        r_args_depth,
+        res_arg_index>,
+    void> : std::integral_constant<int, SIMD> {};
+
+template <
+    typename out_t,
+    NormType norm_type,
+    typename opmath_t,
+    int SIMD,
+    bool apply_root = true>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
 void lpnorm_chunk_reduce_kernel(
@@ -154,16 +187,20 @@ void lpnorm_chunk_reduce_kernel(
   opmath_t sum_val;
   if constexpr (norm_type == NormType::L1 || norm_type == NormType::L2) {
     sum_val =
-        GroupReduceSumWithoutBroadcast<opmath_t, SIMD>(item_id, val, shared_);
+        GroupReduceSumWithoutBroadcast_StaticSlm<opmath_t, SIMD, slm_size>(
+            item_id, val, shared_);
   } else {
     sum_val =
-        GroupReduceMaxWithoutBroadcast<opmath_t, SIMD>(item_id, val, shared_);
+        GroupReduceMaxWithoutBroadcast_StaticSlm<opmath_t, SIMD, slm_size>(
+            item_id, val, shared_);
   }
   if (lid == 0) {
-    if constexpr (norm_type == NormType::L1 || norm_type == NormType::LInf) {
-      *(ret_per_tensor[group_id]) = sum_val;
-    } else {
+    // L2 norm applies the final sqrt; powsum (apply_root == false) keeps the
+    // raw sum of squares. L1 and LInf never apply a root.
+    if constexpr (norm_type == NormType::L2 && apply_root) {
       *(ret_per_tensor[group_id]) = sycl::sqrt((opmath_t)sum_val);
+    } else {
+      *(ret_per_tensor[group_id]) = sum_val;
     }
   }
 }
@@ -180,8 +217,12 @@ void launch_lpnorm_chunk_reduce_kernel(
     int wg_size,
     int max_chunks_per_tensor,
     int n_tensor) {
-  sycl_kernel_submit<
-      lpnorm_chunk_reduce_kernel<out_t, norm_type, out_opmath_t, SIMD>>(
+  sycl_kernel_submit<lpnorm_chunk_reduce_kernel<
+      out_t,
+      norm_type,
+      out_opmath_t,
+      SIMD,
+      apply_root>>(
       sycl::range<1>(n_tensor * wg_size),
       sycl::range<1>(wg_size),
       getCurrentSYCLQueue(),
@@ -266,11 +307,10 @@ std::vector<Tensor> foreach_norm_kernel_impl(
   int64_t wg_size;
   int max_chunks_per_tensor;
   Tensor output_per_tensor;
-  int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
   foreach_norn_kernel_config(
       tensors,
       output_per_tensor_option,
-      simd,
+      SIMD32,
       wg_size,
       max_chunks_per_tensor,
       output_per_tensor);
@@ -284,28 +324,17 @@ std::vector<Tensor> foreach_norm_kernel_impl(
           AT_DISPATCH_OUT_DTYPES(
               output_dtype, "foreach_norm_out_dtype_xpu", [&]() {
                 using out_opmath_t = typename at::opmath_type<out_t>;
+                using functor_t =
+                    LpNormFunctor<scalar_t, NormType::L1, out_opmath_t, SIMD32>;
+                static_assert(
+                    CallableSubGroupSize<functor_t>::value == SIMD32,
+                    "foreach_norm L1 must launch at sub-group width 32");
                 // sum temp val for each chunk
-                if (simd == SIMD32) {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::L1,
-                          out_opmath_t,
-                          SIMD32>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                } else {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::L1,
-                          out_opmath_t,
-                          SIMD16>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                }
+                multi_tensor_apply<1>(
+                    tensor_lists,
+                    functor_t(),
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    max_chunks_per_tensor);
                 for (int i = 0; i < ntensors; i++) {
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
@@ -319,31 +348,17 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                     (void*)tensor_list_addresses,
                     tensor_list_addresses_dptr.get_context(),
                     at::xpu::getCurrentXPUStream());
-                if (simd == SIMD32) {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::L1,
-                      out_opmath_t,
-                      SIMD32,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                } else {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::L1,
-                      out_opmath_t,
-                      SIMD16,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                }
+                launch_lpnorm_chunk_reduce_kernel<
+                    out_t,
+                    NormType::L1,
+                    out_opmath_t,
+                    SIMD32,
+                    apply_root>(
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    (out_t**)(metaAddress),
+                    wg_size,
+                    max_chunks_per_tensor,
+                    ntensors);
               });
         });
   } else if (p == static_cast<double>(2)) {
@@ -356,27 +371,16 @@ std::vector<Tensor> foreach_norm_kernel_impl(
           AT_DISPATCH_OUT_DTYPES(
               output_dtype, "foreach_norm_out_dtype_xpu", [&]() {
                 using out_opmath_t = typename at::opmath_type<out_t>;
-                if (simd == SIMD32) {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::L2,
-                          out_opmath_t,
-                          SIMD32>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                } else {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::L2,
-                          out_opmath_t,
-                          SIMD16>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                }
+                using functor_t =
+                    LpNormFunctor<scalar_t, NormType::L2, out_opmath_t, SIMD32>;
+                static_assert(
+                    CallableSubGroupSize<functor_t>::value == SIMD32,
+                    "foreach_norm L2 must launch at sub-group width 32");
+                multi_tensor_apply<1>(
+                    tensor_lists,
+                    functor_t(),
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    max_chunks_per_tensor);
                 for (int i = 0; i < ntensors; i++) {
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
@@ -390,31 +394,17 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                     (void*)tensor_list_addresses,
                     tensor_list_addresses_dptr.get_context(),
                     at::xpu::getCurrentXPUStream());
-                if (simd == SIMD32) {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::L2,
-                      out_opmath_t,
-                      SIMD32,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                } else {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::L2,
-                      out_opmath_t,
-                      SIMD16,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                }
+                launch_lpnorm_chunk_reduce_kernel<
+                    out_t,
+                    NormType::L2,
+                    out_opmath_t,
+                    SIMD32,
+                    apply_root>(
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    (out_t**)(metaAddress),
+                    wg_size,
+                    max_chunks_per_tensor,
+                    ntensors);
               });
         });
   } else if (p == std::numeric_limits<double>::infinity()) {
@@ -427,27 +417,19 @@ std::vector<Tensor> foreach_norm_kernel_impl(
           AT_DISPATCH_OUT_DTYPES(
               output_dtype, "foreach_norm_out_dtype_xpu", [&]() {
                 using out_opmath_t = typename at::opmath_type<out_t>;
-                if (simd == SIMD32) {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::LInf,
-                          out_opmath_t,
-                          SIMD32>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                } else {
-                  multi_tensor_apply<1>(
-                      tensor_lists,
-                      LpNormFunctor<
-                          scalar_t,
-                          NormType::LInf,
-                          out_opmath_t,
-                          SIMD16>(),
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      max_chunks_per_tensor);
-                }
+                using functor_t = LpNormFunctor<
+                    scalar_t,
+                    NormType::LInf,
+                    out_opmath_t,
+                    SIMD32>;
+                static_assert(
+                    CallableSubGroupSize<functor_t>::value == SIMD32,
+                    "foreach_norm LInf must launch at sub-group width 32");
+                multi_tensor_apply<1>(
+                    tensor_lists,
+                    functor_t(),
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    max_chunks_per_tensor);
                 for (int i = 0; i < ntensors; i++) {
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
@@ -461,31 +443,17 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                     (void*)tensor_list_addresses,
                     tensor_list_addresses_dptr.get_context(),
                     at::xpu::getCurrentXPUStream());
-                if (simd == SIMD32) {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::LInf,
-                      out_opmath_t,
-                      SIMD32,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                } else {
-                  launch_lpnorm_chunk_reduce_kernel<
-                      out_t,
-                      NormType::LInf,
-                      out_opmath_t,
-                      SIMD16,
-                      apply_root>(
-                      output_per_tensor.mutable_data_ptr<out_opmath_t>(),
-                      (out_t**)(metaAddress),
-                      wg_size,
-                      max_chunks_per_tensor,
-                      ntensors);
-                }
+                launch_lpnorm_chunk_reduce_kernel<
+                    out_t,
+                    NormType::LInf,
+                    out_opmath_t,
+                    SIMD32,
+                    apply_root>(
+                    output_per_tensor.mutable_data_ptr<out_opmath_t>(),
+                    (out_t**)(metaAddress),
+                    wg_size,
+                    max_chunks_per_tensor,
+                    ntensors);
               });
         });
   } else {
@@ -588,6 +556,10 @@ struct LpMaxFunctor {
 };
 
 template <typename T, int SIMD>
+struct CallableSubGroupSize<LpMaxFunctor<T, SIMD>, void>
+    : std::integral_constant<int, SIMD> {};
+
+template <typename T, int SIMD>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
 void lpmax_chunk_reduce_kernel(
@@ -608,8 +580,8 @@ void lpmax_chunk_reduce_kernel(
     val = max_impl(val, output_this_tensor[i]);
   }
   syclexp::work_group_static<T[SIMD]> shared_;
-  T final_value =
-      GroupReduceMaxWithoutBroadcast<T, SIMD>(item_id, val, shared_);
+  T final_value = GroupReduceMaxWithoutBroadcast_StaticSlm<T, SIMD, SIMD>(
+      item_id, val, shared_);
   if (lid == 0) {
     *(ret_per_tensor[group_id]) = final_value;
   }
@@ -658,8 +630,7 @@ std::vector<Tensor> foreach_max_kernel(TensorList tensors) {
   thunk_counts = (int*)thunk_counts_dptr.get();
 
   int max_chunks_per_tensor = -1;
-  int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
-  int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
+  int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(SIMD32);
   for (const auto t : c10::irange(ntensors)) {
     int max_chunks_this_tensor =
         (tensors[t].numel() + kChunkSize - 1) / kChunkSize;
@@ -693,24 +664,15 @@ std::vector<Tensor> foreach_max_kernel(TensorList tensors) {
       tensor_lists[0][0].scalar_type(),
       "foreach_tensor_max_xpu_scalar_type",
       [&]() {
-        if (simd == SIMD32) {
-          multi_tensor_apply<1>(
-              tensor_lists,
-              LpMaxFunctor<scalar_t, SIMD32>(),
-              output_per_tensor.mutable_data_ptr<scalar_t>(),
-              max_chunks_per_tensor);
-        } else if (simd == SIMD16) {
-          multi_tensor_apply<1>(
-              tensor_lists,
-              LpMaxFunctor<scalar_t, SIMD16>(),
-              output_per_tensor.mutable_data_ptr<scalar_t>(),
-              max_chunks_per_tensor);
-        } else {
-          TORCH_CHECK(
-              false,
-              "foreach_max_xpu_kernel does not support SIMD width: ",
-              simd);
-        }
+        using functor_t = LpMaxFunctor<scalar_t, SIMD32>;
+        static_assert(
+            CallableSubGroupSize<functor_t>::value == SIMD32,
+            "foreach_max must launch at sub-group width 32");
+        multi_tensor_apply<1>(
+            tensor_lists,
+            functor_t(),
+            output_per_tensor.mutable_data_ptr<scalar_t>(),
+            max_chunks_per_tensor);
 
         for (int i = 0; i < ntensors; i++) {
           tensor_list_addresses[i] = vec_res[i].mutable_data_ptr<scalar_t>();
@@ -729,21 +691,12 @@ std::vector<Tensor> foreach_max_kernel(TensorList tensors) {
             (void*)thunk_counts,
             thunk_counts_dptr.get_context(),
             at::xpu::getCurrentXPUStream());
-        if (simd == SIMD32) {
-          launch_lpmax_chunk_reduce_kernel<scalar_t, SIMD32>(
-              output_per_tensor.mutable_data_ptr<scalar_t>(),
-              (scalar_t**)(metaAddress),
-              (int*)(metaCounts),
-              max_chunks_per_tensor,
-              ntensors);
-        } else {
-          launch_lpmax_chunk_reduce_kernel<scalar_t, SIMD16>(
-              output_per_tensor.mutable_data_ptr<scalar_t>(),
-              (scalar_t**)(metaAddress),
-              (int*)(metaCounts),
-              max_chunks_per_tensor,
-              ntensors);
-        }
+        launch_lpmax_chunk_reduce_kernel<scalar_t, SIMD32>(
+            output_per_tensor.mutable_data_ptr<scalar_t>(),
+            (scalar_t**)(metaAddress),
+            (int*)(metaCounts),
+            max_chunks_per_tensor,
+            ntensors);
       });
 
   // correctly assign values to only non-empty slots, as the empty slots should
