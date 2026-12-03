@@ -260,6 +260,39 @@ def extract_new_test_names(repo, pr_number, test_files):
     return unique
 
 
+def parse_test_defs(source):
+    """Map each class (None for module level) to the test methods it defines."""
+    defs = {}
+    current_class = None
+    for line in source.splitlines():
+        class_match = re.match(r"class\s+(\w+)", line)
+        if class_match:
+            current_class = class_match.group(1)
+            continue
+        method_match = re.match(r"\s+def\s+(test_\w+)", line)
+        if method_match and current_class:
+            defs.setdefault(current_class, set()).add(method_match.group(1))
+            continue
+        func_match = re.match(r"def\s+(test_\w+)", line)
+        if func_match:
+            defs.setdefault(None, set()).add(func_match.group(1))
+    return defs
+
+
+def collect_test_defs(repo, ref, test_files):
+    """Test methods per class defined in the PR's test files at `ref`."""
+    defs = {}
+    for path in test_files:
+        source = run(
+            f"gh api -H 'Accept: application/vnd.github.raw' "
+            f"'repos/{repo}/contents/{path}?ref={ref}'",
+            check=False,
+        )
+        for cls, names in parse_test_defs(source).items():
+            defs.setdefault(cls, set()).update(names)
+    return defs
+
+
 def _module_of(class_path):
     """Extract the test module name from a full class path.
 
@@ -308,37 +341,69 @@ def classify_relevance(failure, changed_test_modules, op_stems):
     return "Unrelated"
 
 
-def _test_matches(new_test, result_keys):
+def _name_matches(ftest, ntest, siblings):
+    """True if result `ftest` is `ntest` or one of its generated variants.
+
+    instantiate_device_type_tests and @parametrize append suffixes
+    ('test_bar' -> 'test_bar_xpu_float32'). A suffixed name belongs to the
+    longest test defined in the class that it extends, so 'test_bar_out_xpu'
+    is not counted for 'test_bar' when the class also defines 'test_bar_out'.
+    """
+    if ftest == ntest:
+        return True
+    if not ftest.startswith(ntest + "_"):
+        return False
+    return not any(
+        len(s) > len(ntest) and (ftest == s or ftest.startswith(s + "_"))
+        for s in siblings
+    )
+
+
+def _test_matches(new_test, result_keys, test_defs=None):
     """Match a short 'Class::test' new test against full-path result keys.
 
     passed/skipped keys use the full class path
     ('a.b.TestFoo::test_bar'), while diff-derived new tests only carry the
     short class name ('TestFoo::test_bar'). Match by test name plus a class
-    suffix so the two representations line up.
+    suffix so the two representations line up. Tests instantiated per device
+    are reported as 'a.b.TestFooXPU::test_bar_xpu[_<dtype>]'; test_defs maps
+    each class to its defined test names to attribute suffixed names.
     """
     if "::" in new_test:
         ncls, ntest = new_test.split("::", 1)
     else:
         ncls, ntest = None, new_test
+    siblings = (test_defs or {}).get(ncls, ())
+    cls_pattern = None
+    if ncls is not None:
+        cls_pattern = re.compile(re.escape(ncls) + r"(?:XPU|CPU|CUDA)?")
     for key in result_keys:
         fcls, _, ftest = key.partition("::")
-        if ftest != ntest:
+        if not _name_matches(ftest, ntest, siblings):
             continue
-        if ncls is None or fcls == ncls or fcls.endswith("." + ncls):
+        if cls_pattern is None or cls_pattern.fullmatch(fcls.rsplit(".", 1)[-1]):
             return True
     return False
 
 
-def summarize_new_tests(new_tests, passed, skipped, failures):
-    """Classify each new test as PASSED / FAILED / SKIPPED / NOT RUN."""
+def summarize_new_tests(new_tests, passed, skipped, failures, test_defs=None):
+    """Classify each new test as PASSED / FAILED / SKIPPED / NOT RUN.
+
+    A test generated as several variants is FAILED if any variant failed,
+    else PASSED if any passed, else SKIPPED if any was skipped.
+    """
+    defs = {cls: set(names) for cls, names in (test_defs or {}).items()}
+    for t in new_tests:
+        cls, _, name = t.rpartition("::")
+        defs.setdefault(cls or None, set()).add(name)
     failed_keys = {f"{f['class']}::{f['test']}" for f in failures}
     result = {"passed": [], "failed": [], "skipped": [], "not_run": []}
     for t in new_tests:
-        if _test_matches(t, failed_keys):
+        if _test_matches(t, failed_keys, defs):
             result["failed"].append(t)
-        elif _test_matches(t, passed):
+        elif _test_matches(t, passed, defs):
             result["passed"].append(t)
-        elif _test_matches(t, skipped):
+        elif _test_matches(t, skipped, defs):
             result["skipped"].append(t)
         else:
             result["not_run"].append(t)
@@ -505,13 +570,20 @@ def collect_data(repo, pr_number, run_id_arg):
     changed_files = get_pr_changed_files(repo, pr_number)
     new_tests = extract_new_test_names(repo, pr_number, changed_files["test_files"])
     skipped_tests = parse_skipped_tests(download_dir) if new_tests else set()
+    test_defs = (
+        collect_test_defs(repo, head_sha, changed_files["test_files"])
+        if new_tests
+        else {}
+    )
 
     changed_test_modules = _changed_test_modules(changed_files)
     op_stems = _op_stems(changed_files)
     for f in failures:
         f["relevance"] = classify_relevance(f, changed_test_modules, op_stems)
 
-    new_summary = summarize_new_tests(new_tests, passed_tests, skipped_tests, failures)
+    new_summary = summarize_new_tests(
+        new_tests, passed_tests, skipped_tests, failures, test_defs
+    )
     verdict, reason = compute_verdict(failures, new_summary)
 
     return {
