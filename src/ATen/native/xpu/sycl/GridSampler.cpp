@@ -1831,7 +1831,7 @@ void grid_sampler_3d_backward_kernel(
   // Add checks here in case this is called instead of grid_sampler.
   check_grid_sampler_3d_backward(input, grid, grad_output);
 
-  obalContext().alertNotDeterministic("grid_sampler_3d_backward_xpu");
+  globalContext().alertNotDeterministic("grid_sampler_3d_backward_xpu");
   auto input_requires_grad = output_mask[0];
   auto N = input.size(0);
   auto D = grid.size(1);
@@ -1883,4 +1883,3 @@ void grid_sampler_3d_backward_kernel(
 // clang-format off
 DISABLE_RETURN_TYPE_WARNING_END
 // clang-format on
-  
