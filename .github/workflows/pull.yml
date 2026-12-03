@@ -326,10 +326,12 @@ jobs:
         scenario: [accuracy, performance]
         include:
           - suite: key_models
+            scenario: accuracy
+          - suite: key_models
             scenario: performance
     uses: ./.github/workflows/_linux_e2e.yml
     with:
-      runner: ${{ matrix.suite == 'key_models' && 'bmg-b70' || (matrix.scenario == 'performance' && 'pvc-1550' || 'pvc') }}
+      runner: ${{ matrix.suite == 'key_models' && (matrix.scenario == 'performance' && 'bmg-b70' || 'bmg-b60') || (matrix.scenario == 'performance' && 'pvc-1550' || 'pvc') }}
       test_type: ${{ contains(github.event.pull_request.labels.*.name, 'disable_build') && 'wheel-cicd' || 'build-cicd' }}
       pytorch: ${{ contains(github.event.pull_request.labels.*.name, 'disable_build') && 'nightly_wheel' || github.base_ref }}
       torch_xpu_ops: ${{ github.sha }}

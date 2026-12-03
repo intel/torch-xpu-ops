@@ -88,9 +88,6 @@ jobs:
           fi
           echo "acc_failed=${acc_failed}" >> ${GITHUB_ENV}
           echo "e2e_result=${e2e_result}" >> ${GITHUB_OUTPUT}
-          # Key models: informational, never gates
-          python .ci/benchmarks/key_models/run_key_models.py --compare ./target --baseline ./baseline \
-            >> ${GITHUB_STEP_SUMMARY} || true
       - name: Upload Reference Run ID
         if: ${{ endsWith(inputs.test_type, 'ly') && steps.summary.outputs.e2e_result == 1 }}
         run: |

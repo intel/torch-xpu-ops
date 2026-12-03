@@ -92,10 +92,14 @@ The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
 
 ## Key models
 
-`key_models/` holds the `key_models` suite: six LeRobot VLA policies (MolmoAct2, Pi0.5, SmolVLA, ACT, GR00T, Cosmos) pinned by `key_models/requirements.txt` and listed in `key_models/models.yaml`. It runs through the same E2E workflow as the dynamo suites, performance only, on BMG, in PR CI (warmup 3, repeats 20) and in nightly, weekly, and on-demand runs (warmup 10, repeats 100).
+`key_models/` holds the `key_models` suite: six LeRobot VLA policies (MolmoAct2, Pi0.5, SmolVLA, ACT, GR00T, Cosmos) pinned by `key_models/requirements.txt` and listed in `key_models/models.yaml`. It runs through the same E2E workflow as the dynamo suites, inference only, on BMG, for both scenarios:
 
-Each model is timed in eager and compile mode, each in its own process. One iteration is one fresh `predict_action_chunk` call on a synthetic observation built from the checkpoint's input features; the metric is the median latency per action chunk. Results land in `inductor_log/key_models/` and the E2E summary compares them with the reference run. Key model results do not gate.
+- `performance`: each model is timed in eager and Inductor mode, each in its own process. One iteration is one fresh `predict_action_chunk` call on a synthetic observation built from the checkpoint's input features; `eager_latency` and `abs_latency` are the median ms per action chunk and `speedup` is their ratio.
+- `accuracy`: the Inductor output is compared with the eager output under the same seed (Inductor `fallback_random`), after checking that two eager runs agree. References are in `.github/ci_expected_accuracy/rolling/inductor_key_models_inference.csv`.
+
+The dtypes match the E2E suites: PR CI runs `bfloat16` with warmup 3 and repeats 20; nightly and weekly run `float32`, `bfloat16`, `float16`, `amp_bf16` and `amp_fp16` with warmup 10 and repeats 100; on-demand runs use the requested `dt`. Results are written as `inductor-key_models-<dtype>-inference-xpu-<scenario>.csv` under `inductor_log/key_models/`, in the same format as the dynamo suites, so the E2E summary, the reference comparison and the E2E database handle them unchanged.
 
 ```bash
-python .ci/benchmarks/key_models/run_key_models.py --models pi05,act --output-dir /tmp/key
+python .ci/benchmarks/key_models/run_key_models.py --models pi05,act --dtypes bfloat16,amp_bf16 \
+    --scenario accuracy,performance --output-dir /tmp/key
 ```

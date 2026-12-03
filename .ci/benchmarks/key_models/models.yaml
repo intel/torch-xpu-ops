@@ -4,6 +4,8 @@
 #   repo:            LeRobot-format checkpoint on the Hugging Face Hub
 #   task:            language instruction fed with the synthetic observation
 #   config:          (optional) policy config overrides
+#   native_dtype:    (optional) for float32/bfloat16/float16, set the policy's own
+#                    dtype instead of casting every parameter
 #   compile_module:  (optional) submodule compiled in place when the policy
 #                    config has no `compile_model` switch
 #   compile_fn:      (optional) bound method replaced by its torch.compile wrapper
@@ -16,7 +18,6 @@ models:
       # the checkpoint predates train_mode_vlm; it was saved without LoRA
       train_mode_vlm: fft
       inference_action_mode: continuous
-      dtype: bfloat16
   pi05:
     name: Pi0.5
     repo: lerobot/pi05_libero_finetuned_v044
@@ -41,4 +42,6 @@ models:
   cosmos:
     name: Cosmos
     repo: lerobot/Cosmos3-Edge-Policy-LIBERO
+    # float32 timestep embeddings break under a blanket bfloat16 cast
+    native_dtype: true
     task: put both the alphabet soup and the tomato sauce in the basket

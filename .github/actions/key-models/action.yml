@@ -1,7 +1,15 @@
 name: Linux Key Models Test
-description: Benchmark the Key models (LeRobot VLA policies) as fresh action-chunk inference, eager and compile.
+description: Benchmark the key models (LeRobot VLA policies) like the dynamo E2E suites, eager vs Inductor.
 
 inputs:
+  dt:
+    required: false
+    default: ''
+    description: "Comma-separated float32,bfloat16,float16,amp_bf16,amp_fp16. Empty: bfloat16 for 'p0', all five otherwise"
+  scenario:
+    required: true
+    default: 'performance'
+    description: 'Comma-separated scenarios: accuracy,performance'
   test_scope:
     required: false
     default: 'full'
@@ -10,17 +18,20 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Key Models Test
+    - name: Key Models Test (${{ inputs.dt }} ${{ inputs.scenario }})
       shell: bash -xe {0}
       run: |
+        dtypes="${{ inputs.dt }}"
         if [ "${{ inputs.test_scope }}" == "p0" ];then
           iters=(--warmup 3 --repeats 20)
+          dtypes="${dtypes:-bfloat16}"
         else
           iters=(--warmup 10 --repeats 100)
+          dtypes="${dtypes:-float32,bfloat16,float16,amp_bf16,amp_fp16}"
         fi
         output_dir="${GITHUB_WORKSPACE}/pytorch/inductor_log/key_models"
         rm -rf "${output_dir}"
         # MODEL_ONLY_NAME (job env) narrows the run to the requested models
         python ${GITHUB_WORKSPACE}/.ci/benchmarks/key_models/run_key_models.py \
-          "${iters[@]}" --output-dir "${output_dir}"
+          --dtypes "${dtypes}" --scenario "${{ inputs.scenario }}" "${iters[@]}" --output-dir "${output_dir}"
         cat "${output_dir}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
