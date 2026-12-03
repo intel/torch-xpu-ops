@@ -140,7 +140,6 @@ jobs:
       onednn: ${{ inputs.test_component == 'onednn' && inputs.target_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: target
-      xpu_arch: ${{ contains(needs.config.outputs.runner, 'pvc') && 'pvc' || 'bmg' }}
 
   target-ut:
     name: target / ut
@@ -196,7 +195,6 @@ jobs:
       onednn: ${{ inputs.test_component == 'onednn' && inputs.baseline_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: baseline
-      xpu_arch: ${{ contains(needs.config.outputs.runner, 'pvc') && 'pvc' || 'bmg' }}
 
   baseline-ut:
     name: baseline / ut
