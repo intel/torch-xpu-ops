@@ -33,6 +33,10 @@ on:
         type: string
         default: ''
         description: 'Optional artifact tag; also selects known-failure label scope (dpclang enables skipped_dpclang)'
+      xpu_arch:
+        type: string
+        default: 'bmg'
+        description: TORCH_XPU_ARCH_LIST AOT targets. CI runs on BMG; on-demand runs on PVC runners pass pvc
 
 permissions: read-all
 
@@ -152,8 +156,7 @@ jobs:
         run: |
           export USE_XCCL=1
           export IS_XPU_CI=1
-          # CI runs all GPU jobs on BMG, so only build BMG AOT targets.
-          export TORCH_XPU_ARCH_LIST='bmg'
+          export TORCH_XPU_ARCH_LIST='${{ inputs.xpu_arch }}'
           source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
           ${{ github.workspace }}/torch-xpu-ops/.github/scripts/build.sh \
             --WORKSPACE="${{ github.workspace }}" \

@@ -9,8 +9,9 @@ runner:
   runner_performance: bmg-b70
 
 image:
-  # Linux test container image (all Linux tests run on BMG)
+  # Linux test container image: BMG (CI default) uses OMIX, on-demand PVC runners use LTS2
   image_bmg: intel/omix:0.5.0-devel-ubuntu26.04
+  image_pvc: intelgpu/ubuntu-24.04-lts2:2523.40
 
 ut:
   # op UT total per platform

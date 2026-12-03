@@ -64,15 +64,11 @@ runs:
             overrides: { python: process.env.OVERRIDE_PYTHON },
           });
           const override = process.env.OVERRIDE_RUNNER;
-          // CI wheels are AOT-built for BMG only
-          if (override && override.includes('pvc')) {
-            core.setFailed(`Runner '${override}' is not supported: CI tests run on BMG only`);
-          }
           for (const [key, value] of Object.entries(runner)) {
             const type = key.replace(/^runner_/, '');
             const label = override || value;
             core.setOutput(type, label);
-            core.setOutput(`${type}_image`, image.image_bmg);
+            core.setOutput(`${type}_image`, label.includes('pvc') ? image.image_pvc : image.image_bmg);
           }
     - name: Install gcc-${{ steps.resolve.outputs.gcc }}
       if: ${{ inputs.setup_gcc == 'true' }}

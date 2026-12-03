@@ -29,7 +29,7 @@ on:
       runner:
         type: string
         default: ''
-        description: Linux BMG test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml
+        description: Linux test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml (BMG); a pvc label builds PVC AOT targets
       ut:
         type: string
         default: ''
@@ -184,6 +184,7 @@ jobs:
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       triton: ${{ needs.config.outputs.triton }}
       python: ${{ needs.config.outputs.python }}
+      xpu_arch: ${{ contains(inputs.runner, 'pvc') && 'pvc' || 'bmg' }}
 
   linux-ut:
     name: linux-ut
@@ -346,3 +347,4 @@ jobs:
     uses: ./.github/workflows/_linux_e2e_summary.yml
     with:
       test_type: ${{ needs.config.outputs.test_type }}
+      device: ${{ contains(inputs.runner, 'pvc') && 'PVC' || 'BMG' }}
