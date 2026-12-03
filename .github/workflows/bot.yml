@@ -10,6 +10,17 @@ on:
       - '.github/scripts/test_bot_*.py'
       - '.github/scripts/fold_details.js'
       - '.github/scripts/test_fold_details.js'
+  # The bot review gate (bot_review_label.yml) starts a review through this
+  # instead of commenting `@torchxpubot review`, so pushes add no comment.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR to review
+        required: true
+      reason:
+        description: What started the review, shown in the review comment
+        required: false
+        default: manual dispatch
 
 env:
   # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
@@ -28,19 +39,20 @@ permissions:
 # there; runs then wait on the xpu-agent runner pool instead of cancelling each other.
 # Non-command comments (including the bot's own review replies) also get their own
 # group, so they cannot replace a queued `@torchxpubot review` and skip it.
-# The gate's automatic `@torchxpubot review` (bot_review_label.yml, marked by its
-# `_Automated review (` footer) queues apart from other commands, so a push
-# cannot replace a pending maintainer command such as `merge` or `rebase`.
+# The gate's automatic review (a workflow_dispatch from bot_review_label.yml)
+# queues apart from other commands, so a push cannot replace a pending
+# maintainer command such as `merge` or `rebase`.
 concurrency:
-  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || contains(github.event.comment.body, '_Automated review (') && '-auto-review' || '' }}
+  group: bot-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && '-auto-review' || (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || '' }}
   cancel-in-progress: false
 
 jobs:
   parse-command:
     runs-on: ubuntu-latest
     if: >-
-      github.event_name == 'issue_comment'
-      && startsWith(github.event.comment.body, '@torchxpubot')
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'issue_comment'
+          && startsWith(github.event.comment.body, '@torchxpubot'))
     permissions:
       pull-requests: read
       issues: read
@@ -67,6 +79,7 @@ jobs:
       skip_review: ${{ steps.parse.outputs.skip_review }}
     steps:
       - name: Acknowledge Command
+        if: github.event_name == 'issue_comment'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
@@ -83,6 +96,20 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
+            // A dispatch is the gate's own review. Dispatching needs write
+            // access, and the gate already checked the PR's labels.
+            if (context.eventName === 'workflow_dispatch') {
+              const pr = String(context.payload.inputs.pr_number || '').trim();
+              if (!/^[1-9][0-9]*$/.test(pr)) {
+                core.setFailed(`bad pr_number input: '${pr}'`);
+                return;
+              }
+              for (const [k, v] of Object.entries({
+                command: 'review', authorized: 'true', is_pr: 'true', pr_number: pr, issue_number: pr,
+                actor: context.actor, enter_gate: 'false', skip_review: 'false',
+              })) core.setOutput(k, v);
+              return;
+            }
             const body = context.payload.comment.body;
             const actor = context.payload.comment.user.login;
             const assoc = context.payload.comment.author_association;
@@ -1161,7 +1188,10 @@ jobs:
             const job = jobs.data.jobs.find(j => j.name === 'review');
             const jobUrl = job?.html_url || `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const trigger = context.payload.comment;
-            const header = `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n`;
+            // A gate dispatch has no comment to reply to.
+            const header = trigger
+              ? `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n`
+              : `> Automated review: ${context.payload.inputs?.reason || 'workflow dispatch'}\n\n`;
             // require() reads the tree actions/checkout populated, and that
             // checkout pins no ref -- so on issue_comment it lands on the default
             // branch, and a helper added by a PR is absent until that PR merges.
