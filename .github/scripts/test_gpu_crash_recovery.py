@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,8 @@ if "pytest" not in sys.modules:
         fake_pytest.hookimpl = lambda **_kw: (lambda fn: fn)  # type: ignore[attr-defined]
         sys.modules["pytest"] = fake_pytest
 
+import ut_results  # noqa: E402
+from pytest_xpu_worker_restart import gpu_health  # noqa: E402
 from pytest_xpu_worker_restart import plugin as restart_plugin  # noqa: E402
 from run_benchmarks import config as bm_config  # noqa: E402
 from run_benchmarks import runner as bm_runner  # noqa: E402
@@ -134,35 +137,141 @@ class BenchmarkRunnerCrashRecoveryTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
-    def test_run_all_retires_wedged_gpu_worker_and_drains_on_healthy_gpu(self) -> None:
+    def _run_all(self, fake_run_single, healthy, cards=(0, 1), n_tasks=4):
         tasks = [
             bm_config.TestTask("huggingface", "float32", "inference", "accuracy", f"Model{i}")
-            for i in range(4)
+            for i in range(n_tasks)
         ]
 
-        def fake_run_single(task, card, **_kwargs):
-            if card == 0:
-                return -9, False, "killed", "UR_RESULT_ERROR"
-            time.sleep(0.02)
-            return 0, True, "pass", None
+        def fake_health(card, _device):
+            ok = healthy(card)
+            return {"card": card, "healthy": ok, "recovered": False, "attempts": 1,
+                    "detail": "ok" if ok else "probe failed"}
 
         with (
-            mock.patch.object(bm_config, "worker_restart_cooldown_seconds", 0.01),
+            mock.patch.object(bm_config, "worker_restart_cooldown_seconds", 0.0),
             mock.patch.object(bm_runner, "run_single", side_effect=fake_run_single),
-            mock.patch.object(bm_runner, "_is_gpu_card_healthy", side_effect=lambda c, _d: c != 0),
+            mock.patch.object(bm_runner, "_gpu_health", side_effect=fake_health),
             mock.patch.object(bm_runner, "_write_scenario_summaries"),
             tempfile.TemporaryDirectory() as td,
         ):
-            failed_count = bm_runner.run_all(
-                tasks=tasks,
-                workers=[(0, "", {}), (1, "", {})],
-                device="xpu",
+            failed = bm_runner.run_all(
+                tasks=tasks, workers=[(i, "", {}) for i in cards], device="xpu",
                 base_log_dir=Path(td),
             )
+            events_file = Path(td) / "xpu_events.json"
+            events = json.loads(events_file.read_text()) if events_file.is_file() else {}
+        return failed, events
 
-        # Card 0 failed 1 task and retired because _is_gpu_card_healthy(0) was False;
-        # card 1 cleanly drained the remaining 3 tasks.
-        self.assertEqual(failed_count, 1)
+    def test_killed_task_reruns_on_another_gpu_and_passes_as_flaky(self) -> None:
+        seen = []
+
+        def fake_run_single(task, card, **_kwargs):
+            seen.append((task.model, card))
+            if task.model == "Model0" and card == 0:
+                return -9, False, "killed", "UR_RESULT_ERROR"
+            time.sleep(0.01)
+            return 0, True, "pass", None
+
+        failed, events = self._run_all(fake_run_single, healthy=lambda _c: True)
+        self.assertEqual(failed, 0)
+        runs = [card for model, card in seen if model == "Model0"]
+        if runs[0] == 0:
+            self.assertEqual(runs, [0, 1])
+            (res,) = events["pattern_results"]
+            self.assertTrue(res["flaky"])
+            self.assertEqual(res["reruns"], 1)
+        self.assertEqual(events.get("gpu_offline", []), [])
+
+    def test_task_failing_every_rerun_is_a_failure_after_two_reruns(self) -> None:
+        attempts = []
+
+        def fake_run_single(task, card, **_kwargs):
+            if task.model == "Model0":
+                attempts.append(card)
+                return -9, False, "killed", "UR_RESULT_ERROR"
+            return 0, True, "pass", None
+
+        failed, events = self._run_all(fake_run_single, healthy=lambda _c: True)
+        self.assertEqual(failed, 1)
+        self.assertEqual(len(attempts), 3)
+        (res,) = events["pattern_results"]
+        self.assertEqual((res["final"], res["reruns"], res["flaky"]), ("failed", 2, False))
+
+    def test_wedged_gpu_goes_offline_and_healthy_gpu_drains_the_pool(self) -> None:
+        def fake_run_single(task, card, **_kwargs):
+            if card == 0:
+                return -9, False, "killed", "UR_RESULT_ERROR"
+            time.sleep(0.01)
+            return 0, True, "pass", None
+
+        failed, events = self._run_all(fake_run_single, healthy=lambda c: c != 0)
+        self.assertEqual(failed, 0)
+        self.assertEqual([e["card"] for e in events["gpu_offline"]], [0])
+
+    def test_all_gpus_offline_marks_queued_tasks_not_run(self) -> None:
+        def fake_run_single(task, card, **_kwargs):
+            return -9, False, "killed", "UR_RESULT_ERROR"
+
+        failed, events = self._run_all(fake_run_single, healthy=lambda _c: False, cards=(0,))
+        self.assertEqual(failed, 4)
+        # Model0 was put back for a rerun, so it is not run either.
+        self.assertEqual(len(events["not_run"]), 4)
+
+
+class GpuHealthTests(unittest.TestCase):
+    def test_check_gpu_recovers_after_a_retry(self) -> None:
+        probes = iter([(False, "UR_RESULT_ERROR_DEVICE_LOST"), (True, "B60")])
+        with (
+            mock.patch.object(gpu_health, "probe_gpu", side_effect=lambda *_a, **_k: next(probes)),
+            mock.patch.object(gpu_health.time, "sleep") as mock_sleep,
+        ):
+            res = gpu_health.check_gpu("3", waits=(0, 30, 90))
+        self.assertEqual((res["healthy"], res["recovered"], res["attempts"]), (True, True, 2))
+        mock_sleep.assert_called_once_with(30)
+
+    def test_check_gpu_unhealthy_after_all_waits(self) -> None:
+        with (
+            mock.patch.object(gpu_health, "probe_gpu", return_value=(False, "probe timed out")),
+            mock.patch.object(gpu_health.time, "sleep"),
+        ):
+            res = gpu_health.check_gpu("3", waits=(0, 1, 2))
+        self.assertEqual((res["healthy"], res["attempts"]), (False, 3))
+
+    def test_parse_cards(self) -> None:
+        self.assertEqual(gpu_health.parse_cards("0,1"), ["0", "1"])
+        self.assertEqual(gpu_health.parse_cards("4-7"), ["4", "5", "6", "7"])
+        self.assertEqual(gpu_health.parse_cards(""), [None])
+
+    def test_match_pattern_covers_device_errors_and_worker_crashes(self) -> None:
+        self.assertEqual(restart_plugin.match_pattern("RuntimeError: UR_RESULT_ERROR_DEVICE_LOST"), "ur_result_error")
+        self.assertEqual(
+            restart_plugin.match_pattern("worker 'gw3' crashed while running 'x'"), "crashed while running"
+        )
+        self.assertIsNone(restart_plugin.match_pattern("AssertionError: 1 != 2"))
+
+
+class UtResultsXpuEventsTests(unittest.TestCase):
+    def test_flaky_rerun_and_offline_gpu_are_warnings(self) -> None:
+        events = [
+            {"event": "pattern_result", "nodeid": "t.py::a", "final": "passed", "flaky": True,
+             "reruns": 1, "pattern": "ur_result_error", "cards": ["2"], "message": "x"},
+            {"event": "pattern_result", "nodeid": "t.py::b", "final": "failed", "flaky": False,
+             "reruns": 2, "pattern": "timeout >", "cards": ["1"], "message": "y"},
+            {"event": "gpu_offline", "card": "2", "worker": "gw2", "detail": "probe timed out"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            ev_dir = Path(td) / "ut_log" / "xpu_events"
+            ev_dir.mkdir(parents=True)
+            (ev_dir / "x.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            with mock.patch("builtins.print") as mock_print:
+                reruns, offline = ut_results.xpu_event_rows("op_ut", ut_results.read_xpu_events([Path(td)]))
+        self.assertEqual(len(reruns), 2)
+        self.assertIn("passed on rerun", reruns[0])
+        self.assertIn("failed after rerun", reruns[1])
+        self.assertEqual(len(offline), 1)
+        warnings = [c.args[0] for c in mock_print.call_args_list if c.args[0].startswith("::warning::")]
+        self.assertEqual(len(warnings), 2)
 
 
 if __name__ == "__main__":

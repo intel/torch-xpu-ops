@@ -1,12 +1,13 @@
 """Benchmark orchestrator: single-task execution and multi-worker dispatch."""
 
 import csv
+import json
 import os
 import queue
 import shlex
-import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -22,6 +23,13 @@ from .monitor import (
     get_host_memory_utilization,
     parse_memory_threshold,
 )
+
+try:
+    # Staged next to the runner by the E2E action; same check as the UT plugin.
+    from .gpu_health import check_gpu
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pytest_custom_config" / "src"))
+    from pytest_xpu_worker_restart.gpu_health import check_gpu
 
 
 def _terminate_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) -> None:
@@ -68,24 +76,11 @@ def _terminate_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) 
             proc.kill()
 
 
-def _is_gpu_card_healthy(card: int, device: str) -> bool:
-    """Verify *card* is still enumerated by OpenCL/Level Zero after a fatal task kill."""
-    if IS_WINDOWS or device == "cpu" or shutil.which("clinfo") is None:
-        return True
-    env = {**os.environ, "ZE_AFFINITY_MASK": str(card)}
-    try:
-        res = subprocess.run(
-            ["clinfo", "--list"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if res.returncode != 0:
-        return False
-    return any("Graphics" in line and " UHD " not in line for line in res.stdout.splitlines())
+def _gpu_health(card: int, device: str) -> dict:
+    """Probe *card* after a kill (with recovery retries); CPU runs are always healthy."""
+    if device == "cpu" or os.environ.get("XPU_GPU_HEALTH_CHECK", "1") == "0":
+        return {"card": card, "healthy": True, "recovered": False, "attempts": 0, "detail": "skipped"}
+    return check_gpu(card, log=lambda msg: log(msg, level="WARN"))
 
 
 def _build_cmd_list(cmd: str, cmd_prefix: str) -> tuple[list[str], str]:
@@ -307,6 +302,56 @@ def run_single(
     return exit_code, success, test_result, matched_pattern
 
 
+def _task_name(task: TestTask) -> str:
+    name = f"{task.suite}/{task.model} ({task.dt}, {task.mode}, {task.scenario})"
+    if task.backend != "default":
+        name += f" [{task.backend}]"
+    return name + (f" [{task.quant}]" if task.quant else "")
+
+
+def _write_xpu_events(base_log_dir: Path, events: dict, final_results: dict) -> None:
+    """Write xpu_events.json/.md and warn: flaky reruns, failures after rerun, offline GPUs."""
+    hits_by_task: dict[str, list] = {}
+    for hit in events["pattern_hits"]:
+        hits_by_task.setdefault(hit["task"], []).append(hit)
+    pattern_results = []
+    for name, hits in hits_by_task.items():
+        res = final_results.get(name, {"final": "not_run", "reruns": len(hits) - 1, "result": ""})
+        pattern_results.append({
+            "task": name, "final": res["final"], "reruns": res["reruns"],
+            "flaky": res["final"] == "passed", "pattern": hits[0]["pattern"],
+            "cards": sorted({h["card"] for h in hits}), "result": res["result"],
+        })
+    if not pattern_results and not events["gpu_offline"] and not events["not_run"]:
+        return
+    payload = {**events, "pattern_results": pattern_results}
+    with suppress(OSError):
+        base_log_dir.mkdir(parents=True, exist_ok=True)
+        (base_log_dir / "xpu_events.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    from .log import banner
+    banner("Device-error reruns and GPU health")
+    md = ["### E2E device-error reruns and GPU health", ""]
+    if events["gpu_offline"]:
+        md += ["| Offline GPU | After | Detail |", "|---|---|---|"]
+        for e in events["gpu_offline"]:
+            log(f"::warning::GPU {e['card']} offline after '{e['after']}': {e['detail']}")
+            md.append(f"| {e['card']} | {e['after']} | {e['detail'].replace('|', '/')} |")
+        md.append("")
+    if pattern_results:
+        md += ["| Result | Task | Pattern | Reruns | GPUs |", "|---|---|---|---|---|"]
+        for r in pattern_results:
+            state = "⚠️ passed on rerun" if r["flaky"] else f"❌ {r['final']} after rerun"
+            cards = ",".join(map(str, r["cards"]))
+            line = f"{state}: {r['task']} [{r['pattern']}] reruns={r['reruns']} GPUs={cards}"
+            log(f"::warning::{line}" if r["flaky"] else line)
+            md.append(f"| {state} | {r['task']} | {r['pattern']} | {r['reruns']} | {cards} |")
+    if events["not_run"]:
+        md += ["", f"❌ {len(events['not_run'])} task(s) not run: no healthy GPU left"]
+    with suppress(OSError):
+        (base_log_dir / "xpu_events.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+
+
 def run_all(
     tasks: list[TestTask],
     workers: list[tuple[int, str, dict]],
@@ -314,36 +359,102 @@ def run_all(
     dataset_dir: str = "",
     base_log_dir: Path | None = None,
 ) -> int:
-    """Dispatch tasks across workers, print a summary, and return the failed task count."""
+    """Dispatch tasks across workers, print a summary, and return the failed task count.
+
+    A task killed by an error pattern, memory threshold or timeout goes back in
+    the pool and is rerun, preferably on another GPU, at most
+    ``config.pattern_reruns`` times; its last attempt is the result. After every
+    kill the GPU is health checked (with recovery retries) and taken offline if
+    it does not recover.
+    """
     total = len(tasks)
-    task_queue: queue.Queue[TestTask] = queue.Queue()
+    # (task, attempt, GPUs it was killed on)
+    task_queue: queue.Queue[tuple[TestTask, int, frozenset]] = queue.Queue()
     for t in tasks:
-        task_queue.put(t)
+        task_queue.put((t, 0, frozenset()))
 
     results: queue.Queue[tuple[TestTask, bool, str, str | None]] = queue.Queue()
     completed = 0
     completed_lock = threading.Lock()
+    in_flight = 0
+    flight_lock = threading.Lock()
     base_log_dir = base_log_dir or Path.cwd().resolve() / "inductor_log"
     wall_start = time.monotonic()
 
     all_threads: list[threading.Thread] = []
     threads_lock = threading.Lock()
+    live_cards: dict[int, int] = {}
+    offline_cards: set[int] = set()
+    events: dict[str, list] = {"pattern_hits": [], "gpu_checks": [], "gpu_offline": [], "not_run": []}
+    final_results: dict[str, dict] = {}
+    events_lock = threading.Lock()
 
-    def _spawn_worker(worker_id: int, card: int, cmd_prefix: str, env_vars: dict) -> None:
+    def _spawn_worker(
+        worker_id: int, card: int, cmd_prefix: str, env_vars: dict, register: bool = True
+    ) -> None:
         t = threading.Thread(
             target=_worker, args=(worker_id, card, cmd_prefix, env_vars), daemon=True,
         )
         with threads_lock:
             all_threads.append(t)
+            if register:
+                live_cards[card] = live_cards.get(card, 0) + 1
         t.start()
 
-    def _worker(worker_id: int, card: int, cmd_prefix: str, env_vars: dict) -> None:
+    def _take_task(card: int):
+        """Next task for *card*; one already killed here waits for another live GPU."""
+        with threads_lock:
+            others = {c for c, n in live_cards.items() if n > 0 and c != card and c not in offline_cards}
+        deferred, chosen = [], None
+        while chosen is None:
+            try:
+                item = task_queue.get_nowait()
+            except queue.Empty:
+                break
+            if card in item[2] and others - item[2]:
+                deferred.append(item)
+            else:
+                chosen = item
+        for item in deferred:
+            task_queue.put(item)
+        return chosen
+
+    def _fail_remaining(reason: str) -> None:
         nonlocal completed
         while True:
             try:
-                task = task_queue.get_nowait()
+                task, attempt, _ = task_queue.get_nowait()
             except queue.Empty:
                 return
+            with completed_lock:
+                completed += 1
+            results.put((task, False, "gpu_offline", reason))
+            with events_lock:
+                events["not_run"].append({"task": _task_name(task), "attempt": attempt + 1})
+            log(f"NOT RUN {_task_name(task)} → {reason}", level="ERROR")
+
+    def _worker(worker_id: int, card: int, cmd_prefix: str, env_vars: dict) -> None:
+        try:
+            _work(worker_id, card, cmd_prefix, env_vars)
+        finally:
+            with threads_lock:
+                live_cards[card] -= 1
+
+    def _work(worker_id: int, card: int, cmd_prefix: str, env_vars: dict) -> None:
+        nonlocal completed, in_flight
+        while True:
+            with flight_lock:
+                item = _take_task(card)
+                if item is not None:
+                    in_flight += 1
+                busy = in_flight
+            if item is None:
+                # A running task may still be put back for a rerun.
+                if busy == 0 and task_queue.empty():
+                    return
+                time.sleep(1)
+                continue
+            task, attempt, killed_on = item
 
             task_start = time.monotonic()
             log_dir = base_log_dir / task.suite / task.dt / task.mode / task.scenario
@@ -362,49 +473,76 @@ def run_all(
                 exit_code, success, test_result, kill_reason = -1, False, "exception", None
 
             elapsed = fmt_duration(time.monotonic() - task_start)
-            with completed_lock:
-                completed += 1
-                n = completed
-
-            pct = n * 100 // total
-            progress = f"[{n}/{total} {pct}%]"
-            model_info = f"{task.suite}/{task.model} ({task.dt}, {task.mode}, {task.scenario})"
-            if success:
-                log(f"{progress} PASS  {model_info} ({elapsed}) → {test_result}", worker=worker_id)
-            elif kill_reason:
-                log(f"{progress} KILL  {model_info} ({elapsed}) → {kill_reason}", level="WARN", worker=worker_id)
-            elif exit_code == 0:
-                log(f"{progress} FAIL  {model_info} ({elapsed}) → {test_result}", level="WARN", worker=worker_id)
-            else:
+            model_info = _task_name(task)
+            if kill_reason:
+                with events_lock:
+                    events["pattern_hits"].append({
+                        "task": model_info, "attempt": attempt + 1, "card": card,
+                        "pattern": kill_reason, "result": test_result,
+                    })
+            if kill_reason and attempt < config.pattern_reruns:
                 log(
-                    f"{progress} FAIL  {model_info} ({elapsed}) → exit code {exit_code}",
-                    level="ERROR",
-                    worker=worker_id,
+                    f"[rerun {attempt + 1}/{config.pattern_reruns}] KILL  {model_info} ({elapsed}) → "
+                    f"{kill_reason}; back in the pool for another GPU",
+                    level="WARN", worker=worker_id,
                 )
+                task_queue.put((task, attempt + 1, killed_on | {card}))
+            else:
+                with completed_lock:
+                    completed += 1
+                    n = completed
+                progress = f"[{n}/{total} {n * 100 // total}%]"
+                if success:
+                    log(f"{progress} PASS  {model_info} ({elapsed}) → {test_result}", worker=worker_id)
+                elif kill_reason:
+                    log(f"{progress} KILL  {model_info} ({elapsed}) → {kill_reason}", level="WARN", worker=worker_id)
+                elif exit_code == 0:
+                    log(f"{progress} FAIL  {model_info} ({elapsed}) → {test_result}", level="WARN", worker=worker_id)
+                else:
+                    log(
+                        f"{progress} FAIL  {model_info} ({elapsed}) → exit code {exit_code}",
+                        level="ERROR",
+                        worker=worker_id,
+                    )
+                results.put((task, success, test_result, kill_reason))
+                if attempt > 0 or kill_reason:
+                    with events_lock:
+                        final_results[model_info] = {
+                            "final": "passed" if success else "failed",
+                            "reruns": attempt, "result": test_result,
+                        }
+            with flight_lock:
+                in_flight -= 1
 
-            results.put((task, success, test_result, kill_reason))
-
-            # A kill (error pattern / OOM / timeout) may leave this worker's
-            # device or process state dirty. Give the kernel driver time to
-            # complete async BCS VRAM page-table cleanup, verify the GPU did not
-            # wedge, and only respawn on this card if it is still responsive
-            # (unless this is the last surviving worker).
+            # A kill (error pattern / OOM / timeout) may leave this GPU dirty:
+            # let the driver finish async cleanup, then probe it (with recovery
+            # retries). A GPU that does not recover is taken offline.
             if kill_reason:
                 cooldown = getattr(config, "worker_restart_cooldown_seconds", 2.0)
                 if cooldown > 0:
                     time.sleep(cooldown)
-                if not _is_gpu_card_healthy(card, device):
+                health = _gpu_health(card, device)
+                with events_lock:
+                    events["gpu_checks"].append({"worker": worker_id, **health})
+                if not health["healthy"]:
                     with threads_lock:
-                        other_alive = sum(
-                            1 for t in all_threads if t is not threading.current_thread() and t.is_alive()
+                        offline_cards.add(card)
+                        others_alive = any(
+                            n > 0 and c != card and c not in offline_cards for c, n in live_cards.items()
                         )
-                    if other_alive > 0:
-                        log(
-                            f"GPU {card} unresponsive after '{kill_reason}' — retiring worker so healthy GPUs drain remaining tasks",
-                            level="ERROR",
-                            worker=worker_id,
+                    with events_lock:
+                        events["gpu_offline"].append(
+                            {"card": card, "worker": worker_id, "after": kill_reason, "detail": health["detail"]}
                         )
-                        return
+                    log(
+                        f"::warning::GPU {card} offline after '{kill_reason}' on {model_info}: {health['detail']}",
+                        level="ERROR", worker=worker_id,
+                    )
+                    if not others_alive:
+                        _fail_remaining(f"not run: no healthy GPU left (offline: {sorted(offline_cards)})")
+                    return
+                if health["recovered"]:
+                    log(f"GPU {card} recovered after {health['attempts']} probes", level="WARN", worker=worker_id)
                 log(
                     f"Worker killed on '{kill_reason}' — starting replacement worker",
                     level="WARN", worker=worker_id,
@@ -412,8 +550,13 @@ def run_all(
                 _spawn_worker(worker_id, card, cmd_prefix, env_vars)
                 return
 
+    # Count every GPU as live before any worker starts, so an early kill does
+    # not conclude that no other GPU is left.
+    with threads_lock:
+        for card, _, _ in workers:
+            live_cards[card] = live_cards.get(card, 0) + 1
     for idx, (card, pfx, ev) in enumerate(workers):
-        _spawn_worker(idx, card, pfx, ev)
+        _spawn_worker(idx, card, pfx, ev, register=False)
 
     # Join all workers, including replacements spawned after a kill.
     while True:
@@ -425,6 +568,7 @@ def run_all(
             t.join(timeout=0.5)
 
     _write_scenario_summaries(base_log_dir)
+    _write_xpu_events(base_log_dir, events, final_results)
 
     # Summary
     from .log import banner
