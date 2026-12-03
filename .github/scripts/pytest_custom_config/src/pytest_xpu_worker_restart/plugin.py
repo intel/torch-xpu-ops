@@ -41,9 +41,14 @@ from pathlib import Path
 
 import pytest
 
+from . import gpu_health
+
 _WORKER_RESTART_CODE = 101
+_DEFAULT_COOLDOWN_SEC = 2.0
+_DEFAULT_PATTERN_RERUNS = 2
 
 _worker_id = None
+_config = None
 _diag_dir = None
 _owns_diag_dir = False
 _active_diag_f = None
@@ -51,6 +56,15 @@ _active_diag_path = None
 _armed_later = False
 _armed_usr1 = False
 _reported_failures = set()
+
+# Controller state for pattern reruns and GPU health (see _requeue_pattern_hit).
+_rerun_counts = {}
+_pattern_hits = {}
+_final_outcomes = {}
+_offline_cards = set()
+_crash_streak = {}
+_nodes_by_cards = {}
+_events = []
 
 ENV_RERUN_PATTERNS = [
     r"failed on setup with.*crashed while running",
@@ -75,6 +89,67 @@ patterns = [
     re.compile(r"failed on setup with.*crashed while running"),
     re.compile(r"out.*of.*memory"),
 ]
+
+# A worker death is reported by the controller with one of these instead of the
+# test's own error; they are rerun like the device-error patterns above.
+_CRASH_MARKERS = (
+    "crashed while running",
+    "node down",
+    "died unexpectedly",
+    "test hung",
+    "timeouterror",
+)
+
+
+def _pattern_reruns():
+    try:
+        return max(0, int(os.environ.get("XPU_PATTERN_RERUNS", _DEFAULT_PATTERN_RERUNS)))
+    except ValueError:
+        return _DEFAULT_PATTERN_RERUNS
+
+
+def match_pattern(text):
+    """Return the device-error pattern or worker-crash marker found in `text`."""
+    lower = (text or "").lower()
+    for p in patterns:
+        if isinstance(p, str):
+            if p in lower:
+                return p
+        elif p.search(lower):
+            return p.pattern
+    return next((m for m in _CRASH_MARKERS if m in lower), None)
+
+
+def _report_summary(report):
+    crash = getattr(getattr(report, "longrepr", None), "reprcrash", None)
+    message = getattr(crash, "message", None) or str(report.longrepr or "")
+    lines = [ln.strip() for ln in message.splitlines() if ln.strip()]
+    return (lines[-1] if lines else "")[:300]
+
+
+def _record(event, **fields):
+    _events.append({"event": event, "time": round(time.time(), 3), **fields})
+
+
+def _node_cards(node):
+    spec = getattr(getattr(node, "gateway", None), "spec", None)
+    env = getattr(spec, "env", None) or {}
+    mask = env.get("ZE_AFFINITY_MASK") or os.environ.get("ZE_AFFINITY_MASK")
+    return tuple(gpu_health.parse_cards(mask))
+
+
+def _node_name(node):
+    return getattr(getattr(node, "gateway", None), "id", None) or "controller"
+
+
+def _restart_cooldown_sec():
+    raw = os.environ.get("XPU_WORKER_RESTART_COOLDOWN_SEC")
+    if raw is None:
+        return _DEFAULT_COOLDOWN_SEC
+    try:
+        return max(0.0, min(30.0, float(raw)))
+    except ValueError:
+        return _DEFAULT_COOLDOWN_SEC
 
 _PY_FRAME_RE = re.compile(
     r'File "([^"]+)", line (\d+), in ([^\n]+)'
@@ -376,10 +451,57 @@ def _disable_crashitem_reruns_and_wrap_dsession(config):
     dsession.handle_crashitem = _handle_crashitem
     dsession._xpu_wrapped_crashitem = True
 
+    orig_clone_node = dsession._clone_node
+
+    def _clone_node(node):
+        cards = _node_cards(node)
+        if not _offline_cards.intersection(cards):
+            return orig_clone_node(node)
+        sys.stderr.write(
+            f"\n[xpu] not replacing {_node_name(node)}: GPU {','.join(map(str, cards))} offline\n"
+        )
+        _place_pending(dsession, node, orig_clone_node)
+        return None
+
+    dsession._clone_node = _clone_node
+
+
+def _place_pending(dsession, dead_node, clone):
+    """Keep pending cases runnable after `dead_node`'s GPU went offline."""
+    sched = getattr(dsession, "sched", None)
+    if sched is None or not getattr(sched, "pending", None):
+        return
+    usable = [
+        n for n in dsession._active_nodes
+        if n is not dead_node and not getattr(n, "shutting_down", False)
+    ]
+    if usable:
+        return
+    for cards, node in list(_nodes_by_cards.items()):
+        if node is not dead_node and not _offline_cards.intersection(cards):
+            dsession.shuttingdown = False
+            clone(node)
+            _record("worker_revived", cards=list(cards), reason="pending cases, other workers done")
+            return
+    runner = dsession.config.pluginmanager.getplugin("runner")
+    offline = ",".join(sorted(str(c) for c in _offline_cards))
+    for index in list(sched.pending):
+        nodeid = sched.collection[index]
+        msg = f"not run: no healthy GPU left (offline: {offline})"
+        rep = runner.TestReport(
+            nodeid, (nodeid.split("::")[0], None, nodeid), (), "failed", msg, "call"
+        )
+        rep.node = dead_node
+        _record("not_run_gpu_offline", nodeid=nodeid, offline=sorted(map(str, _offline_cards)))
+        dsession.config.hook.pytest_runtest_logreport(report=rep)
+    sched.pending.clear()
+    dsession.shuttingdown = True
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    global _worker_id, _diag_dir, _owns_diag_dir
+    global _worker_id, _diag_dir, _owns_diag_dir, _config
+    _config = config
     _reported_failures.clear()
     workerinput = getattr(config, "workerinput", None)
     if isinstance(workerinput, dict):
@@ -410,10 +532,18 @@ def pytest_configure(config):
 
     if not config.pluginmanager.hasplugin("xpu_worker_exit"):
         config.pluginmanager.register(_WorkerExitPlugin(), "xpu_worker_exit")
+    if not isinstance(workerinput, dict) and not config.pluginmanager.hasplugin(
+        "xpu_pattern_rerun"
+    ):
+        config.pluginmanager.register(_ControllerRerunPlugin(), "xpu_pattern_rerun")
 
     env_dir = (
         workerinput.get("xpu_diag_dir") if isinstance(workerinput, dict) else None
     ) or os.environ.get("PYTEST_XPU_DIAG_DIR")
+    # A pytest launched by a test inside a worker must not adopt the parent's diag
+    # dir: its unconfigure cleanup would SIGKILL every sibling xdist worker.
+    if not _worker_id and os.environ.get("PYTEST_XPU_WORKER_PID"):
+        env_dir = None
     if env_dir:
         _diag_dir = Path(env_dir)
         _diag_dir.mkdir(parents=True, exist_ok=True)
@@ -445,6 +575,39 @@ def pytest_configure_node(node):
         node.workerinput["xpu_diag_dir"] = str(_diag_dir)
 
 
+def pytest_testnodeready(node):
+    _nodes_by_cards[_node_cards(node)] = node
+
+
+def _check_node_gpus(node):
+    """Probe a crashed worker's GPUs; offline the ones that do not recover."""
+    if os.environ.get("XPU_GPU_HEALTH_CHECK", "1") == "0":
+        return
+    name = _node_name(node)
+    for card in _node_cards(node):
+        if card in _offline_cards:
+            continue
+        _crash_streak[card] = _crash_streak.get(card, 0) + 1
+        if _crash_streak[card] >= gpu_health.max_consecutive_crashes():
+            # Probes pass but every case crashes: stop the reset storm on this GPU.
+            result = {"card": card, "healthy": False, "recovered": False, "attempts": 0,
+                      "detail": f"{_crash_streak[card]} worker crashes in a row with no passing case"}
+        else:
+            result = gpu_health.check_gpu(
+                card, log=lambda msg: sys.stderr.write(f"\n[xpu] {msg}\n")
+            )
+        _record("gpu_check", worker=name, **result)
+        if result["healthy"]:
+            if result["recovered"]:
+                sys.stderr.write(f"\n[xpu] GPU {card} recovered after {result['attempts']} probes\n")
+            continue
+        _offline_cards.add(card)
+        _record("gpu_offline", worker=name, card=card, detail=result["detail"])
+        sys.stderr.write(
+            f"\n::warning::GPU {card} is offline after worker {name} crashed: {result['detail']}\n"
+        )
+
+
 def pytest_testnodedown(node, error):
     """When any xdist worker goes down, kill any orphaned child processes it left."""
     if _worker_id or _diag_dir is None:
@@ -468,6 +631,8 @@ def pytest_testnodedown(node, error):
             worker_pid = int(meta["pid"])
     if worker_pid:
         kill_worker_descendants(worker_pid)
+    if error is not None and error != "keyboard-interrupt":
+        _check_node_gpus(node)
 
 
 def pytest_unconfigure(config):
@@ -635,6 +800,7 @@ def pytest_runtest_logreport(report):
             loc_suffix = f" at {loc}" if loc else ""
             summary = f"TimeoutError: Test timed out ({t_label}){loc_suffix}"
             _append_longrepr(report, summary, summary)
+        _requeue_pattern_hit(report)
         return
 
     # Worker side: enrich timeout message before xdist serializes the report.
@@ -645,6 +811,135 @@ def pytest_runtest_logreport(report):
         loc_suffix = f" at {loc}" if loc else ""
         summary = f"TimeoutError: Test timed out ({t_label}){loc_suffix}"
         _append_longrepr(report, summary, summary)
+
+
+def _requeue_pattern_hit(report):
+    """Controller: put a case that hit a device-error pattern back in the pool.
+
+    The attempt becomes outcome "rerun" (not counted, not in JUnit) and any free
+    worker runs it again, at most XPU_PATTERN_RERUNS (2) times. The last
+    attempt is the result.
+    """
+    pattern = match_pattern(str(report.longrepr or ""))
+    if pattern is None or _config is None:
+        return
+    nodeid = report.nodeid
+    done = _rerun_counts.get(nodeid, 0)
+    node = getattr(report, "node", None)
+    hit = {
+        "nodeid": nodeid,
+        "attempt": done + 1,
+        "when": getattr(report, "when", "???"),
+        "pattern": pattern,
+        "worker": _node_name(node),
+        "cards": [c for c in _node_cards(node) if c is not None] if node else [],
+        "message": _report_summary(report),
+    }
+    _pattern_hits.setdefault(nodeid, []).append(hit)
+    dsession = _config.pluginmanager.getplugin("dsession")
+    sched = getattr(dsession, "sched", None)
+    if (
+        done >= _pattern_reruns()
+        or sched is None
+        or not hasattr(sched, "mark_test_pending")
+        or nodeid not in getattr(sched, "collection", ())
+    ):
+        _record("pattern_hit", action="final", **hit)
+        return
+    _rerun_counts[nodeid] = done + 1
+    report.outcome = "rerun"
+    _record("pattern_hit", action="rerun", **hit)
+    sys.stderr.write(
+        f"\n[xpu] {nodeid}: '{pattern}' on {hit['worker']} -> rerun "
+        f"{done + 1}/{_pattern_reruns()} in the worker pool\n"
+    )
+    sched.mark_test_pending(nodeid)
+
+
+def _events_dir():
+    base = os.environ.get("UT_LOG_DIR")
+    if base:
+        return Path(base) / "xpu_events"
+    xmlpath = getattr(getattr(_config, "option", None), "xmlpath", None)
+    return Path(xmlpath).resolve().parent / "xpu_events" if xmlpath else Path.cwd() / "xpu_events"
+
+
+class _ControllerRerunPlugin:
+    """Controller-side bookkeeping for pattern reruns and offline GPUs."""
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_runtest_logreport(self, report):
+        nodeid = report.nodeid
+        if report.passed and report.when == "call":
+            for card in _node_cards(getattr(report, "node", None)):
+                _crash_streak.pop(card, None)
+        xml = _config.stash.get(_xml_key(), None) if _config else None
+        if report.outcome == "rerun":
+            # junitxml opened a <testcase> for this attempt's duration; drop it
+            # so only the final attempt (possibly on another worker) is written.
+            if xml is not None:
+                key = (nodeid, getattr(report, "node", None))
+                reporter = xml.node_reporters.pop(key, None)
+                if reporter is not None and reporter in xml.node_reporters_ordered:
+                    xml.node_reporters_ordered.remove(reporter)
+            return
+        hits = _pattern_hits.get(nodeid)
+        if not hits:
+            return
+        if xml is not None and (report.when in ("call", "???") or report.failed):
+            # The worker may exit before teardown, so tag the testcase directly.
+            reporter = xml.node_reporter(report)
+            if not any(name == "xpu_pattern" for name, _ in reporter.properties):
+                reporter.add_property("xpu_pattern_reruns", str(_rerun_counts.get(nodeid, 0)))
+                reporter.add_property("xpu_pattern", hits[0]["pattern"])
+        if report.failed:
+            _final_outcomes[nodeid] = "failed"
+        elif report.when == "call" or (report.skipped and nodeid not in _final_outcomes):
+            _final_outcomes.setdefault(nodeid, report.outcome)
+
+    def pytest_sessionfinish(self, session):
+        if not _events and not _pattern_hits:
+            return
+        for nodeid, hits in _pattern_hits.items():
+            final = _final_outcomes.get(nodeid, "unknown")
+            _record(
+                "pattern_result",
+                nodeid=nodeid,
+                final=final,
+                reruns=_rerun_counts.get(nodeid, 0),
+                flaky=final == "passed",
+                pattern=hits[0]["pattern"],
+                message=hits[0]["message"],
+                cards=sorted({c for h in hits for c in h["cards"]}),
+            )
+        out = _events_dir()
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            path = out / f"xpu_events_{os.getpid()}_{int(time.time())}.jsonl"
+            path.write_text("".join(json.dumps(e) + "\n" for e in _events), encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"\n[xpu] could not write events: {exc}\n")
+
+    def pytest_terminal_summary(self, terminalreporter):
+        results = [e for e in _events if e["event"] == "pattern_result"]
+        offline = [e for e in _events if e["event"] == "gpu_offline"]
+        if not results and not offline:
+            return
+        tr = terminalreporter
+        tr.section("XPU pattern reruns and GPU health", sep="=")
+        for e in results:
+            state = "PASSED on rerun (flaky)" if e["flaky"] else f"{e['final'].upper()} after rerun"
+            tr.line(f"{state}: {e['nodeid']} [{e['pattern']}] reruns={e['reruns']}")
+            if e["flaky"]:
+                tr.line(f"::warning::flaky (passed on rerun after '{e['pattern']}'): {e['nodeid']}")
+        for e in offline:
+            tr.line(f"::warning::GPU {e['card']} offline (worker {e['worker']}): {e['detail']}")
+
+
+def _xml_key():
+    from _pytest.junitxml import xml_key
+
+    return xml_key
 
 
 class _WorkerExitPlugin:
@@ -669,6 +964,11 @@ class _WorkerExitPlugin:
             kill_worker_descendants(os.getpid())
             sys.stderr.write(f"\n!RESTART {_worker_id} {report.nodeid}\n")
             sys.stderr.flush()
+            # Let the xe driver finish async DRM fd close / VRAM page-table
+            # teardown before xdist respawns a worker on the same card.
+            cooldown = _restart_cooldown_sec()
+            if cooldown > 0:
+                time.sleep(cooldown)
             os._exit(_WORKER_RESTART_CODE)
 
 

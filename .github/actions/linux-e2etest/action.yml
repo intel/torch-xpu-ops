@@ -40,6 +40,8 @@ runs:
         # Stage the merged benchmark runner inside the pytorch checkout so it
         # can see benchmarks/dynamo and run from the expected working tree.
         rsync -avz --delete ${GITHUB_WORKSPACE}/.github/scripts/run_benchmarks/ ./run_e2e/
+        # Same GPU health check as the UT pytest plugin.
+        cp ${GITHUB_WORKSPACE}/.github/scripts/pytest_custom_config/src/pytest_xpu_worker_restart/gpu_health.py ./run_e2e/
         rsync -avz ${GITHUB_WORKSPACE}/.ci/benchmarks/ ./benchmarks/dynamo/
 
         task_files=""
@@ -63,3 +65,6 @@ runs:
             --scenario "${{ inputs.scenario }}" \
             "${model_list_args[@]}" \
             2>&1 | tee inductor_log/run_e2e.log || true
+        if [ -f inductor_log/xpu_events.md ]; then
+          cat inductor_log/xpu_events.md >> "${GITHUB_STEP_SUMMARY}"
+        fi

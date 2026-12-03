@@ -63,7 +63,13 @@ Models listed in `benchmarks/dynamo/<suite>.yaml` under `skip` (including `devic
 
 ## Safety rules
 
-- **Timeout**: `--task-timeout` (default 10800 s) kills a task that runs too long.
+- **Timeout**: `--task-timeout` (default 3600 s) kills a task that runs too long.
+- **Reruns and GPU health**: a task killed by an error pattern, the memory threshold or the
+  timeout goes back in the pool and is rerun on another GPU, at most `XPU_PATTERN_RERUNS`
+  (2) times; the last attempt is the result. After every kill the GPU is probed (shared
+  `gpu_health.py`, retried after `XPU_GPU_RECOVERY_WAITS` seconds) and taken offline if
+  it does not recover. `inductor_log/xpu_events.{json,md}` lists flaky reruns, failures
+  after rerun and offline GPUs.
 - **Memory watchdog**: GPU memory is polled with `xpu-smi` (or the host memory on CPU). Crossing the threshold kills the task. The default in [config.py](config.py) is 1.0 on Linux and Windows. Disable with `--no-gpu-memory-monitor`.
 - **Error patterns**: output containing `out of memory`, `OutOfMemory`, or `UR_RESULT_ERROR` (case-insensitive) kills the task.
 - Failures are recorded as rows with `failed`, so a single bad model never aborts the run.
