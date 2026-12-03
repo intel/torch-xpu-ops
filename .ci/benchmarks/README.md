@@ -89,3 +89,13 @@ The E2E workflow selects scope through the `test_scope` input:
 - `full`: the union of the p0, p1, and p2 selections. This directory has no root `config.yaml`.
 
 The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
+
+## KPI models
+
+`kpi_models/` holds the `kpi_models` suite: six LeRobot VLA policies (MolmoAct2, Pi0.5, SmolVLA, ACT, GR00T, Cosmos) pinned by `kpi_models/requirements.txt` and listed in `kpi_models/models.yaml`. It runs through the same E2E workflow as the dynamo suites, performance only, on BMG, in PR CI (warmup 3, repeats 20) and in nightly, weekly, and on-demand runs (warmup 10, repeats 100).
+
+Each model is timed in eager and compile mode, each in its own process. One iteration is one fresh `predict_action_chunk` call on a synthetic observation built from the checkpoint's input features; the metric is the median latency per action chunk. Results land in `inductor_log/kpi_models/` and the E2E summary compares them with the reference run. KPI results do not gate.
+
+```bash
+python .ci/benchmarks/kpi_models/run_kpi_models.py --models pi05,act --output-dir /tmp/kpi
+```

@@ -1,0 +1,26 @@
+name: Linux KPI Models Test
+description: Benchmark the KPI models (LeRobot VLA policies) as fresh action-chunk inference, eager and compile.
+
+inputs:
+  test_scope:
+    required: false
+    default: 'full'
+    description: "'p0' runs the short PR protocol (warmup 3, repeats 20); anything else runs warmup 10, repeats 100"
+
+runs:
+  using: composite
+  steps:
+    - name: KPI Models Test
+      shell: bash -xe {0}
+      run: |
+        if [ "${{ inputs.test_scope }}" == "p0" ];then
+          iters=(--warmup 3 --repeats 20)
+        else
+          iters=(--warmup 10 --repeats 100)
+        fi
+        output_dir="${GITHUB_WORKSPACE}/pytorch/inductor_log/kpi_models"
+        rm -rf "${output_dir}"
+        # MODEL_ONLY_NAME (job env) narrows the run to the requested models
+        python ${GITHUB_WORKSPACE}/.ci/benchmarks/kpi_models/run_kpi_models.py \
+          "${iters[@]}" --output-dir "${output_dir}"
+        cat "${output_dir}/summary.md" >> "${GITHUB_STEP_SUMMARY}"

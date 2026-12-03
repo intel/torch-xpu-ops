@@ -1,0 +1,44 @@
+# KPI models: LeRobot VLA policies timed as fresh action-chunk inference on XPU.
+#
+#   name:            display name, also accepted by --models (case-insensitive)
+#   repo:            LeRobot-format checkpoint on the Hugging Face Hub
+#   task:            language instruction fed with the synthetic observation
+#   config:          (optional) policy config overrides
+#   compile_module:  (optional) submodule compiled in place when the policy
+#                    config has no `compile_model` switch
+#   compile_fn:      (optional) bound method replaced by its torch.compile wrapper
+models:
+  molmoact2:
+    name: MolmoAct2
+    repo: allenai/MolmoAct2-LIBERO-LeRobot
+    task: pick up the black bowl and place it on the plate
+    config:
+      # the checkpoint predates train_mode_vlm; it was saved without LoRA
+      train_mode_vlm: fft
+      inference_action_mode: continuous
+      dtype: bfloat16
+  pi05:
+    name: Pi0.5
+    repo: lerobot/pi05_libero_finetuned_v044
+    task: pick up the red mug
+  smolvla:
+    name: SmolVLA
+    repo: lerobot/smolvla_base
+    task: pick up the cup
+  act:
+    name: ACT
+    repo: lerobot/act_aloha_sim_transfer_cube_human
+    task: transfer the cube
+    compile_module: model
+  groot:
+    name: GR00T
+    repo: nvidia/gr00t17-lerobot-libero_10-640
+    task: put both the alphabet soup and the tomato sauce in the basket
+    config:
+      # the checkpoint stores a local path to its base model
+      base_model_path: nvidia/GR00T-N1.7-3B
+    compile_fn: _groot_model.get_action
+  cosmos:
+    name: Cosmos
+    repo: lerobot/Cosmos3-Edge-Policy-LIBERO
+    task: put both the alphabet soup and the tomato sauce in the basket
