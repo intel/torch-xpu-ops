@@ -23,6 +23,8 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <comm/SYCLContext.h>
+#include <tuple>
+#include <utility>
 
 #if defined(_MSC_VER)
 #define XPU_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
@@ -105,6 +107,13 @@ struct UnrolledElementwiseKernel {
   storer_t s_;
 };
 
+template <typename Tuple, std::size_t... Is>
+constexpr bool tuple_has_half(std::index_sequence<Is...>) {
+  return (
+      false || ... ||
+      std::is_same_v<std::tuple_element_t<Is, Tuple>, at::Half>);
+}
+
 template <
     int vec_size,
     typename func_t,
@@ -113,6 +122,35 @@ template <
     bool full_tile,
     int work_group_size = 0>
 struct VectorizedElementwiseKernel {
+  template <int width, std::size_t... Is>
+  static inline void apply_half4_soa(
+      const func_t& f,
+      array_t data,
+      in_calc_t ic,
+      uint32_t lid,
+      uint32_t grpid,
+      uint32_t grpsz,
+      std::index_sequence<Is...>) {
+    using traits = function_traits<func_t>;
+    using return_t = typename traits::result_type;
+    using args_tuple = typename traits::ArgsTuple;
+    int group_offset =
+        width * static_cast<int>(grpsz) * static_cast<int>(grpid);
+    int linear_idx = group_offset + static_cast<int>(lid) * width;
+    auto offset = ic.get(linear_idx);
+    auto inputs = std::make_tuple(memory::load_vector<width>(
+        reinterpret_cast<std::tuple_element_t<Is, args_tuple>*>(data[Is + 1]) +
+            offset[Is],
+        0)...);
+    memory::aligned_vector<return_t, width> out;
+#pragma unroll
+    for (int j = 0; j < width; j++) {
+      out.val[j] = f(std::get<Is>(inputs).val[j]...);
+    }
+    return_t* to = reinterpret_cast<return_t*>(data[0]) + group_offset;
+    reinterpret_cast<memory::aligned_vector<return_t, width>*>(to)[lid] = out;
+  }
+
   template <int width>
   static inline void apply(
       const func_t& f,
@@ -121,9 +159,27 @@ struct VectorizedElementwiseKernel {
       uint32_t lid,
       uint32_t grpid,
       uint32_t grpsz) {
-    auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
-        data, ic, lid, grpid, grpsz);
-    elementwise_kernel_helper<width>(f, policy);
+    using traits = function_traits<func_t>;
+    constexpr bool use_soa = width == 4 &&
+        tuple_has_half<typename traits::ArgsTuple>(
+                                 std::make_index_sequence<traits::arity>{});
+    if constexpr (use_soa) {
+      // Staging 8-byte aligned_vector<at::Half, 4> loads through AoS
+      // std::tuple<...> args[4] breaks LLVM SROA on Xe GPUs, degrading
+      // load.ugm.d32x2 into scalar load.ugm.d64 + 64-bit shift unpacking.
+      apply_half4_soa<width>(
+          f,
+          data,
+          ic,
+          lid,
+          grpid,
+          grpsz,
+          std::make_index_sequence<traits::arity>{});
+    } else {
+      auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
+          data, ic, lid, grpid, grpsz);
+      elementwise_kernel_helper<width>(f, policy);
+    }
   }
 
   void operator()(sycl::nd_item<1> item) const {
@@ -421,43 +477,46 @@ static inline void launch_vectorized_kernel(
     in_calc_t input_calc,
     int vec_size) {
   constexpr auto max_scalar_bytes = max_scalar_size<func_t>();
-  // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
-  // (e.g., 32 * 8 on PVC/BMG), specialized for compile-time offset math.
-  constexpr int specialized_wg_size = 256;
   TORCH_INTERNAL_ASSERT(N > 0 && N <= std::numeric_limits<int32_t>::max());
   using traits = function_traits<func_t>;
-  int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
+  int64_t max_wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
+  int64_t wg_sz = max_wg_sz;
 
-#define VEC_KER(vec_size)                                           \
-  {                                                                 \
-    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                  \
-    if constexpr (max_scalar_bytes * vec_size <= 16) {              \
-      auto submit = [&](auto group_size) {                          \
-        auto launch = [&](auto full_tile) {                         \
-          auto ker = VectorizedElementwiseKernel<                   \
-              vec_size,                                             \
-              func_t,                                               \
-              array_t,                                              \
-              in_calc_t,                                            \
-              decltype(full_tile)::value,                           \
-              decltype(group_size)::value>(N, f, data, input_calc); \
-          int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);  \
-          sycl_kernel_submit(                                       \
-              wg_sz* num_wg, wg_sz, getCurrentSYCLQueue(), ker);    \
-        };                                                          \
-        if (N % (wg_sz * vec_size) == 0) {                          \
-          launch(std::true_type{});                                 \
-        } else {                                                    \
-          launch(std::false_type{});                                \
-        }                                                           \
-      };                                                            \
-      if (wg_sz == specialized_wg_size) {                           \
-        submit(std::integral_constant<int, specialized_wg_size>{}); \
-      } else {                                                      \
-        submit(std::integral_constant<int, 0>{});                   \
-      }                                                             \
-    }                                                               \
+  // Keep WG=256 for full-width (16B) large-tensor loads; use WG=64 for
+  // sub-width (<16B) loads to reduce wave-tail imbalance on small tensors.
+#define VEC_KER(vec_size)                                                 \
+  {                                                                       \
+    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                        \
+    if constexpr (max_scalar_bytes * vec_size <= 16) {                    \
+      constexpr int specialized_wg_size =                                 \
+          (max_scalar_bytes * vec_size < 16) ? 64 : 256;                  \
+      int64_t cur_wg = std::min<int64_t>(max_wg_sz, specialized_wg_size); \
+      auto submit = [&](auto group_size) {                                \
+        auto launch = [&](auto full_tile) {                               \
+          auto ker = VectorizedElementwiseKernel<                         \
+              vec_size,                                                   \
+              func_t,                                                     \
+              array_t,                                                    \
+              in_calc_t,                                                  \
+              decltype(full_tile)::value,                                 \
+              decltype(group_size)::value>(N, f, data, input_calc);       \
+          int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);       \
+          sycl_kernel_submit(                                             \
+              cur_wg* num_wg, cur_wg, getCurrentSYCLQueue(), ker);        \
+        };                                                                \
+        if (N % (cur_wg * vec_size) == 0) {                               \
+          launch(std::true_type{});                                       \
+        } else {                                                          \
+          launch(std::false_type{});                                      \
+        }                                                                 \
+      };                                                                  \
+      if (cur_wg == specialized_wg_size) {                                \
+        submit(std::integral_constant<int, specialized_wg_size>{});       \
+      } else {                                                            \
+        submit(std::integral_constant<int, 0>{});                         \
+      }                                                                   \
+    }                                                                     \
   }
 
   switch (vec_size) {
@@ -580,6 +639,23 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   if (contiguous) {
     auto input_calc = TrivialOffsetCalculator<traits::arity>();
     vec_size = memory::can_vectorize_up_to<func_t>(data);
+    const int64_t wave = static_cast<int64_t>(
+        at::xpu::getDeviceMaxWorkItems(iter.device(0).index()));
+    // Reduce vector width on small workloads to improve EU occupancy.
+    // c10::BFloat16 triggers LLVM load.ugm.d64 + 64-bit shift packing at
+    // vec_size=4, so avoid vec_size=4 for bfloat16.
+    if constexpr (std::is_same_v<arg0_t, at::BFloat16>) {
+      if (vec_size > 2 && numel <= 11 * wave / 4) {
+        vec_size = 2;
+      }
+    } else {
+      if (vec_size > 4 && numel <= 8 * wave) {
+        vec_size = 4;
+      }
+      if (vec_size > 2 && numel <= 11 * wave / 4) {
+        vec_size = 2;
+      }
+    }
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
     return;
   } else {
