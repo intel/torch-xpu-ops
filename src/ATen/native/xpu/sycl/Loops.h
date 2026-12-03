@@ -803,11 +803,8 @@ static inline bool try_launch_strided_binary(
     }
     constexpr int max_vec_size = std::min(8, 16 / max_bytes);
     const auto numel = iter.numel();
-    // Keep enough vector work-items for one wave.
-    const int64_t min_items = at::xpu::getDeviceMaxWorkItems();
     for (int vec_size = max_vec_size; vec_size > 1; vec_size /= 2) {
-      if (numel / vec_size < min_items ||
-          memory::can_vectorize_up_to<output_t>(data[0]) < vec_size ||
+      if (memory::can_vectorize_up_to<output_t>(data[0]) < vec_size ||
           !is_aligned_strided_row(iter, 1, vec_size) ||
           !is_aligned_strided_row(iter, 2, vec_size)) {
         continue;
@@ -1045,8 +1042,8 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       // Broadcasting vectorization is disabled for sub-iterators to prevent
       // potential output offset calculation issues.
-      // Packed unary writes from the split's output pointer only if its output
-      // is dense.
+      // enable_broadcast_vec controls only legacy row vectorization. Packed
+      // unary and binary paths check output density and input layout per split.
       gpu_kernel<func_t, false>(sub_iter, f);
     }
     return;
