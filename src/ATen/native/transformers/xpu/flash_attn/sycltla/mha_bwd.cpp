@@ -417,9 +417,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
   TORCH_CHECK(
       !deterministic,
       "mha_varlen_bwd on xpu does not support deterministic mode yet");
-  // The kernel's dropout offsets assume the dense layout.
-  TORCH_CHECK(
-      p_dropout == 0.0f, "mha_varlen_bwd on xpu does not support dropout yet");
 
   auto sycl_queue = at::xpu::getCurrentXPUStream().queue();
   check_device_architecture(sycl_queue);
