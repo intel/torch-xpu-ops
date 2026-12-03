@@ -354,6 +354,56 @@ class TestTorchMethod(TestCase):
         self.assertEqual(result[:3], a)
         self.assertEqual(result[3:], b)
 
+    @dtypes(torch.bool, torch.int8, torch.bfloat16, torch.float32, torch.complex128)
+    def test_cat_output_driven_layouts(self, dtype):
+        # Narrow channels-last slices, odd row widths, strided, misaligned and
+        # expanded inputs, a single non-empty input and many inputs.
+        def to_xpu(t):
+            n = t.untyped_storage().nbytes() // t.element_size()
+            flat = torch.empty(0, dtype=t.dtype)
+            flat.set_(t.untyped_storage(), 0, (n,), (1,))
+            return flat.to(xpu_device).as_strided(
+                t.shape, t.stride(), t.storage_offset()
+            )
+
+        def check(tensors, dim):
+            res_cpu = torch.cat(tensors, dim)
+            res_xpu = torch.cat([to_xpu(t) for t in tensors], dim)
+            self.assertEqual(res_xpu.stride(), res_cpu.stride())
+            self.assertEqual(res_xpu.cpu(), res_cpu, atol=0, rtol=0)
+
+        def t(*shape):
+            if dtype.is_complex:
+                return torch.randn(shape, dtype=dtype)
+            return torch.randn(shape).mul(10).to(dtype)
+
+        # Multiples of 8 rows keep the outputs a multiple of 16 bytes, so that
+        # 2- and 4-byte dtypes take the gather kernel (1-byte ones fall back).
+        cl = torch.channels_last
+        check([t(2, c, 8, 8).to(memory_format=cl) for c in (14, 54, 3, 64)], 1)
+        check([t(8, 3), t(8, 5), t(8, 1)], 1)
+        check([t(9, 2), t(9, 2)], 1)
+        check([t(8, 33)[:, 1:], t(8, 31)], 1)
+        check([t(8, 6).t(), t(6, 2)], 1)
+        check([t(1, 6).expand(4, 6), t(4, 6)], 0)
+        check([t(0, 6), t(6, 3).t()], 0)
+        check([t(3, 2, 4) for _ in range(5)], 1)
+        check([t(3000, 3), t(2000, 3).t().contiguous().t(), t(8, 3)], 0)
+        # Row widths reaching every unit, vector width, row wrap and metadata
+        # (registers for up to 4 inputs, else SLM) combination.
+        for widths in (
+            (1, 3),
+            (3, 5),
+            (3,) * 6,
+            (1, 3, 1, 3, 1, 7),
+            (1, 1, 1, 1, 3),
+            (4,) * 3,
+            (4,) * 6,
+        ):
+            check([t(8, w) for w in widths], 1)
+        # More inputs than one kernel launch takes: fallback.
+        check([t(2, 1, 3) for _ in range(40)], 1)
+
 
 instantiate_device_type_tests(
     TestTorchMethod, globals(), only_for="xpu", allow_xpu=True
