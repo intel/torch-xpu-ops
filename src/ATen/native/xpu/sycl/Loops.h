@@ -674,8 +674,8 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
     constexpr int unroll_factor = sizeof(arg0_t) > 4 ? 2 : 4;
     constexpr bool fp_cast_eligible =
         fp_result && all_float_args<typename traits::ArgsTuple>::value;
-    if (fp_cast_eligible && use_fp_cast) {
-      if constexpr (fp_cast_eligible) {
+    if constexpr (fp_cast_eligible) {
+      if (use_fp_cast) {
         launch_legacy_group_range_kernel<unroll_factor>(
             numel,
             LegacyKernelWithCastFPScalarFunctor<
@@ -683,16 +683,16 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
                 ntensors,
                 decltype(offset_calc),
                 func_t>(data, dtypes, offset_calc, f));
+        return;
       }
-    } else {
-      launch_legacy_group_range_kernel<unroll_factor>(
-          numel,
-          LegacyKernelWithCastScalarFunctor<
-              arg0_t,
-              ntensors,
-              decltype(offset_calc),
-              func_t>(data, dtypes, offset_calc, f));
     }
+    launch_legacy_group_range_kernel<unroll_factor>(
+        numel,
+        LegacyKernelWithCastScalarFunctor<
+            arg0_t,
+            ntensors,
+            decltype(offset_calc),
+            func_t>(data, dtypes, offset_calc, f));
   }
 }
 
