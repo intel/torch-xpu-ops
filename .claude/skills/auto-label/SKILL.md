@@ -45,8 +45,8 @@ Rules are evaluated top-to-bottom; use the FIRST matching rule set.
 **Labels:** Determined by WHICH workflows/actions/scripts/configs are modified:
 
 - If modifying `_linux_build.yml` or build-related actions/scripts → keep linux-build running, disable others: `disable_ut,disable_e2e,disable_distributed,disable_win`
-- If modifying `_linux_ut.yml` or UT-related actions/scripts → keep linux-ut running: `disable_e2e,disable_distributed,disable_win`
-- If modifying `_linux_e2e.yml`, `.github/ci_expected_accuracy/`, `.ci/benchmarks/`, or e2e-related actions/scripts → keep linux-e2e running: `disable_ut,disable_distributed,disable_win`
+- If modifying `_linux_ut.yml`, `.ci/benchmarks/**/run_ut.py`, `.ci/benchmarks/**/ut.yml`, or UT-related actions/scripts → keep linux-ut running: `disable_e2e,disable_distributed,disable_win`
+- If modifying `_linux_e2e.yml`, `.github/ci_expected_accuracy/`, `.ci/benchmarks/**/config.yaml`, `.ci/benchmarks/**/skip.yaml`, the suite files `.ci/benchmarks/*.yaml` / `.ci/benchmarks/*_models_list.txt`, or e2e-related actions/scripts → keep linux-e2e running: `disable_ut,disable_distributed,disable_win`
 - If modifying `_windows_*.yml` or `.github/actions/windows-*` → keep windows jobs running, add `windows_ci`: `disable_ut,disable_e2e,disable_distributed`
 - If modifying `.github/ci-config/` or `.ci/docker/` → shared CI config/image changes affect multiple pipelines: `none`
 - If modifying `pull.yml` only (trigger/condition/concurrency changes) → `disable_all`
