@@ -19,8 +19,8 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
 #include <ATen/native/IndexingUtils.h>
-#include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/Padding.h>
+#include <ATen/native/xpu/sycl/Atomics.h>
 #include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 
@@ -535,7 +535,6 @@ void replication_pad2d_backward_kernel(
   at::native::padding::pad_backward_shape_check(
       grad_output, input, padding, /*dim=*/2);
 
-
   grad_input.resize_as_(input);
   if (grad_input.numel() == 0) {
     return;
@@ -615,7 +614,6 @@ static inline void shapeAndGradOutputCheck3d(
       "Expected 4D or 5D (batch mode) tensor with possibly 0 batch size and other non-zero dimensions for input, but got: ",
       input.sizes());
 
-
   int dimd = 1;
   int dimh = 2;
   int dimw = 3;
@@ -653,8 +651,10 @@ static inline void shapeAndGradOutputCheck3d(
       "output gradient tensor must fit into 32-bit index math");
 
   at::native::padding::pad_backward_shape_check(
-      grad_output, input, {pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_back}, /*dim=*/3);
-
+      grad_output,
+      input,
+      {pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_back},
+      /*dim=*/3);
 }
 
 void replication_pad3d_backward_kernel(
