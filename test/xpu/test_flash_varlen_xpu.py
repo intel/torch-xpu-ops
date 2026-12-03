@@ -31,7 +31,8 @@ def make_cu(lens, device):
 
 def varlen_fwd(q, k, v, cu_q, cu_k, max_q, max_k, is_causal, **kwargs):
     # Same call as torch/nn/attention/varlen.py: causal means window (-1, 0).
-    out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
+    return_debug_mask = kwargs.pop("return_debug_mask", False)
+    out, lse, _, _, debug_mask = torch.ops.aten._flash_attention_forward(
         q,
         k,
         v,
@@ -41,20 +42,22 @@ def varlen_fwd(q, k, v, cu_q, cu_k, max_q, max_k, is_causal, **kwargs):
         max_k,
         kwargs.pop("dropout_p", 0.0),
         is_causal,
-        False,
+        return_debug_mask,
         scale=kwargs.pop("scale", None),
         window_size_left=kwargs.pop("window_size_left", -1),
         window_size_right=kwargs.pop("window_size_right", 0 if is_causal else -1),
         **kwargs,
     )
-    return out, lse
+    return (out, lse, debug_mask) if return_debug_mask else (out, lse)
 
 
-def reference(q, k, v, lens_q, lens_k, is_causal):
+def reference(q, k, v, lens_q, lens_k, is_causal, dropout_p=0.0, keep=None):
     """fp32 attention, one document at a time.
 
     Causal is bottom-right aligned (FA2): query i sees key j if
     j <= i + len_k - len_q. Rows that see no key get out = 0, lse = +inf.
+    keep ([B, Hq, max_q, max_k] bool) applies the kernel's dropout mask to P;
+    lse is taken before dropout, as in the kernel.
     """
     device = q.device
     total_q, hq, d = q.shape
@@ -63,7 +66,7 @@ def reference(q, k, v, lens_q, lens_k, is_causal):
     lse = torch.full((hq, total_q), float("inf"), dtype=torch.float32, device=device)
     scale = d**-0.5
     sq = sk = 0
-    for lq, lk in zip(lens_q, lens_k):
+    for b, (lq, lk) in enumerate(zip(lens_q, lens_k)):
         if lq > 0 and lk > 0:
             qd = q[sq : sq + lq].float().transpose(0, 1)  # [Hq, lq, D]
             kd = k[sk : sk + lk].float().transpose(0, 1)  # [Hkv, lk, D]
@@ -77,6 +80,8 @@ def reference(q, k, v, lens_q, lens_k, is_causal):
                 s = s.masked_fill(j > i + (lk - lq), float("-inf"))
             row_lse = torch.logsumexp(s, dim=-1)  # [Hq, lq], -inf if no key
             p = torch.exp(s - row_lse[..., None]).nan_to_num(0.0)
+            if keep is not None:
+                p = p * keep[b, :, :lq, :lk] / (1 - dropout_p)
             out[sq : sq + lq] = (p @ vd).transpose(0, 1)
             lse[:, sq : sq + lq] = torch.where(
                 torch.isinf(row_lse), float("inf"), row_lse
@@ -210,13 +215,61 @@ class TestFlashVarlen(TestCase):
         self.assertEqual(out, torch.zeros_like(q))
         self.assertTrue(torch.isposinf(lse).all())
 
+    @parametrize("is_causal", [False, True])
+    def test_dropout(self, device, is_causal):
+        # The debug mask [B, Hq, max_q, max_k] stores dropped entries of P with
+        # a negative sign; rebuild the reference with the same mask.
+        p_drop = 0.3
+        cases = [
+            ([5, 300, 129], None, 2, 2),
+            ([0, 1, 127, 128, 513, 7], None, 2, 2),
+            ([5, 300, 64], [17, 300, 30], 4, 2),  # GQA, lq != lk
+        ]
+        for lens_q, lens_k, hq, hkv in cases:
+            lens_k = lens_q if lens_k is None else lens_k
+            torch.manual_seed(0)
+            q = torch.randn(sum(lens_q), hq, 128, dtype=torch.bfloat16, device=device)
+            k = torch.randn(sum(lens_k), hkv, 128, dtype=torch.bfloat16, device=device)
+            v = torch.randn(sum(lens_k), hkv, 128, dtype=torch.bfloat16, device=device)
+            out, lse, debug = varlen_fwd(
+                q,
+                k,
+                v,
+                make_cu(lens_q, device),
+                make_cu(lens_k, device),
+                max(lens_q),
+                max(lens_k),
+                is_causal,
+                dropout_p=p_drop,
+                return_debug_mask=True,
+            )
+            self.assertEqual(
+                debug.shape, (len(lens_q), hq, max(lens_q), max(lens_k))
+            )
+            keep = debug >= 0
+            ref_out, ref_lse = reference(
+                q, k, v, lens_q, lens_k, is_causal, p_drop, keep
+            )
+            torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=1e-3)
+            if not is_causal:
+                # Every entry of each document's corner is written; about
+                # 1 - p of them are kept.
+                kept = torch.cat(
+                    [
+                        keep[b, :, :lq, :lk].flatten()
+                        for b, (lq, lk) in enumerate(zip(lens_q, lens_k))
+                    ]
+                )
+                self.assertLess(abs(kept.float().mean().item() - (1 - p_drop)), 0.01)
+
     def test_errors(self, device):
         q = torch.randn(305, 2, 128, dtype=torch.bfloat16, device=device)
         cu = make_cu([5, 300], device)
         with self.assertRaisesRegex(RuntimeError, "int32"):
             varlen_fwd(q, q, q, cu.long(), cu.long(), 300, 300, True)
-        with self.assertRaisesRegex(RuntimeError, "dropout"):
-            varlen_fwd(q, q, q, cu, cu, 300, 300, True, dropout_p=0.1)
+        with self.assertRaisesRegex(RuntimeError, "return_softmax"):
+            varlen_fwd(q, q, q, cu, cu, 300, 300, True, return_debug_mask=True)
         with self.assertRaisesRegex(RuntimeError, "num_splits"):
             varlen_fwd(q, q, q, cu, cu, 300, 300, True, num_splits=2)
         with self.assertRaises(RuntimeError):  # sliding window

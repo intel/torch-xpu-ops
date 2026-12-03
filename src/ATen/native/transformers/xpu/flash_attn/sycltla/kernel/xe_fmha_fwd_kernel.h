@@ -330,9 +330,20 @@ class XeFMHAFwdKernel {
         mainloop.init_fully_masked_tile(
             tArA, tA_max, tA_sum, thr_id, rows_of_maxima, tile_row_idx);
       } else {
-        if (mainloop.params.p_ptr)
-          mainloop.params.p_ptr +=
-              (l_coord * s.num_heads_q + head_q) * seq_len_qo * seq_len_kv;
+        if (mainloop.params.p_ptr) {
+          if constexpr (is_var_len) {
+            // [B, Hq, max_q, max_k]: each document fills its top-left corner.
+            const int max_q = s.seq_len_qo.max_length;
+            const int max_k = s.seq_len_kv.max_length;
+            mainloop.params.p_ptr +=
+                (int64_t(idx_b) * s.num_heads_q + head_q) * max_q * max_k;
+            mainloop.params.p_row_stride = max_k;
+          } else {
+            mainloop.params.p_ptr +=
+                (l_coord * s.num_heads_q + head_q) * seq_len_qo * seq_len_kv;
+            mainloop.params.p_row_stride = seq_len_kv;
+          }
+        }
         mainloop(
             Q(_, _, head_q, l_coord),
             K(_, _, head, l_coord),

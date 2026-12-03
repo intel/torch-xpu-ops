@@ -365,12 +365,9 @@ mha_varlen_fwd(
   TORCH_CHECK(
       !gen_.has_value(),
       "mha_varlen_fwd on xpu does not support custom generator yet");
-  // The kernel's dropout and debug-softmax offsets assume the dense layout.
   TORCH_CHECK(
-      p_dropout == 0.0f, "mha_varlen_fwd on xpu does not support dropout yet");
-  TORCH_CHECK(
-      !return_softmax,
-      "mha_varlen_fwd on xpu does not support return_softmax yet");
+      !return_softmax || p_dropout > 0.0f,
+      "mha_varlen_fwd on xpu: return_softmax is only supported when p_dropout > 0.0");
 
   auto sycl_queue = at::xpu::getCurrentXPUStream().queue();
   check_device_architecture(sycl_queue);
@@ -483,6 +480,18 @@ mha_varlen_fwd(
   at::Tensor logsumexp =
       at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
 
+  // Debug softmax (dropout mask in the sign bit) is [B, Hq, max_q, max_k] as
+  // in FA2; each document fills its top-left [len_q, len_k] corner.
+  at::Tensor p;
+  if (return_softmax) {
+    p = at::full(
+        {batch_size, numhead_qo, max_seqlen_q, max_seqlen_k},
+        -1.f,
+        opts.dtype(at::kFloat));
+  } else {
+    p = at::empty({0}, opts);
+  }
+
   // A [1, total, heads, dim] view gives set_params_fprop the row stride in
   // dim 1 and the head stride in dim 2, as for dense; the batch stride is
   // unused because each document is located through cu_seqlens.
@@ -504,7 +513,7 @@ mha_varlen_fwd(
       v_padded.unsqueeze(0),
       out_4d,
       logsumexp,
-      std::nullopt,
+      return_softmax ? std::optional<at::Tensor>(p) : std::nullopt,
       softmax_scale,
       p_dropout,
       is_causal);
@@ -517,6 +526,20 @@ mha_varlen_fwd(
       at::empty({}, at::dtype(c10::kLong).device(at::kXPU));
   at::Tensor philox_offset =
       at::empty({}, at::dtype(c10::kLong).device(at::kXPU));
+  if (p_dropout > 0.0) {
+    auto gen = at::get_generator_or_default<at::XPUGeneratorImpl>(
+        std::nullopt, at::xpu::detail::getDefaultXPUGenerator());
+    // Same scheme as mha_fwd: one Philox offset per (document, head,
+    // subgroup lane). The mask depends only on the document index and the
+    // position inside the document, so the backward rebuilds it the same way.
+    int64_t counter_offset =
+        params.batch_size * params.num_heads_qo * kSubgroupSize;
+    std::lock_guard<std::mutex> lock(gen->mutex_);
+    at::PhiloxXpuState philox_state = gen->philox_xpu_state(counter_offset);
+    params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
+    params.rng_offset = reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+    params.philox_args = philox_state;
+  }
 
   if (max_seqlen_q > 0 && max_seqlen_k > 0) {
     cute::run_mha_fwd(sycl_queue, params);
@@ -539,7 +562,7 @@ mha_varlen_fwd(
       std::move(logsumexp),
       std::move(philox_seed),
       std::move(philox_offset),
-      at::empty({0}, opts)};
+      std::move(p)};
 }
 
 std::tuple<
