@@ -789,18 +789,15 @@ static inline bool try_launch_mixed_scalar_broadcast(
     if (float_mask == 0 || low_dtype == ScalarType::Undefined) {
       return false;
     }
-    using input_t = typename traits::template arg<0>::type;
-    if constexpr (args::template all<Half> || args::template all<BFloat16>) {
-      if (low_dtype != c10::CppTypeToScalarType<input_t>::value) {
-        return false;
+    if (low_dtype == kHalf) {
+      if constexpr (!args::template all<BFloat16>) {
+        launch_mixed_scalar_broadcast<Half>(iter, f, float_mask);
+        return true;
       }
-      launch_mixed_scalar_broadcast<input_t>(iter, f, float_mask);
-    } else if (low_dtype == kHalf) {
-      launch_mixed_scalar_broadcast<Half>(iter, f, float_mask);
-    } else {
+    } else if constexpr (!args::template all<Half>) {
       launch_mixed_scalar_broadcast<BFloat16>(iter, f, float_mask);
+      return true;
     }
-    return true;
   }
   return false;
 }
