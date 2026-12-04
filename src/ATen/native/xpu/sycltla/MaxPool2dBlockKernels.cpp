@@ -1,3 +1,13 @@
+/*
+ * Copyright 2026 Intel Corporation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
 #include <ATen/native/xpu/sycl/MaxPool2dForwardTile.h>
 #include <ATen/native/xpu/sycltla/MaxPool2dBlockKernels.h>
 #include <ATen/ops/empty.h>
@@ -14,7 +24,6 @@
 #endif
 #include <cute/tensor.hpp>
 
-#include <cute/algorithm/reorder.hpp>
 #include <cute/atom/copy_traits_xe_2d.hpp>
 #ifdef __clang__
 #pragma clang diagnostic pop
@@ -234,7 +243,9 @@ struct BackwardTile {
     return sycl::ext::oneapi::experimental::properties{
         sycl::ext::oneapi::experimental::sub_group_size<16>};
   }
-  static constexpr int tiles = WholeRow ? 9 : 7;
+  static constexpr int columns = 8;
+  static constexpr int halo = WholeRow ? 1 : 0;
+  static constexpr int tiles = WholeRow ? columns + 1 : columns - 1;
   static_assert(!WholeRow || (K == 3 && P == 0));
   const uint64_t* idx;
   const uint32_t* go;
@@ -248,18 +259,16 @@ struct BackwardTile {
       return;
     const int q = WholeRow ? 0 : dc.div(id);
     const int cb = (id - q * CT) * 32, px = q * tiles;
-    const int width = WholeRow ? 17 : W;
-    const int pooled_width = WholeRow ? 8 : OW;
     const int n = it.get_group(0), yb = it.get_group(1);
-    const int HW = OH * pooled_width;
+    const int HW = OH * OW;
     constexpr int D = K == 3 && P == 0 ? -1 : 0;
-    using IndexCopy = cute::XE_LOAD_2D_TRANSPOSE<32, WholeRow ? 32 : 16, 8>;
+    using IndexCopy = cute::XE_LOAD_2D_TRANSPOSE<32, 16, 8>;
     auto index_source = cute::make_tensor(
         cute::make_gmem_ptr(
             reinterpret_cast<const uint32_t*>(idx + int64_t(n) * C * HW)),
         cute::make_layout(
-            cute::make_shape(HW * (WholeRow ? 2 : 4), C / (WholeRow ? 1 : 2)),
-            cute::make_stride(cute::_1{}, HW * (WholeRow ? 2 : 4))));
+            cute::make_shape(HW * 4, C / 2),
+            cute::make_stride(cute::_1{}, HW * 4)));
     cute::Copy_Traits<
         IndexCopy,
         cute::_0,
@@ -284,65 +293,30 @@ struct BackwardTile {
     for (int hh = 0; hh < (K == 2 ? 1 : 2); ++hh) {
       const int ph = yb + D + hh;
       if (ph >= 0 && ph < OH) {
-        const int pw = px + D, pbase = ph * pooled_width + pw;
+        const int pw = px + D, pbase = ph * OW + pw + halo;
         uint16_t indices[tiles + 1][2];
         uint32_t values[tiles + 1];
         if constexpr (WholeRow) {
-          // One source row supplies nine input pairs with an invalid halo.
-          values[0] = values[9] = 0;
+          values[0] = values[tiles] = 0;
 #pragma unroll
           for (int c = 0; c < 2; ++c)
-            indices[0][c] = indices[9][c] = 65535;
+            indices[0][c] = indices[tiles][c] = 65535;
         }
 #pragma unroll
         for (int block = 0; block < 2; ++block) {
-          if constexpr (WholeRow) {
-            memory::aligned_vector<uint32_t, 16> raw, paired;
+#pragma unroll
+          for (int parity = 0; parity < 2; ++parity) {
+            memory::aligned_vector<uint32_t, 8> raw;
             index_copy.template update_payload<32>(cute::make_coord(
-                (pbase + (WholeRow ? 1 : 0) + block * 4) * 2, cb));
+                (pbase + block * 4 + parity * HW) * 2, cb / 2));
             IndexCopy::copy(index_copy.payload, raw.val);
-            auto input = cute::make_tensor(
-                cute::make_rmem_ptr(raw.val),
-                cute::make_layout(cute::Int<16>{}));
-            auto output = cute::make_tensor(
-                cute::make_rmem_ptr(paired.val),
-                cute::make_layout(cute::Int<16>{}));
-            using TVShape =
-                cute::Shape<cute::_16, cute::Shape<cute::_2, cute::_8>>;
-            cute::reorder(
-                input,
-                output,
-                cute::Layout<
-                    TVShape,
-                    cute::
-                        Stride<cute::_1, cute::Stride<cute::_16, cute::_32>>>{},
-                cute::Layout<
-                    TVShape,
-                    cute::
-                        Stride<cute::_2, cute::Stride<cute::_1, cute::_32>>>{});
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-#pragma unroll
-              for (int c = 0; c < 2; ++c)
-                indices[block * 4 + j + (WholeRow ? 1 : 0)][c] =
-                    paired[j * 4 + c + 2] == 0 && paired[j * 4 + c] < 65535
-                    ? uint16_t(paired[j * 4 + c])
-                    : uint16_t(65535);
-            }
-          } else {
-#pragma unroll
-            for (int parity = 0; parity < 2; ++parity) {
-              memory::aligned_vector<uint32_t, 8> raw;
-              index_copy.template update_payload<32>(cute::make_coord(
-                  (pbase + block * 4 + parity * HW) * 2, cb / 2));
-              IndexCopy::copy(index_copy.payload, raw.val);
-#pragma unroll
-              for (int j = 0; j < 4; ++j)
-                indices[block * 4 + j][parity] =
-                    raw[j * 2 + 1] == 0 && raw[j * 2] < 65535
-                    ? uint16_t(raw[j * 2])
-                    : uint16_t(65535);
-            }
+            for (int j = 0; j < 4; ++j)
+              indices[halo + block * 4 + j][parity] =
+                  (!WholeRow || block * 4 + j < OW) && raw[j * 2 + 1] == 0 &&
+                      raw[j * 2] < 65535
+                  ? uint16_t(raw[j * 2])
+                  : uint16_t(65535);
           }
         }
         memory::aligned_vector<uint32_t, 8> loaded_values;
@@ -351,11 +325,11 @@ struct BackwardTile {
             C * 2,
             HW,
             CS * 2,
-            cute::intel::coord_t{cb / 2, pbase + (WholeRow ? 1 : 0)},
+            cute::intel::coord_t{cb / 2, pbase},
             loaded_values.val);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-          values[j + (WholeRow ? 1 : 0)] = loaded_values[j];
+          values[j + halo] = loaded_values[j];
 #pragma unroll
         for (int ww = 0; ww < (K == 2 ? 1 : 2); ++ww) {
 #pragma unroll
@@ -369,12 +343,12 @@ struct BackwardTile {
                 if (K == 2 ||
                     ((P == 1 ? (hh == 0 || h == 1) : (hh == 1 || h == 0)) &&
                      (P == 1 ? (ww == 0 || w == 1) : (ww == 1 || w == 0)))) {
-                  const uint16_t target =
-                      (yb * 2 + h) * width + (px + pp) * 2 + w;
+                  const uint16_t target = (yb * 2 + h) * W + (px + pp) * 2 + w;
 #pragma unroll
                   for (int c = 0; c < 2; ++c) {
-                    const scalar_t add = pw + pp + ww >= 0 &&
-                            pw + pp + ww < pooled_width &&
+                    const scalar_t add =
+                        (WholeRow ||
+                         (pw + pp + ww >= 0 && pw + pp + ww < OW)) &&
                             indices[pp + ww][c] == target
                         ? v[c]
                         : scalar_t(0);
@@ -408,25 +382,26 @@ struct BackwardTile {
             packed[pp] = sycl::bit_cast<uint32_t>(v);
           }
           cute::XE_2D_U32x8x16_ST_N::copy(
-              gi + ((n * H + yb * 2 + h) * width + w) * (C / 2),
+              gi + ((n * H + yb * 2 + h) * W + w) * (C / 2),
               C * 2,
-              sycl::min((width + 1 - w) / 2, px + tiles),
+              sycl::min((W + 1 - w) / 2, px + tiles),
               C * 4,
               cute::intel::coord_t{cb / 2, px},
               packed.val);
           if constexpr (WholeRow) {
-            if (w == 0) {
+            if (columns * 2 + w < W) {
               memory::aligned_vector<scalar_t, 2> v;
 #pragma unroll
               for (int c = 0; c < 2; ++c)
-                v[c] = h == 0 ? scalar_t(overlap[8][c]) : partial[2][8][c];
+                v[c] = h == 0 && w == 0 ? scalar_t(overlap[columns][c])
+                                        : partial[h * 2 + w][columns][c];
               uint32_t tail = sycl::bit_cast<uint32_t>(v);
               cute::XE_2D_U32x1x16_ST_N::copy(
-                  gi + ((n * H + yb * 2 + h) * width) * (C / 2),
+                  gi + ((n * H + yb * 2 + h) * W + w) * (C / 2),
                   C * 2,
-                  9,
+                  (W + 1 - w) / 2,
                   C * 4,
-                  cute::intel::coord_t{cb / 2, 8},
+                  cute::intel::coord_t{cb / 2, columns},
                   &tail);
             }
           }
@@ -467,21 +442,26 @@ bool backward_tile_impl(
   return true;
 }
 
-template <int H>
 struct CompactIndex {
   const uint64_t* src;
   uint16_t* dst;
-  int count, C, CP;
-  at::detail::IntDivider<uint32_t> channel_tiles;
+  int count, C, CP, HW, W;
+  at::detail::IntDivider<uint32_t> channel_tiles, pixel_tiles;
+
+  uint8_t encode(uint64_t index, int pixel) const {
+    const uint32_t delta = uint32_t(index) + W + 1 - pixel;
+    return index < uint32_t(HW) && delta <= uint32_t(2 * W + 2) ? uint8_t(delta)
+                                                                : uint8_t(255);
+  }
+
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
     const int id =
         it.get_group_linear_id() * 8 + it.get_sub_group().get_group_linear_id();
     if (id >= count)
       return;
-    constexpr int HW = H * H, Tiles = (HW + 3) / 4;
     const int t = channel_tiles.div(id),
               cb = (id - t * channel_tiles.divisor) * 32;
-    const int n = t / Tiles, p0 = t % Tiles * 4;
+    const int n = pixel_tiles.div(t), p0 = (t - n * pixel_tiles.divisor) * 4;
     if (cb + 32 > C || p0 + 4 > HW) {
       const int channel = cb + int(it.get_local_linear_id() % 16) * 2;
       if (channel < C) {
@@ -492,9 +472,7 @@ struct CompactIndex {
           for (int lane = 0; lane < 2; ++lane) {
             const auto index =
                 src[(int64_t(n) * C + channel + lane) * HW + pixel];
-            const auto delta = index - pixel + H + 1;
-            codes[lane] = index < HW && delta <= 2 * H + 2 ? uint8_t(delta)
-                                                           : uint8_t(255);
+            codes[lane] = encode(index, pixel);
           }
           dst[(n * HW + pixel) * (CP / 2) + channel / 2] =
               sycl::bit_cast<uint16_t>(codes);
@@ -515,10 +493,8 @@ struct CompactIndex {
           raw.val);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const uint32_t delta = raw[j * 2] - (p0 + j) + H + 1;
-        codes[j][parity] = raw[j * 2 + 1] == 0 && delta <= 2 * H + 2
-            ? uint8_t(delta)
-            : uint8_t(255);
+        const auto index = uint64_t(raw[j * 2 + 1]) << 32 | raw[j * 2];
+        codes[j][parity] = encode(index, p0 + j);
       }
     }
     memory::aligned_vector<uint16_t, 4> packed;
@@ -534,29 +510,29 @@ struct CompactIndex {
         packed.val);
   }
 };
-template <typename scalar_t, int H>
+template <typename scalar_t>
 struct CompactBackward {
   const memory::aligned_vector<scalar_t, 8>* go;
   const memory::aligned_vector<uint8_t, 8>* idx;
   memory::aligned_vector<scalar_t, 8>* gi;
-  int CS, CP, count;
-  at::detail::IntDivider<uint32_t> channel_vectors;
-  [[sycl::reqd_sub_group_size(H == 42 ? 32 : 16)]] void operator()(
-      sycl::nd_item<1> it) const {
-    constexpr int T = (H + 1) / 2;
-    for (int i = it.get_global_linear_id(); i < count;
-         i += it.get_global_range(0)) {
+  int CS, CP, count, H, W;
+  at::detail::IntDivider<uint32_t> channel_vectors, tile_columns, tile_rows;
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+    const int i = it.get_global_linear_id();
+    if (i < count) {
       const int tile = channel_vectors.div(i),
-                c = i - tile * channel_vectors.divisor, x = tile % T * 2,
-                y = tile / T % T * 2, n = tile / (T * T);
+                c = i - tile * channel_vectors.divisor;
+      const int row = tile_columns.div(tile), n = tile_rows.div(row);
+      const int x = (tile - row * tile_columns.divisor) * 2,
+                y = (row - n * tile_rows.divisor) * 2;
       memory::aligned_vector<float, 8> acc[4]{};
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
           const int py = y + h - 1, px = x + w - 1;
-          if (py >= 0 && py < H && px >= 0 && px < H) {
-            const int pix = (n * H + py) * H + px;
+          if (py >= 0 && py < H && px >= 0 && px < W) {
+            const int pix = (n * H + py) * W + px;
             const auto ids = idx[pix * (CP / 8) + c];
             const auto val = go[pix * CS + c];
 #pragma unroll
@@ -566,7 +542,7 @@ struct CompactBackward {
                 if (h >= dy && h <= dy + 2 && w >= dx && w <= dx + 2) {
 #pragma unroll
                   for (int j = 0; j < 8; ++j)
-                    if (ids[j] == (dy + 2 - h) * H + dx + 2 - w)
+                    if (ids[j] == (dy + 2 - h) * W + dx + 2 - w)
                       acc[dy * 2 + dx][j] += float(val[j]);
                 }
               }
@@ -578,45 +554,48 @@ struct CompactBackward {
       for (int dy = 0; dy < 2; ++dy) {
 #pragma unroll
         for (int dx = 0; dx < 2; ++dx)
-          if (y + dy < H && x + dx < H)
-            gi[((n * H + y + dy) * H + x + dx) * channel_vectors.divisor + c] =
+          if (y + dy < H && x + dx < W)
+            gi[((n * H + y + dy) * W + x + dx) * channel_vectors.divisor + c] =
                 vector_cast<scalar_t>(acc[dy * 2 + dx]);
       }
     }
   }
 };
-template <typename scalar_t, int H>
+template <typename scalar_t>
 bool compact_backward_launch(
     const Tensor& x,
     const Tensor& v,
     const Tensor& idx,
     const Tensor& out) {
-  const int C = x.size(1), CP = (C + 63) / 64 * 64;
-  auto& q = at::xpu::getCurrentSYCLQueue();
-  if (!block_surface(H * H * 16, C / 2, H * H * 16) ||
-          !block_surface(CP, H * H, CP) || x.size(0) * H * H * CP > INT_MAX ||
-          !has_block_image<CompactIndex<H>, 128>(q) ||
-          !has_block_image < CompactBackward<scalar_t, H>,
-      256,
-      H == 42 ? 32 : 16 > (q))
+  const int C = x.size(1), H = x.size(2), W = x.size(3), HW = H * W;
+  if (C % 8 || v.stride(3) % 8 || 2 * W + 2 >= 255 || x.sizes() != v.sizes())
     return false;
-  const int count = x.size(0) * ((H * H + 3) / 4) * ((C + 31) / 32);
-  auto tmp = at::empty({x.size(0) * H * H * CP}, v.options().dtype(at::kByte));
+  const int CP = (C + 63) / 64 * 64;
+  auto& q = at::xpu::getCurrentSYCLQueue();
+  if (!block_surface(HW * 16, C / 2, HW * 16) || !block_surface(CP, HW, CP) ||
+      x.size(0) * HW > INT_MAX / CP || !has_block_image<CompactIndex, 128>(q) ||
+      !has_block_image<CompactBackward<scalar_t>, 256>(q))
+    return false;
+  const int count = x.size(0) * ((HW + 3) / 4) * ((C + 31) / 32);
+  auto tmp = at::empty({x.size(0) * HW * CP}, v.options().dtype(at::kByte));
   if (!aligned_base(tmp))
     return false;
-  q.parallel_for<CompactIndex<H>>(
+  q.parallel_for<CompactIndex>(
       sycl::nd_range<1>((int64_t(count) + 7) / 8 * 128, 128),
-      CompactIndex<H>{
+      CompactIndex{
           reinterpret_cast<const uint64_t*>(idx.data_ptr()),
           reinterpret_cast<uint16_t*>(tmp.data_ptr()),
           count,
           C,
           CP,
-          at::detail::IntDivider<uint32_t>((C + 31) / 32)});
-  const int total = x.size(0) * ((H + 1) / 2) * ((H + 1) / 2) * (C / 8);
-  q.parallel_for<CompactBackward<scalar_t, H>>(
-      sycl::nd_range<1>(std::min((total + 255) / 256, 1280) * 256, 256),
-      CompactBackward<scalar_t, H>{
+          HW,
+          W,
+          at::detail::IntDivider<uint32_t>((C + 31) / 32),
+          at::detail::IntDivider<uint32_t>((HW + 3) / 4)});
+  const int total = x.size(0) * ((H + 1) / 2) * ((W + 1) / 2) * (C / 8);
+  q.parallel_for<CompactBackward<scalar_t>>(
+      sycl::nd_range<1>((int64_t(total) + 255) / 256 * 256, 256),
+      CompactBackward<scalar_t>{
           reinterpret_cast<const memory::aligned_vector<scalar_t, 8>*>(
               v.data_ptr()),
           reinterpret_cast<const memory::aligned_vector<uint8_t, 8>*>(
@@ -626,7 +605,11 @@ bool compact_backward_launch(
           int(v.stride(3) / 8),
           CP,
           total,
-          at::detail::IntDivider<uint32_t>(C / 8)});
+          H,
+          W,
+          at::detail::IntDivider<uint32_t>(C / 8),
+          at::detail::IntDivider<uint32_t>((W + 1) / 2),
+          at::detail::IntDivider<uint32_t>((H + 1) / 2)});
   return true;
 }
 
@@ -641,25 +624,17 @@ static bool launch_block_backward(
     int padding) {
   const auto channels = x.size(1), height = x.size(2), width = x.size(3);
   const auto pixels = v.size(2) * v.size(3), pitch = v.stride(3) * 2;
-  if (stride == 1) {
-    if (channels % 8 || v.stride(3) % 8 || height != width ||
-        x.sizes() != v.sizes())
-      return false;
-    if (height == 11)
-      return compact_backward_launch<scalar_t, 11>(x, v, idx, out);
-    if (height == 21)
-      return compact_backward_launch<scalar_t, 21>(x, v, idx, out);
-    if (height == 42)
-      return compact_backward_launch<scalar_t, 42>(x, v, idx, out);
-    return false;
-  }
+  if (stride == 1)
+    return kernel == 3 && padding == 1 &&
+        compact_backward_launch<scalar_t>(x, v, idx, out);
   if (!gradient_surfaces(channels, width, pixels, pitch, x.size(0)))
     return false;
-  if (kernel == 3 && padding == 0 && width == 17 && v.size(3) == 8 &&
-      channels >= 128 && block_surface(pixels * 8, channels, pixels * 8))
-    return backward_tile_impl<scalar_t, 3, 0, true>(x, v, idx, out);
   if (!block_surface(pixels * 16, channels / 2, pixels * 16))
     return false;
+  using Row = BackwardTile<scalar_t, 3, 0, true>;
+  if (kernel == 3 && padding == 0 && v.size(3) <= Row::columns &&
+      width <= Row::tiles * 2)
+    return backward_tile_impl<scalar_t, 3, 0, true>(x, v, idx, out);
   if (kernel == 2) {
     if (height % 2 == 0 && width % 2 == 0 &&
         has_block_image<BackwardNonoverlap<scalar_t>, 16>(

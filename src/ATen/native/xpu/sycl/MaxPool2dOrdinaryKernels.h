@@ -1,3 +1,13 @@
+/*
+ * Copyright 2026 Intel Corporation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
 #pragma once
 
 #include <ATen/native/xpu/sycl/MaxPool2dForwardTile.h>
@@ -38,65 +48,61 @@ struct PackedForward {
   uint32_t* output;
   memory::aligned_vector<int64_t, 2>* indices;
   int height, width;
-  uint32_t count;
   at::detail::IntDivider<uint32_t> pairs, columns, rows;
 
-  void operator()(sycl::nd_item<1> item) const {
-    for (uint32_t pair = item.get_global_linear_id(); pair < count;
-         pair += item.get_global_range(0)) {
-      if constexpr (ChannelsLast) {
-        const auto pixel = pairs.divmod(pair);
-        const auto row = columns.divmod(pixel.div);
-        const auto batch = rows.divmod(row.div);
-        const int spatial = row.mod * 2 + batch.mod * 2 * width;
-        const int offset =
-            (batch.div * height * width + spatial) * pairs.divisor + pixel.mod;
-        output[pair] = reinterpret_cast<const uint32_t*>(input)[offset];
-        indices[pair] = {{spatial, spatial}};
-      } else {
-        const auto plane = rows.divmod(pair / 4);
-        const int first_col = int(pair % 4) * 4 - 1;
-        const int first_row = int(plane.mod) * 2 - 1;
-        const auto* base = input + plane.div * height * 16;
-        auto best = filled<float, 2>(-INFINITY);
-        memory::aligned_vector<int64_t, 2> index;
+  void operator()(sycl::id<1> item) const {
+    const uint32_t pair = item[0];
+    if constexpr (ChannelsLast) {
+      const auto pixel = pairs.divmod(pair);
+      const auto row = columns.divmod(pixel.div);
+      const auto batch = rows.divmod(row.div);
+      const int spatial = row.mod * 2 + batch.mod * 2 * width;
+      const int offset =
+          (batch.div * height * width + spatial) * pairs.divisor + pixel.mod;
+      output[pair] = reinterpret_cast<const uint32_t*>(input)[offset];
+      indices[pair] = {{spatial, spatial}};
+    } else {
+      const auto col = columns.divmod(pair);
+      const auto plane = rows.divmod(col.div);
+      const int first_col = int(col.mod) * 4 - 1;
+      const int first_row = int(plane.mod) * 2 - 1;
+      const auto* base = input + plane.div * height * width;
+      auto best = filled<float, 2>(-INFINITY);
+      memory::aligned_vector<int64_t, 2> index;
 #pragma unroll
-        for (int lane = 0; lane < 2; ++lane)
-          index[lane] =
-              sycl::max(first_row, 0) * 16 + sycl::max(first_col + lane * 2, 0);
+      for (int lane = 0; lane < 2; ++lane)
+        index[lane] = sycl::max(first_row, 0) * width +
+            sycl::max(first_col + lane * 2, 0);
 #pragma unroll
-        for (int dy = 0; dy < 3; ++dy) {
-          const int row = first_row + dy;
-          if (row < 0 || row >= height)
-            continue;
+      for (int dy = 0; dy < 3; ++dy) {
+        const int row = first_row + dy;
+        if (row < 0 || row >= height)
+          continue;
 #pragma unroll
-          for (int dx = 0; dx < 3; ++dx) {
+        for (int dx = 0; dx < 3; ++dx) {
 #pragma unroll
-            for (int lane = 0; lane < 2; ++lane) {
-              const int col = first_col + lane * 2 + dx;
-              if (col >= 0 && col < 16) {
-                const float value = base[row * 16 + col];
-                if (value > best[lane] || sycl::isnan(value)) {
-                  best[lane] = value;
-                  index[lane] = row * 16 + col;
-                }
+          for (int lane = 0; lane < 2; ++lane) {
+            const int col = first_col + lane * 2 + dx;
+            if (col >= 0 && col < width) {
+              const float value = base[row * width + col];
+              if (value > best[lane] || sycl::isnan(value)) {
+                best[lane] = value;
+                index[lane] = row * width + col;
               }
             }
           }
         }
-        output[pair] = pack_pair(best);
-        indices[pair] = index;
       }
+      output[pair] = pack_pair(best);
+      indices[pair] = index;
     }
   }
 };
 
 template <bool ChannelsLast>
 void packed_forward(const Tensor& x, const Tensor& v, const Tensor& idx) {
-  const int count = v.numel() / 2;
-  const int groups = std::min((count + 255) / 256, 1280);
   at::xpu::getCurrentSYCLQueue().parallel_for(
-      sycl::nd_range<1>(groups * 256, 256),
+      sycl::range<1>(v.numel() / 2),
       PackedForward<ChannelsLast>{
           reinterpret_cast<const sycl::half*>(x.const_data_ptr<Half>()),
           reinterpret_cast<uint32_t*>(v.mutable_data_ptr<Half>()),
@@ -104,246 +110,133 @@ void packed_forward(const Tensor& x, const Tensor& v, const Tensor& idx) {
               idx.mutable_data_ptr<int64_t>()),
           int(x.size(-2)),
           int(x.size(-1)),
-          uint32_t(count),
           at::detail::IntDivider<uint32_t>(ChannelsLast ? x.size(-3) / 2 : 1),
-          at::detail::IntDivider<uint32_t>(v.size(-1)),
+          at::detail::IntDivider<uint32_t>(v.size(-1) / (ChannelsLast ? 1 : 2)),
           at::detail::IntDivider<uint32_t>(v.size(-2))});
 }
 
-struct LargeForwardConfig {
-  // One group processes a 12x16 image for a contiguous 64-byte channel tile.
-  // The image dimensions are algorithm limits, not device limits.
-  static constexpr int kInputHeight = 12;
-  static constexpr int kInputWidth = 16;
-  static constexpr int kChannelTileBytes = 64;
-  static constexpr int kValuesPerWord = sizeof(uint32_t) / sizeof(Half);
-  static constexpr int kChannelWords = kChannelTileBytes / sizeof(uint32_t);
-  static constexpr int kChannelsPerTile = kChannelWords * kValuesPerWord;
-  static constexpr int kWorkGroupSize = kInputWidth * kChannelWords;
-  static constexpr int kTileWords = kInputHeight * kInputWidth * kChannelWords;
-  static constexpr int kLocalWords = 2 * kTileWords; // Values, then indices.
-  static constexpr int kIndexBits = 8; // Each horizontal index fits in a byte.
-  static constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1;
-  static_assert(kInputWidth <= (1 << kIndexBits));
-};
+struct WindowPair {
+  memory::aligned_vector<sycl::half, 2> values;
+  memory::aligned_vector<uint16_t, 2> indices;
 
-template <int K>
-struct LargeForward : LargeForwardConfig {
-  static_assert(K == 5 || K == 9 || K == 13);
-  static constexpr int kRadius = K / 2;
-
-  using ValuePair = memory::aligned_vector<float, kValuesPerWord>;
-  using IndexPair = memory::aligned_vector<int, kValuesPerWord>;
-  using OutputIndexPair = memory::aligned_vector<int64_t, kValuesPerWord>;
-
-  const uint32_t* input;
-  uint32_t* output;
-  int64_t* indices;
-  int channel_words;
-  sycl::local_accessor<uint32_t, 1> local_buffer;
-  void operator()(sycl::nd_item<1> item) const {
-    int channel_tile = item.get_group(0) % (channel_words / kChannelWords),
-        batch = item.get_group(0) / (channel_words / kChannelWords),
-        output_column = item.get_local_id(0) / kChannelWords,
-        channel_word = item.get_local_id(0) % kChannelWords;
-    int row = output_column;
-    // Horizontal prefix/suffix maxima share overlapping windows. Local memory
-    // then exposes each column to one work item for the vertical reduction.
-    if (row < kInputHeight) {
-      uint32_t input_row[kInputWidth], prefix_values[kInputWidth],
-          prefix_indices[kInputWidth];
-      auto best_values = filled<float, kValuesPerWord>(-INFINITY);
-      auto best_indices = filled<int, kValuesPerWord>(0);
+  void update(const WindowPair& other) {
 #pragma unroll
-      for (int column = 0; column < kInputWidth; ++column)
-        input_row[column] = input
-            [((batch * kInputHeight + row) * kInputWidth + column) *
-                 channel_words +
-             channel_tile * kChannelWords + channel_word];
-#pragma unroll
-      for (int column = 0; column < kInputWidth; ++column) {
-        auto v = unpack_pair(input_row[column]);
-#pragma unroll
-        for (int j = 0; j < kValuesPerWord; ++j)
-          if (column % K == 0 || v[j] > best_values[j] || sycl::isnan(v[j])) {
-            best_values[j] = v[j];
-            best_indices[j] = column;
-          }
-        prefix_values[column] = pack_pair(best_values);
-        prefix_indices[column] =
-            best_indices[0] | (best_indices[1] << kIndexBits);
-        if (column >= kRadius && column < K) {
-          int dest = (row * kInputWidth + column - kRadius) * kChannelWords +
-              channel_word;
-          local_buffer[dest] = prefix_values[column];
-          local_buffer[kTileWords + dest] = prefix_indices[column];
-        }
-      }
-      // Reverse scans prefer earlier equal maxima, but preserve the last NaN.
-      best_values = filled<float, kValuesPerWord>(-INFINITY);
-      best_indices = filled<int, kValuesPerWord>(kInputWidth - 1);
-#pragma unroll
-      for (int column = kInputWidth - 1; column >= 0; --column) {
-        auto v = unpack_pair(input_row[column]);
-#pragma unroll
-        for (int j = 0; j < kValuesPerWord; ++j)
-          if (column == kInputWidth - 1 || column % K == K - 1 ||
-              (!sycl::isnan(best_values[j]) &&
-               (v[j] >= best_values[j] || sycl::isnan(v[j])))) {
-            best_values[j] = v[j];
-            best_indices[j] = column;
-          }
-        if (column > 0 && column + kRadius < kInputWidth) {
-          int window_end = sycl::min(kInputWidth - 1, column + K - 1);
-          auto window_values = best_values;
-          auto window_indices = best_indices;
-          if (column / K != window_end / K) {
-            auto prefix_max = unpack_pair(prefix_values[window_end]);
-            auto prefix_argmax = IndexPair{
-                {int(prefix_indices[window_end] & kIndexMask),
-                 int(prefix_indices[window_end] >> kIndexBits)}};
-#pragma unroll
-            for (int j = 0; j < kValuesPerWord; ++j)
-              if (prefix_max[j] > window_values[j] ||
-                  sycl::isnan(prefix_max[j])) {
-                window_values[j] = prefix_max[j];
-                window_indices[j] = prefix_argmax[j];
-              }
-          }
-          int dest = (row * kInputWidth + column + kRadius) * kChannelWords +
-              channel_word;
-          local_buffer[dest] = pack_pair(window_values);
-          local_buffer[kTileWords + dest] =
-              window_indices[0] | (window_indices[1] << kIndexBits);
-        }
-      }
-    }
-    sycl::group_barrier(item.get_group());
-    ValuePair row_values[kInputHeight];
-    IndexPair row_indices[kInputHeight];
-#pragma unroll
-    for (int h = 0; h < kInputHeight; ++h) {
-      int a = (h * kInputWidth + output_column) * kChannelWords + channel_word;
-      row_values[h] = unpack_pair(local_buffer[a]);
-      uint32_t q = local_buffer[kTileWords + a];
-      row_indices[h] = IndexPair{
-          {h * kInputWidth + int(q & kIndexMask),
-           h * kInputWidth + int(q >> kIndexBits)}};
-    }
-    // For this window the top/bottom windows are prefixes/suffixes; two
-    // central outputs cover the entire column.
-    if constexpr (K == kInputHeight + 1) {
-      auto best_values = filled<float, kValuesPerWord>(-INFINITY);
-      IndexPair best_indices = row_indices[0];
-#pragma unroll
-      for (int input_row_index = 0; input_row_index < kInputHeight;
-           ++input_row_index) {
-#pragma unroll
-        for (int j = 0; j < kValuesPerWord; ++j)
-          if (row_values[input_row_index][j] > best_values[j] ||
-              sycl::isnan(row_values[input_row_index][j])) {
-            best_values[j] = row_values[input_row_index][j];
-            best_indices[j] = row_indices[input_row_index][j];
-          }
-        if (input_row_index >= kRadius) {
-          int dest = ((batch * kInputHeight + input_row_index - kRadius) *
-                          kInputWidth +
-                      output_column) *
-                  channel_words +
-              channel_tile * kChannelWords + channel_word;
-          output[dest] = pack_pair(best_values);
-          *reinterpret_cast<OutputIndexPair*>(
-              indices + int64_t(dest) * kValuesPerWord) =
-              vector_cast<int64_t>(best_indices);
-        }
-      }
-      {
-        int dest =
-            ((batch * kInputHeight + kRadius) * kInputWidth + output_column) *
-                channel_words +
-            channel_tile * kChannelWords + channel_word;
-        output[dest] = pack_pair(best_values);
-        *reinterpret_cast<OutputIndexPair*>(
-            indices + int64_t(dest) * kValuesPerWord) =
-            vector_cast<int64_t>(best_indices);
-      }
-      best_values = row_values[kInputHeight - 1];
-      best_indices = row_indices[kInputHeight - 1];
-#pragma unroll
-      for (int input_row_index = kInputHeight - 2; input_row_index >= 1;
-           --input_row_index) {
-#pragma unroll
-        for (int j = 0; j < kValuesPerWord; ++j)
-          if (!sycl::isnan(best_values[j]) &&
-              (row_values[input_row_index][j] >= best_values[j] ||
-               sycl::isnan(row_values[input_row_index][j]))) {
-            best_values[j] = row_values[input_row_index][j];
-            best_indices[j] = row_indices[input_row_index][j];
-          }
-        if (input_row_index < kInputHeight - kRadius) {
-          int dest = ((batch * kInputHeight + input_row_index + kRadius) *
-                          kInputWidth +
-                      output_column) *
-                  channel_words +
-              channel_tile * kChannelWords + channel_word;
-          output[dest] = pack_pair(best_values);
-          *reinterpret_cast<OutputIndexPair*>(
-              indices + int64_t(dest) * kValuesPerWord) =
-              vector_cast<int64_t>(best_indices);
-        }
-      }
-    } else {
-#pragma unroll
-      for (int h = 0; h < kInputHeight; ++h) {
-        auto best_values = filled<float, kValuesPerWord>(-INFINITY);
-        IndexPair index = row_indices[sycl::max(0, h - kRadius)];
-#pragma unroll
-        for (int input_row_index = 0; input_row_index < kInputHeight;
-             ++input_row_index) {
-          if (input_row_index >= h - kRadius &&
-              input_row_index <= h + kRadius) {
-#pragma unroll
-            for (int j = 0; j < kValuesPerWord; ++j)
-              if (row_values[input_row_index][j] > best_values[j] ||
-                  sycl::isnan(row_values[input_row_index][j])) {
-                best_values[j] = row_values[input_row_index][j];
-                index[j] = row_indices[input_row_index][j];
-              }
-          }
-        }
-        int dest = ((batch * kInputHeight + h) * kInputWidth + output_column) *
-                channel_words +
-            channel_tile * kChannelWords + channel_word;
-        output[dest] = pack_pair(best_values);
-        *reinterpret_cast<OutputIndexPair*>(indices + dest * kValuesPerWord) =
-            vector_cast<int64_t>(index);
+    for (int lane = 0; lane < 2; ++lane) {
+      if (other.values[lane] > values[lane] ||
+          sycl::isnan(other.values[lane])) {
+        values[lane] = other.values[lane];
+        indices[lane] = other.indices[lane];
       }
     }
   }
 };
+
 template <int K>
-void large_launch(
-    const at::Tensor& input,
-    const at::Tensor& output,
-    const at::Tensor& indices) {
+struct LargeForward {
+  static constexpr int side = 16;
+  static constexpr int lanes = 64 / sizeof(uint32_t);
+  static constexpr int group = side * lanes;
+  using Pair = memory::aligned_vector<sycl::half, 2>;
+  using Indices = memory::aligned_vector<int64_t, 2>;
+  const Pair* input;
+  Pair* output;
+  Indices* indices;
+  int width, height, pairs;
+  sycl::local_accessor<WindowPair, 1> horizontal;
+
+  template <typename Store>
+  static void scan(const WindowPair (&line)[side], Store store) {
+    constexpr int radius = K / 2;
+    WindowPair prefix[side];
+#pragma unroll
+    for (int pos = 0; pos < side; ++pos) {
+      prefix[pos] = line[pos];
+      if (pos % K != 0) {
+        prefix[pos] = prefix[pos - 1];
+        prefix[pos].update(line[pos]);
+      }
+      if (pos >= radius && pos < K)
+        store(pos - radius, prefix[pos]);
+    }
+    WindowPair suffix = line[side - 1];
+#pragma unroll
+    for (int pos = side - 1; pos > 0; --pos) {
+      WindowPair earlier = line[pos];
+      if (pos != side - 1 && pos % K != K - 1)
+        earlier.update(suffix);
+      suffix = earlier;
+      if (pos + radius < side) {
+        constexpr int last = side - 1;
+        int end = sycl::min(last, pos + K - 1);
+        if (pos / K != end / K)
+          earlier.update(prefix[end]);
+        store(pos + radius, earlier);
+      }
+    }
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int line_id = item.get_local_id(0) / lanes;
+    const int lane = item.get_local_id(0) % lanes;
+    const int tile_count = pairs / lanes;
+    const int batch = item.get_group(0) / tile_count;
+    const int pair = (item.get_group(0) % tile_count) * lanes + lane;
+    const int base = batch * height * width * pairs + pair;
+    WindowPair line[side];
+    if (line_id < height) {
+#pragma unroll
+      for (int pos = 0; pos < side; ++pos) {
+        const int pixel = line_id * width + sycl::min(pos, width - 1);
+        line[pos] = {input[base + pixel * pairs], filled<uint16_t, 2>(pixel)};
+      }
+      scan(line, [&](int column, WindowPair value) {
+        horizontal[(line_id * side + column) * lanes + lane] = value;
+      });
+    }
+    sycl::group_barrier(item.get_group());
+    if (line_id < width) {
+#pragma unroll
+      for (int pos = 0; pos < side; ++pos)
+        line[pos] = horizontal
+            [(sycl::min(pos, height - 1) * side + line_id) * lanes + lane];
+      scan(line, [&](int row, WindowPair value) {
+        if (row < height) {
+          const int dest = base + (row * width + line_id) * pairs;
+          output[dest] = value.values;
+          indices[dest] = vector_cast<int64_t>(value.indices);
+        }
+      });
+    }
+  }
+};
+
+template <int K>
+inline bool large_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
   using Kernel = LargeForward<K>;
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
-  const int64_t groups =
-      input.size(0) * input.size(1) / Kernel::kChannelsPerTile;
-  queue.submit([&](sycl::handler& handler) {
-    sycl::local_accessor<uint32_t, 1> local_buffer(
-        Kernel::kLocalWords, handler);
+  const int pairs = x.size(1) / 2;
+  constexpr int entries = Kernel::side * Kernel::group;
+  if (x.size(2) > Kernel::side || x.size(3) > Kernel::side ||
+      pairs % Kernel::lanes ||
+      !can_launch(Kernel::group, 0, entries * sizeof(WindowPair)))
+    return false;
+  at::xpu::getCurrentSYCLQueue().submit([&](sycl::handler& handler) {
+    sycl::local_accessor<WindowPair, 1> horizontal(entries, handler);
     handler.parallel_for(
         sycl::nd_range<1>(
-            groups * Kernel::kWorkGroupSize, Kernel::kWorkGroupSize),
+            x.size(0) * (pairs / Kernel::lanes) * Kernel::group, Kernel::group),
         Kernel{
-            {},
-            reinterpret_cast<const uint32_t*>(input.const_data_ptr<Half>()),
-            reinterpret_cast<uint32_t*>(output.mutable_data_ptr<Half>()),
-            indices.mutable_data_ptr<int64_t>(),
-            int(input.size(1) / Kernel::kValuesPerWord),
-            local_buffer});
+            reinterpret_cast<const typename Kernel::Pair*>(
+                x.const_data_ptr<Half>()),
+            reinterpret_cast<typename Kernel::Pair*>(
+                v.mutable_data_ptr<Half>()),
+            reinterpret_cast<typename Kernel::Indices*>(
+                idx.mutable_data_ptr<int64_t>()),
+            int(x.size(3)),
+            int(x.size(2)),
+            pairs,
+            horizontal});
   });
+  return true;
 }
 
 template <typename scalar_t, int K, int P, int CB, int XB>

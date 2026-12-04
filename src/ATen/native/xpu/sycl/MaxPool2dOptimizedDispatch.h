@@ -1,3 +1,13 @@
+/*
+ * Copyright 2026 Intel Corporation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
 #pragma once
 
 #include <ATen/native/xpu/sycl/MaxPool2dOrdinaryKernels.h>
@@ -55,52 +65,36 @@ inline bool forward(
   bool nhwc = x.dim() == 4 && x.is_contiguous(at::MemoryFormat::ChannelsLast) &&
       v.is_contiguous(at::MemoryFormat::ChannelsLast) &&
       idx.is_contiguous(at::MemoryFormat::ChannelsLast);
-  if (K == 3 && S == 2 && P == 1 && x.size(-1) == 16 && v.size(-1) == 8 &&
-      x.is_contiguous() && v.is_contiguous() && idx.is_contiguous() &&
-      can_launch(256)) {
+  if (K == 3 && S == 2 && P == 1 && v.size(-1) % 2 == 0 && x.is_contiguous() &&
+      v.is_contiguous() && idx.is_contiguous()) {
     packed_forward<false>(x, v, idx);
     return true;
   }
   if (!nhwc || x.size(1) % 2)
     return false;
   if (K == 1) {
-    if (!can_launch(256))
-      return false;
     packed_forward<true>(x, v, idx);
     return true;
   }
-  // Large windows use a fixed image tile and packed channel groups.
-  using LargeGeometry = LargeForwardConfig;
-  if (K >= 5 &&
-      (x.size(2) != LargeGeometry::kInputHeight ||
-       x.size(3) != LargeGeometry::kInputWidth ||
-       x.size(1) % LargeGeometry::kChannelsPerTile))
-    return false;
+  if (K >= 5) {
+    if (v.sizes() != x.sizes())
+      return false;
+    if (K == 5)
+      return large_launch<5>(x, v, idx);
+    if (K == 9)
+      return large_launch<9>(x, v, idx);
+    return large_launch<13>(x, v, idx);
+  }
   if (S == 1 && K == 3 &&
       (x.size(2) * x.size(3) >= 65535 || v.sizes() != x.sizes()))
     return false;
-  if (K >= 5) {
-    if (!can_launch(
-            LargeGeometry::kWorkGroupSize,
-            0,
-            LargeGeometry::kLocalWords * sizeof(uint32_t)))
-      return false;
-  } else {
-    if (!can_launch(128, 16))
-      return false;
+  if (!can_launch(128, 16))
+    return false;
 #ifdef XPU_MAX_POOL2D_HAS_BLOCK_KERNELS
-    if (try_block_forward(x, v, idx, K, S, P))
-      return true;
+  if (try_block_forward(x, v, idx, K, S, P))
+    return true;
 #endif
-  }
-  if (K >= 5) {
-    if (K == 5)
-      large_launch<5>(x, v, idx);
-    else if (K == 9)
-      large_launch<9>(x, v, idx);
-    else
-      large_launch<13>(x, v, idx);
-  } else if (S == 1)
+  if (S == 1)
     forward_tile_launch<3, 1, 1>(x, v, idx);
   else if (K == 2)
     forward_tile_launch<2, 2, 0>(x, v, idx);

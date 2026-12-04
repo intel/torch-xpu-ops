@@ -94,6 +94,19 @@ class TestMaxPool2dLayouts(TestCase):
             subtest(((2, 32, 16, 16), 3, 2, 1, torch.channels_last), name="padded"),
             subtest(((2, 32, 38, 42), 1, 2, 0, torch.channels_last), name="window1"),
             subtest(((2, 32, 16, 16), 3, 2, 1, torch.contiguous_format), name="nchw"),
+            subtest(
+                ((2, 32, 15, 20), 3, 2, 1, torch.contiguous_format), name="nchw_pairs"
+            ),
+            subtest(
+                ((2, 32, 15, 17), 3, 2, 1, torch.contiguous_format), name="nchw_tail"
+            ),
+            subtest(
+                ((2, 48, 11, 19), 9, 1, 4, torch.channels_last), name="rect_window"
+            ),
+            subtest(
+                ((2, 32, 7, 11), 9, 1, 4, torch.channels_last), name="scan_partial"
+            ),
+            subtest(((2, 64, 3, 5), 13, 1, 6, torch.channels_last), name="scan_small"),
             subtest(((2, 32, 12, 16), 5, 1, 2, torch.channels_last), name="window5"),
             subtest(((2, 32, 12, 16), 9, 1, 4, torch.channels_last), name="window9"),
             subtest(((2, 32, 12, 16), 13, 1, 6, torch.channels_last), name="window13"),
@@ -207,6 +220,11 @@ class TestMaxPool2dLayouts(TestCase):
             subtest(((2, 32, 56, 56), 2, 2, 0, 1, False, 8), name="nonoverlap"),
             subtest(((2, 96, 17, 17), 3, 2, 0, 1, False, 8), name="odd_spatial"),
             subtest(((2, 160, 16, 17), 3, 2, 0, 1, False, 8), name="whole_row"),
+            subtest(((2, 64, 17, 18), 3, 2, 0, 1, False, 8), name="row_capacity"),
+            subtest(((2, 64, 17, 19), 3, 2, 0, 1, False, 8), name="row_overflow"),
+            subtest(((2, 40, 7, 9), 3, 1, 1, 1, False, 16), name="compact_tails"),
+            subtest(((2, 32, 3, 126), 3, 1, 1, 1, False, 8), name="last_byte_delta"),
+            subtest(((2, 32, 3, 127), 3, 1, 1, 1, False, 8), name="delta_overflow"),
             subtest(((2, 216, 42, 42), 3, 1, 1, 1, False, 8), name="compact42"),
             subtest(((2, 432, 21, 21), 3, 1, 1, 1, False, 8), name="compact21"),
             subtest(((2, 864, 11, 11), 3, 1, 1, 1, False, 8), name="compact11"),
