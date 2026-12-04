@@ -830,7 +830,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     vec_size = memory::can_vectorize_up_to<func_t>(data);
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
     return;
-  } else {
+  } else if (!latency_case) {
     if constexpr (traits::arity == 2) {
       if (try_launch_broadcast_kernel(
               iter, f, data, numel, has_dense_output(iter, sizeof(arg0_t)))) {
@@ -838,8 +838,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       }
     }
     if constexpr (enable_broadcast_vec) {
-      if (!latency_case &&
-          can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
+      if (can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
         auto input_calc = make_input_offset_calculator<traits::arity>(iter);
         launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
         return;

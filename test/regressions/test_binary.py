@@ -51,7 +51,7 @@ class TestSimpleBinary(TestCase):
                 # Six columns with a ten-element pitch and a two-element offset.
                 dense = torch.arange(50, dtype=dtype, device=xpu_device).view(1, 5, 10)
                 dense = dense[:, :, 2:8]
-                row = torch.arange(31, dtype=dtype, device=xpu_device).view(31, 1, 1)
+                row = torch.arange(64, dtype=dtype, device=xpu_device).view(64, 1, 1)
                 lhs, rhs = (row, dense) if broadcast_left else (dense, row)
                 expected = lhs.cpu() - rhs.cpu()
                 expected_backing = torch.full(
@@ -78,7 +78,7 @@ class TestSimpleBinary(TestCase):
                 self.assertEqual(backing.cpu(), expected, atol=0, rtol=0)
 
     def test_le_inner_broadcast_int64(self):
-        dense = torch.arange(12, dtype=torch.int64).view(3, 4)
+        dense = torch.arange(12, dtype=torch.int64).view(3, 4).repeat(1, 128)
         dense += torch.tensor([[1 << 32], [-(1 << 32)], [0]])
         row = torch.tensor([[2], [-1], [9]], dtype=torch.int64)
         self.assertEqual(
@@ -86,14 +86,15 @@ class TestSimpleBinary(TestCase):
         )
 
     def test_sub_broadcast_overlapping_bounds(self):
-        backing = torch.arange(21, dtype=torch.float32)
-        dense = torch.arange(16, dtype=backing.dtype).view(2, 8)
+        dense = torch.arange(2048, dtype=torch.float32).view(2, -1)
+        row_stride = 4 + dense.numel()
+        backing = torch.arange(row_stride + 1, dtype=dense.dtype)
         actual = backing.to(xpu_device)
         # The output lies between the two broadcast values in the same storage.
-        row = actual[::20].view(2, 1)
-        torch.sub(dense.to(xpu_device), row, out=actual[4:20].view(2, 8))
+        row = actual[::row_stride].view(2, 1)
+        torch.sub(dense.to(xpu_device), row, out=actual[4:-1].view_as(dense))
         expected = backing.clone()
-        expected[4:20] = (dense - backing[::20].view(2, 1)).flatten()
+        expected[4:-1] = (dense - backing[::row_stride].view(2, 1)).flatten()
         self.assertEqual(actual.cpu(), expected)
 
     def test_mul(self, dtype=torch.float):
