@@ -56,7 +56,7 @@ TEST_MULTIGPU = TEST_XPU and torch.xpu.device_count() >= 2
 
 class ProcessGroupXCCLOpTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "xccl"
 
     # @classmethod
