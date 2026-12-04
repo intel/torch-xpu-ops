@@ -65,9 +65,10 @@ struct BinaryLayoutDescriptor {
   }
 };
 
-// The tiled kernel stages the transposed input in column-major order. Each
-// matrix has a whole number of 8-element chunks, including any final tail.
+// The tiled kernel stages the transposed input in column-major order.
 struct BinaryLayoutTile {
+  // Eight FP16/BF16 elements let one work-item use a single aligned 16-byte
+  // load or store when the layout permits.
   static constexpr uint32_t chunk = 8;
   uint32_t rows = 0, cols = 0, slm_pitch = 0, chunks = 0;
   uint32_t row_tiles = 0, col_tiles = 0;
@@ -226,8 +227,13 @@ static inline BinaryLayoutTile make_binary_layout_tile(
     return t;
   };
 
+  // A full 32x64 tile uses 256 work-items and keeps short output rows together.
+  // Larger tiles gave no consistent speedup in local tests.
   constexpr uint32_t regular_rows = 32, regular_cols = 64;
-  constexpr uint32_t max_tile_elements = 512 * chunk;
+  // Of the whole-axis caps tested locally (128, 256, 512, 1024 work-items),
+  // 512 gave the lowest geometric mean kernel time.
+  constexpr uint32_t max_whole_axis_work_group_size = 512;
+  constexpr uint32_t max_tile_elements = max_whole_axis_work_group_size * chunk;
   auto fitting_extent = [](uint32_t axis) {
     return 1u << c10::llvm::Log2_32(max_tile_elements / axis);
   };
