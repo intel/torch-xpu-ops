@@ -72,7 +72,7 @@ struct BinaryLayoutTile {
   // Eight FP16/BF16 elements let one work-item use a single aligned 16-byte
   // load or store when the layout permits.
   static constexpr uint32_t chunk = 8;
-  static constexpr uint32_t sg_size = 32;
+  static constexpr uint32_t work_group_multiple = 32;
   uint32_t rows = 0, cols = 0, slm_pitch = 0, chunks = 0;
   uint32_t row_tiles = 0, col_tiles = 0;
   at::detail::IntDivider<uint32_t> div_rows, div_cols;
@@ -253,9 +253,9 @@ static inline BinaryLayoutTile make_binary_layout_tile(
       return t;
     }
   }
-  // For narrow matrices, extend the tile along rows to fill a subgroup.
+  // Extend narrow tiles along rows to keep the smallest work-group busy.
   uint32_t rows = regular_rows;
-  while (rows * cols < BinaryLayoutTile::sg_size * chunk &&
+  while (rows * cols < BinaryLayoutTile::work_group_multiple * chunk &&
          2 * rows <= d.rows) {
     rows *= 2;
   }
@@ -348,9 +348,8 @@ struct BinaryLayoutTransfer {
 
 // Each work-item stages a chunk along the transposed input's contiguous axis,
 // then reads a chunk in output order after the work-group barrier.
-template <int sg_size, typename scalar_t, typename func_t>
+template <typename scalar_t, typename func_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<3>))
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<sg_size>))
 void layout_binary_tiled_kernel(
     BinaryLayoutDescriptor d,
     BinaryLayoutTile t,
@@ -456,24 +455,18 @@ static inline bool try_launch_layout_conflict_binary_kernel(
   if constexpr (
       is_low_precision && std::is_same_v<scalar_t, first_t> &&
       std::is_same_v<scalar_t, second_t>) {
-    constexpr auto sg_size = BinaryLayoutTile::sg_size;
+    constexpr auto multiple = BinaryLayoutTile::work_group_multiple;
     BinaryLayoutDescriptor d;
     // The generic kernel packs small matrices into each work-group.
-    if (!make_binary_layout_descriptor(iter, d) || d.rows * d.cols <= sg_size) {
+    if (!make_binary_layout_descriptor(iter, d) ||
+        d.rows * d.cols <= multiple) {
       return false;
     }
-    constexpr auto kernel =
-        &layout_binary_tiled_kernel<sg_size, scalar_t, func_t>;
+    constexpr auto kernel = &layout_binary_tiled_kernel<scalar_t, func_t>;
     const auto stream = c10::xpu::getCurrentXPUStream();
     const auto device = stream.device_index();
-    const auto& subgroups =
-        at::xpu::getDeviceProperties(device)->sub_group_sizes;
-    if (std::find(subgroups.begin(), subgroups.end(), sg_size) ==
-        subgroups.end()) {
-      return false;
-    }
     const BinaryLayoutTile t = make_binary_layout_tile(iter, d);
-    const size_t group_size = (t.chunks + sg_size - 1) / sg_size * sg_size;
+    const size_t group_size = (t.chunks + multiple - 1) / multiple * multiple;
     const size_t slm_bytes = t.slm_pitch * t.cols * sizeof(scalar_t);
     // Resource limits leave these tensors on the existing generic path.
     if (group_size > at::xpu::getDeviceMaxWorkGroupSize(device) ||
