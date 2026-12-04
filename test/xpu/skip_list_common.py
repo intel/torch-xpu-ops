@@ -83,17 +83,13 @@ skip_dict = {
         "test_learnable_forward_per_channel_cpu_xpu",
     ),
     "test_autograd_xpu.py": (
-        # skipped due to #2536, torch._C._scatter or torch._C._gather
-        "test_profiler_emit_nvtx_xpu",
-        "test_checkpointing_without_reentrant_dataparallel",
-        "test_dataparallel_saved_tensors_hooks",
         # CUDA-specific bogus autograd registration tests, not applicable to XPU
         # As noted in pytorch/pytorch#180969, this test is not applicable to XPU.
         "test_view_copy_xpu",
         "test_autograd_multiple_dispatch_registrations_xpu",
         "test_foward_mode_AD_xpu",
     ),
-    "test_binary_ufuncs_xpu.py": ("_jiterator_",),
+    "test_binary_ufuncs_xpu.py": None,
     "test_cuda_nvml_based_avail_xpu.py": None,
     "test_cuda_primary_ctx_xpu.py": None,
     "test_cuda_sanitizer_xpu.py": None,
@@ -167,6 +163,9 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/2531
         # cuDNN CTC test uses CUDA-only backend/device assumptions.
         "test_ctc_loss_cudnn_tensor_cuda_xpu",
+        # https://github.com/intel/torch-xpu-ops/issues/6393
+        # Device-side assert can hang the GPU instead of aborting the subprocess.
+        "test_cross_entropy_loss_2d_out_of_bounds_class_index",
     ),
     "test_numba_integration_xpu.py": None,
     "test_ops_xpu.py": (
