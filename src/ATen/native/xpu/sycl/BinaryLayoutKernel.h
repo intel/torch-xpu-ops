@@ -15,14 +15,12 @@
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/xpu/XPUContext.h>
-#include <c10/util/CallOnce.h>
 #include <c10/util/Load.h>
 #include <c10/util/llvmMathExtras.h>
 #include <comm/SYCLContext.h>
 
 #include <algorithm>
 #include <type_traits>
-#include <vector>
 
 namespace at::native::xpu {
 
@@ -426,21 +424,6 @@ void layout_binary_tiled_kernel(
       tile.output, direct, direct_pos, start, results);
 }
 
-template <auto* kernel>
-inline size_t binary_layout_kernel_max_work_group_size(DeviceIndex device) {
-  struct KernelLimit {
-    c10::once_flag initialized;
-    size_t max_work_group_size;
-  };
-  static std::vector<KernelLimit> limits(c10::xpu::device_count());
-  auto& limit = limits[device];
-  c10::call_once(limit.initialized, [&] {
-    limit.max_work_group_size =
-        at::xpu::getKernelMaxWorkGroupSize<kernel>(device);
-  });
-  return limit.max_work_group_size;
-}
-
 template <typename func_t>
 static inline bool try_launch_layout_conflict_binary_kernel(
     const TensorIteratorBase& iter,
@@ -474,7 +457,7 @@ static inline bool try_launch_layout_conflict_binary_kernel(
     // Resource limits leave these tensors on the existing generic path.
     if (group_size > at::xpu::getDeviceMaxWorkGroupSize(device) ||
         slm_bytes > at::xpu::getDeviceLocalMemSize(device) ||
-        group_size > binary_layout_kernel_max_work_group_size<kernel>(device)) {
+        group_size > at::xpu::getKernelMaxWorkGroupSize<kernel>(device)) {
       return false;
     }
     const int direct = d.direct_first ? 1 : 2;
