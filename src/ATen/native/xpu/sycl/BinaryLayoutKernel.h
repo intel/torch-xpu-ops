@@ -68,7 +68,7 @@ struct BinaryLayoutDescriptor {
 // The tiled kernel stages the transposed input in column-major order. Each
 // matrix has a whole number of 8-element chunks, including any final tail.
 struct BinaryLayoutTile {
-  static constexpr uint32_t chunk = 8, max_elements = 4096;
+  static constexpr uint32_t chunk = 8;
   uint32_t rows = 0, cols = 0, slm_pitch = 0, chunks = 0;
   uint32_t row_tiles = 0, col_tiles = 0;
   at::detail::IntDivider<uint32_t> div_rows, div_cols;
@@ -178,8 +178,6 @@ static inline BinaryLayoutTile make_binary_layout_tile(
     const TensorIteratorBase& iter,
     const BinaryLayoutDescriptor& d) {
   constexpr auto chunk = BinaryLayoutTile::chunk;
-  constexpr auto budget = BinaryLayoutTile::max_elements;
-  const bool short_rows = d.rows <= 64;
   const int direct = d.direct_first ? 1 : 2;
   const auto element = iter.element_size(0);
   auto alignment = [&](int arg, const uint32_t* batch_strides) {
@@ -228,24 +226,25 @@ static inline BinaryLayoutTile make_binary_layout_tile(
     return t;
   };
 
-  // Cover the short axis when it benefits from staging a whole extent.
-  auto pow2_floor = [](uint32_t x) { return 1u << c10::llvm::Log2_32(x); };
-  if (short_rows && d.rows >= 3) {
-    return make_tile(d.rows, std::min(d.cols, pow2_floor(budget / d.rows)));
+  constexpr uint32_t regular_rows = 32, regular_cols = 64;
+  constexpr uint32_t max_tile_elements = 512 * chunk;
+  auto fitting_extent = [](uint32_t axis) {
+    return 1u << c10::llvm::Log2_32(max_tile_elements / axis);
+  };
+
+  // Cover all rows when the tile can still fit the regular column width.
+  if (d.rows <= max_tile_elements / regular_cols) {
+    return make_tile(d.rows, std::min(d.cols, fitting_extent(d.rows)));
   }
-  if (!short_rows && d.cols <= 256 && d.cols % 32 != 0) {
-    const auto t =
-        make_tile(std::min(d.rows, pow2_floor(budget / d.cols)), d.cols);
-    // Narrow output tiles need enough groups and full-width accesses.
-    if (t.row_tiles * t.col_tiles * d.batches >= 2048 &&
-        t.transposed_width == chunk && t.output_width == chunk) {
+  const uint32_t cols = std::min(d.cols, regular_cols);
+  // Cover all columns to avoid a partial tile when both sides vectorize.
+  if (d.cols <= max_tile_elements && d.cols % cols != 0) {
+    const auto t = make_tile(fitting_extent(d.cols), d.cols);
+    if (t.transposed_width == chunk && t.output_width == chunk) {
       return t;
     }
   }
-  // Keep enough columns to fill 256 chunks even for short transposed rows.
-  constexpr uint32_t regular_elements = 2048;
-  const uint32_t rows = std::min(d.rows, 32u);
-  return make_tile(rows, std::min(d.cols, pow2_floor(regular_elements / rows)));
+  return make_tile(regular_rows, cols);
 }
 
 // Each work-item stages a chunk along the transposed input's contiguous axis,
