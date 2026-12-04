@@ -321,8 +321,47 @@ class TestLayerNormGammaBetaBackward(TestCase):
             )
 
 
+class TestLayerNormGammaBetaBackwardMultiWave(TestCase):
+    # Shapes where the two-stage reduce kernel has more tiles than work-groups,
+    # so each work-group loops over several tiles and reuses SLM. The odd M
+    # leaves a partial tail tile whose out-of-range rows write 0 to SLM without
+    # global loads, racing a reader still on the previous tile if the
+    # end-of-tile barrier is missing. m_base=None means _over_threshold_rows.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("m_base,N", [(16384, 320), (32768, 320), (None, 128)])
+    def test_layer_norm_backward_gamma_beta_multi_wave(self, device, dtype, m_base, N):
+        if m_base is None:
+            m_base = _over_threshold_rows(device)
+        M = m_base + 37
+        torch.manual_seed(0)
+        x = torch.randn(M, N)
+        weight = torch.randn(N)
+        bias = torch.randn(N)
+        grad_out = torch.randn(M, N)
+
+        def param_grads(dev, dt):
+            w = weight.to(dev, dt).requires_grad_()
+            b = bias.to(dev, dt).requires_grad_()
+            out = nn.functional.layer_norm(x.to(dev, dt), (N,), w, b)
+            return torch.autograd.grad(out, (w, b), grad_out.to(dev, dt))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(
+            param_grads(device, dtype), param_grads("cpu", torch.double)
+        ):
+            self.assertEqual(
+                actual.cpu().double(),
+                expected,
+                atol=tol * expected.abs().max().item(),
+                rtol=0,
+            )
+
+
 instantiate_device_type_tests(
     TestLayerNormGammaBetaBackward, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormGammaBetaBackwardMultiWave, globals(), only_for="xpu", allow_xpu=True
 )
 instantiate_device_type_tests(
     TestLayerNormMultidimBackward, globals(), only_for="xpu", allow_xpu=True
