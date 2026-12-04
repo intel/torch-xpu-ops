@@ -2460,7 +2460,7 @@ batch_norm_backward_reduce_channels_last_template(
   // device's local-memory capacity; this is not a full occupancy estimate.
   const bool slm_fits =
       4 * max_wg_size * VEC_SIZE * static_cast<int64_t>(sizeof(float)) <=
-      syclLocalMemSize();
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
   const bool use_vec2 = (input.scalar_type() == at::kHalf ||
                          input.scalar_type() == at::kBFloat16) &&
       stride % 2 == 0 &&

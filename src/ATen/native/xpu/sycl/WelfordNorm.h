@@ -767,7 +767,7 @@ struct WelfordBatchNormStatChannelsLastVecRowOuterKernelFunctor
         scalar_t,
         acc_t,
         VEC_SIZE>;
-    auto max_group_size = syclMaxWorkGroupSize<KernelT>();
+    auto max_group_size = at::xpu::getKernelMaxWorkGroupSize<KernelT>();
     std::tie(group_size_y_, group_size_x_, ngroups_y_, ngroups_x_) =
         get_adaptive_config(
             reduction_size_, n_channels_, VEC_SIZE, max_group_size);
@@ -775,7 +775,7 @@ struct WelfordBatchNormStatChannelsLastVecRowOuterKernelFunctor
     ngroups_x_ = 1;
 
     // Cap nwg_y so total WGs <= tile_cap
-    int tile_cap = int(syclMaxWorkItemsPerTile()) /
+    int tile_cap = int(at::xpu::getDeviceMaxWorkItems()) /
         ((int)group_size_x_ * (int)group_size_y_);
     tile_cap = std::max(tile_cap, 1);
     int loops_per_item = 8 / VEC_SIZE;
@@ -804,7 +804,7 @@ struct WelfordBatchNormStatChannelsLastVecRowOuterKernelFunctor
     // Only enable when per-WG data >= 1MB (tensor > tile_cap * 1MB)
     int64_t tensor_bytes =
         (int64_t)reduction_size * n_channels * sizeof(scalar_t);
-    int tile_cap = int(syclMaxWorkItemsPerTile()) / (32 * 32);
+    int tile_cap = int(at::xpu::getDeviceMaxWorkItems()) / (32 * 32);
     tile_cap = std::max(tile_cap, 1);
     v = v && (tensor_bytes > (int64_t)tile_cap * (1 << 20));
     return v;

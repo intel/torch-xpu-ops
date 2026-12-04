@@ -143,7 +143,7 @@ Tensor& max_unpooling2d_forward_kernel(
                   : ScalarType::Long,
               "max_unpooling2d_forward_xpu",
               [&] {
-                if (is_channels_last(memory_format)) {
+                if (::xpu::sycl::is_channels_last(memory_format)) {
                   int64_t group_size = at::xpu::getDeviceMaxSubGroupSize() *
                       at::xpu::getDeviceEUCountPerXeCore();
                   int64_t num_groups =
@@ -500,7 +500,7 @@ Tensor& max_unpooling3d_forward_kernel(
   }
 
   output.zero_();
-  if (is_channels_last(memory_format)) {
+  if (::xpu::sycl::is_channels_last(memory_format)) {
     AT_DISPATCH_ALL_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
