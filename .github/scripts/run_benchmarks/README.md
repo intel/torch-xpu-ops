@@ -46,6 +46,8 @@ It is copied into the PyTorch checkout as `run_e2e` and executed from there (`py
 
 Models listed in `benchmarks/dynamo/<suite>.yaml` under `skip` (including `device.xpu`) are dropped with a warning.
 
+Models listed under `emulate_precision_casts` in the same file (XPU-local key, absent upstream) get `--inductor-config emulate_precision_casts=True` for `huggingface` inference accuracy tasks in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance). `timm_models` reads this key in its own upstream harness.
+
 ### Task counting
 
 - Inductor task = suite x dtype x mode x scenario x backend x model.

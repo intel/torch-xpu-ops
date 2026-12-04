@@ -330,7 +330,7 @@ void adaptive_avg_pool2d_backward_kernel(
   int64_t ostrideH = grad_output.stride(2);
   int64_t ostrideW = grad_output.stride(3);
 
-  if (is_smf_channels_last(grad_output)) {
+  if (::xpu::sycl::is_smf_channels_last(grad_output)) {
     // preserve channels_last stride on input tensor;
     if (!grad_input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
       grad_input.as_strided_(
@@ -865,7 +865,7 @@ void adaptive_avg_pool2d_kernel(
         using opmath_t = at::opmath_type<scalar_t>;
         auto iacc = input_.packed_accessor64<const scalar_t, 4>();
         auto oacc = output.packed_accessor64<scalar_t, 4>();
-        if (is_smf_channels_last(output)) {
+        if (::xpu::sycl::is_smf_channels_last(output)) {
           if (input_.is_contiguous(at::MemoryFormat::ChannelsLast)) {
             launch_adaptive_avg_pool2d_kernel_cl<scalar_t, opmath_t>(
                 input_, output);
