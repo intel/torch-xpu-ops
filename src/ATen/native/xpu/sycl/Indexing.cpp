@@ -927,11 +927,12 @@ struct IndexFuncSmallIndexFunctor {
     // re-accessing indices in addition to src elements can be slow.
     for (IndexType srcIndex = 0; srcIndex < indices_.sizes[0]; ++srcIndex) {
       // Lua indices begin at 1
-      IndexType dstIndex =
+      const IndicesType dstIndexRaw =
           indices_
               .data[IndexToOffset<const IndicesType, IndexType, IdxDim>::get(
                   srcIndex, indices_)];
-      SYCL_KERNEL_ASSERT(dstIndex < dstAddDimSize_);
+      SYCL_KERNEL_ASSERT(dstIndexRaw >= 0 && dstIndexRaw < dstAddDimSize_);
+      const IndexType dstIndex = static_cast<IndexType>(dstIndexRaw);
 
       // We stride over the output ignoring the indexed dimension
       // (innerSize), whose offset calculation is handled differently
@@ -1041,11 +1042,12 @@ struct IndexFuncLargeIndexFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       }
 
       // Lua indices begin at 1
-      IndexType dstIndex =
+      const IndicesType dstIndexRaw =
           indices_
               .data[IndexToOffset<const IndicesType, IndexType, IdxDim>::get(
                   srcIndex, indices_)];
-      SYCL_KERNEL_ASSERT(dstIndex < dstAddDimSize_);
+      SYCL_KERNEL_ASSERT(dstIndexRaw >= 0 && dstIndexRaw < dstAddDimSize_);
+      const IndexType dstIndex = static_cast<IndexType>(dstIndexRaw);
 
       IndexType dstOffset =
           IndexToOffset<T, IndexType, DstDim>::get(elementInSlice, dst_);
@@ -1232,6 +1234,31 @@ bool indexShouldBeMajor(
   return false;
 }
 
+struct IndexInRangeCheckFunctor {
+  void operator()(sycl::item<1> item) const {
+    const int64_t idx = index_[item.get_id(0)];
+    SYCL_KERNEL_ASSERT(idx >= 0 && idx < self_dim_size_);
+  }
+  IndexInRangeCheckFunctor(const int64_t* index, int64_t self_dim_size)
+      : index_(index), self_dim_size_(self_dim_size) {}
+
+ private:
+  const int64_t* index_;
+  int64_t self_dim_size_;
+};
+
+// For paths where no kernel enforces [0, size): index_put_ accepts negative
+// indices, and an empty slice launches no reduction kernel.
+static void check_index_in_range(const Tensor& index, int64_t self_dim_size) {
+  if (index.numel() == 0) {
+    return;
+  }
+  const Tensor index_ = index.contiguous();
+  IndexInRangeCheckFunctor kfn(index_.const_data_ptr<int64_t>(), self_dim_size);
+  sycl_kernel_submit(
+      sycl::range<1>(index_.numel()), getCurrentSYCLQueue(), kfn);
+}
+
 template <typename func_t>
 void index_reduce_add_xpu_template(
     const Tensor& self,
@@ -1271,13 +1298,15 @@ void index_reduce_add_xpu_template(
       ") dims");
 
   if (globalContext().deterministicAlgorithms()) {
+    const Tensor index_long = index.to(at::kLong);
     torch::List<std::optional<Tensor>> indices;
     indices.reserve(dim + 1);
     for (int i = 0; i < dim; i++) {
       indices.emplace_back();
     }
-    indices.emplace_back(index.to(at::kLong));
+    indices.emplace_back(index_long);
     result.index_put_(indices, source * alpha, true);
+    check_index_in_range(index_long, self_.size(dim));
     return;
   }
 
@@ -1584,6 +1613,9 @@ void index_reduce_func_xpu_template(
   uint64_t numIndex = index.numel();
   uint64_t selfNumel = self_.numel();
   if (sliceSize == 0) {
+    if (!include_self) {
+      check_index_in_range(index.to(at::kLong), self_.size(dim));
+    }
     return;
   }
   bool indContig = index.is_contiguous();
@@ -2074,10 +2106,11 @@ struct IndexSelectSmallIndexFunctor {
     // this is a good choice (small number of chosen indices), since
     // re-accessing indices in addition to src elements can be slow.
     for (IndexType dstIndex = 0; dstIndex < indices.sizes[0]; ++dstIndex) {
-      IndexType srcIndex =
+      const IndicesType srcIndexRaw =
           indices.data[IndexToOffset<const IndicesType, IndexType, IdxDim>::get(
               dstIndex, indices)];
-      SYCL_KERNEL_ASSERT(srcIndex < srcSelectDimSize);
+      SYCL_KERNEL_ASSERT(srcIndexRaw >= 0 && srcIndexRaw < srcSelectDimSize);
+      const IndexType srcIndex = static_cast<IndexType>(srcIndexRaw);
 
       // We stride over the output ignoring the indexed dimension
       // (innerSize), whose offset calculation is handled differently
