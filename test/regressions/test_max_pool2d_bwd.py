@@ -220,6 +220,8 @@ class TestMaxPool2dLayouts(TestCase):
             subtest(((2, 32, 56, 56), 2, 2, 0, 1, False, 8), name="nonoverlap"),
             subtest(((2, 96, 17, 17), 3, 2, 0, 1, False, 8), name="odd_spatial"),
             subtest(((2, 160, 16, 17), 3, 2, 0, 1, False, 8), name="whole_row"),
+            subtest(((2, 64, 9, 9), 3, 2, 0, 1, False, 8), name="row_mask_ow4"),
+            subtest(((2, 64, 11, 13), 3, 2, 0, 1, False, 16), name="row_mask_ow6"),
             subtest(((2, 64, 17, 18), 3, 2, 0, 1, False, 8), name="row_capacity"),
             subtest(((2, 64, 17, 19), 3, 2, 0, 1, False, 8), name="row_overflow"),
             subtest(((2, 40, 7, 9), 3, 1, 1, 1, False, 16), name="compact_tails"),
