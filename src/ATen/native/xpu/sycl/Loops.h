@@ -1127,38 +1127,26 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     vec_size = memory::can_vectorize_up_to<func_t>(data);
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
     return;
-  } else {
+  } else if (!latency_case) {
     // Keep the legacy row-vector restrictions for split iterators. Packed
     // strided paths validate their own geometry and also serve split iterators.
     if constexpr (enable_broadcast_vec) {
-      if (!latency_case &&
-          can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
+      if (can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
         auto input_calc = make_input_offset_calculator<traits::arity>(iter);
         launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
         return;
       }
     }
-    if constexpr (traits::arity == 2) {
-      if (try_launch_broadcast_kernel(
-              iter, f, data, numel, has_dense_output(iter, sizeof(arg0_t)))) {
+    if constexpr (traits::arity == 1) {
+      if (try_launch_strided_unary(
+              iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
         return;
       }
-    }
-    if (!latency_case) {
-      if constexpr (traits::arity == 1) {
-        if (try_launch_strided_unary(
-                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
-          return;
-        }
-      } else if constexpr (traits::arity == 2) {
-        if (try_launch_strided_binary(
-                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
-          return;
-        }
-      }
-    }
-    if constexpr (traits::arity == 2) {
-      if (!latency_case && try_launch_layout_conflict_binary_kernel(iter, f)) {
+    } else if constexpr (traits::arity == 2) {
+      const bool dense_output = has_dense_output(iter, sizeof(arg0_t));
+      if (try_launch_broadcast_kernel(iter, f, data, numel, dense_output) ||
+          try_launch_strided_binary(iter, f, data, dense_output) ||
+          try_launch_layout_conflict_binary_kernel(iter, f)) {
         return;
       }
     }
