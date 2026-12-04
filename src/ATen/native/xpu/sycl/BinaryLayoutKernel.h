@@ -15,12 +15,14 @@
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/xpu/XPUContext.h>
+#include <c10/util/CallOnce.h>
 #include <c10/util/Load.h>
 #include <c10/util/llvmMathExtras.h>
 #include <comm/SYCLContext.h>
 
 #include <algorithm>
 #include <type_traits>
+#include <vector>
 
 namespace at::native::xpu {
 
@@ -70,6 +72,7 @@ struct BinaryLayoutTile {
   // Eight FP16/BF16 elements let one work-item use a single aligned 16-byte
   // load or store when the layout permits.
   static constexpr uint32_t chunk = 8;
+  static constexpr uint32_t sg_size = 32;
   uint32_t rows = 0, cols = 0, slm_pitch = 0, chunks = 0;
   uint32_t row_tiles = 0, col_tiles = 0;
   at::detail::IntDivider<uint32_t> div_rows, div_cols;
@@ -250,14 +253,17 @@ static inline BinaryLayoutTile make_binary_layout_tile(
       return t;
     }
   }
-  return make_tile(regular_rows, cols);
+  // For narrow matrices, extend the tile along rows to fill a subgroup.
+  uint32_t rows = regular_rows;
+  while (rows * cols < BinaryLayoutTile::sg_size * chunk &&
+         2 * rows <= d.rows) {
+    rows *= 2;
+  }
+  return make_tile(rows, cols);
 }
 
-// Each work-item stages a chunk along the transposed input's contiguous axis,
-// then reads a chunk in output order after the work-group barrier.
-template <typename func_t>
-struct LayoutBinaryKernelTiled : __SYCL_KER_CONFIG_CONVENTION__ {
-  using scalar_t = typename function_traits<func_t>::result_type;
+template <typename scalar_t>
+struct BinaryLayoutTransfer {
   static constexpr int chunk = BinaryLayoutTile::chunk;
   using chunk_t = memory::aligned_vector<scalar_t, chunk>;
 
@@ -276,23 +282,6 @@ struct LayoutBinaryKernelTiled : __SYCL_KER_CONFIG_CONVENTION__ {
       }
     }
   };
-
-  BinaryLayoutDescriptor d;
-  BinaryLayoutTile t;
-  BinaryLayoutPointers<scalar_t> data;
-  func_t f;
-  sycl_local_acc_t<scalar_t> slm;
-
-  LayoutBinaryKernelTiled(
-      BinaryLayoutDescriptor descriptor,
-      BinaryLayoutTile tile,
-      BinaryLayoutPointers<scalar_t> pointers,
-      func_t func)
-      : d(descriptor), t(tile), data(pointers), f(func) {}
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    slm = sycl_local_acc_t<scalar_t>(t.slm_pitch * t.cols, cgh);
-  }
 
   template <int width, bool store, typename ptr_t>
   static void move_vectors(ptr_t* p, chunk_t& values) {
@@ -355,71 +344,103 @@ struct LayoutBinaryKernelTiled : __SYCL_KER_CONFIG_CONVENTION__ {
       }
     }
   }
-
-  [[sycl::reqd_sub_group_size(32)]] void operator()(
-      sycl::nd_item<3> item) const {
-    const uint32_t g0 = item.get_group(0);
-    const uint32_t g1 = item.get_group(1);
-    const uint32_t g2 = item.get_group(2);
-    const uint32_t row_start = (t.batch_fast ? g0 : g1) * t.rows;
-    const uint32_t col_start = (t.batch_fast ? g1 : g2) * t.cols;
-    const uint32_t batch = t.batch_fast ? g2 : g0;
-    const uint32_t rows = sycl::min(t.rows, d.rows - row_start);
-    const uint32_t cols = sycl::min(t.cols, d.cols - col_start);
-    const uint32_t lid = item.get_local_id(2);
-    const bool active = lid < t.chunks;
-    const uint32_t start = lid * chunk;
-    const uint32_t area = t.rows * t.cols;
-    const Side direct{d.cols, rows, cols, t.cols, t.output_width};
-    const Side transposed{d.leading, cols, rows, t.rows, t.transposed_width};
-    const auto rc = t.div_cols.divmod(start);
-    const auto cr = t.div_rows.divmod(start);
-    const Position direct_pos{rc.div, rc.mod};
-    const Position transposed_pos{cr.div, cr.mod};
-
-    const auto tile = d.tile_pointers(data, batch, row_start, col_start);
-    chunk_t dv;
-    if (active) {
-      chunk_t tv;
-      move_chunk<false>(tile.direct, direct, direct_pos, start, dv);
-      move_chunk<false>(tile.transposed, transposed, transposed_pos, start, tv);
-      const uint32_t pad = t.slm_pitch - t.rows;
-      if (t.rows % chunk == 0) {
-        const uint32_t s = start + cr.div * pad;
-#pragma unroll
-        for (int j = 0; j < chunk; ++j) {
-          slm[s + j] = tv[j];
-        }
-      } else {
-#pragma unroll
-        for (int j = 0; j < chunk; ++j) {
-          if (start + j < area) {
-            slm[start + j + (pad ? t.div_rows.div(start + j) * pad : 0)] =
-                tv[j];
-          }
-        }
-      }
-    }
-    sycl::group_barrier(item.get_group());
-    if (!active) {
-      return;
-    }
-
-    auto pos = direct_pos;
-    chunk_t results;
-#pragma unroll
-    for (int j = 0; j < chunk; ++j) {
-      if (j > 0) {
-        pos.advance(t.cols);
-      }
-      if (pos.outer < t.rows) {
-        const scalar_t v = slm[pos.inner * t.slm_pitch + pos.outer];
-        results[j] = f(d.direct_first ? dv[j] : v, d.direct_first ? v : dv[j]);
-      }
-    }
-    move_chunk<true>(tile.output, direct, direct_pos, start, results);
-  }
 };
+
+// Each work-item stages a chunk along the transposed input's contiguous axis,
+// then reads a chunk in output order after the work-group barrier.
+template <int sg_size, typename scalar_t, typename func_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<3>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<sg_size>))
+void layout_binary_tiled_kernel(
+    BinaryLayoutDescriptor d,
+    BinaryLayoutTile t,
+    BinaryLayoutPointers<scalar_t> data,
+    const func_t f) {
+  using transfer_t = BinaryLayoutTransfer<scalar_t>;
+  using chunk_t = typename transfer_t::chunk_t;
+  constexpr int chunk = transfer_t::chunk;
+  const auto item = syclext::this_work_item::get_nd_item<3>();
+  auto* slm = static_cast<scalar_t*>(syclexp::get_work_group_scratch_memory());
+  const uint32_t g0 = item.get_group(0);
+  const uint32_t g1 = item.get_group(1);
+  const uint32_t g2 = item.get_group(2);
+  const uint32_t row_start = (t.batch_fast ? g0 : g1) * t.rows;
+  const uint32_t col_start = (t.batch_fast ? g1 : g2) * t.cols;
+  const uint32_t batch = t.batch_fast ? g2 : g0;
+  const uint32_t rows = sycl::min(t.rows, d.rows - row_start);
+  const uint32_t cols = sycl::min(t.cols, d.cols - col_start);
+  const uint32_t lid = item.get_local_id(2);
+  const bool active = lid < t.chunks;
+  const uint32_t start = lid * chunk;
+  const uint32_t area = t.rows * t.cols;
+  const typename transfer_t::Side direct{
+      d.cols, rows, cols, t.cols, t.output_width};
+  const typename transfer_t::Side transposed{
+      d.leading, cols, rows, t.rows, t.transposed_width};
+  const auto rc = t.div_cols.divmod(start);
+  const auto cr = t.div_rows.divmod(start);
+  const typename transfer_t::Position direct_pos{rc.div, rc.mod};
+  const typename transfer_t::Position transposed_pos{cr.div, cr.mod};
+
+  const auto tile = d.tile_pointers(data, batch, row_start, col_start);
+  chunk_t dv;
+  if (active) {
+    chunk_t tv;
+    transfer_t::template move_chunk<false>(
+        tile.direct, direct, direct_pos, start, dv);
+    transfer_t::template move_chunk<false>(
+        tile.transposed, transposed, transposed_pos, start, tv);
+    const uint32_t pad = t.slm_pitch - t.rows;
+    if (t.rows % chunk == 0) {
+      const uint32_t s = start + cr.div * pad;
+#pragma unroll
+      for (int j = 0; j < chunk; ++j) {
+        slm[s + j] = tv[j];
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < chunk; ++j) {
+        if (start + j < area) {
+          slm[start + j + (pad ? t.div_rows.div(start + j) * pad : 0)] = tv[j];
+        }
+      }
+    }
+  }
+  sycl::group_barrier(item.get_group());
+  if (!active) {
+    return;
+  }
+
+  auto pos = direct_pos;
+  chunk_t results;
+#pragma unroll
+  for (int j = 0; j < chunk; ++j) {
+    if (j > 0) {
+      pos.advance(t.cols);
+    }
+    if (pos.outer < rows && pos.inner < cols) {
+      const scalar_t v = slm[pos.inner * t.slm_pitch + pos.outer];
+      results[j] = f(d.direct_first ? dv[j] : v, d.direct_first ? v : dv[j]);
+    }
+  }
+  transfer_t::template move_chunk<true>(
+      tile.output, direct, direct_pos, start, results);
+}
+
+template <auto* kernel>
+inline size_t binary_layout_kernel_max_work_group_size(DeviceIndex device) {
+  struct KernelLimit {
+    c10::once_flag initialized;
+    size_t max_work_group_size;
+  };
+  static std::vector<KernelLimit> limits(c10::xpu::device_count());
+  auto& limit = limits[device];
+  c10::call_once(limit.initialized, [&] {
+    limit.max_work_group_size =
+        at::xpu::getKernelMaxWorkGroupSize<kernel>(device);
+  });
+  return limit.max_work_group_size;
+}
 
 template <typename func_t>
 static inline bool try_launch_layout_conflict_binary_kernel(
@@ -435,15 +456,29 @@ static inline bool try_launch_layout_conflict_binary_kernel(
   if constexpr (
       is_low_precision && std::is_same_v<scalar_t, first_t> &&
       std::is_same_v<scalar_t, second_t>) {
+    constexpr auto sg_size = BinaryLayoutTile::sg_size;
     BinaryLayoutDescriptor d;
-    if (!make_binary_layout_descriptor(iter, d)) {
+    // The generic kernel packs small matrices into each work-group.
+    if (!make_binary_layout_descriptor(iter, d) || d.rows * d.cols <= sg_size) {
       return false;
     }
+    constexpr auto kernel =
+        &layout_binary_tiled_kernel<sg_size, scalar_t, func_t>;
     const auto stream = c10::xpu::getCurrentXPUStream();
-    auto& queue = stream.queue();
-    const auto* prop = at::xpu::getDeviceProperties(stream.device_index());
-    const auto& subgroups = prop->sub_group_sizes;
-    if (std::find(subgroups.begin(), subgroups.end(), 32) == subgroups.end()) {
+    const auto device = stream.device_index();
+    const auto& subgroups =
+        at::xpu::getDeviceProperties(device)->sub_group_sizes;
+    if (std::find(subgroups.begin(), subgroups.end(), sg_size) ==
+        subgroups.end()) {
+      return false;
+    }
+    const BinaryLayoutTile t = make_binary_layout_tile(iter, d);
+    const size_t group_size = (t.chunks + sg_size - 1) / sg_size * sg_size;
+    const size_t slm_bytes = t.slm_pitch * t.cols * sizeof(scalar_t);
+    // Resource limits leave these tensors on the existing generic path.
+    if (group_size > at::xpu::getDeviceMaxWorkGroupSize(device) ||
+        slm_bytes > at::xpu::getDeviceLocalMemSize(device) ||
+        group_size > binary_layout_kernel_max_work_group_size<kernel>(device)) {
       return false;
     }
     const int direct = d.direct_first ? 1 : 2;
@@ -451,21 +486,18 @@ static inline bool try_launch_layout_conflict_binary_kernel(
         static_cast<scalar_t*>(iter.data_ptr(0)),
         static_cast<const scalar_t*>(iter.data_ptr(direct)),
         static_cast<const scalar_t*>(iter.data_ptr(3 - direct))};
-    const BinaryLayoutTile t = make_binary_layout_tile(iter, d);
-    const size_t group_size = (t.chunks + 31) / 32 * 32;
-    // Resource limits leave these tensors on the existing generic path.
-    if (group_size > prop->max_work_group_size ||
-        t.slm_pitch * t.cols * sizeof(scalar_t) > prop->local_mem_size) {
-      return false;
-    }
     const auto groups = t.batch_fast
         ? sycl::range<3>(t.row_tiles, t.col_tiles, d.batches * group_size)
         : sycl::range<3>(d.batches, t.row_tiles, t.col_tiles * group_size);
-    sycl_kernel_submit(
+    sycl_kernel_submit<kernel>(
         groups,
         sycl::range<3>(1, 1, group_size),
-        queue,
-        LayoutBinaryKernelTiled<func_t>(d, t, data, f));
+        stream.queue(),
+        slm_bytes,
+        d,
+        t,
+        data,
+        f);
     return true;
   }
   return false;

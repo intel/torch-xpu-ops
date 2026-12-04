@@ -23,16 +23,19 @@ class TestBinaryLayout(TestCase):
     @parametrize(
         "batches,rows,cols,pitch,broadcast,offset",
         [
+            # A 5x129 tile uses scalar loads and stores and ends with a partial chunk.
             (19, 5, 129, 7, False, 3),
+            # With 12x256 tiles, loads from the batch-broadcast input use vec8.
+            # Direct loads and output stores are scalar.
             (17, 12, 531, 12, True, 8),
+            # Regular 32x64 tiles leave row and column tails. Transposed loads
+            # use vec2. Direct loads and output stores are scalar.
             (3, 65, 257, 66, False, 4),
         ],
     )
     def test_conflicting_layout_sub(
         self, device, dtype, batches, rows, cols, pitch, broadcast, offset
     ):
-        # Short matrices have partial chunks and partially active work-groups.
-        # The other cases cover broadcast batches and two-dimensional tails.
         shape = (batches, rows, cols)
         count = batches * rows * cols
         transposed_batches = 1 if broadcast else batches
