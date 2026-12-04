@@ -732,11 +732,14 @@ constexpr bool is_mixed_float_type = std::is_same_v<T, float> ||
     std::is_same_v<T, Half> || std::is_same_v<T, BFloat16>;
 
 template <typename args_t>
-struct MixedDtypeArgsSupported;
+struct MixedDtypeArgs;
 
 template <typename... args_t>
-struct MixedDtypeArgsSupported<std::tuple<args_t...>>
-    : std::bool_constant<(is_mixed_float_type<args_t> && ...)> {};
+struct MixedDtypeArgs<std::tuple<args_t...>> {
+  static constexpr bool supported = (is_mixed_float_type<args_t> && ...);
+  template <typename T>
+  static constexpr bool all = (std::is_same_v<args_t, T> && ...);
+};
 
 // In a coalesced 1D iterator, broadcast every FP32 operand and vectorize
 // the dense FP16 or BF16 operands and the output.
@@ -746,10 +749,10 @@ static inline bool try_launch_mixed_scalar_broadcast(
     const func_t& f) {
   using traits = function_traits<func_t>;
   using output_t = typename traits::result_type;
+  using args = MixedDtypeArgs<typename traits::ArgsTuple>;
   constexpr int arity = traits::arity;
   if constexpr (
-      (arity == 2 || arity == 3) &&
-      MixedDtypeArgsSupported<typename traits::ArgsTuple>::value &&
+      (arity == 2 || arity == 3) && args::supported &&
       (is_mixed_float_type<output_t> || std::is_same_v<output_t, bool>)) {
     if (iter.ndim() != 1 || iter.numel() < 4 ||
         iter.dtype(0) != c10::CppTypeToScalarType<output_t>::value) {
@@ -786,7 +789,13 @@ static inline bool try_launch_mixed_scalar_broadcast(
     if (float_mask == 0 || low_dtype == ScalarType::Undefined) {
       return false;
     }
-    if (low_dtype == kHalf) {
+    using input_t = typename traits::template arg<0>::type;
+    if constexpr (args::template all<Half> || args::template all<BFloat16>) {
+      if (low_dtype != c10::CppTypeToScalarType<input_t>::value) {
+        return false;
+      }
+      launch_mixed_scalar_broadcast<input_t>(iter, f, float_mask);
+    } else if (low_dtype == kHalf) {
       launch_mixed_scalar_broadcast<Half>(iter, f, float_mask);
     } else {
       launch_mixed_scalar_broadcast<BFloat16>(iter, f, float_mask);
@@ -888,7 +897,7 @@ void gpu_kernel_impl(TensorIteratorBase& iter, const func_t& f) {
   }
 }
 
-template <typename func_t>
+template <typename func_t, bool vectorize_split_rows = true>
 void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f) {
   for (int arg = 0; arg < iter.ntensors(); arg++) {
     TORCH_INTERNAL_ASSERT(
@@ -905,7 +914,7 @@ void gpu_kernel_nocast(TensorIteratorBase& iter, const func_t& f) {
 
   if (!iter.can_use_32bit_indexing()) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
-      gpu_kernel_nocast(sub_iter, f);
+      gpu_kernel_impl_nocast<func_t, vectorize_split_rows>(sub_iter, f);
     }
     return;
   }
@@ -1006,9 +1015,11 @@ bool opmath_gpu_kernel_with_mixed_types(
   auto launch = [&](auto low) {
     using low_t = decltype(low);
     if (float_first) {
-      gpu_kernel(iter, BinaryFunctor<float, low_t, float, func_t>(f));
+      using op_t = BinaryFunctor<float, low_t, float, func_t>;
+      gpu_kernel_nocast<op_t, false>(iter, op_t(f));
     } else {
-      gpu_kernel(iter, BinaryFunctor<low_t, float, float, func_t>(f));
+      using op_t = BinaryFunctor<low_t, float, float, func_t>;
+      gpu_kernel_nocast<op_t, false>(iter, op_t(f));
     }
   };
   if (low_dtype == kHalf) {

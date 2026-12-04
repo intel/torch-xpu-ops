@@ -346,6 +346,17 @@ class TestMixedDtypeVectorized(TestCase):
         self._check_binary_orders(torch.add, half, bf16)
 
     @dtypes(torch.float16, torch.bfloat16)
+    def test_mixed_scalar_broadcast_cross_dtype_out(self, device, dtype):
+        out_dtype = torch.bfloat16 if dtype == torch.float16 else torch.float16
+        dense = (torch.arange(2051) % 17 - 8).to(dtype)
+        scalar = torch.tensor(0.5, dtype=torch.float32)
+        expected = torch.empty_like(dense, dtype=out_dtype)
+        torch.maximum(dense, scalar, out=expected)
+        out = torch.empty_like(expected, device=device)
+        torch.maximum(dense.to(device), scalar.to(device), out=out)
+        self.assertEqual(out.cpu(), expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
     def test_mixed_clamp_float_output_tail(self, device, dtype):
         x = torch.randn(2051, device=device)
         lower = -torch.rand(2051, device=device, dtype=dtype)
