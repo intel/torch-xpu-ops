@@ -457,15 +457,18 @@ static inline bool try_launch_layout_conflict_binary_kernel(
       std::is_same_v<scalar_t, second_t>) {
     constexpr auto multiple = BinaryLayoutTile::work_group_multiple;
     BinaryLayoutDescriptor d;
-    // The generic kernel packs small matrices into each work-group.
-    if (!make_binary_layout_descriptor(iter, d) ||
-        d.rows * d.cols <= multiple) {
+    if (!make_binary_layout_descriptor(iter, d)) {
       return false;
     }
     constexpr auto kernel = &layout_binary_tiled_kernel<scalar_t, func_t>;
     const auto stream = c10::xpu::getCurrentXPUStream();
     const auto device = stream.device_index();
     const BinaryLayoutTile t = make_binary_layout_tile(iter, d);
+    // Fall back when fewer than half of the smallest work-group would have
+    // a chunk.
+    if (t.chunks < multiple / 2) {
+      return false;
+    }
     const size_t group_size = (t.chunks + multiple - 1) / multiple * multiple;
     const size_t slm_bytes = t.slm_pitch * t.cols * sizeof(scalar_t);
     // Resource limits leave these tensors on the existing generic path.
