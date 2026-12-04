@@ -15,7 +15,6 @@
 
 
 import torch
-from torch.testing._internal import common_utils
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfXPU,
@@ -26,11 +25,7 @@ from torch.testing._internal.common_dtype import (
     all_types_and,
     all_types_and_complex_and,
 )
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    run_tests,
-    TestCase,
-)
+from torch.testing._internal.common_utils import run_tests, TestCase
 
 try:
     from xpu_test_utils import XPUImportCtx
@@ -40,20 +35,11 @@ except Exception:
 # NOTE: `TestTensorCreationCudaOnly` is intentionally not imported: it is
 # CUDA-specific and has no XPU counterpart.
 with XPUImportCtx(False):
-    # `TestTensorCreationGeneric` is built by an `@instantiate_parametrized_tests`
-    # class decorator, which XPUImportCtx stubs out with a no-op that would
-    # discard the class, so restore the real one for the duration of the import.
-    common_utils.instantiate_parametrized_tests = instantiate_parametrized_tests
     from test_tensor_creation_ops import (
         TestAsArray,
-        TestAsArrayCpuOnly,
-        TestBufferProtocol,
-        TestFromBlob,
         TestLikeTensorCreation,
         TestRandomTensorCreation,
-        TestRandomTensorCreationCpuOnly,
         TestTensorCreation,
-        TestTensorCreationGeneric,
     )
 
 
@@ -135,13 +121,7 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestLikeTensorCreation, globals(), only_for="xpu", allow_xpu=True
 )
-instantiate_device_type_tests(
-    TestRandomTensorCreationCpuOnly, globals(), only_for="cpu"
-)
-instantiate_device_type_tests(TestBufferProtocol, globals(), only_for="cpu")
-instantiate_device_type_tests(TestFromBlob, globals(), only_for="cpu")
 instantiate_device_type_tests(TestAsArray, globals(), only_for="xpu", allow_xpu=True)
-instantiate_device_type_tests(TestAsArrayCpuOnly, globals(), only_for="cpu")
 
 
 if __name__ == "__main__":
