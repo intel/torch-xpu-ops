@@ -328,13 +328,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_invoke_subgraph.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_with_effects.py": None,
     f"{PYTORCH_TEST_DIR}/lazy/test_reuse_ir.py": None,
-    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": (
-        # CPU-only reference tests. Upstream only exercises the tight
-        # rtol=2e-5/atol=5e-6 tolerance when torch.cuda.is_tf32_supported() is
-        # False, so PyTorch CI (CUDA runners) never hits it.
-        "test_conv3d_vs_scipy_mode_same_cpu_float32",
-        "test_conv3d_vs_scipy_mode_valid_cpu_float32",
-    ),
+    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_dropout.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_embedding.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_init.py": None,
