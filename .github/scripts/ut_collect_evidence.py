@@ -15,7 +15,7 @@ membership over ~180,000 cases, so it belongs in code rather than in a model.
 Run by hand against a past nightly to see what it collected:
 
     python .github/scripts/ut_collect_evidence.py --run-id <run_id> \
-        --evidence-dir ./evidence
+        --platform linux --evidence-dir ./evidence
 """
 
 from __future__ import annotations
@@ -82,20 +82,39 @@ MAX_TRACEBACK_CHARS = 300_000
 NAME_SAMPLE = 20
 HEALTH_RATIO = 0.95
 
-# Covered UT jobs. The upstream_* jobs run weekly only.
-UT_JOB_CATEGORIES = {
-    "basic": ["op_regression", "op_regression_dev1", "op_extended"],
-    "op_ut": ["op_ut"],
-    "xpu_profiling": ["xpu_profiling"],
-    "xpu_distributed": ["xpu_distributed"],
-    "upstream_default": ["upstream_default"],
-    "upstream_inductor": ["upstream_inductor"],
-    "upstream_distributed": ["upstream_distributed"],
+# Covered UT jobs per platform. The upstream_* jobs run weekly only.
+PLATFORM_UT_JOB_CATEGORIES = {
+    "linux": {
+        "basic": ["op_regression", "op_regression_dev1", "op_extended"],
+        "op_ut": ["op_ut"],
+        "xpu_profiling": ["xpu_profiling"],
+        "xpu_distributed": ["xpu_distributed"],
+        "upstream_default": ["upstream_default"],
+        "upstream_inductor": ["upstream_inductor"],
+        "upstream_distributed": ["upstream_distributed"],
+    },
+    "windows": {
+        "basic": ["op_extended", "test_xpu", "test_cpp_extensions_aot_xpu"],
+        "op_ut": ["op_ut"],
+    },
 }
-CATEGORY_UT_JOB = {c: job for job, cats in UT_JOB_CATEGORIES.items() for c in cats}
+# Workflow job names in nightly_ondemand.yml: the build whose failure gates the
+# run (H1), and the UT job half that ran on the test machine.
+BUILD_JOB_PREFIX = {"linux": "linux-build", "windows": "windows-build"}
+TEST_JOB_SUFFIX = {"linux": "test-in-container", "windows": "ut_test"}
 
-# Fallback for a category with no run_health.jsonl entry; op_ut uses its linux column.
-EXPECTED_CASES = {**CHECK_EXPECTED_CASES, "op_ut": OP_UT_EXPECTED["linux"]}
+
+def set_platform(platform: str) -> None:
+    """Point the per-platform tables at one platform; one run collects one."""
+    global PLATFORM, UT_JOB_CATEGORIES, CATEGORY_UT_JOB, EXPECTED_CASES
+    PLATFORM = platform
+    UT_JOB_CATEGORIES = PLATFORM_UT_JOB_CATEGORIES[platform]
+    CATEGORY_UT_JOB = {c: job for job, cats in UT_JOB_CATEGORIES.items() for c in cats}
+    # Fallback for a category with no run_health.jsonl entry.
+    EXPECTED_CASES = {**CHECK_EXPECTED_CASES, "op_ut": OP_UT_EXPECTED[platform]}
+
+
+set_platform("linux")
 
 
 # --------------------------------------------------------------------------- #
@@ -257,11 +276,12 @@ def list_artifacts(run_id: int) -> list[tuple[str, bool]]:
 
 
 def pick_artifact(names: list[tuple[str, bool]], prefix: str, ut_job: str):
-    """Highest run attempt of `<prefix>-linux-<ut_job>-<attempt>`.
+    """Highest run attempt of `<prefix>-<platform>-<ut_job>-<attempt>`.
 
-    Linux only: Windows UT jobs share scope names such as op_ut.
+    Platform-qualified: Linux and Windows UT jobs share scope names such as op_ut.
     """
-    pat = re.compile(rf"^{re.escape(prefix)}-linux-{re.escape(ut_job)}-(\d+)$")
+    pat = re.compile(
+        rf"^{re.escape(prefix)}-{PLATFORM}-{re.escape(ut_job)}-(\d+)$")
     best, best_attempt = None, -1
     for name, expired in names:
         m = pat.match(name)
@@ -417,12 +437,15 @@ def resolve_jobs(run_id: int) -> list[tuple[int, str, str, str]]:
 
 
 def jobs_for(jobs: list[tuple[int, str, str, str]], ut_job: str) -> list[tuple]:
-    """The workflow jobs of one UT job: ones that ran before skipped ones (a
-    distributed job skips its container half), then the container one first."""
+    """The workflow jobs of one UT job on this platform: ones that ran before
+    skipped ones (a distributed job skips its container half), then the one on
+    the test machine first - the Windows check job runs on Linux."""
+    windows = PLATFORM == "windows"
     cands = [j for j in jobs
-             if f"({ut_job})" in j[1] and not j[1].startswith("windows")]
+             if f"({ut_job})" in j[1] and j[1].startswith("windows") == windows]
+    suffix = TEST_JOB_SUFFIX[PLATFORM]
     return sorted(cands, key=lambda j: (j[2] == "skipped",
-                                        not j[1].endswith("test-in-container"), j[0]))
+                                        not j[1].endswith(suffix), j[0]))
 
 
 def job_url(run_id: int, jobs: list[tuple[int, str, str, str]], ut_job: str) -> str:
@@ -536,7 +559,7 @@ def within_budget(ranked: list[Case], found: dict[str, list[str]]) -> dict:
 
 
 def read_reproduce(root: Path, category: str) -> dict:
-    """The `cd` and the pytest invocation linux-uttest/action.yml recorded.
+    """The `cd` and the pytest invocation linux-uttest/windows-uttest recorded.
 
     Written by every UT job and never read until now, which is why the issues
     have carried no reproduce line: the path differs per category and there is
@@ -950,6 +973,7 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
 def new_report(args) -> dict:
     return {
         "run_id": args.run_id,
+        "platform": args.platform,
         "test_type": args.test_type,
         "categories": [],
         "skipped_ut_jobs": [],
@@ -983,7 +1007,7 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
 
     jobs = resolve_jobs(args.run_id)
     # H1: if the build failed nothing downstream can be trusted.
-    build_jobs = [j for j in jobs if j[1].startswith("linux-build")]
+    build_jobs = [j for j in jobs if j[1].startswith(BUILD_JOB_PREFIX[PLATFORM])]
     if any(j[2] in ("failure", "cancelled") for j in build_jobs):
         warn(
             "build job did not succeed, so nothing downstream can be trusted; "
@@ -1081,6 +1105,8 @@ def emit_evidence(evidence: Evidence, out: Path) -> None:
     write_json(out / "evidence.json", {
         "run": {
             "run_id": run.run_id,
+            # Decides the skip label and the title of every issue filed.
+            "platform": PLATFORM,
             "created_at": run.created_at,
             "digest": evidence.digest,
             # Per UT job throughout, because a bisect range is per UT job: the
@@ -1143,10 +1169,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--test-type", default="")
+    parser.add_argument("--platform", default="linux", choices=tuple(PLATFORM_UT_JOB_CATEGORIES))
     parser.add_argument("--work-dir", default="ut_auto_issue_work")
     parser.add_argument("--report-dir", default="ut_auto_issue_report")
     parser.add_argument("--evidence-dir", required=True)
     args = parser.parse_args()
+    set_platform(args.platform)
 
     report_dir = Path(args.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1167,7 +1195,8 @@ def finish(report: dict, report_dir: Path) -> int:
     (report_dir / "report.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8"
     )
-    lines = ["## UT auto-issue - evidence", "", f"Run `{report['run_id']}`", ""]
+    lines = [f"## UT auto-issue - evidence ({report['platform']})", "",
+             f"Run `{report['run_id']}`", ""]
     if report["categories"]:
         lines += ["| Category | State | Cases | Expected |", "|---|---|---|---|"]
         lines += [
