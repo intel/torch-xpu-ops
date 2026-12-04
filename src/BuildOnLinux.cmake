@@ -87,6 +87,13 @@ if(USE_SYCLTLA)
     SHARED
     SYCL_SOURCES ${ATen_XPU_SYCLTLA_SRCS})
   target_link_libraries(torch_xpu_ops PUBLIC ${sycl_lib})
+  if(BUILD_SEPARATE_OPS)
+    set(pool_caller torch-xpu-ops-sycl-AveragePool2dKernels)
+    target_link_libraries(${pool_caller} PRIVATE ${sycl_lib})
+  else()
+    set(pool_caller torch_xpu_ops)
+  endif()
+  target_compile_definitions(${pool_caller} PRIVATE XPU_AVG_POOL2D_HAS_BLOCK_KERNELS)
   list(APPEND TORCH_XPU_OPS_LIBRARIES ${sycl_lib})
 
   install(TARGETS ${sycl_lib} DESTINATION "${TORCH_INSTALL_LIB_DIR}")
