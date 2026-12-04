@@ -11,6 +11,7 @@
 #include <ATen/native/xpu/sycl/MaxPool2dForwardTile.h>
 #include <ATen/native/xpu/sycltla/MaxPool2dBlockKernels.h>
 #include <ATen/ops/empty.h>
+#include <ATen/xpu/XPUContext.h>
 #include <sycl/ext/oneapi/weak_object.hpp>
 #include <algorithm>
 #include <optional>
