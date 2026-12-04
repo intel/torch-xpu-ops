@@ -963,6 +963,7 @@ template <
     bool have_beta = true,
     bool rms_norm = false>
 struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
+  SYCL_REQD_SUB_GROUP_SIZE(SIMD)
   void operator()(sycl::nd_item<3> item) const {
     auto local_n = item.get_local_id(2); // [0, 32)
     auto local_m = item.get_local_id(1); // [0, 8)
@@ -1064,6 +1065,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
           dg_data_[tile_id_m * N_ + actual_column] = output_sum_gamma;
         }
       }
+      // local_m 0 must finish reading SLM before the next tile overwrites it.
+      sycl::group_barrier(item.get_group());
     }
   }
 
@@ -1128,8 +1131,7 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
 };
 
 // Row strands per column: each work-item sums ceil(num_rows / 8) partials.
-// Sized for num_tile_m from layer_norm_bwd_tile_config_select; revisit if that
-// selection changes how many tiles it produces along M.
+// This finalize cost is included in layer_norm_bwd_tile_config_select's model.
 constexpr int kGammaBetaFinalizeRows = 8;
 // One sub-group reads one contiguous row segment of the partials.
 constexpr int kGammaBetaFinalizeCols = SIMD;
