@@ -310,7 +310,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   // Single device→host sync: retrieve all partial sums at once.
   const int64_t total_partial_sums = num_chunks * max_wgs_per_chunk;
   std::vector<int64_t> psums(total_partial_sums);
-  memcpyDeviceToHost(
+  ::xpu::sycl::memcpyDeviceToHost(
       psums.data(),
       all_partial_sums_ptr,
       total_partial_sums * sizeof(int64_t),

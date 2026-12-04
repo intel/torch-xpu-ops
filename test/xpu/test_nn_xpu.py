@@ -6674,6 +6674,126 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""",
                     exact_dtype=False,
                 )
 
+    def test_batch_norm_backward_channels_last(self):
+        shapes = [
+            (2, 32, 5, 5),
+            (2, 24, 7, 7),
+            (3, 27, 3, 3),
+            (1, 61, 3, 3),
+            (2, 1026, 3, 3),
+            (1, 1025, 3, 3),
+        ]
+        dtypes = [torch.float32, torch.float16, torch.bfloat16]
+
+        def tol(dt):
+            if dt == torch.float32:
+                return 1e-4, 1e-4
+            if dt == torch.float16:
+                return 2e-3, 2e-3
+            return 2e-2, 2e-2
+
+        def cl_with_offset(src, offset):
+            numel = src.numel()
+            _, C, H, W = src.shape
+            buf = torch.empty(numel + offset, dtype=src.dtype, device=device_type)
+            t = buf.as_strided(src.shape, (H * W * C, 1, W * C, C), offset)
+            t.copy_(src.to(device_type))
+            return t
+
+        for shape in shapes:
+            C = shape[1]
+            for dtype in dtypes:
+                torch.manual_seed(0)
+                x = torch.randn(shape).to(dtype)
+                go = torch.randn(shape).to(dtype)
+                w = torch.arange(C, dtype=torch.float32) / C + 0.5
+                b = torch.randn(C)
+
+                for in_off, go_off in [(0, 0), (1, 0), (0, 1)]:
+                    for weight_kind in ["same", "none", "mixed"]:
+                        with self.subTest(
+                            shape=shape,
+                            dtype=dtype,
+                            in_off=in_off,
+                            go_off=go_off,
+                            weight=weight_kind,
+                        ):
+                            x_ref = x.double().requires_grad_()
+                            w_ref = None if weight_kind == "none" else w.double()
+                            b_ref = None if weight_kind == "none" else b.double()
+                            out = F.batch_norm(
+                                x_ref, None, None, w_ref, b_ref, training=True, eps=1e-5
+                            )
+                            out.backward(go.double())
+                            ref_grad = x_ref.grad
+
+                            xx = cl_with_offset(x, in_off).requires_grad_()
+                            gx = cl_with_offset(go, go_off)
+                            if weight_kind == "none":
+                                ww = None
+                                bb = None
+                            elif weight_kind == "mixed":
+                                ww = w.to(device_type).float()
+                                bb = b.to(device_type).float()
+                            else:
+                                ww = w.to(dtype).to(device_type)
+                                bb = b.to(dtype).to(device_type)
+
+                            out = F.batch_norm(
+                                xx, None, None, ww, bb, training=True, eps=1e-5
+                            )
+                            out.backward(gx)
+                            atol, rtol = tol(dtype)
+                            self.assertEqual(
+                                xx.grad.cpu().double(), ref_grad, atol=atol, rtol=rtol
+                            )
+
+            # Count path: torch.batch_norm_backward_elemt
+            dims = [0, 2, 3]
+            xd = x.double()
+            god = go.double()
+            mean = xd.mean(dims)
+            invstd = 1.0 / torch.sqrt(xd.var(dims, unbiased=False) + 1e-5)
+            sum_dy = god.sum(dims)
+            sum_dy_xmu = (god * (xd - mean.view(1, C, 1, 1))).sum(dims)
+            count = torch.tensor([x.numel() // C] * 2, dtype=torch.int32)
+            total = float(count.sum())
+            c4 = lambda t: t.view(1, C, 1, 1)
+            for weight_kind in ["same", "none", "mixed"]:
+                scale = 1.0 if weight_kind == "none" else w.double()
+                ref = (
+                    god
+                    - c4(sum_dy) / total
+                    - (xd - c4(mean)) * c4(invstd * invstd * sum_dy_xmu / total)
+                ) * c4(scale * invstd)
+                xx = cl_with_offset(x, 0)
+                gx = cl_with_offset(go, 0)
+                f32 = lambda t: t.float().to(device_type)
+                ww = (
+                    None
+                    if weight_kind == "none"
+                    else (
+                        w.float().to(device_type)
+                        if weight_kind == "mixed"
+                        else w.to(dtype).to(device_type)
+                    )
+                )
+                gi = torch.batch_norm_backward_elemt(
+                    gx,
+                    xx,
+                    f32(mean),
+                    f32(invstd),
+                    ww,
+                    f32(sum_dy),
+                    f32(sum_dy_xmu),
+                    count.to(device_type),
+                )
+                atol, rtol = tol(dtype)
+                with self.subTest(
+                    shape=shape, dtype=dtype, path="count", weight=weight_kind
+                ):
+                    self.assertEqual(gi.cpu().double(), ref, atol=atol, rtol=rtol)
+
     @unittest.skipIf(device_type != "xpu" or not TEST_XPU, "XPU not available")
     def test_batch_norm_backward_reduce_dispatch_boundaries(self):
         def reference(input, grad_output, weight):
