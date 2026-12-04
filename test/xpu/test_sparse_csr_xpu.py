@@ -228,6 +228,29 @@ TestSparseCSRDevice.test_sparse_csr_mm_addmm_noncontiguous_out_xpu = (
 )
 
 
+@onlyXPU
+def _test_coo_to_csr_convert_workgroup_multiple_xpu(self, device):
+    for n in (1024, 2048):
+        row_indices = torch.zeros(n, dtype=torch.int64, device=device)
+        for out_int32, out_dtype in ((False, torch.int64), (True, torch.int32)):
+            expected = torch.tensor([0, n, n, n, n], dtype=out_dtype, device=device)
+            crow = torch._convert_indices_from_coo_to_csr(
+                row_indices, size=4, out_int32=out_int32
+            )
+            self.assertEqual(crow, expected)
+
+            out = torch.full((5,), -1, dtype=out_dtype, device=device)
+            torch._convert_indices_from_coo_to_csr(
+                row_indices, size=4, out_int32=out_int32, out=out
+            )
+            self.assertEqual(out, expected)
+
+
+TestSparseCSRDevice.test_coo_to_csr_convert_workgroup_multiple_xpu = (
+    _test_coo_to_csr_convert_workgroup_multiple_xpu
+)
+
+
 # ======================================================================
 # Instantiate test classes for XPU execution
 # ======================================================================
