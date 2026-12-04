@@ -606,7 +606,7 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
 }
 
 template <int vec_size, typename func_t, typename... inputs_t>
-static inline void apply_strided_vector(
+static inline void apply_and_store_vector(
     const func_t& f,
     typename function_traits<func_t>::result_type* output,
     int64_t index,
@@ -684,7 +684,7 @@ struct MixedDtypeScalarBroadcastKernel {
     auto* output = reinterpret_cast<output_t*>(data[0]);
     const uint32_t first = vector_index * vec_size;
     if (vector_index < numel / vec_size) {
-      apply_strided_vector<vec_size>(
+      apply_and_store_vector<vec_size>(
           f, output, vector_index, load_vector<i>(first)...);
     } else {
       for (uint32_t index = first; index < numel; ++index) {
