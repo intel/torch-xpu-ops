@@ -119,7 +119,7 @@ skip_dict = {
     ),
     "test_distributions_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_fx_xpu.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx.py": None,
     "test_linalg_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
