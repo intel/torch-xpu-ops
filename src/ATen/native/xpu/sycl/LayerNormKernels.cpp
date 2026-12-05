@@ -1429,8 +1429,9 @@ struct LayerNormBwdTileConfig {
   int num_tile_m;
   int num_tile_n;
   int num_wg;
-  // Serial loop iterations per work-item summed over the reduce and finalize
-  // kernels (lanes of a sub-group run in lockstep).
+  // Sub-groups of the persistent reduce kernel resident on the device.
+  int64_t active_sg;
+  // Serial row iterations per work-item over the reduce and finalize kernels.
   int64_t serial_iters_per_item;
 };
 
@@ -1457,8 +1458,11 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     const int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
     const int64_t num_tiles = int64_t(num_tile_m) * num_tile_n;
     const int64_t num_wg = std::min(num_tiles, max_num_wg);
-    const int64_t reduce_iters =
-        tile_size_m / local_size_x * ((num_tiles + num_wg - 1) / num_wg);
+    const int64_t waves = (num_tiles + num_wg - 1) / num_wg;
+    // Equals padded_M * num_tile_n / (local_size_x * max_num_wg * wave_eff),
+    // where wave_eff = num_tiles / (waves * max_num_wg).
+    const int64_t reduce_iters = tile_size_m / local_size_x * waves;
+    // Finalize runs only ~N/4 sub-groups, so its serial chain sets its cost.
     const int64_t finalize_iters =
         (num_tile_m + kGammaBetaFinalizeRows - 1) / kGammaBetaFinalizeRows;
     const int64_t serial_iters_per_item = reduce_iters + finalize_iters;
@@ -1470,6 +1474,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
           num_tile_m,
           num_tile_n,
           static_cast<int>(num_wg),
+          num_wg * sg_per_wg,
           serial_iters_per_item};
     }
   }
@@ -1575,7 +1580,7 @@ void layer_norm_backward_kernel_impl(
   // M > 64 * 1024 && N / 32 < sm_count / 2 to parallelize in the M dimension
   // (32 is the SIMD size). On XPU it was
   // M > xe_core_count * 1024 && N / 32 < xe_core_count * 2. The M check is now
-  // replaced by the serial chain cost model below.
+  // replaced by the occupancy comparison below.
   int xe_core_count = at::xpu::getDeviceXeCoreCount();
   int tile_n = N / 32;
 
@@ -1593,18 +1598,13 @@ void layer_norm_backward_kernel_impl(
   const int num_tile_n = tile_config.num_tile_n;
   const size_t num_workgroup = tile_config.num_wg;
 
-  // Choose two-stage path when its serial chain of each work-item is shorter.
-  // Assumption: the serial row iterations per work-item dominate the cost, so
-  // only those are compared. The fixed costs of the two-stage path (two
-  // {num_tile_m, N} scratch allocations, the finalize kernel launch) are not
-  // modeled, so near the crossover point the two-stage path may be chosen
-  // even if it is slightly slower end to end.
-  int64_t simple_serial_iters_per_item =
-      (M + config_w.block_row - 1) / config_w.block_row;
-  int64_t two_stage_serial_iters_per_item = tile_config.serial_iters_per_item;
+  // Choose two-stage path when its reduce kernel keeps more sub-groups busy.
+  // The finalize kernel and the scratch allocations are not modeled.
+  const int64_t simple_active_sg =
+      norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
-      simple_serial_iters_per_item > two_stage_serial_iters_per_item) {
+      tile_config.active_sg > simple_active_sg) {
     // tile_size_m is in [elements_per_thread * local_size_x, 1024] and
     // tile_size_n = min(N, SIMD).
     // Modifying these parameters (num_subgroup, workgroup_size, tile_size,
