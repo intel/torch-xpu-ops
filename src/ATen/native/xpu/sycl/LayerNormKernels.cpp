@@ -1008,9 +1008,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
               sum_beta[v] += dy_val;
             }
             if constexpr (have_gamma) {
-              sum_gamma[v] +=
-                  dy_val * (static_cast<accscalar_t>(x[v]) - mean_val) *
-                  rstd_val;
+              sum_gamma[v] += dy_val *
+                  (static_cast<accscalar_t>(x[v]) - mean_val) * rstd_val;
             }
           }
         }
@@ -1482,6 +1481,63 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
 
 template <
     typename scalar_t,
+    typename accscalar_t,
+    typename mean_t,
+    typename weight_t,
+    bool have_gamma,
+    bool have_beta,
+    bool rms_norm>
+void launch_gamma_beta_reduce_kernel(
+    const LayerNormBwdTileConfig& cfg,
+    int vec,
+    const mean_t* mean_data,
+    const mean_t* var_data,
+    const scalar_t* dY_data,
+    const scalar_t* X_data,
+    accscalar_t* dg_block_data,
+    accscalar_t* db_block_data,
+    int64_t M,
+    int64_t N) {
+  const sycl::range<2> local_range{
+      size_t(cfg.rows_per_iter), size_t(cfg.lanes_n)};
+  const sycl::range<2> global_range{
+      size_t(cfg.num_wg) * cfg.rows_per_iter, size_t(cfg.lanes_n)};
+  auto submit = [&](auto vec_c) {
+    using Kernel = GammaBetaReduceFunctor<
+        scalar_t,
+        accscalar_t,
+        mean_t,
+        weight_t,
+        decltype(vec_c)::value,
+        have_gamma,
+        have_beta,
+        rms_norm>;
+    Kernel kfn(
+        mean_data,
+        var_data,
+        dY_data,
+        X_data,
+        dg_block_data,
+        db_block_data,
+        cfg.num_tile_m,
+        cfg.num_tile_n,
+        cfg.tile_size_m,
+        cfg.lanes_n,
+        cfg.rows_per_iter,
+        M,
+        N);
+    sycl_kernel_submit<Kernel, 2>(
+        global_range, local_range, getCurrentXPUStream(), kfn);
+  };
+  if (vec == vec_size<scalar_t>) {
+    submit(std::integral_constant<int, vec_size<scalar_t>>{});
+  } else {
+    submit(std::integral_constant<int, 1>{});
+  }
+}
+
+template <
+    typename scalar_t,
     typename mean_t,
     typename weight_t,
     bool rms_norm = false>
@@ -1583,19 +1639,22 @@ void layer_norm_backward_kernel_impl(
   int xe_core_count = at::xpu::getDeviceXeCoreCount();
   int tile_n = N / 32;
 
-  const size_t local_size_x = 8;
-  const size_t SIMD = 32;
-  // workgroup size is 256
-  // slm is 16KB, 64*32 float * 2
-  // elements_per_thread is at least 16
-  const int elements_per_thread = 16;
+  const scalar_t* dY_data = dY.const_data_ptr<scalar_t>();
+  const scalar_t* X_data = X.const_data_ptr<scalar_t>();
+  constexpr int kVec = vec_size<scalar_t>;
+  const bool vec_cols = N % kVec == 0 &&
+      can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
+      can_vectorize(X_data, kVec * sizeof(scalar_t));
+  const int vec = vec_cols ? kVec : 1;
   const auto tile_config = layer_norm_bwd_tile_config_select(
-      M, N, thread_slots, local_size_x, SIMD, elements_per_thread);
-  const int tile_size_m = tile_config.tile_size_m;
-  const int tile_size_n = tile_config.tile_size_n;
+      M,
+      N,
+      vec,
+      thread_slots,
+      xe_core_count,
+      at::xpu::getDeviceLocalMemSize(),
+      sizeof(accscalar_t));
   const int num_tile_m = tile_config.num_tile_m;
-  const int num_tile_n = tile_config.num_tile_n;
-  const size_t num_workgroup = tile_config.num_wg;
 
   // Choose two-stage path when its reduce kernel keeps more sub-groups busy,
   // or as many with a shorter serial chain per work-item. The finalize kernel
@@ -1610,13 +1669,6 @@ void layer_norm_backward_kernel_impl(
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
       two_stage_wins) {
-    // tile_size_m is in [elements_per_thread * local_size_x, 1024] and
-    // tile_size_n = min(N, SIMD).
-    // Modifying these parameters (num_subgroup, workgroup_size, tile_size,
-    // elements_per_thread) will alter the kernel configuration, potentially
-    // affecting performance and behavior.
-    const scalar_t* dY_data = dY.const_data_ptr<scalar_t>();
-    const scalar_t* X_data = X.const_data_ptr<scalar_t>();
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
     accscalar_t* dgamma_blocks_ptr = nullptr;
@@ -1637,135 +1689,36 @@ void layer_norm_backward_kernel_impl(
       }
     }
 
+#define LAUNCH_GAMMA_BETA_REDUCE(HAVE_GAMMA, HAVE_BETA) \
+  launch_gamma_beta_reduce_kernel<                      \
+      scalar_t,                                         \
+      accscalar_t,                                      \
+      mean_t,                                           \
+      weight_t,                                         \
+      HAVE_GAMMA,                                       \
+      HAVE_BETA,                                        \
+      rms_norm>(                                        \
+      tile_config,                                      \
+      vec,                                              \
+      mean_data,                                        \
+      var_data,                                         \
+      dY_data,                                          \
+      X_data,                                           \
+      dgamma_blocks_ptr,                                \
+      dbeta_blocks_ptr,                                 \
+      M,                                                \
+      N)
+
     if (dgamma->defined() && dbeta->defined()) {
-      GammaBetaReduceFunctor<
-          scalar_t,
-          accscalar_t,
-          mean_t,
-          weight_t,
-          true,
-          true,
-          rms_norm>
-          kfn(mean_data,
-              var_data,
-              dY_data,
-              X_data,
-              dgamma_blocks_ptr,
-              dbeta_blocks_ptr,
-              num_tile_m,
-              num_tile_n,
-              tile_size_m,
-              tile_size_n,
-              elements_per_thread,
-              local_size_x,
-              M,
-              N);
-
-      sycl_kernel_submit<
-          GammaBetaReduceFunctor<
-              scalar_t,
-              accscalar_t,
-              mean_t,
-              weight_t,
-              true,
-              true,
-              rms_norm>,
-          3>(
-          {num_workgroup,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          {1,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentXPUStream(),
-          kfn);
+      LAUNCH_GAMMA_BETA_REDUCE(true, true);
     } else if (dgamma->defined() && !dbeta->defined()) {
-      GammaBetaReduceFunctor<
-          scalar_t,
-          accscalar_t,
-          mean_t,
-          weight_t,
-          true,
-          false,
-          rms_norm>
-          kfn(mean_data,
-              var_data,
-              dY_data,
-              X_data,
-              dgamma_blocks_ptr,
-              dbeta_blocks_ptr,
-              num_tile_m,
-              num_tile_n,
-              tile_size_m,
-              tile_size_n,
-              elements_per_thread,
-              local_size_x,
-              M,
-              N);
-
-      sycl_kernel_submit<
-          GammaBetaReduceFunctor<
-              scalar_t,
-              accscalar_t,
-              mean_t,
-              weight_t,
-              true,
-              false,
-              rms_norm>,
-          3>(
-          {num_workgroup,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          {1,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentXPUStream(),
-          kfn);
+      LAUNCH_GAMMA_BETA_REDUCE(true, false);
     } else if (!dgamma->defined() && dbeta->defined()) {
-      GammaBetaReduceFunctor<
-          scalar_t,
-          accscalar_t,
-          mean_t,
-          weight_t,
-          false,
-          true,
-          rms_norm>
-          kfn(mean_data,
-              var_data,
-              dY_data,
-              X_data,
-              dgamma_blocks_ptr,
-              dbeta_blocks_ptr,
-              num_tile_m,
-              num_tile_n,
-              tile_size_m,
-              tile_size_n,
-              elements_per_thread,
-              local_size_x,
-              M,
-              N);
-
-      sycl_kernel_submit<
-          GammaBetaReduceFunctor<
-              scalar_t,
-              accscalar_t,
-              mean_t,
-              weight_t,
-              false,
-              true,
-              rms_norm>,
-          3>(
-          {num_workgroup,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          {1,
-           local_size_x,
-           static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentXPUStream(),
-          kfn);
+      LAUNCH_GAMMA_BETA_REDUCE(false, true);
     } else {
       return;
     }
+#undef LAUNCH_GAMMA_BETA_REDUCE
 
     // Output pointer is non-null iff its partials buffer was allocated; for
     // rms_norm dbeta is never written. Do not gate on dbeta->defined().
