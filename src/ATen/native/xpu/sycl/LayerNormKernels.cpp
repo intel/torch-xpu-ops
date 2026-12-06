@@ -951,8 +951,6 @@ void layer_norm_kernel_impl(
   }
 }
 
-constexpr int kGammaBetaReduceWgSize = 256;
-
 // Each work-item loads vec contiguous columns per row; a work-group covers
 // rows_per_iter rows of lanes_n * vec columns per iteration, so a sub-group
 // reads SIMD / lanes_n row segments of lanes_n * vec elements each.
@@ -1058,9 +1056,9 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     local_sum_beta_ = sycl_local_acc_t<accscalar_t, 1>(
-        sycl::range<1>(kGammaBetaReduceWgSize * vec), cgh);
+        sycl::range<1>(rows_per_iter_ * lanes_n_ * vec), cgh);
     local_sum_gamma_ = sycl_local_acc_t<accscalar_t, 1>(
-        sycl::range<1>(kGammaBetaReduceWgSize * vec), cgh);
+        sycl::range<1>(rows_per_iter_ * lanes_n_ * vec), cgh);
   }
 
   GammaBetaReduceFunctor(
@@ -1428,6 +1426,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
     int vec,
+    int wg_size,
     int64_t thread_slots,
     int64_t xe_core_count,
     int64_t slm_per_xe_core,
@@ -1437,10 +1436,10 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
   while (lanes_n < n_vec && lanes_n < SIMD) {
     lanes_n <<= 1;
   }
-  const int rows_per_iter = kGammaBetaReduceWgSize / lanes_n;
+  const int rows_per_iter = wg_size / lanes_n;
   const int num_tile_n = (n_vec + lanes_n - 1) / lanes_n;
-  const int sg_per_wg = kGammaBetaReduceWgSize / SIMD;
-  const int64_t slm_per_wg = 2 * kGammaBetaReduceWgSize * vec * acc_size;
+  const int sg_per_wg = wg_size / SIMD;
+  const int64_t slm_per_wg = 2 * wg_size * vec * acc_size;
   const int64_t max_num_wg = std::max<int64_t>(
       std::min(
           thread_slots / sg_per_wg,
@@ -1646,10 +1645,17 @@ void layer_norm_backward_kernel_impl(
       can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
       can_vectorize(X_data, kVec * sizeof(scalar_t));
   const int vec = vec_cols ? kVec : 1;
+  // One sub-group per XVE of an Xe-core; a multiple of SIMD, so any
+  // power-of-two lanes_n <= SIMD divides it.
+  const int reduce_wg_size = std::min<int64_t>(
+                                 at::xpu::getDeviceEUCountPerXeCore() * SIMD,
+                                 at::xpu::getDeviceMaxWorkGroupSize()) /
+      SIMD * SIMD;
   const auto tile_config = layer_norm_bwd_tile_config_select(
       M,
       N,
       vec,
+      reduce_wg_size,
       thread_slots,
       xe_core_count,
       at::xpu::getDeviceLocalMemSize(),
