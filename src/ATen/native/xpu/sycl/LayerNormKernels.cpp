@@ -1597,13 +1597,19 @@ void layer_norm_backward_kernel_impl(
   const int num_tile_n = tile_config.num_tile_n;
   const size_t num_workgroup = tile_config.num_wg;
 
-  // Choose two-stage path when its reduce kernel keeps more sub-groups busy.
-  // The finalize kernel and the scratch allocations are not modeled.
+  // Choose two-stage path when its reduce kernel keeps more sub-groups busy,
+  // or as many with a shorter serial chain per work-item. The finalize kernel
+  // launch and the scratch allocations are not modeled.
   const int64_t simple_active_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
+  const int64_t simple_serial_iters_per_item =
+      (M + config_w.block_row - 1) / config_w.block_row;
+  const bool two_stage_wins = tile_config.active_sg > simple_active_sg ||
+      (tile_config.active_sg == simple_active_sg &&
+       tile_config.serial_iters_per_item < simple_serial_iters_per_item);
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
-      tile_config.active_sg > simple_active_sg) {
+      two_stage_wins) {
     // tile_size_m is in [elements_per_thread * local_size_x, 1024] and
     // tile_size_n = min(N, SIMD).
     // Modifying these parameters (num_subgroup, workgroup_size, tile_size,
