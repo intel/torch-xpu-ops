@@ -951,129 +951,117 @@ void layer_norm_kernel_impl(
   }
 }
 
+constexpr int kGammaBetaReduceWgSize = 256;
+
+// Each work-item loads vec contiguous columns per row; a work-group covers
+// rows_per_iter rows of lanes_n * vec columns per iteration, so a sub-group
+// reads SIMD / lanes_n row segments of lanes_n * vec elements each.
 template <
     typename scalar_t,
     typename accscalar_t,
     typename mean_t,
     typename weight_t,
+    int vec,
     bool have_gamma = true,
     bool have_beta = true,
     bool rms_norm = false>
 struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   SYCL_REQD_SUB_GROUP_SIZE(SIMD)
-  void operator()(sycl::nd_item<3> item) const {
-    auto local_n = item.get_local_id(2); // [0, 32)
-    auto local_m = item.get_local_id(1); // [0, 8)
-    for (auto tile_id = item.get_global_id(0);
-         tile_id < num_tile_n_ * num_tile_m_;
+  void operator()(sycl::nd_item<2> item) const {
+    using vec_t = aligned_vector<scalar_t, vec>;
+    const int local_m = item.get_local_id(0);
+    const int local_n = item.get_local_id(1);
+    const int lid = item.get_local_linear_id();
+    const int wg_size = item.get_local_range().size();
+    const int tile_size_n = lanes_n_ * vec;
+    // N is a multiple of vec whenever vec > 1.
+    const int64_t n_vec = N_ / vec;
+    for (int64_t tile_id = item.get_group(0);
+         tile_id < int64_t(num_tile_m_) * num_tile_n_;
          tile_id += item.get_group_range(0)) {
-      auto tile_id_n = tile_id % num_tile_n_;
-      auto tile_id_m = tile_id / num_tile_n_;
-      auto tile_actual_row_base = tile_id_m * tile_size_m_;
-      auto tile_actual_col_base = tile_id_n * tile_size_n_;
-      auto actual_column = tile_actual_col_base + local_n;
-      if (actual_column < N_) {
-        // slm_row 0, 8, 16...56
-        for (auto slm_row = 0; slm_row < tile_size_m_ / elements_per_thread_;
-             slm_row += num_subgroup_) {
-          accscalar_t sum_beta = accscalar_t(0);
-          accscalar_t sum_gamma = accscalar_t(0);
-          // row 0, 128, 256, ...896
-          auto row = tile_actual_row_base + slm_row * elements_per_thread_;
-          for (int i = 0; i < elements_per_thread_; i++) {
-            // row_local: row + 0, 8, 16, ...120
-            auto row_local = row + i * num_subgroup_;
-            auto actual_row = row_local + local_m;
-            // TODO: try tree reduction here if accuracy loss
-            if (actual_row < M_) {
-              if constexpr (have_beta && !rms_norm) {
-                sum_beta += static_cast<accscalar_t>(
-                    dY_data_[actual_row * N_ + actual_column]);
-              }
-              if constexpr (have_gamma) {
-                if constexpr (!rms_norm) {
-                  sum_gamma += static_cast<accscalar_t>(
-                                   dY_data_[actual_row * N_ + actual_column]) *
-                      (static_cast<accscalar_t>(
-                           X_data_[actual_row * N_ + actual_column]) -
-                       static_cast<accscalar_t>(mean_data_[actual_row])) *
-                      static_cast<accscalar_t>(var_data_[actual_row]);
-                } else {
-                  sum_gamma += static_cast<accscalar_t>(
-                                   dY_data_[actual_row * N_ + actual_column]) *
-                      (static_cast<accscalar_t>(
-                          X_data_[actual_row * N_ + actual_column])) *
-                      static_cast<accscalar_t>(var_data_[actual_row]);
-                }
-              }
+      const int64_t tile_id_m = tile_id / num_tile_n_;
+      const int tile_id_n = tile_id % num_tile_n_;
+      const int64_t col_vec = int64_t(tile_id_n) * lanes_n_ + local_n;
+      accscalar_t sum_gamma[vec] = {};
+      accscalar_t sum_beta[vec] = {};
+      if (col_vec < n_vec) {
+        const int64_t row_end =
+            std::min<int64_t>(M_, (tile_id_m + 1) * tile_size_m_);
+        for (int64_t row = tile_id_m * tile_size_m_ + local_m; row < row_end;
+             row += rows_per_iter_) {
+          const int64_t offset = row * n_vec + col_vec;
+          const vec_t dy = reinterpret_cast<const vec_t*>(dY_data_)[offset];
+          vec_t x;
+          accscalar_t mean_val = accscalar_t(0);
+          accscalar_t rstd_val = accscalar_t(0);
+          if constexpr (have_gamma) {
+            x = reinterpret_cast<const vec_t*>(X_data_)[offset];
+            if constexpr (!rms_norm) {
+              mean_val = static_cast<accscalar_t>(mean_data_[row]);
+            }
+            rstd_val = static_cast<accscalar_t>(var_data_[row]);
+          }
+#pragma unroll
+          for (int v = 0; v < vec; ++v) {
+            const accscalar_t dy_val = static_cast<accscalar_t>(dy[v]);
+            if constexpr (have_beta && !rms_norm) {
+              sum_beta[v] += dy_val;
+            }
+            if constexpr (have_gamma) {
+              sum_gamma[v] +=
+                  dy_val * (static_cast<accscalar_t>(x[v]) - mean_val) *
+                  rstd_val;
             }
           }
-          if constexpr (have_beta && !rms_norm) {
-            local_sum_beta_[(slm_row + local_m) * tile_size_n_ + local_n] =
-                sum_beta;
-          }
-          if constexpr (have_gamma) {
-            local_sum_gamma_[(slm_row + local_m) * tile_size_n_ + local_n] =
-                sum_gamma;
-          }
         }
+      }
 
-        // sycl::group_barrier(item.get_group());
-        accscalar_t slm_sum_beta = accscalar_t(0);
-        accscalar_t slm_sum_gamma = accscalar_t(0);
-        // slm row 64, 8 subgroup, i = 0,2,4,6
-        // slm row 32, 8 subgroup, i = 0,2
-        // slm row 16, 8 subgroup, i = 0
-        for (int i = 0; i < tile_size_m_ / elements_per_thread_ / num_subgroup_;
-             i = i + 1) {
-          if constexpr (have_beta && !rms_norm) {
-            slm_sum_beta += local_sum_beta_
-                [(i * num_subgroup_ + local_m) * tile_size_n_ + local_n];
-          }
-          if constexpr (have_gamma) {
-            slm_sum_gamma += local_sum_gamma_
-                [(i * num_subgroup_ + local_m) * tile_size_n_ + local_n];
-          }
-        }
+      // [rows_per_iter][vec][lanes_n]: lanes stay contiguous for each v.
+#pragma unroll
+      for (int v = 0; v < vec; ++v) {
+        const int idx = (local_m * vec + v) * lanes_n_ + local_n;
         if constexpr (have_beta && !rms_norm) {
-          local_sum_beta_[local_m * tile_size_n_ + local_n] = slm_sum_beta;
+          local_sum_beta_[idx] = sum_beta[v];
         }
         if constexpr (have_gamma) {
-          local_sum_gamma_[local_m * tile_size_n_ + local_n] = slm_sum_gamma;
+          local_sum_gamma_[idx] = sum_gamma[v];
         }
       }
       sycl::group_barrier(item.get_group());
-      accscalar_t output_sum_beta = accscalar_t(0);
-      accscalar_t output_sum_gamma = accscalar_t(0);
-      if (local_m == 0 && actual_column < N_) {
-        for (int i = 0; i < num_subgroup_; i = i + 1) {
+      for (int c = lid; c < tile_size_n; c += wg_size) {
+        const int ln = c / vec;
+        const int v = c % vec;
+        const int64_t col = (int64_t(tile_id_n) * lanes_n_ + ln) * vec + v;
+        if (col < N_) {
+          accscalar_t out_beta = accscalar_t(0);
+          accscalar_t out_gamma = accscalar_t(0);
+          for (int r = 0; r < rows_per_iter_; ++r) {
+            const int idx = (r * vec + v) * lanes_n_ + ln;
+            if constexpr (have_beta && !rms_norm) {
+              out_beta += local_sum_beta_[idx];
+            }
+            if constexpr (have_gamma) {
+              out_gamma += local_sum_gamma_[idx];
+            }
+          }
           if constexpr (have_beta && !rms_norm) {
-            output_sum_beta += local_sum_beta_[i * tile_size_n_ + local_n];
+            db_data_[tile_id_m * N_ + col] = out_beta;
           }
           if constexpr (have_gamma) {
-            output_sum_gamma += local_sum_gamma_[i * tile_size_n_ + local_n];
+            dg_data_[tile_id_m * N_ + col] = out_gamma;
           }
         }
-        if constexpr (have_beta && !rms_norm) {
-          db_data_[tile_id_m * N_ + actual_column] = output_sum_beta;
-        }
-
-        if constexpr (have_gamma) {
-          dg_data_[tile_id_m * N_ + actual_column] = output_sum_gamma;
-        }
       }
-      // local_m 0 must finish reading SLM before the next tile overwrites it.
+      // SLM must be fully read before the next tile overwrites it.
       sycl::group_barrier(item.get_group());
     }
   }
 
   void sycl_ker_config_convention(sycl::handler& cgh) {
     local_sum_beta_ = sycl_local_acc_t<accscalar_t, 1>(
-        sycl::range<1>(tile_size_n_ * tile_size_m_ / elements_per_thread_),
-        cgh);
+        sycl::range<1>(kGammaBetaReduceWgSize * vec), cgh);
     local_sum_gamma_ = sycl_local_acc_t<accscalar_t, 1>(
-        sycl::range<1>(tile_size_n_ * tile_size_m_ / elements_per_thread_),
-        cgh);
+        sycl::range<1>(kGammaBetaReduceWgSize * vec), cgh);
   }
 
   GammaBetaReduceFunctor(
@@ -1083,12 +1071,11 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       const scalar_t* X_data,
       accscalar_t* dg_block_data,
       accscalar_t* db_block_data,
-      int64_t num_tile_m,
-      int64_t num_tile_n,
+      int num_tile_m,
+      int num_tile_n,
       int64_t tile_size_m,
-      int64_t tile_size_n,
-      int64_t elements_per_thread,
-      int64_t num_subgroup,
+      int lanes_n,
+      int rows_per_iter,
       int64_t M,
       int64_t N)
       : mean_data_(mean_data),
@@ -1100,9 +1087,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
         num_tile_m_(num_tile_m),
         num_tile_n_(num_tile_n),
         tile_size_m_(tile_size_m),
-        tile_size_n_(tile_size_n),
-        elements_per_thread_(elements_per_thread),
-        num_subgroup_(num_subgroup),
+        lanes_n_(lanes_n),
+        rows_per_iter_(rows_per_iter),
         M_(M),
         N_(N),
         local_sum_beta_(),
@@ -1115,12 +1101,11 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   const scalar_t* X_data_;
   accscalar_t* dg_data_;
   accscalar_t* db_data_;
-  int64_t num_tile_m_;
-  int64_t num_tile_n_;
+  int num_tile_m_;
+  int num_tile_n_;
   int64_t tile_size_m_;
-  int64_t tile_size_n_;
-  int64_t elements_per_thread_;
-  int64_t num_subgroup_;
+  int lanes_n_;
+  int rows_per_iter_;
   int64_t M_;
   int64_t N_;
   sycl_local_acc_t<accscalar_t, 1> local_sum_beta_;
