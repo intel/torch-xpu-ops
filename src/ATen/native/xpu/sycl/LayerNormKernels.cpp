@@ -1446,36 +1446,37 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
           xe_core_count * (slm_per_xe_core / slm_per_wg)),
       1);
 
-  LayerNormBwdTileConfig best{};
-  best.serial_iters_per_item = std::numeric_limits<int64_t>::max();
+  int64_t best_tile_size_m = rows_per_iter;
+  int64_t best_iters = std::numeric_limits<int64_t>::max();
   for (int64_t tile_size_m = rows_per_iter;; tile_size_m *= 2) {
     const int64_t num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-    const int64_t num_tiles = num_tile_m * num_tile_n;
-    const int64_t num_wg = std::min(num_tiles, max_num_wg);
-    const int64_t waves = (num_tiles + num_wg - 1) / num_wg;
+    const int64_t waves =
+        (num_tile_m * num_tile_n + max_num_wg - 1) / max_num_wg;
     const int64_t reduce_iters = tile_size_m / rows_per_iter * waves;
     // Finalize runs only ~N/4 sub-groups, so its serial chain sets its cost.
     const int64_t finalize_iters =
         (num_tile_m + kGammaBetaFinalizeRows - 1) / kGammaBetaFinalizeRows;
-    const int64_t serial_iters_per_item = reduce_iters + finalize_iters;
-    // '<=' while growing the tile keeps the larger tile on ties: fewer
-    // partial rows to sum.
-    if (serial_iters_per_item <= best.serial_iters_per_item) {
-      best = {
-          lanes_n,
-          rows_per_iter,
-          tile_size_m,
-          static_cast<int>(num_tile_m),
-          num_tile_n,
-          static_cast<int>(num_wg),
-          num_wg * sg_per_wg,
-          serial_iters_per_item};
+    const int64_t iters = reduce_iters + finalize_iters;
+    // '<=' keeps the larger tile on ties: fewer partial rows to sum.
+    if (iters <= best_iters) {
+      best_tile_size_m = tile_size_m;
+      best_iters = iters;
     }
-    if (num_tile_m == 1) {
+    if (tile_size_m >= M) {
       break;
     }
   }
-  return best;
+  const int64_t num_tile_m = (M + best_tile_size_m - 1) / best_tile_size_m;
+  const int64_t num_wg = std::min(num_tile_m * num_tile_n, max_num_wg);
+  return {
+      lanes_n,
+      rows_per_iter,
+      best_tile_size_m,
+      static_cast<int>(num_tile_m),
+      num_tile_n,
+      static_cast<int>(num_wg),
+      num_wg * sg_per_wg,
+      best_iters};
 }
 
 template <
@@ -1647,10 +1648,9 @@ void layer_norm_backward_kernel_impl(
   const int vec = vec_cols ? kVec : 1;
   // One sub-group per XVE of an Xe-core; a multiple of SIMD, so any
   // power-of-two lanes_n <= SIMD divides it.
-  const int reduce_wg_size = std::min<int64_t>(
-                                 at::xpu::getDeviceEUCountPerXeCore() * SIMD,
-                                 at::xpu::getDeviceMaxWorkGroupSize()) /
-      SIMD * SIMD;
+  const int reduce_wg_size = std::min<int>(
+      at::xpu::getDeviceEUCountPerXeCore() * SIMD,
+      last_pow2(at::xpu::getDeviceMaxWorkGroupSize()));
   const auto tile_config = layer_norm_bwd_tile_config_select(
       M,
       N,
