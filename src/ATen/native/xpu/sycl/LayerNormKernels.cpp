@@ -1409,8 +1409,11 @@ void gamma_beta_bwd_simple_kernel(
 }
 
 struct LayerNormBwdTileConfig {
-  int tile_size_m;
-  int tile_size_n;
+  // Work-items along N per row, each loading vec contiguous columns.
+  int lanes_n;
+  // Rows a work-group covers per loop iteration.
+  int rows_per_iter;
+  int64_t tile_size_m;
   int num_tile_m;
   int num_tile_n;
   int num_wg;
@@ -1420,47 +1423,58 @@ struct LayerNormBwdTileConfig {
   int64_t serial_iters_per_item;
 };
 
-// Tiles only along M: rows are independent, and keeping tile_size_n at the
-// sub-group width keeps every row access one contiguous segment.
+// Tiles along M by powers of two times rows_per_iter; along N a tile is one
+// row segment of lanes_n * vec columns.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
+    int vec,
     int64_t thread_slots,
-    int local_size_x,
-    int sg_size,
-    int elements_per_thread) {
-  const int tile_size_n = N < sg_size ? static_cast<int>(N) : sg_size;
-  const int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
-  const int sg_per_wg = (local_size_x * tile_size_n + sg_size - 1) / sg_size;
-  const int64_t max_num_wg = std::max<int64_t>(thread_slots / sg_per_wg, 1);
-  // GammaBetaReduceFunctor's SLM layout needs at least one row per sub-group.
-  const int min_tile_size_m = elements_per_thread * local_size_x;
+    int64_t xe_core_count,
+    int64_t slm_per_xe_core,
+    int acc_size) {
+  const int64_t n_vec = (N + vec - 1) / vec;
+  int lanes_n = 1;
+  while (lanes_n < n_vec && lanes_n < SIMD) {
+    lanes_n <<= 1;
+  }
+  const int rows_per_iter = kGammaBetaReduceWgSize / lanes_n;
+  const int num_tile_n = (n_vec + lanes_n - 1) / lanes_n;
+  const int sg_per_wg = kGammaBetaReduceWgSize / SIMD;
+  const int64_t slm_per_wg = 2 * kGammaBetaReduceWgSize * vec * acc_size;
+  const int64_t max_num_wg = std::max<int64_t>(
+      std::min(
+          thread_slots / sg_per_wg,
+          xe_core_count * (slm_per_xe_core / slm_per_wg)),
+      1);
 
   LayerNormBwdTileConfig best{};
   best.serial_iters_per_item = std::numeric_limits<int64_t>::max();
-  for (int tile_size_m = 1024; tile_size_m >= min_tile_size_m;
-       tile_size_m /= 2) {
-    const int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-    const int64_t num_tiles = int64_t(num_tile_m) * num_tile_n;
+  for (int64_t tile_size_m = rows_per_iter;; tile_size_m *= 2) {
+    const int64_t num_tile_m = (M + tile_size_m - 1) / tile_size_m;
+    const int64_t num_tiles = num_tile_m * num_tile_n;
     const int64_t num_wg = std::min(num_tiles, max_num_wg);
     const int64_t waves = (num_tiles + num_wg - 1) / num_wg;
-    // Equals padded_M * num_tile_n / (local_size_x * max_num_wg * wave_eff),
-    // where wave_eff = num_tiles / (waves * max_num_wg).
-    const int64_t reduce_iters = tile_size_m / local_size_x * waves;
+    const int64_t reduce_iters = tile_size_m / rows_per_iter * waves;
     // Finalize runs only ~N/4 sub-groups, so its serial chain sets its cost.
     const int64_t finalize_iters =
         (num_tile_m + kGammaBetaFinalizeRows - 1) / kGammaBetaFinalizeRows;
     const int64_t serial_iters_per_item = reduce_iters + finalize_iters;
-    // Strict '<' keeps the larger tile on ties: fewer partial rows to sum.
-    if (serial_iters_per_item < best.serial_iters_per_item) {
+    // '<=' while growing the tile keeps the larger tile on ties: fewer
+    // partial rows to sum.
+    if (serial_iters_per_item <= best.serial_iters_per_item) {
       best = {
+          lanes_n,
+          rows_per_iter,
           tile_size_m,
-          tile_size_n,
-          num_tile_m,
+          static_cast<int>(num_tile_m),
           num_tile_n,
           static_cast<int>(num_wg),
           num_wg * sg_per_wg,
           serial_iters_per_item};
+    }
+    if (num_tile_m == 1) {
+      break;
     }
   }
   return best;
