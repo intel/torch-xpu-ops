@@ -196,23 +196,32 @@ class TestUpsampleNearestPacked(TestCase):
     @parametrize("channels", [8, 10, 12, 14, 16, 18, 20, 26, 36, 72])
     @parametrize("scale", [2, 4, 8])
     @parametrize("spatial_shape", [(3, 5), (1, 1)])
+    @parametrize("exact", [False, True])
     def test_packed_channel_boundary(
-        self, device, dtype, channels, scale, spatial_shape
+        self, device, dtype, channels, scale, spatial_shape, exact
     ):
         shape = (2, channels, *spatial_shape)
         x = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape).to(dtype)
-        x_device = x.to(device).contiguous(memory_format=torch.channels_last)
+        x_device = x.to(device=device, memory_format=torch.channels_last)
         output_size = [extent * scale for extent in spatial_shape]
-        actual = torch.ops.aten.upsample_nearest2d(x_device, output_size)
+        forward = (
+            torch.ops.aten._upsample_nearest_exact2d
+            if exact
+            else torch.ops.aten.upsample_nearest2d
+        )
+        actual = forward(x_device, output_size)
         expected = x.repeat_interleave(scale, 2).repeat_interleave(scale, 3)
         self.assertEqual(actual.numel() % 8, 0)
         self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
 
         grad = torch.randint(-4, 5, actual.shape).to(dtype)
         grad_device = grad.to(device).contiguous(memory_format=torch.channels_last)
-        actual_grad = torch.ops.aten.upsample_nearest2d_backward(
-            grad_device, output_size, shape, None, None
+        backward = (
+            torch.ops.aten._upsample_nearest_exact2d_backward
+            if exact
+            else torch.ops.aten.upsample_nearest2d_backward
         )
+        actual_grad = backward(grad_device, output_size, shape, None, None)
         blocks = grad.float().reshape(*shape[:3], scale, shape[3], scale)
         expected_grad = blocks.sum((3, 5)).to(dtype)
         self.assertEqual(actual_grad.cpu(), expected_grad, atol=0, rtol=0)

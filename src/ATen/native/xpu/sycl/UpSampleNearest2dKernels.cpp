@@ -603,7 +603,7 @@ struct UpsampleNearest2dChannelsLastPackedKernelFunctor {
 #pragma unroll
       for (int lane = 0; lane < kPackedPairs; ++lane) {
         const int source_index =
-            (input_index + lane +
+            (static_cast<int>(input_index) + lane +
              (channel + lane >= channels_divider_.divisor ? delta : 0)) *
             2;
         const auto pair =
