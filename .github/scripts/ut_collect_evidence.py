@@ -82,8 +82,8 @@ MAX_TRACEBACK_CHARS = 300_000
 # name became another; a dtype parametrization alone runs to dozens.
 NAME_SAMPLE = 20
 HEALTH_RATIO = 0.95
-# A truncated category with more modules gone than this is a machine that
-# stopped part-way, not a set of files that each stopped importing.
+# Most modules per truncated category filed as synthesized whole-module rows;
+# past it none are, and shrunk_modules in the report still lists them all.
 MAX_MODULE_GONE_ISSUES = 3
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
@@ -983,9 +983,9 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
              "failures in those are not filed, the rest of the category is.")
         gone = sorted(m for m, (now, _) in low.items() if now == 0)
         if len(gone) > MAX_MODULE_GONE_ISSUES:
-            warn(f"{category}: {len(gone)} module(s) produced no cases, past the "
-                 f"{MAX_MODULE_GONE_ISSUES} that read as files that stopped "
-                 "importing rather than a run that stopped; filing none of them.")
+            warn(f"{category}: {len(gone)} module(s) produced no cases, more than "
+                 f"the {MAX_MODULE_GONE_ISSUES} filed as whole-module rows; "
+                 "filing none of them, see shrunk_modules in the report.")
             continue
         synthesized += [
             Case(category, "", m,
