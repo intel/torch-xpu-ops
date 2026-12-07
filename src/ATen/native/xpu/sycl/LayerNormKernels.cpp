@@ -1415,7 +1415,7 @@ struct LayerNormBwdTileConfig {
   int num_tile_n;
   int num_wg;
   // Sub-groups of the persistent reduce kernel resident on the device.
-  int64_t active_sg;
+  int64_t num_resident_sg;
   // Serial row iterations per work-item over the reduce and finalize kernels.
   int64_t serial_iters_per_item;
 };
@@ -1429,7 +1429,6 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int wg_size,
     int64_t thread_slots,
     int64_t xe_core_count,
-    int64_t slm_per_xe_core,
     int acc_size) {
   const int64_t n_vec = (N + vec - 1) / vec;
   int lanes_n = 1;
@@ -1439,6 +1438,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
   const int rows_per_iter = wg_size / lanes_n;
   const int num_tile_n = (n_vec + lanes_n - 1) / lanes_n;
   const int sg_per_wg = wg_size / SIMD;
+  const int64_t slm_per_xe_core = at::xpu::getDeviceLocalMemSize();
   const int64_t slm_per_wg = 2 * wg_size * vec * acc_size;
   const int64_t max_num_wg = std::max<int64_t>(
       std::min(
@@ -1658,19 +1658,19 @@ void layer_norm_backward_kernel_impl(
       reduce_wg_size,
       thread_slots,
       xe_core_count,
-      at::xpu::getDeviceLocalMemSize(),
       sizeof(accscalar_t));
   const int num_tile_m = tile_config.num_tile_m;
 
-  // Choose two-stage path when its reduce kernel keeps more sub-groups busy,
-  // or as many with a shorter serial chain per work-item. The finalize kernel
-  // launch and the scratch allocations are not modeled.
-  const int64_t simple_active_sg =
+  // Compare occupancy: sub-groups the two-stage reduce kernel keeps resident
+  // (capped by HW thread slots) vs. sub-groups the simple path launches in
+  // total. On a tie, prefer the shorter serial chain per work-item. The
+  // finalize kernel launch and the scratch allocations are not modeled.
+  const int64_t simple_total_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
   const int64_t simple_serial_iters_per_item =
       (M + config_w.block_row - 1) / config_w.block_row;
-  const bool two_stage_wins = tile_config.active_sg > simple_active_sg ||
-      (tile_config.active_sg == simple_active_sg &&
+  const bool two_stage_wins = tile_config.num_resident_sg > simple_total_sg ||
+      (tile_config.num_resident_sg == simple_total_sg &&
        tile_config.serial_iters_per_item < simple_serial_iters_per_item);
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
