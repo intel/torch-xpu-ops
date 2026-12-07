@@ -11,6 +11,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/xpu/XPUContext.h>
 
 #include <ATen/native/xpu/sycl/pstl/PSTLFunctions.h>
@@ -276,8 +277,9 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
 
   // ---- Pass 1: count nonzeros per chunk via work-group reduction ----
   using CountFunctor = CountNonzerosKernelFunctor<scalar_t>;
+  // The count reduction halves the work-group, so it must be a power of two.
   const int64_t count_wg_size =
-      at::xpu::getKernelMaxWorkGroupSize<CountFunctor>();
+      last_pow2(at::xpu::getKernelMaxWorkGroupSize<CountFunctor>());
 
   // Pre-allocate a single device buffer wide enough to hold every WG's partial
   // sum for every chunk. All count kernels are enqueued without blocking so
@@ -308,7 +310,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   // Single device→host sync: retrieve all partial sums at once.
   const int64_t total_partial_sums = num_chunks * max_wgs_per_chunk;
   std::vector<int64_t> psums(total_partial_sums);
-  memcpyDeviceToHost(
+  ::xpu::sycl::memcpyDeviceToHost(
       psums.data(),
       all_partial_sums_ptr,
       total_partial_sums * sizeof(int64_t),
