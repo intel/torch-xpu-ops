@@ -1663,15 +1663,10 @@ void layer_norm_backward_kernel_impl(
 
   // Compare occupancy: sub-groups the two-stage reduce kernel keeps resident
   // (capped by HW thread slots) vs. sub-groups the simple path launches in
-  // total. On a tie, prefer the shorter serial chain per work-item. The
-  // finalize kernel launch and the scratch allocations are not modeled.
+  // total.
   const int64_t simple_total_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
-  const int64_t simple_serial_iters_per_item =
-      (M + config_w.block_row - 1) / config_w.block_row;
-  const bool two_stage_wins = tile_config.num_resident_sg > simple_total_sg ||
-      (tile_config.num_resident_sg == simple_total_sg &&
-       tile_config.serial_iters_per_item < simple_serial_iters_per_item);
+  const bool two_stage_wins = tile_config.num_resident_sg > simple_total_sg;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
       two_stage_wins) {
