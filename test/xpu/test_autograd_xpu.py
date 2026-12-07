@@ -179,8 +179,6 @@ def get_default_streams(self, num_devices=1):
     return tuple(out)
 
 
-
-
 with XPUImportCtx(False):
     from autograd.test_complex import TestAutogradComplex  # noqa: F401
     from autograd.test_logging import TestAutogradLogging  # noqa: F401

@@ -413,7 +413,7 @@ def _test_layer_norm_gamma_beta_backward_huge_M_buffers(
         self.assertEqual(grad.cpu(), ref, f"{name}.grad", atol=1e-3, rtol=1e-3)
 
 
-# XPU fast-path and tolerances from pytorch#199270 and pytorch#204411
+# XPU fast-path and tolerances from pytorch#199270 and pytorch#206855
 @dtypes(torch.float)
 @dtypesIfCUDA(torch.double, torch.float, torch.half)
 @dtypesIfXPU(torch.double, torch.float, torch.half)
@@ -722,7 +722,7 @@ TestNNDeviceType.test_transformerencoderlayer = _test_transformerencoderlayer
 
 
 # ======================================================================
-# Mirror dtypesIfCUDA to dtypesIfXPU (pytorch#204411)
+# Mirror dtypesIfCUDA to dtypesIfXPU (pytorch#206855)
 # ======================================================================
 
 for _name, _dtypes in (

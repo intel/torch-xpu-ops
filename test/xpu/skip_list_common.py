@@ -160,9 +160,6 @@ skip_dict = {
     ),
     "test_nestedtensor_xpu.py": None,
     "test_nn_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/2531
-        # cuDNN CTC test uses CUDA-only backend/device assumptions.
-        "test_ctc_loss_cudnn_tensor_cuda_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/6393
         # Device-side assert can hang the GPU instead of aborting the subprocess.
         "test_cross_entropy_loss_2d_out_of_bounds_class_index",
