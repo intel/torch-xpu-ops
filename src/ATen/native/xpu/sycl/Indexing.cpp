@@ -178,9 +178,8 @@ void index_fill_kernel(
             decltype(dst_info),
             decltype(index_info),
             IndexFillScalarFunctor<scalar_t>>;
-        using KernelClass = IndexKernel<IdxConfig, false, false>;
-
-        auto cfg = IdxConfig::template make_config<KernelClass>(
+        constexpr auto* kptr = index_kernel_impl<IdxConfig, false, false>;
+        auto cfg = IdxConfig::template make_config<kptr>(
             src_info,
             dst_info,
             index_info,
@@ -533,8 +532,9 @@ static inline void _index_copy_kernel(
       DstInfo,
       IdxInfo,
       IndexCopyScalarFunctor<scalar_t>>;
-  using KernelClass = IndexKernel<IdxConfig, false, false>;
-  auto cfg = IdxConfig::template make_config<KernelClass>(
+
+  constexpr auto* kptr = index_kernel_impl<IdxConfig, false, false>;
+  auto cfg = IdxConfig::template make_config<kptr>(
       src_info,
       dst_info,
       index_info,
