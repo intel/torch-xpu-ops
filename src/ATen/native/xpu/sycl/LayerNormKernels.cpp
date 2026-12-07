@@ -1416,12 +1416,12 @@ struct LayerNormBwdTileConfig {
   int num_wg;
   // Sub-groups of the persistent reduce kernel resident on the device.
   int64_t num_resident_sg;
-  // Serial row iterations per work-item over the reduce and finalize kernels.
-  int64_t serial_iters_per_item;
 };
 
-// Tiles along M by powers of two times rows_per_iter; along N a tile is one
-// row segment of lanes_n * vec columns.
+// Tiles along M by powers of two; along N a tile is one row segment of
+// lanes_n * vec columns. Picks the tile_size_m with the lowest wave inflation,
+// i.e. WG slots launched over tiles: 1 / occupancy for a single partial wave,
+// and the idle share of the last wave once earlier waves are full.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
@@ -1446,23 +1446,23 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
           xe_core_count * (slm_per_xe_core / slm_per_wg)),
       1);
 
-  int64_t best_tile_size_m = rows_per_iter;
-  int64_t best_iters = std::numeric_limits<int64_t>::max();
-  for (int64_t tile_size_m = rows_per_iter;; tile_size_m *= 2) {
-    const int64_t num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-    const int64_t waves =
-        (num_tile_m * num_tile_n + max_num_wg - 1) / max_num_wg;
-    const int64_t reduce_iters = tile_size_m / rows_per_iter * waves;
-    // Finalize runs only ~N/4 sub-groups, so its serial chain sets its cost.
-    const int64_t finalize_iters =
-        (num_tile_m + kGammaBetaFinalizeRows - 1) / kGammaBetaFinalizeRows;
-    const int64_t iters = reduce_iters + finalize_iters;
-    // '<=' keeps the larger tile on ties: fewer partial rows to sum.
-    if (iters <= best_iters) {
+  // 1024 is the starting point of the tile_size_m search.
+  constexpr int64_t kMaxTileSizeM = 1024;
+  constexpr double kMaxWaveInflation = 1.25;
+  int64_t best_tile_size_m = 0;
+  double best_inflation = std::numeric_limits<double>::max();
+  for (int64_t tile_size_m = std::max<int64_t>(kMaxTileSizeM, rows_per_iter);
+       tile_size_m >= rows_per_iter;
+       tile_size_m /= 2) {
+    const int64_t num_tiles = (M + tile_size_m - 1) / tile_size_m * num_tile_n;
+    const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
+    const double inflation = double(max_num_wg * waves) / num_tiles;
+    // Strict '<' keeps the larger tile on ties: fewer partial rows to sum.
+    if (inflation < best_inflation) {
       best_tile_size_m = tile_size_m;
-      best_iters = iters;
+      best_inflation = inflation;
     }
-    if (tile_size_m >= M) {
+    if (best_inflation < kMaxWaveInflation) {
       break;
     }
   }
@@ -1475,8 +1475,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
       static_cast<int>(num_tile_m),
       num_tile_n,
       static_cast<int>(num_wg),
-      num_wg * sg_per_wg,
-      best_iters};
+      num_wg * sg_per_wg};
 }
 
 template <
