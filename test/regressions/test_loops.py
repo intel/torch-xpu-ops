@@ -42,6 +42,47 @@ class TestLoopsKernel(TestCase):
         row = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
         self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
 
+    def test_small_occupancy_vec_and_tails(self):
+        # Cover vec=2 (<= 2.75*wave), vec=4 (<= 8*wave), boundary, and large (> 8*wave)
+        # contiguous paths with both full tiles and non-multiple partial-tile tails.
+        torch.manual_seed(0)
+        scalar = torch.tensor(1.5)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for numel in (128, 1000, 65535, 180224, 180225, 262145, 524288, 524289):
+                with self.subTest(dtype=dtype, numel=numel):
+                    a = torch.randn(numel, device="xpu", dtype=dtype)
+                    b = torch.randn(numel, device="xpu", dtype=dtype)
+                    af, bf = a.float(), b.float()
+
+                    out = torch.full((numel + 1,), 2.0, device="xpu", dtype=dtype)
+                    torch.add(a, b, out=out[:numel])
+                    self.assertEqual(
+                        out[:numel].cpu(), (af + bf).to(dtype).cpu(), atol=0, rtol=0
+                    )
+                    self.assertEqual(out[numel].item(), 2.0)
+
+                    self.assertEqual(
+                        torch.add(a, scalar, alpha=2).cpu(),
+                        torch.add(af, scalar, alpha=2).to(dtype).cpu(),
+                        atol=0,
+                        rtol=0,
+                    )
+                    self.assertEqual(
+                        (a * b).cpu(), (af * bf).to(dtype).cpu(), atol=0, rtol=0
+                    )
+                    self.assertEqual(
+                        a.relu().cpu(), af.relu().to(dtype).cpu(), atol=0, rtol=0
+                    )
+                    self.assertEqual(
+                        torch.nan_to_num(a).cpu(),
+                        torch.nan_to_num(af).to(dtype).cpu(),
+                        atol=0,
+                        rtol=0,
+                    )
+                    self.assertEqual(
+                        a.sigmoid().cpu(), af.sigmoid().to(dtype).cpu(), atol=0, rtol=0
+                    )
+
     def _test_loops(self, dtype=torch.float):
         for shape in test_shapes:
             if len(shape) == 2:
