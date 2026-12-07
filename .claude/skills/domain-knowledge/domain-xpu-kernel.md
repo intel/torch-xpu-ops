@@ -47,7 +47,7 @@ class name before running.
 
 ## Work-group size is not always a power of two
 
-`getKernelMaxWorkGroupSize<K>()` / `syclMaxWorkGroupSize<K>()` depend on
+`getKernelMaxWorkGroupSize<K>()` depends on
 the kernel's GRF usage and can be 768 or 640 on Xe3 (PTL). If this value,
 or anything derived from it, sizes a halving tree reduction
 (`offset = n / 2; offset >>= 1`), round it down first with `last_pow2` or
