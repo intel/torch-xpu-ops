@@ -22,7 +22,8 @@ class TestUpsampleNearestPacked(TestCase):
     @parametrize("channels", [18, 36, 72])
     @parametrize("scale", [2, 4, 8])
     @parametrize("sliced", [False, True])
-    def test_integer_scale(self, device, dtype, channels, scale, sliced):
+    @parametrize("exact", [False, True])
+    def test_integer_scale(self, device, dtype, channels, scale, sliced, exact):
         def to_channels_last(values):
             if not sliced:
                 return values.to(device).contiguous(memory_format=torch.channels_last)
@@ -37,15 +38,23 @@ class TestUpsampleNearestPacked(TestCase):
         size = 56 // scale
         x = torch.randn(2, channels, size, size, dtype=dtype)
         x_device = to_channels_last(x)
-        actual = torch.ops.aten.upsample_nearest2d(
-            x_device, [56, 56], float(scale), float(scale)
+        forward = (
+            torch.ops.aten._upsample_nearest_exact2d
+            if exact
+            else torch.ops.aten.upsample_nearest2d
         )
+        actual = forward(x_device, [56, 56], float(scale), float(scale))
         expected = x.repeat_interleave(scale, 2).repeat_interleave(scale, 3)
         self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
 
         grad = torch.randn(2, channels, 56, 56, dtype=dtype)
         grad_device = to_channels_last(grad)
-        actual_grad = torch.ops.aten.upsample_nearest2d_backward(
+        backward = (
+            torch.ops.aten._upsample_nearest_exact2d_backward
+            if exact
+            else torch.ops.aten.upsample_nearest2d_backward
+        )
+        actual_grad = backward(
             grad_device, [56, 56], list(x.shape), float(scale), float(scale)
         )
         # Accumulate each replicated block in FP32, rounding only the final sum.
@@ -141,6 +150,31 @@ class TestUpsampleNearestPacked(TestCase):
         self._check_fallback(
             device, dtype, mode, output_size=(10, 13), scales=(1.5, 1.5)
         )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("exact", [False, True])
+    def test_downsample_backward_overwrites(self, device, dtype, exact):
+        backward = (
+            torch.ops.aten._upsample_nearest_exact2d_backward
+            if exact
+            else torch.ops.aten.upsample_nearest2d_backward
+        )
+        shape = (2, 18, 7, 9)
+        grad = torch.ones((2, 18, 3, 4), dtype=dtype)
+        expected = backward(grad, [3, 4], shape, None, None)
+        out = torch.empty(
+            shape, device=device, dtype=dtype, memory_format=torch.channels_last
+        )
+        out.fill_(float("nan"))
+        backward.grad_input(
+            grad.to(device).contiguous(memory_format=torch.channels_last),
+            [3, 4],
+            shape,
+            None,
+            None,
+            grad_input=out,
+        )
+        self.assertEqual(out.cpu(), expected, rtol=0, atol=0)
 
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("mode", ["nearest", "nearest-exact"])

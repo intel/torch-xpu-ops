@@ -26,11 +26,10 @@ namespace xpu {
 // Four channel pairs per forward store can span at most two pixels.
 inline bool can_use_upsample_nearest2d_channels_last_packed(
     const Tensor& input,
-    const Tensor& output,
-    bool is_exact) {
+    const Tensor& output) {
   const auto channels = input.size(1);
-  return !is_exact && channels >= 8 && channels % 2 == 0 &&
-      input.numel() < INT_MAX && output.numel() < INT_MAX;
+  return channels >= 8 && channels % 2 == 0 && input.numel() < INT_MAX &&
+      output.numel() < INT_MAX;
 }
 
 // Explicit scales must agree with the integer replication implied by the sizes.
@@ -38,7 +37,14 @@ inline int upsample_nearest2d_packed_scale(
     const Tensor& input,
     const Tensor& output,
     std::optional<double> scales_h,
-    std::optional<double> scales_w) {
+    std::optional<double> scales_w,
+    bool is_exact) {
+  constexpr int max_half_pixel_extent = 1
+      << (std::numeric_limits<float>::digits - 1);
+  if (is_exact &&
+      std::max(output.size(2), output.size(3)) > max_half_pixel_extent) {
+    return 0;
+  }
   if (output.size(2) % input.size(2) || output.size(3) % input.size(3)) {
     return 0;
   }
@@ -368,7 +374,7 @@ void upsample_nearest2d_backward_kernel(
               std::is_same_v<scalar_t, c10::Half> ||
               std::is_same_v<scalar_t, c10::BFloat16>) {
             if (can_use_upsample_nearest2d_channels_last_packed(
-                    grad_output, grad_input, is_exact) &&
+                    grad_output, grad_input) &&
                 reinterpret_cast<uintptr_t>(go) %
                         alignof(memory::aligned_vector<scalar_t, 2>) ==
                     0 &&
@@ -376,7 +382,7 @@ void upsample_nearest2d_backward_kernel(
                         alignof(memory::aligned_vector<scalar_t, 2>) ==
                     0) {
               const int scale = upsample_nearest2d_packed_scale(
-                  grad_input, grad_output, scales_h, scales_w);
+                  grad_input, grad_output, scales_h, scales_w, is_exact);
               if (scale != 0) {
                 upsample_nearest2d_backward_channels_last_packed_frame<
                     scalar_t>(
@@ -390,7 +396,6 @@ void upsample_nearest2d_backward_kernel(
               }
             }
           }
-          grad_input.zero_();
           if (is_exact) {
             upsample_nearest2d_backward_channels_last_frame<
                 scalar_t,
@@ -811,7 +816,7 @@ void upsample_nearest2d_kernel(
               std::is_same_v<scalar_t, c10::Half> ||
               std::is_same_v<scalar_t, c10::BFloat16>) {
             if (can_use_upsample_nearest2d_channels_last_packed(
-                    input, output, is_exact) &&
+                    input, output) &&
                 reinterpret_cast<uintptr_t>(idata) %
                         alignof(memory::aligned_vector<scalar_t, 2>) ==
                     0 &&
@@ -819,7 +824,7 @@ void upsample_nearest2d_kernel(
                         alignof(memory::aligned_vector<scalar_t, 8>) ==
                     0) {
               const int scale = upsample_nearest2d_packed_scale(
-                  input, output, scales_h, scales_w);
+                  input, output, scales_h, scales_w, is_exact);
               if (scale != 0) {
                 upsample_nearest2d_channels_last_packed_frame(
                     idata,
