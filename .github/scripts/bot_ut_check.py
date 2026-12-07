@@ -577,8 +577,7 @@ def main():
         github_output = os.environ.get("GITHUB_OUTPUT", "")
         if github_output:
             with open(github_output, "a") as f:
-                # The commit this data came from; `bot-ut-check` must land on it, not a later push.
-                f.write(f"has_data=true\nhead_sha={data['head_sha']}\n")
+                f.write("has_data=true\n")
         if data["failures"]:
             print(f"::warning::{len(data['failures'])} new UT failure(s) detected")
         return
