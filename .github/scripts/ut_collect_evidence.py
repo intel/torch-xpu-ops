@@ -562,7 +562,7 @@ def read_reproduce(root: Path, category: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def baseline_candidates(run_id: int) -> list[dict]:
     """Nightlies older than `run_id`, newest first.
 
