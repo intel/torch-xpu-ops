@@ -121,8 +121,7 @@ class IndexKernelConfig : public BatchKernelConfig {
     return;
   }
 
-  template <class KernelClass>
-  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
+  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config_impl(
       SrcInfo& src_info,
       DstInfo& dst_info,
       IdxInfo& index_info,
@@ -170,7 +169,7 @@ class IndexKernelConfig : public BatchKernelConfig {
           problem_inner);
     }
 
-    IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> cfg = {
+    return {
         src_info,
         dst_info,
         index_info,
@@ -185,8 +184,35 @@ class IndexKernelConfig : public BatchKernelConfig {
         stride,
         problem_batch,
         problem_along_x};
+  }
 
+  template <class KernelClass>
+  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
+      SrcInfo& src_info,
+      DstInfo& dst_info,
+      IdxInfo& index_info,
+      ValType alpha,
+      int64_t dim,
+      bool indexing_dst,
+      FuncType func) {
+    auto cfg = make_config_impl(
+        src_info, dst_info, index_info, alpha, dim, indexing_dst, func);
     cfg.template build<KernelClass>();
+    return cfg;
+  }
+
+  template <auto* kptr>
+  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
+      SrcInfo& src_info,
+      DstInfo& dst_info,
+      IdxInfo& index_info,
+      ValType alpha,
+      int64_t dim,
+      bool indexing_dst,
+      FuncType func) {
+    auto cfg = make_config_impl(
+        src_info, dst_info, index_info, alpha, dim, indexing_dst, func);
+    cfg.template build<kptr>();
     return cfg;
   }
 
@@ -361,10 +387,158 @@ class IndexKernel {
   IdxConfig cfg_;
 };
 
-template <typename kernel_t>
+template <class IdxConfig, bool TrivialOffCal>
+void init_global_batch_info(
+    const IdxConfig& cfg,
+    BatchKernelConfig::ItemDesc& id,
+    int64_t& idx_logical_off,
+    int64_t& glb_batch_group,
+    int64_t& glb_batch_group_loc_off) {
+  using IdxType = typename IdxConfig::IdxType;
+  idx_logical_off = id.glb_batch % cfg.index_num_;
+  int64_t idx_off;
+  if constexpr (TrivialOffCal) {
+    idx_off = idx_logical_off;
+  } else {
+    idx_off =
+        IndexToOffset<IdxType, int64_t, -1>::get(idx_logical_off, cfg.iinfo_);
+  }
+  glb_batch_group = id.glb_batch / cfg.index_num_;
+  glb_batch_group_loc_off = cfg.iinfo_.data[idx_off];
+  glb_batch_group_loc_off = glb_batch_group_loc_off >= 0
+      ? glb_batch_group_loc_off
+      : cfg.indexing_dimension_size_ + glb_batch_group_loc_off;
+}
+
+template <class IdxConfig, bool KnownProblemInner>
+int64_t inline indexing_logical_off(
+    const IdxConfig& cfg,
+    BatchKernelConfig::ItemDesc& id,
+    int64_t glb_batch_group,
+    int64_t glb_batch_group_loc_off) {
+  int64_t si, pi, bi;
+  int64_t glb_batch_group_glb_off =
+      glb_batch_group * cfg.indexing_dimension_size_ + glb_batch_group_loc_off;
+  auto stride = cfg.stride_;
+  if constexpr (KnownProblemInner) {
+    si = 0;
+    pi = id.glb_problem;
+    bi = glb_batch_group_glb_off;
+    return (pi + bi * cfg.problem_) * stride;
+  } else {
+    if (cfg.problem_inner_) {
+      si = 0;
+      pi = id.glb_problem;
+      bi = glb_batch_group_glb_off;
+      return (pi + bi * cfg.problem_) * stride;
+    } else {
+      si = glb_batch_group_glb_off;
+      pi = id.glb_problem;
+      bi = 0;
+      return si + pi * stride;
+    }
+  }
+}
+
+template <class IdxConfig, bool KnownProblemInner>
+int64_t inline fixing_logical_off(
+    const IdxConfig& cfg,
+    BatchKernelConfig::ItemDesc& id,
+    int64_t glb_batch_group,
+    int64_t idx_logical_off) {
+  int64_t si, pi, bi, stride;
+  int64_t glb_batch_group_glb_off =
+      glb_batch_group * cfg.index_num_ + idx_logical_off;
+  if constexpr (KnownProblemInner) {
+    si = 0;
+    stride = 1;
+    pi = id.glb_problem;
+    bi = glb_batch_group_glb_off;
+    return pi + bi * cfg.problem_;
+  } else {
+    if (cfg.problem_inner_) {
+      si = 0;
+      stride = 1;
+      pi = id.glb_problem;
+      bi = glb_batch_group_glb_off;
+      return pi + bi * cfg.problem_;
+    } else {
+      bi = 0;
+      si = glb_batch_group_glb_off;
+      pi = id.glb_problem;
+      stride = cfg.index_num_;
+      return si + pi * stride;
+    }
+  }
+}
+
+template <
+    class IdxConfig,
+    bool TrivialOffCal = false,
+    bool KnownProblemInner = false>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
-void index_kernel_impl(kernel_t kernel) {
-  kernel.run();
+void index_kernel_impl(IdxConfig cfg) {
+  using ValType = typename IdxConfig::ValType;
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  auto id = cfg.get_item_desc(item);
+
+  if (id.glb_problem >= cfg.problem_ || id.glb_batch >= cfg.problem_batch_) {
+    return;
+  }
+
+  // Indexing kernels have three operands,
+  // 1. index operand
+  // 2. operand indexing on
+  // 3. operand has fixing size as index (optional)
+  int64_t idx_logical_off, glb_batch_group, glb_batch_group_loc_off;
+  int64_t glb_indexing_logical_off, glb_fixing_logical_off;
+  int64_t dst_off, src_off;
+
+  init_global_batch_info<IdxConfig, TrivialOffCal>(
+      cfg, id, idx_logical_off, glb_batch_group, glb_batch_group_loc_off);
+
+  glb_indexing_logical_off = indexing_logical_off<IdxConfig, KnownProblemInner>(
+      cfg, id, glb_batch_group, glb_batch_group_loc_off);
+
+  if (cfg.sinfo_.data != nullptr && cfg.dinfo_.data != nullptr) {
+    glb_fixing_logical_off = fixing_logical_off<IdxConfig, KnownProblemInner>(
+        cfg, id, glb_batch_group, idx_logical_off);
+  }
+
+  if constexpr (TrivialOffCal) {
+    if (cfg.indexing_dst_) {
+      dst_off = glb_indexing_logical_off;
+      if (cfg.sinfo_.data != nullptr) {
+        src_off = glb_fixing_logical_off;
+      }
+    } else {
+      src_off = glb_indexing_logical_off;
+      dst_off = glb_fixing_logical_off;
+    }
+  } else {
+    if (cfg.indexing_dst_) {
+      // index_copy, index_add, index_fill
+      dst_off = IndexToOffset<ValType, int64_t, -1>::get(
+          glb_indexing_logical_off, cfg.dinfo_);
+      if (cfg.sinfo_.data != nullptr) {
+        src_off = IndexToOffset<const ValType, int64_t, -1>::get(
+            glb_fixing_logical_off, cfg.sinfo_);
+      }
+    } else {
+      // index_select
+      src_off = IndexToOffset<const ValType, int64_t, -1>::get(
+          glb_indexing_logical_off, cfg.sinfo_);
+      dst_off = IndexToOffset<ValType, int64_t, -1>::get(
+          glb_fixing_logical_off, cfg.dinfo_);
+    }
+  }
+  cfg.func_(
+      cfg.dinfo_.data,
+      cfg.sinfo_.data,
+      dst_off,
+      src_off,
+      glb_batch_group_loc_off,
+      cfg.alpha_);
 }
 
 template <
@@ -373,10 +547,9 @@ template <
     bool KnownProblemInner = false>
 static inline void launch_index_kernel(IdxConfig& cfg) {
   auto& queue = getCurrentSYCLQueue();
-  using Index = IndexKernel<IdxConfig, TrivialOffCal, KnownProblemInner>;
-  auto i = Index(cfg);
-  sycl_kernel_submit<index_kernel_impl<Index>>(
-      cfg.global_size(), cfg.group_size(), queue, 0, i);
+  sycl_kernel_submit<
+      index_kernel_impl<IdxConfig, TrivialOffCal, KnownProblemInner>>(
+      cfg.global_size(), cfg.group_size(), queue, 0, cfg);
 }
 
 template <typename func_t, typename index_buf_type>
