@@ -155,8 +155,6 @@ void flip_kernel(TensorIterator& iter, bool quantized) {
       kBFloat16);
 }
 
-namespace {
-
 // Shifted copy used by roll_kernel: out[c] = in[(c + shift) mod size].
 constexpr int kShiftedCopyMaxDims = 6;
 // 256 gave the best overall time among 128/256/512/1024 in our tests.
@@ -172,111 +170,117 @@ struct ShiftedCopyParams {
   int32_t stride[kShiftedCopyMaxDims] = {}; // input strides
 };
 
+// Splits unit index e into outer coordinates c[1..]; returns the dim-0 one.
+// Loops have static bounds so that c stays in registers.
+inline uint32_t shifted_copy_decompose(
+    const ShiftedCopyParams& p,
+    uint32_t e,
+    uint32_t* c) {
+  const auto qr = p.size[0].divmod(e);
+  uint32_t r = qr.div;
+#pragma unroll
+  for (int d = 1; d < kShiftedCopyMaxDims; ++d) {
+    if (d == p.ndim - 1) {
+      c[d] = r;
+    } else if (d < p.ndim) {
+      const auto q = p.size[d].divmod(r);
+      c[d] = q.mod;
+      r = q.div;
+    }
+  }
+  return qr.mod;
+}
+
+// Moves c to the next dim-0 row, whose first unit is e.
+inline void shifted_copy_next_row(
+    const ShiftedCopyParams& p,
+    uint32_t e,
+    uint32_t* c) {
+  if (p.ndim > 1 && c[1] + 1 < p.size[1].divisor) {
+    ++c[1];
+  } else {
+    shifted_copy_decompose(p, e, c);
+  }
+}
+
+// x and shift are both below size (< 2^31), so their unsigned sum cannot
+// overflow, while a signed one can.
+inline int32_t shifted_copy_src(const ShiftedCopyParams& p, int d, uint32_t x) {
+  const uint32_t s = x + static_cast<uint32_t>(p.shift[d]);
+  const uint32_t n = p.size[d].divisor;
+  return static_cast<int32_t>(s >= n ? s - n : s);
+}
+
+inline int32_t shifted_copy_row_offset(
+    const ShiftedCopyParams& p,
+    const uint32_t* c) {
+  int32_t off = 0;
+#pragma unroll
+  for (int d = 1; d < kShiftedCopyMaxDims; ++d) {
+    if (d < p.ndim) {
+      off += shifted_copy_src(p, d, c[d]) * p.stride[d];
+    }
+  }
+  return off;
+}
+
 // out[c] = in[(c + shift) mod size] along every dim. Each work-item writes V
 // consecutive output units of U bytes as one aligned store and gathers them
 // from the input, so sub-group stores cover whole cache lines and all dims
 // are handled in a single pass. kWrap: a vector may run past the end of an
 // output row (V does not divide the row length).
 template <int U, int V, bool kWrap>
-struct ShiftedCopyFunctor {
-  using T = OpaqueType<U>;
-  using VecT = memory::aligned_vector<T, V>;
-
-  // Splits unit index e into outer coordinates c[1..]; returns the dim-0 one.
-  // Loops have static bounds so that c stays in registers.
-  uint32_t decompose(uint32_t e, uint32_t* c) const {
-    const auto qr = p_.size[0].divmod(e);
-    uint32_t r = qr.div;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void shifted_copy_kernel(
+    const OpaqueType<U>* in,
+    OpaqueType<U>* out,
+    ShiftedCopyParams p) {
+  using VecT = memory::aligned_vector<OpaqueType<U>, V>;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t vid = item.get_global_linear_id();
+  if (vid >= p.nvec) {
+    return;
+  }
+  uint32_t c[kShiftedCopyMaxDims];
+  uint32_t x = shifted_copy_decompose(p, vid * V, c);
+  int32_t off = shifted_copy_row_offset(p, c);
+  // U is the input's alignment, so with V > 1 the units are loaded one by
+  // one; the store is still one aligned vector.
+  VecT v;
 #pragma unroll
-    for (int d = 1; d < kShiftedCopyMaxDims; ++d) {
-      if (d == p_.ndim - 1) {
-        c[d] = r;
-      } else if (d < p_.ndim) {
-        const auto q = p_.size[d].divmod(r);
-        c[d] = q.mod;
-        r = q.div;
-      }
+  for (int i = 0; i < V; ++i) {
+    if (kWrap && x == p.size[0].divisor) {
+      x = 0;
+      shifted_copy_next_row(p, vid * V + i, c);
+      off = shifted_copy_row_offset(p, c);
     }
-    return qr.mod;
+    v[i] = in[off + shifted_copy_src(p, 0, x) * p.stride[0]];
+    ++x;
   }
+  reinterpret_cast<VecT*>(out)[vid] = v;
+}
 
-  // Moves c to the next dim-0 row, whose first unit is e.
-  void next_row(uint32_t e, uint32_t* c) const {
-    if (p_.ndim > 1 && c[1] + 1 < p_.size[1].divisor) {
-      ++c[1];
-    } else {
-      decompose(e, c);
-    }
-  }
-
-  // x and shift are both below size (< 2^31), so their unsigned sum cannot
-  // overflow, while a signed one can.
-  int32_t src(int d, uint32_t x) const {
-    const uint32_t s = x + static_cast<uint32_t>(p_.shift[d]);
-    const uint32_t n = p_.size[d].divisor;
-    return static_cast<int32_t>(s >= n ? s - n : s);
-  }
-
-  int32_t row_offset(const uint32_t* c) const {
-    int32_t off = 0;
-#pragma unroll
-    for (int d = 1; d < kShiftedCopyMaxDims; ++d) {
-      if (d < p_.ndim) {
-        off += src(d, c[d]) * p_.stride[d];
-      }
-    }
-    return off;
-  }
-
-  void operator()(sycl::nd_item<1> item) const {
-    const uint32_t vid = item.get_global_linear_id();
-    if (vid >= p_.nvec) {
-      return;
-    }
-    uint32_t c[kShiftedCopyMaxDims];
-    uint32_t x = decompose(vid * V, c);
-    int32_t off = row_offset(c);
-    // U is the input's alignment, so with V > 1 the units are loaded one by
-    // one; the store is still one aligned vector.
-    VecT v;
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-      if (kWrap && x == p_.size[0].divisor) {
-        x = 0;
-        next_row(vid * V + i, c);
-        off = row_offset(c);
-      }
-      v[i] = in_[off + src(0, x) * p_.stride[0]];
-      ++x;
-    }
-    reinterpret_cast<VecT*>(out_)[vid] = v;
-  }
-
-  ShiftedCopyFunctor(const void* in, void* out, const ShiftedCopyParams& p)
-      : in_(static_cast<const T*>(in)), out_(static_cast<T*>(out)), p_(p) {}
-
- private:
-  const T* in_;
-  T* out_;
-  ShiftedCopyParams p_;
-};
+namespace {
 
 template <int U, int V, bool kWrap>
 void launch_shifted_copy(
     const Tensor& input,
     Tensor& output,
     const ShiftedCopyParams& p) {
-  using Kernel = ShiftedCopyFunctor<U, V, kWrap>;
-  Kernel kfn(input.const_data_ptr(), output.mutable_data_ptr(), p);
+  using T = OpaqueType<U>;
+  constexpr auto kfn = shifted_copy_kernel<U, V, kWrap>;
   // Queried once per instantiation: the query costs microseconds per call.
   static const int64_t wg = std::min<int64_t>(
-      kShiftedCopyGroupSize, at::xpu::getKernelMaxWorkGroupSize<Kernel>());
+      kShiftedCopyGroupSize, at::xpu::getKernelMaxWorkGroupSize<kfn>());
   const int64_t groups = ceil_div<int64_t>(p.nvec, wg);
-  sycl_kernel_submit(
+  sycl_kernel_submit<kfn>(
       sycl::range<1>(groups * wg),
       sycl::range<1>(wg),
       getCurrentSYCLQueue(),
-      kfn);
+      0,
+      static_cast<const T*>(input.const_data_ptr()),
+      static_cast<T*>(output.mutable_data_ptr()),
+      p);
 }
 
 // Returns the contiguous out[c] = in[(c + shift) mod size], `shift[d]` in
