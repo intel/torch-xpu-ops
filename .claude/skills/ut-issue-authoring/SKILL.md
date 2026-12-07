@@ -114,7 +114,10 @@ issue.
 
 **Whole-module rows never share a group with ordinary cases.** A row with
 `is_collection_error: true` is a test *file* that would not import, standing in
-for every case in it. An issue cannot be both.
+for every case in it. An issue cannot be both. One whose message starts `no
+case of this module ran` was added by the evidence step: a module of a
+truncated category that ran nothing and recorded no error, so it has no
+traceback and its cause is in the UT job log, not in the evidence.
 
 One root cause can fall either side: a kernel change breaks `test_foo_float32`,
 which passed yesterday, while a new `test_foo_bfloat16` fails the first time it
