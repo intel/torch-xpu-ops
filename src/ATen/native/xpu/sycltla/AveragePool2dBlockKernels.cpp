@@ -2,6 +2,7 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycltla/AveragePool2dBlockKernels.h>
+#include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <sycl/ext/oneapi/weak_object.hpp>
 
@@ -222,10 +223,9 @@ void avg_pool_mixed_block_kernel(
 
 template <typename scalar_t, int W, int S>
 static bool mixed_block_launch(const Tensor& go, const Tensor& out) {
-  constexpr int Rows = S == 1
-      ? (W <= 16 ? W : (W >= 56 ? 2 : 4))
-      : (W == 14 ? 14 : (W == 28 ? 8 : (W == 64 ? 2 : 4)));
-  constexpr int Channels = S == 1 || W == 14 ? 32 : 64;
+  constexpr int strip_elements = S == 1 ? 128 : 224;
+  constexpr int Rows = W * W < 256 ? W : (W * 4 <= strip_elements ? 4 : 2);
+  constexpr int Channels = S == 1 || Rows == W ? 32 : 64;
   using Kernel = AvgPoolMixedBlockTile<scalar_t, W, S, Rows, Channels>;
   constexpr auto kptr =
       avg_pool_mixed_block_kernel<scalar_t, W, S, Rows, Channels>;
@@ -388,7 +388,8 @@ static bool planar_block7_launch(const Tensor& go, const Tensor& out) {
 }
 
 bool try_planar_block7(const Tensor& go, const Tensor& out) {
-  if (!can_use_block_io(go)) {
+  if (out.size(2) != 7 || out.size(3) != 7 || (out.size(0) * out.size(1)) % 8 ||
+      !can_use_block_io(go)) {
     return false;
   }
   return go.scalar_type() == kHalf
@@ -406,24 +407,24 @@ static bool dispatch_mixed_block(
       return stride == 1 ? mixed_block_launch<scalar_t, 14, 1>(go, out)
                          : mixed_block_launch<scalar_t, 14, 2>(go, out);
     case 16:
-      return mixed_block_launch<scalar_t, 16, 2>(go, out);
+      return stride == 2 && mixed_block_launch<scalar_t, 16, 2>(go, out);
     case 28:
       return stride == 1 ? mixed_block_launch<scalar_t, 28, 1>(go, out)
                          : mixed_block_launch<scalar_t, 28, 2>(go, out);
     case 32:
-      return mixed_block_launch<scalar_t, 32, 2>(go, out);
+      return stride == 2 && mixed_block_launch<scalar_t, 32, 2>(go, out);
     case 56:
       return stride == 1 ? mixed_block_launch<scalar_t, 56, 1>(go, out)
                          : mixed_block_launch<scalar_t, 56, 2>(go, out);
     case 64:
-      return mixed_block_launch<scalar_t, 64, 2>(go, out);
+      return stride == 2 && mixed_block_launch<scalar_t, 64, 2>(go, out);
     default:
       return false;
   }
 }
 
 bool try_mixed_block(const Tensor& go, const Tensor& out, int stride) {
-  if (!can_use_block_io(go)) {
+  if (out.size(2) != out.size(3) || !can_use_block_io(go)) {
     return false;
   }
   return go.scalar_type() == kHalf

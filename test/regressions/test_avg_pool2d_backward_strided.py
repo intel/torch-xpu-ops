@@ -31,6 +31,13 @@ class _BackwardCase(NamedTuple):
 
 
 _BACKWARD_CASES = [
+    _BackwardCase("planar_rect_tail", (1, 5, 11, 6), 3, 1, False, "planar"),
+    _BackwardCase("planar_partial_columns", (2, 3, 5, 15), 3, 1, False, "planar"),
+    _BackwardCase("planar_full_columns", (1, 7, 9, 16), 3, 1, False, "planar"),
+    _BackwardCase("mixed_rectangle_s1", (2, 64, 13, 18), 3, 1, False, "mixed"),
+    _BackwardCase("mixed_rectangle_s2", (2, 64, 19, 28), 3, 2, True, "mixed"),
+    _BackwardCase("mixed_new_stride", (2, 32, 16, 16), 3, 1, False, "mixed"),
+    _BackwardCase("mixed_odd_width", (2, 32, 13, 17), 3, 1, False, "mixed"),
     _BackwardCase("wide_tile", (2, 32, 9, 17), 3, 1, True),
     _BackwardCase("tile_k3s2", (2, 32, 13, 17), 3, 2, True, grad_pixel_stride=40),
     _BackwardCase("tile_k2s2_include", (2, 32, 10, 14), 2, 2, True),
