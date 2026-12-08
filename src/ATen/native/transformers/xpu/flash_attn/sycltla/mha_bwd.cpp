@@ -584,8 +584,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
 
   // Scratch buffers get kBwdMPad / kBwdNPad spare rows per sequence because
   // the kernel writes them in whole tiles (see Boffset::dqaccum_offset).
-  auto tensor_odo =
-      at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
+  auto tensor_odo = at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
   auto tensor_dqaccum = at::empty(
       {numhead_qo, total_q + batch_size * kBwdMPad, headsize_padded},
       opts.dtype(at::kFloat));
@@ -650,13 +649,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
     at::Tensor dv_reduced = needs_headsize_pad ? dv_padded : dv;
     at::sum_out(
         dk_reduced,
-        at::reshape(
-            dk_expanded, {total_k, numhead_kv, group, headsize_padded}),
+        at::reshape(dk_expanded, {total_k, numhead_kv, group, headsize_padded}),
         {2});
     at::sum_out(
         dv_reduced,
-        at::reshape(
-            dv_expanded, {total_k, numhead_kv, group, headsize_padded}),
+        at::reshape(dv_expanded, {total_k, numhead_kv, group, headsize_padded}),
         {2});
   } else {
     // dk_expanded/dv_expanded are the tensors written by the kernel; sync
