@@ -9,7 +9,7 @@
 # Owner(s): ["module: intel"]
 # Regression test for https://github.com/intel/torch-xpu-ops/issues/4184
 #
-# IndexFuncLargeIndexFunctor coalesces index_add_ writes through shared local
+# index_func_large_index_kernel_impl coalesces index_add_ writes through shared local
 # memory using work-group-scope 64-bit floating-point atomics. On BMG that
 # combination hangs the device, so the coalescing path is disabled for double
 # and complex<double> (src/ATen/native/xpu/sycl/Indexing.cpp).
@@ -46,7 +46,9 @@ class TestIndexAddFp64(TestCase):
     def test_index_reduce_duplicate_indices(self, device, dtype, reduce, dim):
         source_shape = (64, 32) if dim == 0 else (32, 64)
         output_shape = (8, 32) if dim == 0 else (32, 8)
-        src_cpu = (torch.arange(64 * 32).remainder_(2) + 1).to(dtype).reshape(source_shape)
+        src_cpu = (
+            (torch.arange(64 * 32).remainder_(2) + 1).to(dtype).reshape(source_shape)
+        )
         index_cpu = torch.arange(64).remainder_(7)
         src = src_cpu.to(device)
         index = index_cpu.to(device)
