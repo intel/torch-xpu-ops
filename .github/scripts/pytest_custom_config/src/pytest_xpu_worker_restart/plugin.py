@@ -11,8 +11,15 @@
 
 2. Rerun and duplicate-report protection:
    - Restricts `pytest-rerunfailures` (`--reruns`) to xdist/IPC setup/transport
-     errors (`ENV_RERUN_PATTERNS`) and disables `pytest_handlecrashitem` so real
-     test failures, crashes, timeouts, and hangs are never retried or masked.
+     errors (`ENV_RERUN_PATTERNS`) and disables `pytest_handlecrashitem` so
+     ordinary test failures are never retried or masked.
+   - A case whose worker restarted on a device error (item 1) or died mid-test
+     is put back in the pool and rerun at most `XPU_PATTERN_RERUNS` (2) times;
+     the last attempt is the result and passes on rerun are reported as flaky.
+     Patterns are matched on the error message, not the whole traceback.
+   - After a worker goes down its GPU is probed and taken offline if it does
+     not recover, or after `XPU_GPU_MAX_CRASHES` distinct cases crashed it with
+     no clean case in between (only while another healthy GPU is left).
    - Suppresses xdist's duplicate synthetic `worker 'gwN' crashed while running`
      report when the worker already sent the real failure report before exiting
      with code 101.
@@ -62,7 +69,8 @@ _rerun_counts = {}
 _pattern_hits = {}
 _final_outcomes = {}
 _offline_cards = set()
-_crash_streak = {}
+# card -> cases that crashed its worker since the last clean case on it
+_crash_cases = {}
 _nodes_by_cards = {}
 _events = []
 
@@ -77,7 +85,7 @@ patterns = [
     "timeout >",
     "ur_result_error",
     "ze_result_error",
-    "pi_error",
+    re.compile(r"\bpi_error"),
     "device lost",
     "segmentation fault",
     "bus error",
@@ -90,14 +98,13 @@ patterns = [
     re.compile(r"out.*of.*memory"),
 ]
 
-# A worker death is reported by the controller with one of these instead of the
-# test's own error; they are rerun like the device-error patterns above.
+# A worker death is reported by the controller (xdist `when="???"` report) with
+# one of these instead of the test's own error; it is rerun like a device error.
 _CRASH_MARKERS = (
     "crashed while running",
     "node down",
     "died unexpectedly",
     "test hung",
-    "timeouterror",
 )
 
 
@@ -108,8 +115,7 @@ def _pattern_reruns():
         return _DEFAULT_PATTERN_RERUNS
 
 
-def match_pattern(text):
-    """Return the device-error pattern or worker-crash marker found in `text`."""
+def _device_pattern(text):
     lower = (text or "").lower()
     for p in patterns:
         if isinstance(p, str):
@@ -117,7 +123,38 @@ def match_pattern(text):
                 return p
         elif p.search(lower):
             return p.pattern
-    return next((m for m in _CRASH_MARKERS if m in lower), None)
+    return None
+
+
+def match_pattern(text):
+    """Return the device-error pattern or worker-crash marker found in `text`."""
+    lower = (text or "").lower()
+    return _device_pattern(lower) or next((m for m in _CRASH_MARKERS if m in lower), None)
+
+
+def _error_text(report):
+    """The error message of a failure, not its traceback: source lines and
+    locals in a traceback must not look like a device error."""
+    longrepr = getattr(report, "longrepr", None)
+    message = getattr(getattr(longrepr, "reprcrash", None), "message", None)
+    return message or str(longrepr or "")
+
+
+def restart_pattern(report):
+    """Device-error pattern that makes the worker restart after `report`.
+
+    Worker and controller both call this on the same (serialized) report, so
+    the controller reruns exactly the cases whose worker restarted.
+    """
+    return _device_pattern(_error_text(report))
+
+
+def _crash_pattern(report):
+    """Pattern for a case that crashed or restarted its worker, else None."""
+    if getattr(report, "when", None) == "???":
+        # xdist's synthetic report: the worker died while running the case.
+        return match_pattern(str(getattr(report, "longrepr", None) or ""))
+    return restart_pattern(report)
 
 
 def _report_summary(report):
@@ -467,7 +504,11 @@ def _disable_crashitem_reruns_and_wrap_dsession(config):
 
 
 def _place_pending(dsession, dead_node, clone):
-    """Keep pending cases runnable after `dead_node`'s GPU went offline."""
+    """Keep pending cases runnable after `dead_node`'s GPU went offline.
+
+    Uses xdist DSession/scheduler internals (`_active_nodes`, `shuttingdown`,
+    `sched.pending`, `sched.collection`; checked with pytest-xdist 3.x).
+    """
     sched = getattr(dsession, "sched", None)
     if sched is None or not getattr(sched, "pending", None):
         return
@@ -579,19 +620,35 @@ def pytest_testnodeready(node):
     _nodes_by_cards[_node_cards(node)] = node
 
 
+def _running_nodeid(node):
+    """The case `node` was running when it went down (xdist scheduler state)."""
+    dsession = _config.pluginmanager.getplugin("dsession") if _config else None
+    sched = getattr(dsession, "sched", None)
+    pending = (getattr(sched, "node2pending", None) or {}).get(node)
+    if pending:
+        return sched.collection[pending[0]]
+    return None
+
+
 def _check_node_gpus(node):
     """Probe a crashed worker's GPUs; offline the ones that do not recover."""
     if os.environ.get("XPU_GPU_HEALTH_CHECK", "1") == "0":
         return
     name = _node_name(node)
+    nodeid = _running_nodeid(node)
+    healthy_cards = {c for cards in _nodes_by_cards for c in cards} - _offline_cards
     for card in _node_cards(node):
         if card in _offline_cards:
             continue
-        _crash_streak[card] = _crash_streak.get(card, 0) + 1
-        if _crash_streak[card] >= gpu_health.max_consecutive_crashes():
-            # Probes pass but every case crashes: stop the reset storm on this GPU.
+        # Reruns of one case count once: a single bad case must not offline a GPU.
+        cases = _crash_cases.setdefault(card, set())
+        cases.add(nodeid or f"<unknown crash {len(cases)}>")
+        streak = len(cases)
+        if streak >= gpu_health.max_consecutive_crashes() and healthy_cards - {card, None}:
+            # Probes pass but every case crashes: stop the reset storm on this GPU
+            # and let the other healthy GPUs run the rest.
             result = {"card": card, "healthy": False, "recovered": False, "attempts": 0,
-                      "detail": f"{_crash_streak[card]} worker crashes in a row with no passing case"}
+                      "detail": f"{streak} cases in a row crashed the worker, none ran clean"}
         else:
             result = gpu_health.check_gpu(
                 card, log=lambda msg: sys.stderr.write(f"\n[xpu] {msg}\n")
@@ -816,11 +873,12 @@ def pytest_runtest_logreport(report):
 def _requeue_pattern_hit(report):
     """Controller: put a case that hit a device-error pattern back in the pool.
 
+    Only cases whose worker restarted (`restart_pattern`) or died are rerun.
     The attempt becomes outcome "rerun" (not counted, not in JUnit) and any free
     worker runs it again, at most XPU_PATTERN_RERUNS (2) times. The last
     attempt is the result.
     """
-    pattern = match_pattern(str(report.longrepr or ""))
+    pattern = _crash_pattern(report)
     if pattern is None or _config is None:
         return
     nodeid = report.nodeid
@@ -870,9 +928,10 @@ class _ControllerRerunPlugin:
     @pytest.hookimpl(trylast=True)
     def pytest_runtest_logreport(self, report):
         nodeid = report.nodeid
-        if report.passed and report.when == "call":
+        if report.when == "call" and report.outcome != "rerun" and _crash_pattern(report) is None:
+            # The case ran clean on this GPU (passed, skipped or an ordinary failure).
             for card in _node_cards(getattr(report, "node", None)):
-                _crash_streak.pop(card, None)
+                _crash_cases.pop(card, None)
         xml = _config.stash.get(_xml_key(), None) if _config else None
         if report.outcome == "rerun":
             # junitxml opened a <testcase> for this attempt's duration; drop it
@@ -950,11 +1009,7 @@ class _WorkerExitPlugin:
     def pytest_runtest_logreport(self, report):
         if not _worker_id or not report.failed:
             return
-        err_msg = str(report.longrepr).lower() if report.longrepr else ""
-        if any(
-            p in err_msg if isinstance(p, str) else p.search(err_msg)
-            for p in patterns
-        ):
+        if restart_pattern(report):
             # Do NOT call torch.xpu.synchronize() here: if the worker timed out
             # or hit a GPU hang/UR error, synchronizing blocks indefinitely and
             # turns a clean worker recycle into a 630s hang. Kill all spawned

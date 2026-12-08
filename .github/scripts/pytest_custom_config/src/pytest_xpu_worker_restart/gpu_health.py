@@ -28,7 +28,8 @@ DEFAULT_MAX_CONSECUTIVE_CRASHES = 10
 
 
 def max_consecutive_crashes():
-    """Crashes in a row (no passing case between) after which a GPU goes offline."""
+    """Distinct cases in a row (no clean case between) crashing a GPU's worker
+    after which the GPU goes offline, as long as another healthy GPU is left."""
     try:
         return max(1, int(os.environ.get("XPU_GPU_MAX_CRASHES", DEFAULT_MAX_CONSECUTIVE_CRASHES)))
     except ValueError:

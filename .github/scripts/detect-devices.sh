@@ -4,8 +4,9 @@ set -euo pipefail
 # need pytest-timeout for timeout options
 # and pytest-rerunfailures for rerun options
 # and pytest-xdist for dist options, worksteal is used to minimize idle time of workers when some tests are slower than others
-# Worker restarts are bounded per GPU by the pytest XPU plugin (XPU_GPU_MAX_CRASHES), which
-# takes a crash-looping GPU offline, so the xdist-wide cap is not the guard.
+# Worker restarts are bounded by the pytest XPU plugin: each case is rerun at most
+# XPU_PATTERN_RERUNS times and a crash-looping GPU is taken offline (XPU_GPU_MAX_CRASHES),
+# so the xdist-wide cap is not the guard.
 readonly DEFAULT_PYTEST_ADDOPTS=' --timeout 600 --timeout_method=thread --max-worker-restart 1000000 --dist worksteal '
 
 env_file="${GITHUB_ENV:-}"
@@ -192,11 +193,10 @@ for line in subprocess.check_output(["lscpu", "--parse=CPU,NODE,CORE"], text=Tru
             seen.add((node, core))
             numa_cpus.setdefault(node, []).append(cpu)
 
-# Map ordered Intel discrete renderD* devices -> NUMA node
+# Map Intel renderD* devices (Level Zero / ZE_AFFINITY_MASK order) -> NUMA node
 render_nodes = []
 for r in sorted(glob.glob("/sys/class/drm/renderD*"), key=lambda s: int(s.rsplit("renderD", 1)[1])):
     vid_f = os.path.join(r, "device", "vendor")
-    cls_f = os.path.join(r, "device", "class")
     numa_f = os.path.join(r, "device", "numa_node")
     try:
         if open(vid_f).read().strip() != "0x8086":

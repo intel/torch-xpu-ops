@@ -399,7 +399,8 @@ def run_all(
     threads_lock = threading.Lock()
     live_cards: dict[int, int] = {}
     offline_cards: set[int] = set()
-    crash_streak: dict[int, int] = {}
+    # card -> tasks killed on it since the last clean task there
+    crash_streak: dict[int, set[str]] = {}
     events: dict[str, list] = {"pattern_hits": [], "gpu_checks": [], "gpu_offline": [], "not_run": []}
     final_results: dict[str, dict] = {}
     events_lock = threading.Lock()
@@ -520,9 +521,6 @@ def run_all(
                         worker=worker_id,
                     )
                 results.put((task, success, test_result, kill_reason))
-                if success:
-                    with threads_lock:
-                        crash_streak.pop(card, None)
                 if attempt > 0 or kill_reason:
                     with events_lock:
                         final_results[model_info] = {
@@ -532,21 +530,32 @@ def run_all(
             with flight_lock:
                 in_flight -= 1
 
+            if not kill_reason:
+                # The task ran clean on this GPU (passed or an ordinary failure).
+                with threads_lock:
+                    crash_streak.pop(card, None)
+
             # A kill (error pattern / OOM / timeout) may leave this GPU dirty:
             # let the driver finish async cleanup, then probe it (with recovery
             # retries). A GPU that does not recover is taken offline.
             if kill_reason:
-                cooldown = getattr(config, "worker_restart_cooldown_seconds", 2.0)
+                cooldown = config.worker_restart_cooldown_seconds
                 if cooldown > 0:
                     time.sleep(cooldown)
                 health = _gpu_health(card, device)
                 with threads_lock:
-                    crash_streak[card] = crash_streak.get(card, 0) + 1
-                    streak = crash_streak[card]
-                if health["healthy"] and streak >= max_consecutive_crashes():
-                    # Probes pass but every task is killed: stop the reset storm on this GPU.
+                    # Reruns of one task count once: a single bad task must not offline a GPU.
+                    killed = crash_streak.setdefault(card, set())
+                    killed.add(model_info)
+                    streak = len(killed)
+                    others_alive = any(
+                        n > 0 and c != card and c not in offline_cards for c, n in live_cards.items()
+                    )
+                if health["healthy"] and streak >= max_consecutive_crashes() and others_alive:
+                    # Probes pass but every task is killed: stop the reset storm on
+                    # this GPU and let the other healthy GPUs run the rest.
                     health = {**health, "healthy": False,
-                              "detail": f"{streak} kills in a row with no passing task"}
+                              "detail": f"{streak} tasks in a row were killed, none ran clean"}
                 with events_lock:
                     events["gpu_checks"].append({"worker": worker_id, **health})
                 if not health["healthy"]:
