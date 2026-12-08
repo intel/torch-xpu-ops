@@ -4,9 +4,6 @@
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
-// Requires Intel oneAPI DPC++/C++ Compiler >= 2026.0 for
-// <sycl/ext/oneapi/experimental/ipc_memory.hpp>.
-
 #include <xccl/ProcessGroupXCCL.hpp>
 
 #include <ATen/ceil_div.h>
