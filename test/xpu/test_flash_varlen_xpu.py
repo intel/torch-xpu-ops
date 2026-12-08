@@ -243,9 +243,7 @@ class TestFlashVarlen(TestCase):
                 dropout_p=p_drop,
                 return_debug_mask=True,
             )
-            self.assertEqual(
-                debug.shape, (len(lens_q), hq, max(lens_q), max(lens_k))
-            )
+            self.assertEqual(debug.shape, (len(lens_q), hq, max(lens_q), max(lens_k)))
             keep = debug >= 0
             ref_out, ref_lse = reference(
                 q, k, v, lens_q, lens_k, is_causal, p_drop, keep
