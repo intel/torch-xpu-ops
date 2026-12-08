@@ -459,7 +459,7 @@ void _transform_bias_rescale_qkv_kernel(
                 TRANSFORM_BIAS_RESCALE_VEC>>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 nt_qkv_buffer.packed_accessor64<scalar_t, 1>(),
                 qkv_bias.packed_accessor64<scalar_t, 1>(),
@@ -476,7 +476,7 @@ void _transform_bias_rescale_qkv_kernel(
                 TRANSFORM_BIAS_RESCALE_VEC>>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 nt_qkv_buffer.packed_accessor64<scalar_t, 1>(),
                 qkv_bias.packed_accessor64<scalar_t, 1>(),
@@ -494,7 +494,7 @@ void _transform_bias_rescale_qkv_kernel(
               TRANSFORM_BIAS_RESCALE_VEC>>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               qkv.packed_accessor64<scalar_t, 3>(),
               qkv_bias.packed_accessor64<scalar_t, 1>(),
@@ -534,7 +534,7 @@ void unpack_philox_kernel(
   sycl_kernel_submit<unpack_philox_sycl_kernel>(
       1,
       1,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       arg.captured_,
       arg.captured_ ? arg.seed_.ptr : nullptr,

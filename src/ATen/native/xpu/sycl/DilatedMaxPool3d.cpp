@@ -30,8 +30,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/DilatedMaxPool3d.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 namespace at::native::xpu {
 
@@ -209,12 +208,10 @@ void max_pool3d_with_indices_out_template(
   auto global_range =
       (OutputSize + work_group_size - 1) / work_group_size * work_group_size;
 
-  auto& queue = getCurrentSYCLQueue();
-
   sycl_kernel_submit<max_pool3d_kernel_impl<scalar_t, channels_last, index_t>>(
       global_range,
       work_group_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       inputData,
       outputData,
@@ -315,13 +312,11 @@ void max_pool3d_with_indices_backward_template(
   auto global_range =
       ((gradOutputSize - 1) / work_group_size + 1) * work_group_size;
 
-  auto& queue = getCurrentSYCLQueue();
-
   sycl_kernel_submit<
       max_pool3d_backward_kernel_impl<scalar_t, channels_last, index_t>>(
       global_range,
       work_group_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       gradInputData,
       gradOutputData,

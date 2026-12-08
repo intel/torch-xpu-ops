@@ -124,7 +124,7 @@ struct MultiTensorApplyMetadata {
   // Copies the packed metadata to the device and keeps the pinned host block
   // alive until the copy completes.
   void copy_to_device() {
-    getCurrentSYCLQueue().memcpy(
+    getCurrentXPUStream().queue().memcpy(
         device_.get(), host_.get(), addr_bytes_ + wg_bytes_);
     at::getHostAllocator(at::kXPU)->record_event(
         host_address_meta(),
@@ -252,7 +252,6 @@ void launch_multi_tensor_apply_kernel(
   static_assert(
       !(fused_kernel && SG_SIZE != -1),
       "fused optimizer kernels do not reduce over a fixed sub-group width");
-  auto& q = getCurrentSYCLQueue();
   int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
   int64_t max_wg_size = multi_tensor_apply_kernel_get_wg_size(simd);
   int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
@@ -273,7 +272,7 @@ void launch_multi_tensor_apply_kernel(
   sycl_kernel_submit<kfn>(
       sycl::range<1>(num_wg * max_wg_size),
       sycl::range<1>(max_wg_size),
-      q,
+      getCurrentXPUStream(),
       0,
       kChunkSize,
       tlAddressMeta,
