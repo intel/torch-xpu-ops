@@ -4,6 +4,8 @@
     report   junit/log reports    -> per-category case logs and a results table
     check    a run's UT artifacts -> new and known failures per job, and a verdict
     summary  the checks of a run  -> one markdown report
+    junit-check  junit reports + a baseline file -> a check, for suites without
+                 GitHub known issues (Accelerate, Transformers)
 
 The UT job runs `report`; the check job of each UT scope runs `check` and fails
 on a new failure; the report job runs `summary` once for the whole run.
@@ -313,8 +315,9 @@ def suite_counts(suite: ET.Element) -> tuple[int, int, int, int]:
 class Report:
     """Every case of a UT job, and the per-suite counts behind them."""
 
-    def __init__(self, ut_job: str = "") -> None:
+    def __init__(self, ut_job: str = "", category_of=determine_category) -> None:
         self.ut_job = ut_job
+        self.category_of = category_of
         self.cases: list[Case] = []
         self.summaries: list[SuiteSummary] = []
 
@@ -343,7 +346,7 @@ class Report:
 
     def _add_xml(self, path: Path) -> None:
         ut = path.stem
-        category = determine_category(path.name.split(".")[0], self.ut_job)
+        category = self.category_of(path.name.split(".")[0], self.ut_job)
         for suite in iter_testsuites(path):
             tests, skipped, failures, errors = suite_counts(suite)
             self.summaries.append(SuiteSummary(
@@ -1244,7 +1247,62 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
     return 1 if failed else 0
 
 
-def render_report(checks_dir: Path, out_dir: Path) -> int:
+def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_dir: Path,
+                runner: str = "") -> int:
+    """`check` for suites whose known failures are a baseline file, not GitHub issues.
+
+    One category per junit file (its stem). A `flaky` baseline case is known
+    when it fails and no news when it passes. Writes `out_dir/<ut_job>/` as
+    `check_run` does, so `summary` renders it.
+    """
+    known: dict[str, bool] = {}
+    for line in read_lines(known_file) if known_file else []:
+        case, _, flag = line.partition(" ")
+        known[case] = flag.strip() == "flaky"
+
+    report = Report(ut_job, category_of=lambda ut, _job: ut)
+    for path in inputs:
+        report.add(path)
+    report.dedupe()
+
+    out_job = out_dir / ut_job
+    out_job.mkdir(parents=True, exist_ok=True)
+    verdict = {"ut_job": ut_job, "runner": runner, "os": "linux",
+               "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0), "categories": []}
+    new_rows: list[str] = []
+    known_rows: list[str] = []
+    pass_rows: list[str] = []
+    failed = False
+    for category in sorted({c.category for c in report.cases}):
+        cases = [c for c in report.cases if c.category == category]
+        failures = [c for c in cases if c.status not in ("passed", "skipped")]
+        new = [c for c in failures if f"{c.classname}::{c.name}" not in known]
+        was_known = [c for c in failures if f"{c.classname}::{c.name}" in known]
+        passes = [c for c in cases if c.status == "passed"
+                  and known.get(f"{c.classname}::{c.name}") is False]
+        new_rows += [md_row(row) for row in report.failure_rows(new)]
+        known_rows += [f"{md_row(row)} - |" for row in report.failure_rows(was_known)]
+        pass_rows += [md_row([category, c.classname, c.name, "-"]) for c in passes]
+        ok = not new and any(c.status == "passed" for c in cases)
+        failed = failed or not ok
+        verdict["categories"].append({
+            "category": category, "total": len(cases), "known": len(was_known),
+            "new": len(new), "new_passes": len(passes), "passed": ok,
+        })
+
+    write_lines(out_job / NEW_FAILURES_TXT, [c.line for c in report.failures
+                                             if f"{c.classname}::{c.name}" not in known])
+    write_lines(out_job / NEW_FAILURES_CSV, new_rows)
+    write_lines(out_job / KNOWN_FAILURES_CSV, known_rows)
+    write_lines(out_job / NEW_PASSES_CSV, pass_rows)
+    (out_job / "verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+    if not verdict["categories"]:
+        print(f"::error::{ut_job}: no junit report carried a test case")
+        return 1
+    return 1 if failed else 0
+
+
+def render_report(checks_dir: Path, out_dir: Path, title: str = "UT Report") -> int:
     """One report for a run, from what every check job concluded.
 
     Writes `out_dir/`: ut_report.md, new_failures.csv, known_failures.csv,
@@ -1308,7 +1366,7 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
             body += ["", f"… and {len(table_rows) - len(shown)} more, in the artifact"]
         return ["", *md_details(f"{title} ({len(table_rows)})", body)]
 
-    report = ["## UT Report", "", "### Summary", "",
+    report = [f"## {title}", "", "### Summary", "",
               *md_table(SUMMARY_TABLE_HEADER, rows)]
     report += fold("New failures", new_rows, ["OS", *FAILURE_HEADER])
     report += fold("Known failures", known_rows, ["OS", *FAILURE_HEADER, "Issue"])
@@ -1358,6 +1416,15 @@ def main(argv: list[str] | None = None) -> int:
                             help="downloaded UT-Check artifacts")
     report_run.add_argument("--out", required=True, type=Path,
                             help="where the report is written")
+    report_run.add_argument("--title", default="UT Report")
+
+    junit = commands.add_parser("junit-check",
+                                help="junit reports against a baseline file -> a check dir")
+    junit.add_argument("--ut", required=True, help="UT job name, e.g. transformers")
+    junit.add_argument("--known", type=Path, help="`class::test [flaky]` lines")
+    junit.add_argument("--out", required=True, type=Path, help="check dir, as `check` writes")
+    junit.add_argument("--runner", default="")
+    junit.add_argument("input_files", nargs="+", type=Path, help="JUnit XML files")
 
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
@@ -1373,7 +1440,10 @@ def main(argv: list[str] | None = None) -> int:
         return check_run(args.data, Path(args.known_issues or "."), args.work, args.out,
                          args.pytorch, args.platform)
 
-    return render_report(args.checks, args.out)
+    if args.command == "junit-check":
+        return junit_check(args.ut, args.input_files, args.known, args.out, args.runner)
+
+    return render_report(args.checks, args.out, args.title)
 
 
 if __name__ == "__main__":
