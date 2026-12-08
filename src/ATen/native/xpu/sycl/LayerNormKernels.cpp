@@ -1110,7 +1110,6 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
 };
 
 // Row strands per column: each work-item sums ceil(num_rows / 8) partials.
-// This finalize cost is included in layer_norm_bwd_tile_config_select's model.
 constexpr int kGammaBetaFinalizeRows = 8;
 // One sub-group reads one contiguous row segment of the partials.
 constexpr int kGammaBetaFinalizeCols = SIMD;
