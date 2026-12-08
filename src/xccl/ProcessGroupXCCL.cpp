@@ -36,27 +36,6 @@ bool checkSameSize(const std::vector<at::Tensor>& input_tensors) {
   return true;
 }
 
-struct OnecclGroupGuard {
-  OnecclGroupGuard() {
-    xccl::oneccl_group_start();
-  }
-
-  ~OnecclGroupGuard() noexcept {
-    // Ensure the group is always closed, even if a prior call threw.
-    // Suppress any exception here so that none can escape this noexcept
-    // destructor and trigger std::terminate during stack unwinding.
-    try {
-      xccl::oneccl_group_end();
-    } catch (...) {
-    }
-  }
-
-  OnecclGroupGuard(const OnecclGroupGuard&) = delete;
-  OnecclGroupGuard& operator=(const OnecclGroupGuard&) = delete;
-  OnecclGroupGuard(OnecclGroupGuard&&) = delete;
-  OnecclGroupGuard& operator=(OnecclGroupGuard&&) = delete;
-};
-
 void checkSingleTensor(
     const at::Tensor& tensor,
     const bool p2p = false // whether operation is a P2P operation
@@ -1350,8 +1329,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
       tensor.storage().data_ptr(), stream);
 
   if (!batchP2P) {
-    OnecclGroupGuard group_guard;
-    fn(tensor, *comm, stream, p2pTargetRank);
+    xccl::oneccl_group([&] { fn(tensor, *comm, stream, p2pTargetRank); });
   } else {
     fn(tensor, *comm, stream, p2pTargetRank);
   }
@@ -2411,20 +2389,19 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::alltoall(
           at::Tensor& /* unused */,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        xccl::oneccl_group_start();
-        for (const int r :
-             c10::irange(static_cast<int>(outputTensors.size()))) {
-          at::Tensor& input = inputTensors[r];
-          at::Tensor& output = outputTensors[r];
-          if (input.numel() != 0) {
-            xccl::onecclSend(input, comm, r, stream);
+        xccl::oneccl_group([&] {
+          for (const int r :
+               c10::irange(static_cast<int>(outputTensors.size()))) {
+            at::Tensor& input = inputTensors[r];
+            at::Tensor& output = outputTensors[r];
+            if (input.numel() != 0) {
+              xccl::onecclSend(input, comm, r, stream);
+            }
+            if (output.numel() != 0) {
+              xccl::onecclRecv(output, comm, r, stream);
+            }
           }
-          if (output.numel() != 0) {
-            xccl::onecclRecv(output, comm, r, stream);
-          }
-        }
-        xccl::oneccl_group_end();
-        return;
+        });
       },
       OpType::ALLTOALL,
       opts.asyncOp,

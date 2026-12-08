@@ -464,6 +464,71 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
         os.environ["TORCH_XCCL_NAN_CHECK"] = "0"
         os.environ["TORCH_DIST_NAN_CHECK"] = "0"
 
+    def _assert_oneccl_error_in_capture(self, fn, calls):
+        # Collectives that oneCCL cannot record into a SYCL graph make a oneCCL
+        # call fail on demand. The failure must raise DistBackendError instead
+        # of leaving the output unwritten. Ending the capture may fail too, so
+        # search the exception chain.
+        try:
+            with torch.xpu.graph(torch.xpu.XPUGraph()):
+                fn()
+        except Exception as e:
+            err = e
+        else:
+            c10d.destroy_process_group()
+            self.skipTest("oneCCL recorded the op; this test needs a new trigger")
+        errors = []
+        while err is not None:
+            errors.append(err)
+            err = err.__context__
+        self.assertTrue(
+            any(
+                isinstance(e, c10d.DistBackendError)
+                and any(call in str(e) for call in calls)
+                for e in errors
+            ),
+            f"no DistBackendError from {calls} in {errors}",
+        )
+        c10d.destroy_process_group()
+
+    # oneCCL's sched algorithms reject SYCL graph recording.
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @mock.patch.dict(os.environ, {"CCL_ENABLE_SYCL_KERNELS": "0"})
+    def test_oneccl_error_raises(self):
+        device = torch.device(f"xpu:{self.rank:d}")
+        torch.xpu.set_device(device)
+        self._create_process_group_xccl()
+        c10d.barrier()  # create the communicator outside the capture
+        x = torch.ones(1024, device=device)
+        out = torch.zeros(2 * 1024, device=device)
+        self._assert_oneccl_error_in_capture(
+            lambda: c10d.all_gather_into_tensor(out, x), ["onecclAllGather"]
+        )
+
+    # P2P capture fails in oneCCL: rejected in onecclSend/onecclRecv on PVC, at
+    # onecclGroupEnd elsewhere (SYCL native recording forbids its host tasks).
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_oneccl_group_error_raises(self):
+        device = torch.device(f"xpu:{self.rank:d}")
+        torch.xpu.set_device(device)
+        self._create_process_group_xccl()
+        c10d.barrier()  # create the communicator outside the capture
+        peer = 1 - self.rank
+        ops = [
+            c10d.P2POp(c10d.isend, torch.ones(1024, device=device), peer),
+            c10d.P2POp(c10d.irecv, torch.zeros(1024, device=device), peer),
+        ]
+
+        def batch_p2p():
+            for work in c10d.batch_isend_irecv(ops):
+                work.wait()
+
+        self._assert_oneccl_error_in_capture(
+            batch_p2p, ["onecclGroupEnd", "onecclSend", "onecclRecv"]
+        )
+
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
     def test_oom(self):
