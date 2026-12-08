@@ -1419,9 +1419,9 @@ struct LayerNormBwdTileConfig {
 };
 
 // Tiles along M by powers of two; along N a tile is one row segment of
-// lanes_n * vec columns. Picks the tile_size_m with the lowest wave inflation,
-// i.e. WG slots launched over tiles: 1 / occupancy for a single partial wave,
-// and the idle share of the last wave once earlier waves are full.
+// lanes_n * vec columns. Picks the tile_size_m with the highest wave
+// utilization, i.e. tiles over WG slots launched across all waves: occupancy
+// for a single partial wave; with more waves only the last one can idle.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
@@ -1448,21 +1448,23 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
 
   // 1024 is the starting point of the tile_size_m search.
   constexpr int64_t kMaxTileSizeM = 1024;
-  constexpr double kMaxWaveInflation = 1.25;
+  constexpr float kMinWaveUtil = 0.8f;
   int64_t best_tile_size_m = 0;
-  double best_inflation = std::numeric_limits<double>::max();
+  float best_wave_util = 0.f;
   for (int64_t tile_size_m = std::max<int64_t>(kMaxTileSizeM, rows_per_iter);
        tile_size_m >= rows_per_iter;
        tile_size_m /= 2) {
     const int64_t num_tiles = (M + tile_size_m - 1) / tile_size_m * num_tile_n;
     const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
-    const double inflation = double(max_num_wg * waves) / num_tiles;
-    // Strict '<' keeps the larger tile on ties: fewer partial rows to sum.
-    if (inflation < best_inflation) {
+    // TODO: also account for idle work-items inside a WG, e.g. lanes past N
+    // in the last N tile and rows past M in the last M tile.
+    const float wave_util = float(num_tiles) / (waves * max_num_wg);
+    // Strict '>' keeps the larger tile on ties: fewer partial rows to sum.
+    if (wave_util > best_wave_util) {
       best_tile_size_m = tile_size_m;
-      best_inflation = inflation;
+      best_wave_util = wave_util;
     }
-    if (best_inflation < kMaxWaveInflation) {
+    if (best_wave_util > kMinWaveUtil) {
       break;
     }
   }
