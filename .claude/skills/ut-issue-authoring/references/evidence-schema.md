@@ -100,9 +100,9 @@ is a judgement.
   // Only for machine-like failures tonight - `signature` is one of
   // worker_crash, device_lost, out_of_memory, native_api, hang. One per
   // (category, module, signature): which of the last `nights_checked`
-  // nightlies had new failures of that kind in that module (ones no open issue
-  // tracked), and where. `runners` includes tonight's. `recurring` is true when
-  // at least one earlier night did and the failing nights span 2+ runners.
+  // nightlies with data (up to 5) had new failures of that kind in that module
+  // (ones no open issue tracked), and where. `runners` includes tonight's.
+  // `recurring` is true when at least 3 of those nightlies did.
   "module_history": [
     { "category": "op_ut", "module": "test.test_testing",
       "signature": "worker_crash", "nights_checked": 5,

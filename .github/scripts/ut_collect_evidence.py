@@ -87,8 +87,10 @@ HEALTH_RATIO = 0.95
 # Most modules per truncated category filed as synthesized whole-module rows;
 # past it none are, and shrunk_modules in the report still lists them all.
 MAX_MODULE_GONE_ISSUES = 3
-# Earlier nightlies read for whether a failing module failed there too.
+# Earlier nightlies with a check artifact read for whether a failing module failed there too.
 HISTORY_NIGHTS = 5
+# Of those, how many must have had the same kind of new failure for it to recur.
+RECURRING_NIGHTS = 3
 # Failure messages that read like a machine fault, by kind. Only these get a
 # history: anything else an open issue tracks after its first night.
 MACHINE_SIGNATURES = (
@@ -858,12 +860,12 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                 "nights_checked": read,
                 "earlier_failing_nights": nights,
                 "runners": sorted(runners),
-                "recurring": bool(nights) and len(runners) >= 2,
+                "recurring": len(nights) >= RECURRING_NIGHTS,
             })
     recurring = [r for r in records if r["recurring"]]
     if recurring:
         print(f"note: {len(recurring)} machine-like failure kind(s) also hit the "
-              "same module on earlier nightlies, on more than one runner: "
+              f"same module on {RECURRING_NIGHTS}+ of the last {HISTORY_NIGHTS} nightlies: "
               + ", ".join(f"{r['category']}/{r['module']}/{r['signature']}"
                           for r in recurring))
     return records

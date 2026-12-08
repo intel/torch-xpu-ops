@@ -155,8 +155,8 @@ fell off the bus. What does separate them:
   is weak evidence either way.
 - **The history.** A machine-like failure whose `module_history` entry is
   `recurring: true` - the same kind in the same module had new failures on at
-  least one of the last 5 nightlies, on 2+ runners in all - is not a machine
-  fault. Always file it.
+  least 3 of the last 5 nightlies with data - is not a machine fault. Always
+  file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
