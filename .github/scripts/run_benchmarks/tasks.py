@@ -47,16 +47,21 @@ def get_torch_version() -> str:
 
 
 @cache
-def get_skipped_models(suite: str) -> frozenset[str]:
-    """Return the models that ``benchmarks/dynamo/<suite>.yaml`` skips on XPU."""
+def _load_suite_yaml(suite: str) -> dict:
+    """Load ``benchmarks/dynamo/<suite>.yaml``; empty dict if the file is missing."""
     yaml_file = Path(f"benchmarks/dynamo/{suite}.yaml")
     if not yaml_file.exists():
-        return frozenset()
+        return {}
 
     import yaml
 
     with yaml_file.open(encoding="utf-8") as f:
-        skip = (yaml.safe_load(f) or {}).get("skip") or {}
+        return yaml.safe_load(f) or {}
+
+
+def get_skipped_models(suite: str) -> frozenset[str]:
+    """Return the models that ``benchmarks/dynamo/<suite>.yaml`` skips on XPU."""
+    skip = _load_suite_yaml(suite).get("skip") or {}
 
     def flatten(items):
         # Anchors such as *DETECTRON2_MODELS expand to a nested list, "~" to None.
@@ -67,6 +72,12 @@ def get_skipped_models(suite: str) -> frozenset[str]:
                 yield str(item)
 
     return frozenset(flatten(skip.get("all"))) | frozenset(flatten((skip.get("device") or {}).get("xpu")))
+
+
+def get_emulate_precision_casts(suite: str) -> frozenset[str]:
+    """Return the models that request torch._inductor.config.emulate_precision_casts."""
+    models = _load_suite_yaml(suite).get("emulate_precision_casts") or []
+    return frozenset(str(m) for m in models)
 
 
 @cache

@@ -247,9 +247,7 @@ skip_dict = {
         "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3126
         "test_nested_fails_on_padding_head_dim_xpu",
-        "test_flash_fail_fp32_xpu",
         "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu",
-        "test_flash_attention_fail_with_non_square_causal_attention_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3137
         "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu",
         "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu",
