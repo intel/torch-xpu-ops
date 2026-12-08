@@ -77,6 +77,10 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 - [ ] **SYCL math functions** — for newly added or newly touched math calls, prefer `std::<fn>`; `sycl::<fn>` is also acceptable except for half-precision (`c10::Half`) inputs, which should use `std::<fn>`; `sycl::native::<fn>` only when it exists AND the matching CUDA kernel uses a fast intrinsic (e.g., `__expf`); use `sycl::ext::intel::math::<fn>` only when the function has no `std::`, `sycl::`, or `sycl::native::` equivalent. Does not apply to existing math calls left untouched by the PR
 - [ ] **Device properties** — use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` directly.
 
+### Build And Packaging (Blocking)
+
+- [ ] **No new `src/comm/` includes in installed headers** — `src/comm/` is not installed, so a `*.h` in a directory passed to `install_xpu_headers` (`src/ATen/CMakeLists.txt`) must not gain a `comm/...` include, directly or via another non-installed header. Flag only includes the PR adds, including in new headers and headers moved into an installed directory; includes already present before the PR are not flagged.
+
 ## Correctness And Semantics
 
 - [ ] CPU or CUDA parity claims were checked against the exact counterpart
