@@ -963,6 +963,12 @@ void index_func_small_index_kernel_impl(
 
 #define SMEM_SIZE 4096
 
+// The shared-local-memory coalescing path below accumulates through
+// work-group-scope atomics. On BMG a native sycl::atomic_ref fetch_add on
+// double in the local address space hangs the device under contention
+// (intel/torch-xpu-ops#4184), so for 64-bit floating point skip the
+// optimization and accumulate directly through the global-memory atomic op
+// (this matches the CUDA implementation, which has no local coalescing path).
 template <typename T>
 constexpr bool is_smem_coalescing_supported() {
   return !(
@@ -1000,21 +1006,13 @@ void index_func_large_index_kernel_impl(
   IndexType* smem_offsets = nullptr;
   T* smem_values = nullptr;
 
-  T identity = (T)0;
-
-  // The shared-local-memory coalescing path below accumulates through
-  // work-group-scope atomics. On BMG a native sycl::atomic_ref fetch_add on
-  // double in the local address space hangs the device under contention
-  // (intel/torch-xpu-ops#4184), so for 64-bit floating point skip the
-  // optimization and accumulate directly through the global-memory atomic op
-  // (this matches the CUDA implementation, which has no local coalescing path).
   if constexpr (use_smem_coalescing) {
     smem_offsets = (IndexType*)syclexp::get_work_group_scratch_memory();
     smem_values = (T*)(smem_offsets + SMEM_SIZE);
 
     for (int i = item.get_local_id(0); i < SMEM_SIZE; i += local_range) {
       smem_offsets[i] = (IndexType)-1;
-      smem_values[i] = identity;
+      smem_values[i] = op.template identity<T>();
     }
 
     sycl::group_barrier(item.get_group());
@@ -1054,21 +1052,13 @@ void index_func_large_index_kernel_impl(
     }
     if constexpr (use_smem_coalescing) {
       const int smem_idx = dstOffset & (SMEM_SIZE - 1);
-      IndexType current_offset = smem_offsets[smem_idx];
+      IndexType current_offset = atomicCAS(
+          sycl_local_ptr<IndexType>(&smem_offsets[smem_idx]),
+          (IndexType)-1,
+          dstOffset);
 
-      if (current_offset == dstOffset) {
-        atomicAdd(static_cast<sycl_local_ptr<T>>(&smem_values[smem_idx]), val);
-      } else if (current_offset == (IndexType)-1) {
-        IndexType expected = (IndexType)-1;
-        if (atomicCAS(
-                sycl_local_ptr<IndexType>(&smem_offsets[smem_idx]),
-                expected,
-                dstOffset) == expected) {
-          atomicAdd(
-              static_cast<sycl_local_ptr<T>>(&smem_values[smem_idx]), val);
-        } else {
-          op(dst.data, dstOffset, dstNumel, &val);
-        }
+      if (current_offset == dstOffset || current_offset == (IndexType)-1) {
+        op.local(sycl_local_ptr<T>(&smem_values[smem_idx]), val);
       } else {
         op(dst.data, dstOffset, dstNumel, &val);
       }
@@ -1094,6 +1084,16 @@ void index_func_large_index_kernel_impl(
 }
 
 struct IndexReduceAddFunctor {
+  template <typename scalar_t>
+  scalar_t identity() const {
+    return (scalar_t)0;
+  }
+
+  template <typename scalar_t>
+  void local(sycl_local_ptr<scalar_t> address, scalar_t value) const {
+    atomicAdd(address, value);
+  }
+
   template <typename scalar_t>
   void operator()(
       scalar_t* self_data_start,
@@ -1962,6 +1962,16 @@ void index_reduce_func_xpu_template(
 
 struct IndexReduceMultiplyFunctor {
   template <typename scalar_t>
+  scalar_t identity() const {
+    return (scalar_t)1;
+  }
+
+  template <typename scalar_t>
+  void local(sycl_local_ptr<scalar_t> address, scalar_t value) const {
+    atomicMul(address, value);
+  }
+
+  template <typename scalar_t>
   void operator()(
       scalar_t* self_data_start,
       int64_t index,
@@ -1973,19 +1983,22 @@ struct IndexReduceMultiplyFunctor {
 };
 static IndexReduceMultiplyFunctor index_reduce_multiply;
 
-struct IndexReduceMeanFunctor {
-  template <typename scalar_t>
-  void operator()(
-      scalar_t* self_data_start,
-      int64_t index,
-      int64_t numel,
-      const scalar_t* src_data) const {
-    atomicAdd((sycl_global_ptr<scalar_t>)(self_data_start + index), *src_data);
-  }
-};
+using IndexReduceMeanFunctor = IndexReduceAddFunctor;
 static IndexReduceMeanFunctor index_reduce_mean;
 
 struct IndexReduceMaxFunctor {
+  template <typename scalar_t>
+  scalar_t identity() const {
+    return std::numeric_limits<scalar_t>::has_infinity
+        ? -std::numeric_limits<scalar_t>::infinity()
+        : std::numeric_limits<scalar_t>::lowest();
+  }
+
+  template <typename scalar_t>
+  void local(sycl_local_ptr<scalar_t> address, scalar_t value) const {
+    atomicMax(address, value);
+  }
+
   template <typename scalar_t>
   void operator()(
       scalar_t* self_data_start,
@@ -1999,6 +2012,18 @@ struct IndexReduceMaxFunctor {
 static IndexReduceMaxFunctor index_reduce_max;
 
 struct IndexReduceMinFunctor {
+  template <typename scalar_t>
+  scalar_t identity() const {
+    return std::numeric_limits<scalar_t>::has_infinity
+        ? std::numeric_limits<scalar_t>::infinity()
+        : std::numeric_limits<scalar_t>::max();
+  }
+
+  template <typename scalar_t>
+  void local(sycl_local_ptr<scalar_t> address, scalar_t value) const {
+    atomicMin(address, value);
+  }
+
   template <typename scalar_t>
   void operator()(
       scalar_t* self_data_start,

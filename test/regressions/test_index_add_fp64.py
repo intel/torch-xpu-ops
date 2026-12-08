@@ -41,9 +41,12 @@ class TestIndexAddFp64(TestCase):
         self.assertEqual(out.cpu(), ref)
 
     @parametrize("dtype", [torch.float32, torch.float64])
-    @parametrize("reduce", ["prod", "amax", "mean"])
+    @parametrize("reduce", ["prod", "amax", "amin", "mean"])
     @parametrize("dim", [0, 1])
-    def test_index_reduce_duplicate_indices(self, device, dtype, reduce, dim):
+    @parametrize("include_self", [True, False])
+    def test_index_reduce_duplicate_indices(
+        self, device, dtype, reduce, dim, include_self
+    ):
         source_shape = (64, 32) if dim == 0 else (32, 64)
         output_shape = (8, 32) if dim == 0 else (32, 8)
         src_cpu = (
@@ -53,10 +56,12 @@ class TestIndexAddFp64(TestCase):
         src = src_cpu.to(device)
         index = index_cpu.to(device)
         out = torch.full(output_shape, 1.5, dtype=dtype, device=device)
-        out.index_reduce_(dim, index, src, reduce=reduce)
+        out.index_reduce_(dim, index, src, reduce=reduce, include_self=include_self)
 
         ref = torch.full(output_shape, 1.5, dtype=dtype)
-        ref.index_reduce_(dim, index_cpu, src_cpu, reduce=reduce)
+        ref.index_reduce_(
+            dim, index_cpu, src_cpu, reduce=reduce, include_self=include_self
+        )
         self.assertEqual(out.cpu(), ref)
 
     @parametrize("dtype", [torch.float64, torch.complex128])
