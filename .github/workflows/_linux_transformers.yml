@@ -10,6 +10,7 @@ on:
     paths:
       - '.github/scripts/check-transformers.py'
       - '.github/scripts/spec.py'
+      - '.github/scripts/ut_results.py'
       - '.github/workflows/_linux_transformers.yml'
   workflow_dispatch:
     inputs:
@@ -59,6 +60,7 @@ env:
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
   HF_HUB_ETAG_TIMEOUT: 120
   HF_HUB_DOWNLOAD_TIMEOUT: 120
+  HF_HUB_DISABLE_XET: '1'
   accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0'}}
   datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0'}}
   transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
@@ -151,6 +153,7 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/dri
               --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+              --ulimit nofile=65536:65536
               -e ZE_AFFINITY_MASK
       env:
         PYTORCH_DEBUG_XPU_FALLBACK: '1'
@@ -235,16 +238,18 @@ jobs:
           # OMIX runs as root without sudo.
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-          start_time=$SECONDS
-          while ! ${SUDO} apt-get update; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
+          # The default Ubuntu archive is often slow or unreachable from the runners.
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' \
+            | ${SUDO} tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
+          for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "${src}" ] && ${SUDO} sed -i -E \
+              's#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://mirrors.edge.kernel.org/ubuntu/#g' "${src}"
           done
           start_time=$SECONDS
           # shellcheck disable=SC2086
-          while ! ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
+          while ! (${SUDO} apt-get update && ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}); do
+            sleep 3
+            if (( SECONDS - start_time > 180 )); then exit 1; fi
           done
           start_time=$SECONDS
           while ! git lfs install; do
@@ -267,11 +272,25 @@ jobs:
         run: |
           pwd
           cd transformers
+          # Upper bounds for transformers v4.51.x: numpy<2 (pyarrow>=20 needs numpy 2), pandas<3, timm<=1.0.11.
           uv pip install \
             accelerate==${{ env.accelerate }} \
-            datasets==${{ env.datasets }}
-          uv pip install -e .
-          uv pip install -e ".[dev-torch,testing,video]"
+            datasets==${{ env.datasets }} \
+            "pyarrow<20" \
+            "pandas<3" \
+            "timm<=1.0.11" \
+            -e . \
+            -e ".[dev-torch,testing,video]"
+          # PyTorch >= 2.16 removes @torch.jit.script/@torch.jit.interface: make them no-ops in transformers and timm.
+          for pkg in transformers timm; do
+            pkg_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('${pkg}').origin).parent)")
+            (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' "${pkg_dir}" || true) | xargs -r sed -i -E \
+              's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
+          done
+          # torchvision >= 0.30 removes torchvision.io.VideoReader, which the datasets 3.6 formatters isinstance-check.
+          ds_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('datasets').origin).parent)")
+          (grep -rlF 'from torchvision.io import VideoReader' "${ds_dir}/formatting" || true) | xargs -r sed -i \
+            's/from torchvision\.io import VideoReader/VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", ())/'
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
@@ -290,8 +309,8 @@ jobs:
           fi
       - name: Sanity check installed packages
         run: |
-          # Use latest pytest
-          uv pip install -U pytest pytest-timeout pytest-xdist pytest-shard
+          # transformers v4.51 report hooks (--make-reports) need pytest < 8.
+          uv pip install "pytest>=7.2.0,<8.0.0" pytest-timeout pytest-xdist pytest-shard
           # These checks are to exit earlier if for any reason Transformers
           # reinstalled torch packages back to CUDA versions (not expected).
           uv pip show torch | grep Version | grep xpu
@@ -367,68 +386,32 @@ jobs:
       - name: Install pip deps
         run: |
           uv pip install junitparser
-      - name: Print results table
+      - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
-          # Helper function to return number preceeding given pattern, i.e:
-          #   === 25 failed, 11 warnings, 0 errors ===
-          # Call as follows:
-          #   parse_stat $line "failed"
-          function parse_stat() {
-            stat=$(cat $1 | grep $2 | sed "s/.* \([0-9]*\) $2.*/\1/")
-            if [ -n "$stat" ]; then echo $stat; else echo "0"; fi
-          }
-          cd transformers
-          {
-            echo "### Results"
-            echo "| Test group | Errors | Failed | Deselected | Passed | Skipped |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-            for stat in $(find reports -name stats.txt); do
-              # Each stat.txt is located in: reports/$test_group/stats.txt
-              test_group=$(echo $stat | cut -f 2 -d/)
-              # Get failed, passed, skipped, etc. counters
-              failed=$(parse_stat $stat failed)
-              passed=$(parse_stat $stat passed)
-              deselected=$(parse_stat $stat deselected)
-              skipped=$(parse_stat $stat skipped)
-              warnings=$(parse_stat $stat warnings)
-              errors=$(parse_stat $stat errors)
-              echo "| $test_group | $errors | $failed | $deselected | $passed | $skipped |"
-            done
-          } >> $GITHUB_STEP_SUMMARY
-      - name: Print baseline difference
+          # The baseline of check-transformers.py as `class::test [flaky]` lines.
+          python - <<'EOF' > known_failures.txt
+          import ast
+          tree = ast.parse(open("torch-xpu-ops/.github/scripts/check-transformers.py").read())
+          cases = next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                       and any(getattr(t, "id", "") == "failing_cases" for t in n.targets))
+          for cls, tests in cases.items():
+              for name, meta in (tests or {}).items():
+                  print(f"{cls}::{name}{' flaky' if (meta or {}).get('flaky') else ''}")
+          EOF
+          # New failures already fail their tests shard; here they only go into the report.
+          python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
+            --known known_failures.txt --out ut-ci/check transformers/reports/*.xml || true
+          python torch-xpu-ops/.github/scripts/ut_results.py summary --title "Transformers UT Report" \
+            --checks ut-ci/check --out ut-ci/report
+          cat ut-ci/report/ut_report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload UT report
         if: ${{ ! cancelled() }}
-        run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml >> $GITHUB_STEP_SUMMARY || true
-      - name: Print failure lines
-        if: ${{ ! cancelled() }}
-        run: |
-          cd transformers
-          {
-            echo "### Failure lines"
-            echo "| Test group |File | Error | Comment |"
-            echo "| --- | --- | --- | --- |"
-            rm -rf _failures.txt
-            for failure in $(find reports -name failures_line.txt); do
-              # Each failure_line.txt is located in: reports/$test_group/failure_line.txt
-              test_group=$(echo $failure | cut -f2 -d/)
-              tail -n +2 $failure | sed "s/^/$test_group /" >> _failures.txt
-            done
-            # failures_line.txt file does not have test case information,
-            # so we can just sort the output and report uniq values
-            sort _failures.txt | uniq > _failures_uniq.txt
-            while read line; do
-              test_group=$(echo $line | cut -f1 -d" ")
-              file=$(echo $line | cut -f2 -d" " | sed "s/\(.*\):$/\1/")
-              error=$(echo $line | cut -f3 -d" " | sed "s/\(.*\):$/\1/")
-              # Failure comments often contain special characters which complicate
-              # parsing failure lines. But fortunately we know for sure where comments
-              # start. So we just output all contents starting from this position and
-              # wrap everything in <pre></pre> to avoid collisions with Markdown formatting.
-              comment="<pre>$(echo $line | cut -f4- -d' ' | sed 's/\(.*\):$/\1/')</pre>"
-              echo "| $test_group | $file | $error | $comment |"
-            done <_failures_uniq.txt
-          } >> $GITHUB_STEP_SUMMARY
+        uses: actions/upload-artifact@v7
+        with:
+          name: Transformers-UT-Report-${{ github.run_attempt }}
+          path: ut-ci
+          if-no-files-found: ignore
       - name: Print not implemented XPU backend ops
         if: ${{ ! cancelled() }}
         run: |
