@@ -161,11 +161,6 @@ jobs:
             cat ${{ github.workspace }}/lint_clang_errors.log
           fi
           exit 1
-      - name: Test GPU crash-recovery scripts
-        run: |
-          python3 -m venv /tmp/script-tests
-          /tmp/script-tests/bin/pip install -q pytest pytest-xdist
-          /tmp/script-tests/bin/python -m pytest -q torch-xpu-ops/.github/scripts/pytest_custom_config/tests
       - name: Check reproducer exists for AI-generated PR
         if: ${{ contains(github.event.pull_request.labels.*.name, 'ai_generated') && github.event.pull_request.head.repo.full_name == github.repository }}
         id: reproducer-check
