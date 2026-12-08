@@ -153,15 +153,6 @@ skip_dict = {
         "_tunableop_",
         "_tuning_tunableop_",
     ),
-    "test_matmul_cuda_xpu.py": None,
-    "test_meta_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::narrow_copy, aten::_histogramdd_bin_edges
-        "narrow_copy",
-        "histogramdd",
-        "_jiterator_",
-        # https://github.com/intel/torch-xpu-ops/issues/2285
-        "_efficient_attention_forward",
-    ),
     "test_nestedtensor_xpu.py": None,
     "test_nn_xpu.py": (
         # https://github.com/intel/torch-xpu-ops/issues/2531
@@ -413,6 +404,8 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_legacy_vmap.py": None,
     f"{PYTORCH_TEST_DIR}/test_masked.py": None,
     f"{PYTORCH_TEST_DIR}/test_maskedtensor.py": None,
+    f"{PYTORCH_TEST_DIR}/test_matmul_cuda.py": None,
+    f"{PYTORCH_TEST_DIR}/test_meta.py": None,
     f"{PYTORCH_TEST_DIR}/test_mkldnn.py": None,
     f"{PYTORCH_TEST_DIR}/test_modules.py": None,
     f"{PYTORCH_TEST_DIR}/test_multigpu.py": None,
