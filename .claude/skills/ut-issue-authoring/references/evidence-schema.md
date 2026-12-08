@@ -99,11 +99,14 @@ is a judgement.
   // `nights_checked` nightlies also had failures in that module, and where.
   // `runners` includes tonight's. `recurring` is true when at least one earlier
   // night failed there and the failing nights span two or more runners.
+  // `open_issues` are the open bot-filed issues whose `Cases:` still hold
+  // cases of the module, with how many.
   "module_history": [
     { "category": "op_ut", "module": "test.test_testing", "nights_checked": 5,
       "earlier_failing_nights": [{ "run_id": 12345000, "created_at": "2026-08-29",
                                    "runner": "bmg-test-02", "failures": 45 }],
-      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true }
+      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true,
+      "open_issues": [{ "number": 6123, "title": "[Bug Skip]: ...", "cases": 45 }] }
   ],
 
   // Per category, for the filing step's Reproduce section. A category missing

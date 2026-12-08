@@ -40,6 +40,7 @@ SKIP_FORM = Path(".github/ISSUE_TEMPLATE/dynamic-skip.yml")
 # machine-filed issue from a hand-written one.
 MARKER_VERSION = "v1"
 MARKER = "<!-- ut-auto-issue:{version}:run={run_id}:part={part}/{parts} -->"
+AUTO_ISSUE_MARK = MARKER.split("{", 1)[0]
 CASES_BEGIN = "<!-- cases:begin -->"
 CASES_END = "<!-- cases:end -->"
 
@@ -595,6 +596,50 @@ def comment(number: int, text: str) -> None:
         check=False)
 
 
+# --------------------------------------------------------------------------- #
+# Append to an open issue
+# --------------------------------------------------------------------------- #
+
+
+def append_target(draft: dict, cases: list[dict], evidence: dict) -> tuple[int, str]:
+    """The open issue the draft extends (0 for none), or why it cannot.
+
+    Only one the evidence lists for a module of these cases: appending mutes
+    the cases, so a number the analysis got wrong must not reach an unrelated
+    issue.
+    """
+    number = draft.get("existing_issue")
+    if not number:
+        return 0, ""
+    keys = {(c["category"], c["module"]) for c in cases}
+    listed = {issue["number"]
+              for record in evidence.get("module_history", [])
+              if (record["category"], record["module"]) in keys
+              for issue in record.get("open_issues", [])}
+    if number not in listed:
+        return 0, (f"`existing_issue` #{number} is not an open auto-filed issue "
+                   "holding cases of this group's modules")
+    return int(number), ""
+
+
+def read_issue(number: int) -> dict:
+    return json.loads(run(["gh", "api", f"repos/{REPO}/issues/{number}"]))
+
+
+def with_cases(body: str, lines: list[str]) -> str:
+    """`body` with `lines` added to its `Cases:` block, keeping the blank line
+    that ends the block for its parsers (see cases_section)."""
+    end = body.find(CASES_END)
+    return f"{body[:end].rstrip()}\n" + "\n".join(lines) + f"\n\n{body[end:]}"
+
+
+def edit_body(number: int, body: str, work: Path) -> None:
+    path = work / "body.md"
+    path.write_text(body, encoding="utf-8")
+    run(["gh", "api", "-X", "PATCH", f"repos/{REPO}/issues/{number}",
+         "-F", f"body=@{path}"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-dir", required=True)
@@ -615,8 +660,8 @@ def main() -> int:
     work = Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
     report = {"run_id": run_json["run_id"], "dry_run": args.dry_run,
-              "created": [], "skipped": [], "rejected": [], "misquoted": [],
-              "reproduce_dropped": [], "unplaced": []}
+              "created": [], "appended": [], "skipped": [], "rejected": [],
+              "misquoted": [], "reproduce_dropped": [], "unplaced": []}
     report_dir = Path(args.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
@@ -684,6 +729,45 @@ def main() -> int:
                  "reason": f"all {len(placed)} case(s) are already muted by an "
                            f"open issue, e.g. #{muted[placed[0]['line']]}"})
             continue
+
+        target, problem = append_target(draft, cases, evidence)
+        if problem:
+            report["rejected"].append({"draft": name, "reason": problem})
+            warn(f"draft {name} not filed: {problem}")
+            continue
+        continues = 0
+        if target:
+            issue = read_issue(target)
+            body = issue.get("body") or ""
+            if (issue.get("state") != "open" or AUTO_ISSUE_MARK not in body
+                    or CASES_END not in body):
+                problem = f"#{target} is no longer an open auto-filed issue"
+                report["rejected"].append({"draft": name, "reason": problem})
+                warn(f"draft {name} not filed: {problem}")
+                continue
+            lines = [c["line"] for c in cases]
+            extended = with_cases(body, lines)
+            if (len(parse_cases_block(body)) + len(lines) <= MAX_CASES_PER_ISSUE
+                    and len(extended) <= SAFE_BODY_LIMIT):
+                if args.dry_run:
+                    preview = report_dir / "drafts"
+                    preview.mkdir(parents=True, exist_ok=True)
+                    (preview / f"{name}-append-{target}.md").write_text(
+                        extended, encoding="utf-8")
+                else:
+                    edit_body(target, extended, work)
+                    comment(target,
+                            f"Nightly run `{run_json['run_id']}` failed "
+                            f"{len(lines)} more case(s) with the same root "
+                            "cause; they are added to `Cases:`.")
+                report["appended"].append(
+                    {"draft": name, "issue": target, "cases": len(lines)})
+                for line in lines:
+                    muted[line] = target
+                created.append((draft, [target]))
+                continue
+            continues = target
+
         if len(report["created"]) >= MAX_ISSUES_PER_RUN:
             report["skipped"].append(
                 {"draft": name,
@@ -756,6 +840,13 @@ def main() -> int:
                 muted[case["line"]] = number
         if placed:
             report["created"][-1]["already_muted"] = len(placed)
+        if continues:
+            report["created"][-1]["continues"] = continues
+            if not args.dry_run:
+                comment(numbers[0], f"Continues #{continues}, whose `Cases:` "
+                        "block has no room for more.")
+                comment(continues, f"Further cases of this root cause are "
+                        f"in #{numbers[0]}.")
         created.append((draft, numbers))
 
     if not args.dry_run:
@@ -796,6 +887,9 @@ def finish(report: dict, report_dir: Path) -> int:
             for c in report["created"]
         ]
         lines.append("")
+    for item in report.get("appended", []):
+        lines.append(f"- Appended {item['cases']} case(s) of `{item['draft']}` "
+                     f"to #{item['issue']}")
     for item in report["skipped"]:
         lines.append(f"- Not filed, `{item['draft']}`: {item['reason']}")
     for item in report["rejected"]:

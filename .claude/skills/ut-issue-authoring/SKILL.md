@@ -61,6 +61,7 @@ GitHub access.
       // `tracebacks`. Omit when the case has no entry there.
       "traceback": ["Traceback (most recent call last):", "..."],
       "reproduce": "python -m pytest -sv pytorch/test/foo/test_bar.py::TestBar::test_baz",  // see Reproduce
+      "existing_issue": 6123, // optional: append to this open issue instead, see below
       "related": ["g2"]        // drafts sharing this root cause, if any
     }
   ],
@@ -160,6 +161,20 @@ than one runner, so it follows the code, not a machine - whatever the message,
 worker crashes and OOM-kills included. File it, and keep it filed when
 withdrawing the rest of its UT job. Say in the summary since when and on which
 runners it has failed.
+
+## When an open issue already tracks the root cause
+
+The cases a fault hits can differ from night to night - a worker killed under
+whichever tests it was running - so tonight's may be new lines for a bug an
+open issue already tracks. `module_history[].open_issues` lists, per failing
+module, the open bot-filed issues that still hold cases of it. When one is the
+same root cause as a group - same failure, judged from its title and your
+tracebacks, not merely the same module - set `existing_issue` to its number:
+the filing step adds the group's cases to that issue's `Cases:` instead of
+opening another. A module such as `test_ops_xpu` holds many unrelated bugs, so
+sharing it settles nothing. Only a number listed for one of the group's
+modules is accepted; any other rejects the draft. Still write `title_text` and
+`summary`: they are used if that issue has no room left.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will

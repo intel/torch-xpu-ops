@@ -21,6 +21,7 @@ Run by hand against a past nightly to see what it collected:
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import hashlib
 import json
@@ -33,6 +34,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ut_create_issues import DEDUP_LABELS, parse_cases_block
 from ut_results import EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
@@ -87,6 +89,8 @@ HEALTH_RATIO = 0.95
 MAX_MODULE_GONE_ISSUES = 3
 # Earlier nightlies read for whether a failing module failed there too.
 HISTORY_NIGHTS = 5
+# In every body ut_create_issues.py files, and in no hand-written one.
+AUTO_ISSUE_MARK = "<!-- ut-auto-issue:"
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
 UT_JOB_CATEGORIES = {
@@ -746,8 +750,40 @@ def reference_module_counts(run_id: int, ut_job: str, categories: list[str],
     return found
 
 
+def open_auto_issues() -> dict[tuple[str, str], list[dict]]:
+    """Per (category, module), the open bot-filed issues whose `Cases:` still
+    hold cases of it: where a new failure there may already be tracked."""
+    by_module: dict[tuple[str, str], list[dict]] = {}
+    seen: set[str] = set()
+    for label in DEDUP_LABELS:
+        rows = gh_tsv(
+            f"repos/{REPO}/issues?state=open&labels={label}&per_page=100",
+            ".[] | select(.pull_request == null) | [(.number|tostring), "
+            '(.title | @base64), (.body // "" | @base64)] | @tsv',
+        )
+        for row in rows:
+            if len(row) < 3 or row[0] in seen:
+                continue
+            seen.add(row[0])
+            body = base64.b64decode(row[2]).decode("utf-8", errors="replace")
+            if AUTO_ISSUE_MARK not in body:
+                continue
+            title = base64.b64decode(row[1]).decode("utf-8", errors="replace")
+            counts: dict[tuple[str, str], int] = {}
+            for line in parse_cases_block(body):
+                case = case_from_line(line)
+                if case and case.module:
+                    key = (case.category, case.module)
+                    counts[key] = counts.get(key, 0) + 1
+            for key, n in counts.items():
+                by_module.setdefault(key, []).append(
+                    {"number": int(row[0]), "title": title, "cases": n})
+    return by_module
+
+
 def module_history(run_id: int, cases: list[Case], work: Path,
-                   current: RunInfo) -> list[dict]:
+                   current: RunInfo,
+                   open_issues: dict[tuple[str, str], list[dict]]) -> list[dict]:
     """Per failing (category, module), which of the last HISTORY_NIGHTS
     nightlies also had failures in it, and on which runner.
 
@@ -796,6 +832,7 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                 "earlier_failing_nights": nights,
                 "runners": sorted(runners),
                 "recurring": bool(nights) and len(runners) >= 2,
+                "open_issues": open_issues.get((category, module), []),
             })
     recurring = [r for r in records if r["recurring"]]
     if recurring:
@@ -1202,7 +1239,8 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         if entry:
             reproduce[category] = entry
 
-    history = module_history(args.run_id, cases, work, current)
+    history = module_history(args.run_id, cases, work, current,
+                             open_auto_issues())
 
     return Evidence(
         run=current, cases=cases, classification=classification,
