@@ -34,7 +34,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ut_create_issues import DEDUP_LABELS, parse_cases_block
+from ut_create_issues import AUTO_ISSUE_MARK, DEDUP_LABELS, parse_cases_block
 from ut_results import EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
@@ -89,8 +89,6 @@ HEALTH_RATIO = 0.95
 MAX_MODULE_GONE_ISSUES = 3
 # Earlier nightlies read for whether a failing module failed there too.
 HISTORY_NIGHTS = 5
-# In every body ut_create_issues.py files, and in no hand-written one.
-AUTO_ISSUE_MARK = "<!-- ut-auto-issue:"
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
 UT_JOB_CATEGORIES = {
@@ -756,11 +754,16 @@ def open_auto_issues() -> dict[tuple[str, str], list[dict]]:
     by_module: dict[tuple[str, str], list[dict]] = {}
     seen: set[str] = set()
     for label in DEDUP_LABELS:
-        rows = gh_tsv(
-            f"repos/{REPO}/issues?state=open&labels={label}&per_page=100",
-            ".[] | select(.pull_request == null) | [(.number|tostring), "
-            '(.title | @base64), (.body // "" | @base64)] | @tsv',
-        )
+        path = f"repos/{REPO}/issues?state=open&labels={label}&per_page=100"
+        jq = (".[] | select(.pull_request == null) | [(.number|tostring), "
+              '(.title | @base64), (.body // "" | @base64)] | @tsv')
+        try:
+            out = run(["gh", "api", "--paginate", path, "-q", jq])
+        except RuntimeError as exc:
+            warn(f"could not list open issues labelled {label}, so none of them "
+                 f"is offered as existing_issue: {exc}")
+            continue
+        rows = [line.split("\t") for line in out.splitlines() if line.strip()]
         for row in rows:
             if len(row) < 3 or row[0] in seen:
                 continue
@@ -785,10 +788,12 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                    current: RunInfo,
                    open_issues: dict[tuple[str, str], list[dict]]) -> list[dict]:
     """Per failing (category, module), which of the last HISTORY_NIGHTS
-    nightlies also had failures in it, and on which runner.
+    nightlies also had new failures in it, and on which runner.
 
     On any one night a fault that follows the code looks the same as a bad
-    runner; only the nights before can tell them apart.
+    runner; only the nights before can tell them apart. New failures only:
+    failures_<category>.log also holds those an open issue already tracks,
+    which would make every module with a known failure look recurring.
     """
     wanted: dict[str, set[tuple[str, str]]] = {}
     for case in cases:
@@ -808,17 +813,21 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                 continue
             read += 1
             runner = job_runner(resolve_jobs(cand_id), ut_job)
-            for category in sorted({cat for cat, _ in keys}):
-                failing = module_counts(set(read_lines(
-                    find_file(dest, f"failures_{category}.log"))))
-                for cat, module in keys:
-                    if cat == category and failing.get(module):
-                        past[(cat, module)].append({
-                            "run_id": cand_id,
-                            "created_at": cand["createdAt"][:10],
-                            "runner": runner,
-                            "failures": failing[module],
-                        })
+            new = [case_from_line(line) for line in
+                   read_lines(find_file(dest, "new_failures.txt"))]
+            failing: dict[tuple[str, str], int] = {}
+            for case in new:
+                if case and case.module:
+                    key = (case.category, case.module)
+                    failing[key] = failing.get(key, 0) + 1
+            for key in keys:
+                if failing.get(key):
+                    past[key].append({
+                        "run_id": cand_id,
+                        "created_at": cand["createdAt"][:10],
+                        "runner": runner,
+                        "failures": failing[key],
+                    })
             shutil.rmtree(dest, ignore_errors=True)
         tonight = current.runners.get(ut_job, "")
         for (category, module), nights in sorted(past.items()):
@@ -836,8 +845,8 @@ def module_history(run_id: int, cases: list[Case], work: Path,
             })
     recurring = [r for r in records if r["recurring"]]
     if recurring:
-        print(f"note: {len(recurring)} failing module(s) also failed on earlier "
-              "nightlies, on more than one runner: "
+        print(f"note: {len(recurring)} failing module(s) also had new failures "
+              "on earlier nightlies, on more than one runner: "
               + ", ".join(f"{r['category']}/{r['module']}" for r in recurring))
     return records
 

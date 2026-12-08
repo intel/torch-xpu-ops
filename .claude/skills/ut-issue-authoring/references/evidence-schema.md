@@ -36,7 +36,7 @@ is a judgement.
     "report": {
       // Anything but `complete` means the category was below its expected case
       // count. Its failures were dropped only in `shrunk_modules`, the modules
-      // under 95% of their cases in `reference_run`.
+      // under 95% of their cases in `reference_run`, collection errors kept.
       "categories": [{ "category": "op_ut", "state": "complete",
                        "actual": 178102, "expected": 178548 }],
       "skipped_ut_jobs": [],
@@ -78,7 +78,9 @@ is a judgement.
     "test_file": "test_ops_xpu.py",
     "module": "test_ops_xpu",
     // A test *file* that would not import. Such a row stands in for every case
-    // in the file and never shares a group with a real case.
+    // in the file and never shares a group with a real case. One whose message
+    // starts `no case of this module ran` is synthesized: a module of a
+    // truncated category that ran nothing and recorded no error.
     "is_collection_error": false,
     "message": "RuntimeError: ...",   // the last line of the traceback
     // Exact set membership against the baseline. Not yours to question,
@@ -95,10 +97,11 @@ is a judgement.
       "baseline_passed": 412, "baseline_run": 12345000 }
   ],
 
-  // One per (category, module) with a failure tonight: which of the last
-  // `nights_checked` nightlies also had failures in that module, and where.
-  // `runners` includes tonight's. `recurring` is true when at least one earlier
-  // night failed there and the failing nights span two or more runners.
+  // One per (category, module) with a new failure tonight: which of the last
+  // `nights_checked` nightlies also had new failures - ones no open issue
+  // tracked - in that module, and where. `runners` includes tonight's.
+  // `recurring` is true when at least one earlier night did and the failing
+  // nights span two or more runners.
   // `open_issues` are the open bot-filed issues whose `Cases:` still hold
   // cases of the module, with how many.
   "module_history": [
