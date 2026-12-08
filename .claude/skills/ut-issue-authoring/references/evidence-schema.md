@@ -34,9 +34,9 @@ is a judgement.
     },
 
     "report": {
-      // Anything but `complete` means the category was truncated and its
-      // failures were dropped during collection: a statement about the machine
-      // rather than about the code.
+      // Anything but `complete` means the category was below its expected case
+      // count. Its failures were dropped only in `shrunk_modules`, the modules
+      // under 95% of their cases in `reference_run`.
       "categories": [{ "category": "op_ut", "state": "complete",
                        "actual": 178102, "expected": 178548 }],
       "skipped_ut_jobs": [],
@@ -93,6 +93,17 @@ is a judgement.
     { "line": "op_ut,,test_foo_xpu", "category": "op_ut",
       "module": "test_foo_xpu", "state": "was passing",
       "baseline_passed": 412, "baseline_run": 12345000 }
+  ],
+
+  // One per (category, module) with a failure tonight: which of the last
+  // `nights_checked` nightlies also had failures in that module, and where.
+  // `runners` includes tonight's. `recurring` is true when at least one earlier
+  // night failed there and the failing nights span two or more runners.
+  "module_history": [
+    { "category": "op_ut", "module": "test.test_testing", "nights_checked": 5,
+      "earlier_failing_nights": [{ "run_id": 12345000, "created_at": "2026-08-29",
+                                   "runner": "bmg-test-02", "failures": 45 }],
+      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true }
   ],
 
   // Per category, for the filing step's Reproduce section. A category missing

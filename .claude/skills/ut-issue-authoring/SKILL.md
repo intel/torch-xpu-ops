@@ -154,6 +154,13 @@ fell off the bus. What does separate them:
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
 
+**A recurring module is never a machine fault.** When `module_history` marks a
+group's module `recurring: true`, it failed on earlier nightlies too, on more
+than one runner, so it follows the code, not a machine - whatever the message,
+worker crashes and OOM-kills included. File it, and keep it filed when
+withdrawing the rest of its UT job. Say in the summary since when and on which
+runners it has failed.
+
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
 clear itself is not. **When the evidence does not settle it, do not file.**

@@ -85,6 +85,8 @@ HEALTH_RATIO = 0.95
 # Most modules per truncated category filed as synthesized whole-module rows;
 # past it none are, and shrunk_modules in the report still lists them all.
 MAX_MODULE_GONE_ISSUES = 3
+# Earlier nightlies read for whether a failing module failed there too.
+HISTORY_NIGHTS = 5
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
 UT_JOB_CATEGORIES = {
@@ -237,6 +239,7 @@ class Evidence:
     ut_job_health: dict[str, dict]
     gates: dict[str, bool]
     report: dict = field(default_factory=dict)
+    history: list[dict] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -252,6 +255,7 @@ def case_digest(lines) -> str:
 # --------------------------------------------------------------------------- #
 
 
+@functools.cache
 def list_artifacts(run_id: int) -> list[tuple[str, bool]]:
     rows = gh_tsv(
         f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100",
@@ -413,6 +417,7 @@ def parse_failure_csv(path: Path | None) -> list[Case]:
     return cases
 
 
+@functools.cache
 def resolve_jobs(run_id: int) -> list[tuple[int, str, str, str]]:
     rows = gh_tsv(
         f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100",
@@ -739,6 +744,65 @@ def reference_module_counts(run_id: int, ut_job: str, categories: list[str],
                 pending.discard(category)
         shutil.rmtree(dest, ignore_errors=True)
     return found
+
+
+def module_history(run_id: int, cases: list[Case], work: Path,
+                   current: RunInfo) -> list[dict]:
+    """Per failing (category, module), which of the last HISTORY_NIGHTS
+    nightlies also had failures in it, and on which runner.
+
+    On any one night a fault that follows the code looks the same as a bad
+    runner; only the nights before can tell them apart.
+    """
+    wanted: dict[str, set[tuple[str, str]]] = {}
+    for case in cases:
+        if case.module:
+            wanted.setdefault(case.ut_job, set()).add((case.category, case.module))
+    records = []
+    for ut_job, keys in sorted(wanted.items()):
+        past: dict[tuple[str, str], list[dict]] = {key: [] for key in keys}
+        read = 0
+        for cand in baseline_candidates(run_id):
+            if read >= HISTORY_NIGHTS:
+                break
+            cand_id = int(cand["databaseId"])
+            artifact = pick_artifact(list_artifacts(cand_id), "UT-Check", ut_job)
+            dest = work / f"history-{cand_id}-{ut_job}"
+            if artifact is None or not download(cand_id, artifact, dest):
+                continue
+            read += 1
+            runner = job_runner(resolve_jobs(cand_id), ut_job)
+            for category in sorted({cat for cat, _ in keys}):
+                failing = module_counts(set(read_lines(
+                    find_file(dest, f"failures_{category}.log"))))
+                for cat, module in keys:
+                    if cat == category and failing.get(module):
+                        past[(cat, module)].append({
+                            "run_id": cand_id,
+                            "created_at": cand["createdAt"][:10],
+                            "runner": runner,
+                            "failures": failing[module],
+                        })
+            shutil.rmtree(dest, ignore_errors=True)
+        tonight = current.runners.get(ut_job, "")
+        for (category, module), nights in sorted(past.items()):
+            runners = {n["runner"] for n in nights if n["runner"]}
+            if tonight:
+                runners.add(tonight)
+            records.append({
+                "category": category,
+                "module": module,
+                "nights_checked": read,
+                "earlier_failing_nights": nights,
+                "runners": sorted(runners),
+                "recurring": bool(nights) and len(runners) >= 2,
+            })
+    recurring = [r for r in records if r["recurring"]]
+    if recurring:
+        print(f"note: {len(recurring)} failing module(s) also failed on earlier "
+              "nightlies, on more than one runner: "
+              + ", ".join(f"{r['category']}/{r['module']}" for r in recurring))
+    return records
 
 
 # --------------------------------------------------------------------------- #
@@ -1138,12 +1202,14 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         if entry:
             reproduce[category] = entry
 
+    history = module_history(args.run_id, cases, work, current)
+
     return Evidence(
         run=current, cases=cases, classification=classification,
         cls_reason=cls_reason, collection_context=context,
         baselines={cat: b.meta for cat, b in baselines.items()},
         tracebacks=tracebacks, reproduce=reproduce, ut_job_health=ut_job_health,
-        gates=gates, report=carried_report(report),
+        gates=gates, report=carried_report(report), history=history,
     )
 
 
@@ -1204,6 +1270,7 @@ def emit_evidence(evidence: Evidence, out: Path) -> None:
             for c in evidence.cases
         ],
         "collection_context": list(evidence.collection_context.values()),
+        "module_history": evidence.history,
         "reproduce": evidence.reproduce,
         "tracebacks": evidence.tracebacks,
     })
