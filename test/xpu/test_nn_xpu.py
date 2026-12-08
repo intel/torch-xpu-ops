@@ -1489,6 +1489,229 @@ def _test_batch_norm_backward_reduce_dispatch_boundaries(self, device):
                         )
 
 
+@onlyAccelerator
+@skipMPS
+def _test_batchnorm_nchw_backward_channel_tiles(self, device):
+    cases = (
+        ((8, 33, 7, 7), torch.float32, False),
+        ((5, 30, 6, 6), torch.float16, False),
+        ((3, 8, 33, 33), torch.float32, False),
+        ((8, 257, 7, 7), torch.float32, False),
+        ((8, 258, 7, 7), torch.float16, False),
+        ((8, 258, 7, 7), torch.bfloat16, False),
+        ((256, 1280, 7, 7), torch.bfloat16, False),
+        # N == 1 (1, C, L) input: the work-group size follows N * HW.
+        ((1, 128, 1152), torch.bfloat16, False),
+        ((1, 384, 576), torch.bfloat16, False),
+        ((1, 1536, 384), torch.bfloat16, False),
+        ((1, 1536, 1536), torch.bfloat16, False),
+        ((1, 3072, 1536), torch.bfloat16, False),
+        ((1, 384, 576), torch.float16, False),
+        ((1, 512, 256), torch.float32, False),
+        # Small N and a few channels.
+        ((2, 256, 24, 24), torch.bfloat16, False),
+        ((1, 7, 1152), torch.bfloat16, False),
+        ((8, 257, 7, 7), torch.float32, True),
+    )
+    for size, dtype, strided_stats in cases:
+        with self.subTest(size=size, dtype=dtype, strided_stats=strided_stats):
+            generator = torch.Generator().manual_seed(0)
+            x = torch.randn(size, dtype=dtype, generator=generator)
+            grad = torch.randn(size, dtype=dtype, generator=generator)
+            stats_size = size[1] * (2 if strided_stats else 1)
+            weight_base = torch.randn(
+                stats_size, dtype=torch.float32, generator=generator
+            )
+            mean_base = torch.randn(
+                stats_size, dtype=torch.float32, generator=generator
+            )
+            invstd_base = torch.rand(
+                stats_size, dtype=torch.float32, generator=generator
+            )
+            weight = weight_base[::2] if strided_stats else weight_base
+            mean = mean_base[::2] if strided_stats else mean_base
+            invstd = (invstd_base[::2] if strided_stats else invstd_base) + 0.5
+
+            def to_xpu(value):
+                # Preserve the stride: copying a sliced CPU tensor to XPU
+                # can materialize it as a contiguous tensor.
+                if strided_stats:
+                    base = torch.empty(size[1] * 2, dtype=value.dtype, device=device)
+                    base[::2].copy_(value)
+                    return base[::2]
+                return value.to(device)
+
+            weight_xpu = to_xpu(weight)
+            mean_xpu = to_xpu(mean)
+            invstd_xpu = to_xpu(invstd)
+            if strided_stats:
+                self.assertEqual(weight_xpu.stride(), (2,))
+                self.assertEqual(mean_xpu.stride(), (2,))
+                self.assertEqual(invstd_xpu.stride(), (2,))
+
+            x_xpu = x.to(device)
+            grad_xpu = grad.to(device)
+            running_mean = torch.zeros_like(weight)
+            running_var = torch.ones_like(weight)
+            args = (True, 1e-5, [True, True, True])
+            expected = torch.ops.aten.native_batch_norm_backward(
+                grad, x, weight, running_mean, running_var, mean, invstd, *args
+            )
+            actual = torch.ops.aten.native_batch_norm_backward(
+                grad_xpu,
+                x_xpu,
+                weight_xpu,
+                running_mean.to(device),
+                running_var.to(device),
+                mean_xpu,
+                invstd_xpu,
+                *args,
+            )
+            for result, reference in zip(actual, expected):
+                tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+                self.assertEqual(
+                    result.cpu(),
+                    reference,
+                    atol=tol,
+                    rtol=tol,
+                    exact_dtype=False,
+                )
+
+
+@onlyAccelerator
+@skipMPS
+def _test_batchnorm_nchw_backward_channel_tiles_variants(self, device):
+    # (size, dtype, weight, output_mask, misaligned input/grad_output).
+    # weight is True, False (None) or "empty" (a defined (0,) tensor, which
+    # the kernels treat as no weight). Without a weight only grad_input can
+    # be requested.
+    cases = (
+        ((8, 258, 7, 7), torch.float32, "empty", (True, False, False), ()),
+        ((1, 384, 576), torch.bfloat16, "empty", (True, False, False), ()),
+        # Many small channels: several tiles per work-group with a partial
+        # last tile (C is not a multiple of any C_TILE > 1).
+        ((1, 4099, 3, 3), torch.float32, True, (True, True, True), ()),
+        ((2, 4098, 3, 3), torch.bfloat16, True, (True, True, True), ()),
+        ((1, 4099, 9), torch.float16, False, (True, False, False), ()),
+        ((8, 258, 7, 7), torch.float16, False, (True, False, False), ()),
+        ((1, 384, 576), torch.bfloat16, False, (True, False, False), ()),
+        ((8, 257, 7, 7), torch.float32, False, (True, False, False), ()),
+        ((8, 258, 7, 7), torch.float16, True, (True, False, True), ()),
+        ((8, 258, 7, 7), torch.bfloat16, True, (True, True, False), ()),
+        ((1, 384, 576), torch.bfloat16, True, (False, True, True), ()),
+        ((8, 258, 7, 7), torch.float16, True, (True, False, False), ()),
+        ((8, 258, 7, 7), torch.float16, True, (True, True, True), ("input",)),
+        (
+            (8, 258, 7, 7),
+            torch.bfloat16,
+            True,
+            (True, True, True),
+            ("input", "grad_output"),
+        ),
+        ((1, 384, 576), torch.float16, True, (True, True, True), ("grad_output",)),
+    )
+
+    def misaligned_xpu(value):
+        # Offset the data pointer by one element so that vec2 accesses to
+        # 16-bit inputs are misaligned.
+        base = torch.empty(value.numel() + 1, dtype=value.dtype, device=device)
+        out = base[1:].view(value.shape)
+        out.copy_(value)
+        self.assertEqual(out.data_ptr() % 4, 2)
+        self.assertTrue(out.is_contiguous())
+        return out
+
+    for size, dtype, has_weight, mask, misaligned in cases:
+        with self.subTest(
+            size=size,
+            dtype=dtype,
+            has_weight=has_weight,
+            mask=mask,
+            misaligned=misaligned,
+        ):
+            generator = torch.Generator().manual_seed(0)
+            x = torch.randn(size, dtype=dtype, generator=generator)
+            grad = torch.randn(size, dtype=dtype, generator=generator)
+            weight = (
+                torch.randn(size[1], dtype=torch.float32, generator=generator)
+                if has_weight is True
+                else None
+            )
+            mean = torch.randn(size[1], dtype=torch.float32, generator=generator)
+            invstd = torch.rand(size[1], dtype=torch.float32, generator=generator) + 0.5
+            running_mean = torch.zeros(size[1], dtype=torch.float32)
+            running_var = torch.ones(size[1], dtype=torch.float32)
+            args = (True, 1e-5, list(mask))
+            expected = torch.ops.aten.native_batch_norm_backward(
+                grad, x, weight, running_mean, running_var, mean, invstd, *args
+            )
+            x_xpu = misaligned_xpu(x) if "input" in misaligned else x.to(device)
+            grad_xpu = (
+                misaligned_xpu(grad) if "grad_output" in misaligned else grad.to(device)
+            )
+            actual = torch.ops.aten.native_batch_norm_backward(
+                grad_xpu,
+                x_xpu,
+                weight.to(device)
+                if has_weight is True
+                else (torch.empty(0, device=device) if has_weight else None),
+                running_mean.to(device),
+                running_var.to(device),
+                mean.to(device),
+                invstd.to(device),
+                *args,
+            )
+            tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+            for requested, result, reference in zip(mask, actual, expected):
+                if requested:
+                    self.assertEqual(
+                        result.cpu(),
+                        reference,
+                        atol=tol,
+                        rtol=tol,
+                        exact_dtype=False,
+                    )
+
+
+@onlyAccelerator
+@skipMPS
+def _test_batchnorm_nchw_backward_fused_multi_channel(self, device):
+    # Eval-mode backward runs the fused kernels, which cap the work-group
+    # count and loop over several channels per work-group when C is large.
+    for size, dtype in (
+        ((4, 1030, 7, 7), torch.float32),
+        ((4, 1030, 7, 7), torch.bfloat16),
+        ((2, 2050, 16), torch.float16),
+    ):
+        with self.subTest(size=size, dtype=dtype):
+            generator = torch.Generator().manual_seed(0)
+            x = torch.randn(size, dtype=dtype, generator=generator)
+            grad = torch.randn(size, dtype=dtype, generator=generator)
+            C = size[1]
+            weight = torch.randn(C, dtype=torch.float32, generator=generator)
+            running_mean = torch.randn(C, dtype=torch.float32, generator=generator)
+            running_var = torch.rand(C, dtype=torch.float32, generator=generator) + 0.5
+            args = (False, 1e-5, [True, True, True])
+            expected = torch.ops.aten.native_batch_norm_backward(
+                grad, x, weight, running_mean, running_var, None, None, *args
+            )
+            actual = torch.ops.aten.native_batch_norm_backward(
+                grad.to(device),
+                x.to(device),
+                weight.to(device),
+                running_mean.to(device),
+                running_var.to(device),
+                None,
+                None,
+                *args,
+            )
+            tol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+            for result, reference in zip(actual, expected):
+                self.assertEqual(
+                    result.cpu(), reference, atol=tol, rtol=tol, exact_dtype=False
+                )
+
+
 TestNNDeviceType.test_batch_norm_channels_last_stats_accuracy = (
     _test_batch_norm_channels_last_stats_accuracy
 )
@@ -1497,6 +1720,15 @@ TestNNDeviceType.test_batch_norm_backward_channels_last = (
 )
 TestNNDeviceType.test_batch_norm_backward_reduce_dispatch_boundaries = (
     _test_batch_norm_backward_reduce_dispatch_boundaries
+)
+TestNNDeviceType.test_batchnorm_nchw_backward_channel_tiles = (
+    _test_batchnorm_nchw_backward_channel_tiles
+)
+TestNNDeviceType.test_batchnorm_nchw_backward_channel_tiles_variants = (
+    _test_batchnorm_nchw_backward_channel_tiles_variants
+)
+TestNNDeviceType.test_batchnorm_nchw_backward_fused_multi_channel = (
+    _test_batchnorm_nchw_backward_fused_multi_channel
 )
 
 
