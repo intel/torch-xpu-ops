@@ -89,6 +89,16 @@ HEALTH_RATIO = 0.95
 MAX_MODULE_GONE_ISSUES = 3
 # Earlier nightlies read for whether a failing module failed there too.
 HISTORY_NIGHTS = 5
+# Failure messages that read like a machine fault, by kind. Only these get a
+# history: anything else an open issue tracks after its first night.
+MACHINE_SIGNATURES = (
+    ("worker_crash", re.compile(
+        r"worker '?gw\d+'? (?:crashed|died unexpectedly|terminated)", re.I)),
+    ("device_lost", re.compile(r"DEVICE_LOST", re.I)),
+    ("out_of_memory", re.compile(r"out of memory", re.I)),
+    ("native_api", re.compile(r"Native API failed", re.I)),
+    ("hang", re.compile(r"Test hung|timed out|Timeout >", re.I)),
+)
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
 UT_JOB_CATEGORIES = {
@@ -242,6 +252,7 @@ class Evidence:
     gates: dict[str, bool]
     report: dict = field(default_factory=dict)
     history: list[dict] = field(default_factory=list)
+    open_issues: list[dict] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -784,24 +795,33 @@ def open_auto_issues() -> dict[tuple[str, str], list[dict]]:
     return by_module
 
 
+def machine_signature(message: str) -> str:
+    """The kind of machine-like failure `message` is, or "" for any other."""
+    for name, pattern in MACHINE_SIGNATURES:
+        if pattern.search(message):
+            return name
+    return ""
+
+
 def module_history(run_id: int, cases: list[Case], work: Path,
-                   current: RunInfo,
-                   open_issues: dict[tuple[str, str], list[dict]]) -> list[dict]:
-    """Per failing (category, module), which of the last HISTORY_NIGHTS
-    nightlies also had new failures in it, and on which runner.
+                   current: RunInfo) -> list[dict]:
+    """Per (category, module, machine_signature) failing tonight, which of the
+    last HISTORY_NIGHTS nightlies had new failures of that kind there, and on
+    which runner.
 
     On any one night a fault that follows the code looks the same as a bad
     runner; only the nights before can tell them apart. New failures only:
-    failures_<category>.log also holds those an open issue already tracks,
-    which would make every module with a known failure look recurring.
+    failures_<category>.log also holds those an open issue already tracks.
     """
-    wanted: dict[str, set[tuple[str, str]]] = {}
+    wanted: dict[str, set[tuple[str, str, str]]] = {}
     for case in cases:
-        if case.module:
-            wanted.setdefault(case.ut_job, set()).add((case.category, case.module))
+        sig = machine_signature(case.message)
+        if case.module and sig:
+            wanted.setdefault(case.ut_job, set()).add(
+                (case.category, case.module, sig))
     records = []
     for ut_job, keys in sorted(wanted.items()):
-        past: dict[tuple[str, str], list[dict]] = {key: [] for key in keys}
+        past: dict[tuple[str, str, str], list[dict]] = {key: [] for key in keys}
         read = 0
         for cand in baseline_candidates(run_id):
             if read >= HISTORY_NIGHTS:
@@ -813,13 +833,10 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                 continue
             read += 1
             runner = job_runner(resolve_jobs(cand_id), ut_job)
-            new = [case_from_line(line) for line in
-                   read_lines(find_file(dest, "new_failures.txt"))]
-            failing: dict[tuple[str, str], int] = {}
-            for case in new:
-                if case and case.module:
-                    key = (case.category, case.module)
-                    failing[key] = failing.get(key, 0) + 1
+            failing: dict[tuple[str, str, str], int] = {}
+            for case in parse_failure_csv(find_file(dest, "new_failures.csv")):
+                key = (case.category, case.module, machine_signature(case.message))
+                failing[key] = failing.get(key, 0) + 1
             for key in keys:
                 if failing.get(key):
                     past[key].append({
@@ -830,24 +847,25 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                     })
             shutil.rmtree(dest, ignore_errors=True)
         tonight = current.runners.get(ut_job, "")
-        for (category, module), nights in sorted(past.items()):
+        for (category, module, sig), nights in sorted(past.items()):
             runners = {n["runner"] for n in nights if n["runner"]}
             if tonight:
                 runners.add(tonight)
             records.append({
                 "category": category,
                 "module": module,
+                "signature": sig,
                 "nights_checked": read,
                 "earlier_failing_nights": nights,
                 "runners": sorted(runners),
                 "recurring": bool(nights) and len(runners) >= 2,
-                "open_issues": open_issues.get((category, module), []),
             })
     recurring = [r for r in records if r["recurring"]]
     if recurring:
-        print(f"note: {len(recurring)} failing module(s) also had new failures "
-              "on earlier nightlies, on more than one runner: "
-              + ", ".join(f"{r['category']}/{r['module']}" for r in recurring))
+        print(f"note: {len(recurring)} machine-like failure kind(s) also hit the "
+              "same module on earlier nightlies, on more than one runner: "
+              + ", ".join(f"{r['category']}/{r['module']}/{r['signature']}"
+                          for r in recurring))
     return records
 
 
@@ -1248,8 +1266,13 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         if entry:
             reproduce[category] = entry
 
-    history = module_history(args.run_id, cases, work, current,
-                             open_auto_issues())
+    history = module_history(args.run_id, cases, work, current)
+    tracked = open_auto_issues()
+    open_issues = [
+        {"category": category, "module": module, "issues": tracked[(category, module)]}
+        for category, module in sorted({(c.category, c.module) for c in cases})
+        if (category, module) in tracked
+    ]
 
     return Evidence(
         run=current, cases=cases, classification=classification,
@@ -1257,6 +1280,7 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         baselines={cat: b.meta for cat, b in baselines.items()},
         tracebacks=tracebacks, reproduce=reproduce, ut_job_health=ut_job_health,
         gates=gates, report=carried_report(report), history=history,
+        open_issues=open_issues,
     )
 
 
@@ -1318,6 +1342,7 @@ def emit_evidence(evidence: Evidence, out: Path) -> None:
         ],
         "collection_context": list(evidence.collection_context.values()),
         "module_history": evidence.history,
+        "open_issues": evidence.open_issues,
         "reproduce": evidence.reproduce,
         "tracebacks": evidence.tracebacks,
     })

@@ -613,9 +613,9 @@ def append_target(draft: dict, cases: list[dict], evidence: dict) -> tuple[int, 
         return 0, ""
     keys = {(c["category"], c["module"]) for c in cases}
     listed = {issue["number"]
-              for record in evidence.get("module_history", [])
-              if (record["category"], record["module"]) in keys
-              for issue in record.get("open_issues", [])}
+              for entry in evidence.get("open_issues", [])
+              if (entry["category"], entry["module"]) in keys
+              for issue in entry["issues"]}
     if number not in listed:
         return 0, (f"`existing_issue` #{number} is not an open auto-filed issue "
                    "holding cases of this group's modules")

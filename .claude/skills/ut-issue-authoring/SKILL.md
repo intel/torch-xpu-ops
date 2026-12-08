@@ -153,9 +153,10 @@ fell off the bus. What does separate them:
 - **The traceback.** One ending inside a test's own allocation or a specific
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
-- **The history.** A module with `recurring: true` in `module_history` had new
-  failures tonight and on at least one of the last 5 nightlies, on 2+ runners
-  in all: never a machine fault, whatever the message. Always file it.
+- **The history.** A machine-like failure whose `module_history` entry is
+  `recurring: true` - the same kind in the same module had new failures on at
+  least one of the last 5 nightlies, on 2+ runners in all - is not a machine
+  fault. Always file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
@@ -170,8 +171,8 @@ ordinary-looking failures are not trustworthy either.
 
 ## Appending to an open issue
 
-A fault can hit different cases each night. When an issue in the group's
-`module_history[].open_issues` is the same root cause - judged from its title
+A fault can hit different cases each night. When an issue in `open_issues` for
+one of the group's modules is the same root cause - judged from its title
 and the tracebacks, not just the shared module - set `existing_issue` to its
 number: the cases are appended there instead of opening a new issue. Any other
 number rejects the draft. Still write `title_text` and `summary`, used if that

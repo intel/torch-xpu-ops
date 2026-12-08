@@ -97,19 +97,26 @@ is a judgement.
       "baseline_passed": 412, "baseline_run": 12345000 }
   ],
 
-  // One per (category, module) with a new failure tonight: which of the last
-  // `nights_checked` nightlies also had new failures - ones no open issue
-  // tracked - in that module, and where. `runners` includes tonight's.
-  // `recurring` is true when at least one earlier night did and the failing
-  // nights span two or more runners.
-  // `open_issues` are the open bot-filed issues whose `Cases:` still hold
-  // cases of the module, with how many.
+  // Only for machine-like failures tonight - `signature` is one of
+  // worker_crash, device_lost, out_of_memory, native_api, hang. One per
+  // (category, module, signature): which of the last `nights_checked`
+  // nightlies had new failures of that kind in that module (ones no open issue
+  // tracked), and where. `runners` includes tonight's. `recurring` is true when
+  // at least one earlier night did and the failing nights span 2+ runners.
   "module_history": [
-    { "category": "op_ut", "module": "test.test_testing", "nights_checked": 5,
+    { "category": "op_ut", "module": "test.test_testing",
+      "signature": "worker_crash", "nights_checked": 5,
       "earlier_failing_nights": [{ "run_id": 12345000, "created_at": "2026-08-29",
                                    "runner": "bmg-test-02", "failures": 45 }],
-      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true,
-      "open_issues": [{ "number": 6123, "title": "[Bug Skip]: ...", "cases": 45 }] }
+      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true }
+  ],
+
+  // Per failing (category, module), the open bot-filed issues whose `Cases:`
+  // still hold cases of it, with how many. The only numbers `existing_issue`
+  // may name.
+  "open_issues": [
+    { "category": "op_ut", "module": "test.test_testing",
+      "issues": [{ "number": 6123, "title": "[Bug Skip]: ...", "cases": 45 }] }
   ],
 
   // Per category, for the filing step's Reproduce section. A category missing
