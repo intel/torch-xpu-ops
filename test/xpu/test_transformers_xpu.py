@@ -6344,18 +6344,24 @@ class TestSDPAXpuOnly(NNTestCase):
         make_tensor = partial(rand_sdpa_tensor, type=type, device=device, dtype=dtype)
         size = SdpaShape(2, 8, 128, 64)
         q, k, v = make_tensor(size), make_tensor(size), make_tensor(size)
-        if dropout > 0.0 or dtype not in [torch.float32, torch.bfloat16, torch.float16]:
-            if (
-                torch._fused_sdp_choice(q, k, v, dropout_p=dropout)
-                != SDPBackend.MATH.value
-            ):
-                raise AssertionError("expected MATH backend")
+        if dtype not in [torch.float32, torch.bfloat16, torch.float16]:
+            # only MATH support FP64
+            expected = SDPBackend.MATH
+        elif dropout == 0.0:
+            # OVERRIDEABLE does not support dropout
+            expected = SDPBackend.OVERRIDEABLE
+        elif (
+            dtype in [torch.bfloat16, torch.float16]
+            and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
+        ):
+            expected = SDPBackend.FLASH_ATTENTION
         else:
-            if (
-                torch._fused_sdp_choice(q, k, v, dropout_p=dropout)
-                != SDPBackend.OVERRIDEABLE.value
-            ):
-                raise AssertionError("expected OVERRIDEABLE backend")
+            expected = SDPBackend.MATH
+        self.assertEqual(
+            torch._fused_sdp_choice(q, k, v, dropout_p=dropout),
+            expected.value,
+            f"expected {expected.name} backend",
+        )
 
     def test_backends_set_to_math(self, device):
         dtype = torch.bfloat16
@@ -6774,29 +6780,6 @@ class TestSDPAXpuOnly(NNTestCase):
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v)
-
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
-        "XPU Flash Attention is not supported",
-    )
-    def test_flash_attention_unsupport_dropout(self, device):
-        dtype = torch.bfloat16
-        make_tensor = partial(
-            torch.rand, device=device, dtype=dtype, requires_grad=False
-        )
-        batch, num_heads, seqlen, head_dim = 32, 16, 32, 64
-        q_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        k_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        v_shape = SdpaShape(batch, seqlen, num_heads, head_dim)
-        q, k, v = make_tensor(q_shape), make_tensor(k_shape), make_tensor(v_shape)
-
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                F.scaled_dot_product_attention(q, k, v, dropout_p=0.1)
 
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
