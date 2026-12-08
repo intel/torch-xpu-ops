@@ -1221,10 +1221,10 @@ void launch_upsample_bilinear2d_backward_gather_kernel(
       align_corners,
       idata,
       odata);
-  const int64_t wg_size = syclMaxWorkGroupSize(kfn);
+  const int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize(kfn);
   const int64_t num_wg = std::min<int64_t>(
       at::ceil_div<int64_t>(i_numel, wg_size),
-      syclMaxWorkItemsPerTile() / wg_size);
+      at::xpu::getDeviceMaxWorkItems() / wg_size);
   sycl_kernel_submit(num_wg * wg_size, wg_size, getCurrentSYCLQueue(), kfn);
 }
 
