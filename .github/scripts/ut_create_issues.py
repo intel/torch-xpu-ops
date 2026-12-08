@@ -640,6 +640,32 @@ def edit_body(number: int, body: str, work: Path) -> None:
          "-F", f"body=@{path}"])
 
 
+def append_note(run_json: dict, ut_job: str, lines: list[str]) -> str:
+    """Tonight's run and versions for cases added to an issue whose body keeps
+    the first night's: that one is the onset, and a later night does not move it."""
+    run_id = run_json["run_id"]
+    url = run_json["job_urls"].get(ut_job, "")
+    return "\n".join([
+        f"Nightly run [#{run_id} ({ut_job})]({url}) failed {len(lines)} more "
+        "case(s) with the same root cause; they are added to `Cases:`.",
+        "",
+        "| Run | Date | torch | torch-xpu-ops | Runner |",
+        "|---|---|---|---|---|",
+        f"| [#{run_id}]({url}) | {run_json['created_at']} "
+        f"| {commit_link(PYTORCH_REPO, run_json['torch'].get(ut_job, ''))} "
+        f"| {commit_link(REPO, run_json['torch_xpu_ops'].get(ut_job, ''))} "
+        f"| {run_json.get('runners', {}).get(ut_job, '')} |",
+        "",
+        "<details><summary>Cases added</summary>",
+        "",
+        "```",
+        *lines,
+        "```",
+        "",
+        "</details>",
+    ])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-dir", required=True)
@@ -749,17 +775,15 @@ def main() -> int:
             extended = with_cases(body, lines)
             if (len(parse_cases_block(body)) + len(lines) <= MAX_CASES_PER_ISSUE
                     and len(extended) <= SAFE_BODY_LIMIT):
+                note = append_note(run_json, cases[0]["ut_job"], lines)
                 if args.dry_run:
                     preview = report_dir / "drafts"
                     preview.mkdir(parents=True, exist_ok=True)
                     (preview / f"{name}-append-{target}.md").write_text(
-                        extended, encoding="utf-8")
+                        f"{extended}\n\n# comment\n\n{note}", encoding="utf-8")
                 else:
                     edit_body(target, extended, work)
-                    comment(target,
-                            f"Nightly run `{run_json['run_id']}` failed "
-                            f"{len(lines)} more case(s) with the same root "
-                            "cause; they are added to `Cases:`.")
+                    comment(target, note)
                 report["appended"].append(
                     {"draft": name, "issue": target, "cases": len(lines)})
                 for line in lines:

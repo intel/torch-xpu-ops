@@ -61,7 +61,7 @@ GitHub access.
       // `tracebacks`. Omit when the case has no entry there.
       "traceback": ["Traceback (most recent call last):", "..."],
       "reproduce": "python -m pytest -sv pytorch/test/foo/test_bar.py::TestBar::test_baz",  // see Reproduce
-      "existing_issue": 6123, // optional: append to this open issue instead, see below
+      "existing_issue": 6123, // optional: see Appending to an open issue
       "related": ["g2"]        // drafts sharing this root cause, if any
     }
   ],
@@ -116,9 +116,8 @@ issue.
 **Whole-module rows never share a group with ordinary cases.** A row with
 `is_collection_error: true` is a test *file* that would not import, standing in
 for every case in it. An issue cannot be both. One whose message starts `no
-case of this module ran` was added by the evidence step: a module of a
-truncated category that ran nothing and recorded no error, so it has no
-traceback and its cause is in the UT job log, not in the evidence.
+case of this module ran` was synthesized by the evidence step and has no
+traceback.
 
 One root cause can fall either side: a kernel change breaks `test_foo_float32`,
 which passed yesterday, while a new `test_foo_bfloat16` fails the first time it
@@ -154,27 +153,9 @@ fell off the bus. What does separate them:
 - **The traceback.** One ending inside a test's own allocation or a specific
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
-
-**A recurring module is never a machine fault.** When `module_history` marks a
-group's module `recurring: true`, it failed on earlier nightlies too, on more
-than one runner, so it follows the code, not a machine - whatever the message,
-worker crashes and OOM-kills included. File it, and keep it filed when
-withdrawing the rest of its UT job. Say in the summary since when and on which
-runners it has failed.
-
-## When an open issue already tracks the root cause
-
-The cases a fault hits can differ from night to night - a worker killed under
-whichever tests it was running - so tonight's may be new lines for a bug an
-open issue already tracks. `module_history[].open_issues` lists, per failing
-module, the open bot-filed issues that still hold cases of it. When one is the
-same root cause as a group - same failure, judged from its title and your
-tracebacks, not merely the same module - set `existing_issue` to its number:
-the filing step adds the group's cases to that issue's `Cases:` instead of
-opening another. A module such as `test_ops_xpu` holds many unrelated bugs, so
-sharing it settles nothing. Only a number listed for one of the group's
-modules is accepted; any other rejects the draft. Still write `title_text` and
-`summary`: they are used if that issue has no room left.
+- **The history.** A module with `recurring: true` in `module_history` failed
+  on earlier nightlies on more than one runner: never a machine fault, whatever
+  the message. Always file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
@@ -186,6 +167,15 @@ nothing, but it does mean nobody looks. Withdraw a whole UT job the same way,
 every group from it marked `file: false`, when its failures are mostly such
 messages spread across unrelated files - on a night the machine misbehaved the
 ordinary-looking failures are not trustworthy either.
+
+## Appending to an open issue
+
+A fault can hit different cases each night. When an issue in the group's
+`module_history[].open_issues` is the same root cause - judged from its title
+and the tracebacks, not just the shared module - set `existing_issue` to its
+number: the cases are appended there instead of opening a new issue. Any other
+number rejects the draft. Still write `title_text` and `summary`, used if that
+issue is full.
 
 ## When `cls` is `unknown` because the module's names moved
 
