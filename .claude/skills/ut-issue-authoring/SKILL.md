@@ -154,8 +154,8 @@ fell off the bus. What does separate them:
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
 - **The history.** A module with `recurring: true` in `module_history` failed
-  on earlier nightlies on more than one runner: never a machine fault, whatever
-  the message. Always file it.
+  tonight and on at least one of the last 5 nightlies, on 2+ runners in all:
+  never a machine fault, whatever the message. Always file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
