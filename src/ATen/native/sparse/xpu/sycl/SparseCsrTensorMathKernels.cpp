@@ -20,6 +20,7 @@
 #include <ATen/SparseCsrTensorImpl.h>
 #include <ATen/SparseCsrTensorUtils.h>
 #include <ATen/WrapDimUtilsMulti.h>
+#include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/BinaryOps.h>
 #include <ATen/native/Resize.h>
@@ -451,13 +452,15 @@ void launch_convert_indices_from_coo_to_csr_xpu_kernel(
     return;
   }
 
-  const input_t* data_in = input.const_data_ptr<input_t>();
+  auto input_ = input.expect_contiguous();
+  const input_t* data_in = input_->const_data_ptr<input_t>();
   output_t* data_out = result.data_ptr<output_t>();
 
   constexpr auto kernel_func =
       convert_indices_from_coo_to_csr_xpu_kernel<input_t, output_t>;
   int64_t wgroup_size = at::xpu::getKernelMaxWorkGroupSize<kernel_func>();
-  int64_t ngroups = (numel + wgroup_size - 1) / wgroup_size;
+  // numel + 1 threads: the one with id == numel fills the output tail.
+  int64_t ngroups = ceil_div(numel + 1, wgroup_size);
   sycl::range<1> global_range(ngroups * wgroup_size);
   sycl::range<1> local_range(wgroup_size);
 
