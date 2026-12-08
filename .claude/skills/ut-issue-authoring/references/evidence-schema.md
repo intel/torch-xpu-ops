@@ -102,7 +102,8 @@ is a judgement.
   // (category, module, signature): which of the last `nights_checked`
   // nightlies with data (up to 5) had new failures of that kind in that module
   // (ones no open issue tracked), and where. `runners` includes tonight's.
-  // `recurring` is true when at least 3 of those nightlies did.
+  // `recurring` is true when at least 3 of those nightlies did and `runners`
+  // holds 2 or more.
   "module_history": [
     { "category": "op_ut", "module": "test.test_testing",
       "signature": "worker_crash", "nights_checked": 5,

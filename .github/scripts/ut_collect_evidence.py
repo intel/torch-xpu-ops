@@ -860,12 +860,14 @@ def module_history(run_id: int, cases: list[Case], work: Path,
                 "nights_checked": read,
                 "earlier_failing_nights": nights,
                 "runners": sorted(runners),
-                "recurring": len(nights) >= RECURRING_NIGHTS,
+                "recurring": (len(nights) >= RECURRING_NIGHTS
+                              and len(runners) >= 2),
             })
     recurring = [r for r in records if r["recurring"]]
     if recurring:
         print(f"note: {len(recurring)} machine-like failure kind(s) also hit the "
-              f"same module on {RECURRING_NIGHTS}+ of the last {HISTORY_NIGHTS} nightlies: "
+              f"same module on {RECURRING_NIGHTS}+ of the last {HISTORY_NIGHTS} "
+              "nightlies, on 2+ runners: "
               + ", ".join(f"{r['category']}/{r['module']}/{r['signature']}"
                           for r in recurring))
     return records
