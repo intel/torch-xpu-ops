@@ -882,6 +882,15 @@ def _requeue_pattern_hit(report):
     if pattern is None or _config is None:
         return
     nodeid = report.nodeid
+    dsession = _config.pluginmanager.getplugin("dsession")
+    sched = getattr(dsession, "sched", None)
+    if (
+        sched is None
+        or not hasattr(sched, "mark_test_pending")
+        or nodeid not in getattr(sched, "collection", ())
+    ):
+        # No xdist scheduler (e.g. a plain or nested pytest): nothing is rerun.
+        return
     done = _rerun_counts.get(nodeid, 0)
     node = getattr(report, "node", None)
     hit = {
@@ -894,14 +903,7 @@ def _requeue_pattern_hit(report):
         "message": _report_summary(report),
     }
     _pattern_hits.setdefault(nodeid, []).append(hit)
-    dsession = _config.pluginmanager.getplugin("dsession")
-    sched = getattr(dsession, "sched", None)
-    if (
-        done >= _pattern_reruns()
-        or sched is None
-        or not hasattr(sched, "mark_test_pending")
-        or nodeid not in getattr(sched, "collection", ())
-    ):
+    if done >= _pattern_reruns():
         _record("pattern_hit", action="final", **hit)
         return
     _rerun_counts[nodeid] = done + 1
@@ -937,7 +939,8 @@ class _ControllerRerunPlugin:
             # junitxml opened a <testcase> for this attempt's duration; drop it
             # so only the final attempt (possibly on another worker) is written.
             if xml is not None:
-                key = (nodeid, getattr(report, "node", None))
+                # Same key as LogXML.node_reporter: pytest >= 9 keys by the structured report.id.
+                key = (getattr(report, "id", nodeid), getattr(report, "node", None))
                 reporter = xml.node_reporters.pop(key, None)
                 if reporter is not None and reporter in xml.node_reporters_ordered:
                     xml.node_reporters_ordered.remove(reporter)

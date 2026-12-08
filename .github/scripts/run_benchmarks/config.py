@@ -68,7 +68,11 @@ worker_restart_cooldown_seconds: float = 2.0
 
 # A task killed by an error pattern / memory threshold / timeout is put back in
 # the pool and rerun on another GPU at most this many times (XPU_PATTERN_RERUNS).
-pattern_reruns: int = int(os.environ.get("XPU_PATTERN_RERUNS", "2"))
+pattern_reruns: int = (
+    max(0, int(os.environ["XPU_PATTERN_RERUNS"]))
+    if os.environ.get("XPU_PATTERN_RERUNS", "").strip().isdigit()
+    else 2
+)
 
 # Patterns that trigger process kill when detected in output or GPU metrics.
 # Text patterns are matched case-insensitively; "Memory>N" triggers GPU memory

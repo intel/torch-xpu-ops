@@ -8,6 +8,7 @@ is taken offline.
 """
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,23 +55,42 @@ def probe_gpu(card=None, timeout=DEFAULT_PROBE_TIMEOUT, python=None):
         env["ZE_AFFINITY_MASK"] = str(card)
     env.pop("PYTEST_ADDOPTS", None)
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [python or sys.executable, "-c", _PROBE],
             env=env,
             # Not the caller's cwd: a pytorch source checkout would shadow torch.
             cwd=tempfile.gettempdir(),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=os.name != "nt",
         )
-    except subprocess.TimeoutExpired:
-        return False, f"probe timed out after {timeout:.0f}s"
     except OSError as exc:
         return False, f"probe could not start: {exc}"
-    if res.returncode == 0:
-        return True, (res.stdout.strip().splitlines() or ["ok"])[-1]
-    tail = (res.stderr or res.stdout).strip().splitlines()
-    return False, (tail[-1] if tail else f"probe exit code {res.returncode}")[:300]
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_probe(proc)
+        return False, f"probe timed out after {timeout:.0f}s"
+    if proc.returncode == 0:
+        return True, (stdout.strip().splitlines() or ["ok"])[-1]
+    tail = (stderr or stdout).strip().splitlines()
+    return False, (tail[-1] if tail else f"probe exit code {proc.returncode}")[:300]
+
+
+def _kill_probe(proc, wait=5.0):
+    """Kill a timed-out probe; abandon it if it is stuck in the driver (D state)."""
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=wait)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def check_gpu(card=None, waits=None, timeout=DEFAULT_PROBE_TIMEOUT, log=None):

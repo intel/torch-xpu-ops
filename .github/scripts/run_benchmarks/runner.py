@@ -69,10 +69,11 @@ def _terminate_process_tree(proc: subprocess.Popen, grace_seconds: float = 2.0) 
     while proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.1)
 
+    # Also when the leader already exited: children may ignore SIGTERM and hold renderD FDs.
+    if pgid is not None and pgid > 1:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
     if proc.poll() is None:
-        if pgid is not None and pgid > 1:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
         with suppress(OSError):
             proc.kill()
 
