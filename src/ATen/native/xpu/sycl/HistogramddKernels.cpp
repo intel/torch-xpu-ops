@@ -177,7 +177,7 @@ void histogramdd_template(
   sycl_kernel_submit<histogramdd_kernel<scalar_t>>(
       num_wg * work_group_size,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       input,
       bin_edges_list,
@@ -259,7 +259,7 @@ void histogramdd_linear_template(
   sycl_kernel_submit<histogramdd_linear_kernel<scalar_t>>(
       num_wg * work_group_size,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       input,
       bin_edges_list,

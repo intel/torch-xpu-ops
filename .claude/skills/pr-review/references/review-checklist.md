@@ -70,12 +70,10 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 - [ ] **Overly long functions** — functions longer than ~80 lines should be split
 - [ ] **Deep nesting** — more than 3 levels of `if`/`for` should use early returns or extraction
 
-### XPU (SYCL) Kernels
+### Build And Packaging (Blocking)
 
-- [ ] **Kernel style** — new kernels should prefer free functions over named functor structs, except for functors used with the `gpu_kernel`/`opmath_gpu_kernel_with_scalars` pattern.
-- [ ] **Kernel launch** — reuse `sycl_kernel_submit`, which supports both the functor and free-function kernel forms, rather than calling `.submit(...)` directly on a `sycl::queue` instance (e.g. `queue.submit(...)`, `q.submit(...)`), except inside the implementation of `sycl_kernel_submit` itself.
-- [ ] **SYCL math functions** — for newly added or newly touched math calls, prefer `std::<fn>`; `sycl::<fn>` is also acceptable except for half-precision (`c10::Half`) inputs, which should use `std::<fn>`; `sycl::native::<fn>` only when it exists AND the matching CUDA kernel uses a fast intrinsic (e.g., `__expf`); use `sycl::ext::intel::math::<fn>` only when the function has no `std::`, `sycl::`, or `sycl::native::` equivalent. Does not apply to existing math calls left untouched by the PR
-- [ ] **Device properties** — use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` directly.
+- [ ] **No new `src/comm/` includes in installed headers** — `src/comm/` is not installed, so a `*.h` in a directory passed to `install_xpu_headers` (`src/ATen/CMakeLists.txt`) must not gain a `comm/...` include, directly or via another non-installed header. Flag only includes the PR adds, including in new headers and headers moved into an installed directory; includes already present before the PR are not flagged.
+- [ ] **No unguarded ATen umbrella headers (`<ATen/ATen.h>`, `<ATen/Functions.h>`, `<ATen/NativeFunctions.h>`)** — do not include `<ATen/ATen.h>` (which pulls in both `Functions.h` and `NativeFunctions.h`), `<ATen/Functions.h>`, or `<ATen/NativeFunctions.h>` unconditionally; replace `<ATen/ATen.h>` with narrower headers (e.g., `<ATen/core/Tensor.h>`) and wrap `<ATen/Functions.h>` / `<ATen/NativeFunctions.h>` in `#ifndef AT_PER_OPERATOR_HEADERS` with only the needed per-operator `<ATen/ops/...>` headers in the `#else` branch. Flag only includes added or modified by the PR (including in new files); pre-existing includes are not flagged.
 
 ## Correctness And Semantics
 
@@ -101,11 +99,6 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 
 ## Dtype, Precision, And Numerics
 
-- [ ] **dtype choice in SYCL device code** — mirror the matching CUDA kernel
-  - [ ] CUDA uses `at::acc_type<scalar_t, true>` (or `at::acc_type_device<scalar_t, kCUDA>`) for accumulation → XPU uses `at::acc_type_device<scalar_t, kXPU>`. Example sites: reductions, normalization, softmax.
-  - [ ] CUDA uses `at::opmath_type<scalar_t>` for compute → XPU does the same and casts back to `scalar_t` on store. Example sites: element-wise / pointwise.
-  - [ ] No `T_ACC` -> `T` -> `T_ACC` round-trip within one op. If a `T_ACC` value is consumed by another kernel or functor in the same op, route it as `T_ACC` end-to-end — use a separate buffer when the public output must stay `T`.
-- [ ] **Atomic ops go through XPU wrappers** — use `atomicAdd`, `atomicCAS`, etc. from `src/ATen/native/xpu/sycl/Atomics.h`, not raw `sycl::atomic_ref::fetch_add` / `compare_exchange_strong`.
 - [ ] Autocast behavior is covered when the operator participates in mixed precision
 - [ ] **Type promotion** — Manual dtype promotion logic should use established utilities rather than hand-written if/else chains
 
@@ -115,26 +108,45 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 - [ ] Pointer arithmetic and flattened indexing helpers cannot overflow silently
 - [ ] Large-stride or large-offset behavior has evidence beyond tiny tensors
 
-## Kernel Mapping And Performance
+## XPU (SYCL) Kernels (Blocking)
 
-- [ ] Work-group or subgroup decisions look deliberate rather than arbitrary
-- [ ] Sizes from `getKernelMaxWorkGroupSize` that feed a halving tree reduction are rounded to a power of two (see [domain-xpu-kernel.md](../../domain-knowledge/domain-xpu-kernel.md))
-- [ ] The hot path is not made branch-heavy just to support rare cases
-- [ ] Expensive queue, context, descriptor, or host-side setup is not repeated unnecessarily
-- [ ] Claimed optimizations come with benchmark evidence or at least a concrete design rationale
-- [ ] **No unnecessary allocations** — Tensors are not repeatedly created in hot loops
-- [ ] **Appropriate in-place operations** — Use in-place ops where possible in performance-critical paths
+### Correctness
+
+- [ ] **Work-group size is not always a power of two** — `getKernelMaxWorkGroupSize<K>()` depends on the kernel's GRF usage and can be 768 or 640 on Xe3 (PTL). If it, or anything derived from it, sizes a halving tree reduction (`offset = n / 2; offset >>= 1`), it is rounded down first with `last_pow2` or `c10::llvm::PowerOf2Floor`; otherwise partials beyond `last_pow2(n)` are silently dropped. CI (PVC/BMG) does not catch this. Subgroup butterflies padded with the identity are safe. See #6247, #6352
+- [ ] **dtype choice in SYCL device code** — mirror the matching CUDA kernel
+  - [ ] CUDA uses `at::acc_type<scalar_t, true>` (or `at::acc_type_device<scalar_t, kCUDA>`) for accumulation → XPU uses `at::acc_type_device<scalar_t, kXPU>`. Example sites: reductions, normalization, softmax.
+  - [ ] CUDA uses `at::opmath_type<scalar_t>` for compute → XPU does the same and casts back to `scalar_t` on store. Example sites: element-wise / pointwise.
+  - [ ] No `T_ACC` -> `T` -> `T_ACC` round-trip within one op. If a `T_ACC` value is consumed by another kernel or functor in the same op, route it as `T_ACC` end-to-end — use a separate buffer when the public output must stay `T`.
+- [ ] **Atomic ops go through XPU wrappers** — use `atomicAdd`, `atomicCAS`, etc. from `src/ATen/native/xpu/sycl/Atomics.h`, not raw `sycl::atomic_ref::fetch_add` / `compare_exchange_strong`.
+- [ ] **SYCL math functions** — for newly added or newly touched math calls, prefer `std::<fn>`; `sycl::<fn>` is also acceptable except for half-precision (`c10::Half`) inputs, which should use `std::<fn>`; `sycl::native::<fn>` only when it exists AND the matching CUDA kernel uses a fast intrinsic (e.g., `__expf`); use `sycl::ext::intel::math::<fn>` only when the function has no `std::`, `sycl::`, or `sycl::native::` equivalent. Does not apply to existing math calls left untouched by the PR
+
+### Performance
+
+- [ ] **Work-group and subgroup sizes** — new or changed sizes are derived from a device getter (`getKernelMaxWorkGroupSize<K>()`, `getDeviceMaxSubGroupSize()`, etc.); a hard-coded or reduced size has a named constant or comment stating the reason (e.g., SLM budget, algorithm needs a fixed size)
+- [ ] **No `shift_group_left` + reduction combiner** — Never combine `sycl::shift_group_left` with a reduction combiner (add, min, max, mean, product, bitwise-or/and, etc.); use `sycl::reduce_over_group` instead (e.g., `sycl::plus`, `sycl::minimum`, `sycl::maximum`)
+  - [ ] **Why** — `shift_group_left` generates excessive integer ALU instructions and stalls the ALU-INT pipeline
+  - [ ] **Variants** — Flag any shift+combine pair regardless of loop direction, vectorized inner loops, or split functor/lambda helpers (trace callers); common in reduction, softmax, norm
 - [ ] **SYCL kernel vectorization** — If the kernel uses vectorized loads/stores, verify it follows the `aligned_vector` pattern:
   - [ ] Pointer arguments are qualified with `RESTRICT` to enable aliasing optimizations (works on both Linux and Windows)
   - [ ] Vector type declared as `using vec_t = memory::aligned_vector<scalar_t, vec_size>`
   - [ ] Loads use reinterpret cast + index: `const vec_t* RESTRICT input_vec = reinterpret_cast<const vec_t*>(input);` then `vec_t data = input_vec[i]`
   - [ ] Computation operates on the loaded `vec_t` local, not on raw pointer arithmetic
-- [ ] **No `shift_group_left` + reduction combiner (Blocking)** — Never combine `sycl::shift_group_left` with a reduction combiner (add, min, max, mean, product, bitwise-or/and, etc.); use `sycl::reduce_over_group` instead (e.g., `sycl::plus`, `sycl::minimum`, `sycl::maximum`)
-  - [ ] **Why** — `shift_group_left` generates excessive integer ALU instructions and stalls the ALU-INT pipeline
-  - [ ] **Variants** — Flag any shift+combine pair regardless of loop direction, vectorized inner loops, or split functor/lambda helpers (trace callers); common in reduction, softmax, norm
-- [ ] **Pointwise kernel iteration and launch range**
-  - [ ] Internal grid-stride loops use `XPU_KERNEL_LOOP(item, index, bound)` rather than hand-written `get_global_id`/`get_global_range` iteration, unless a documented custom mapping is required
-  - [ ] Grid-stride pointwise launches bound `global_range` by resident capacity with `xpuKernelLoopGroupRange(static_cast<int64_t>(tensor.numel()), work_group_size)`, rather than calculating one work-item per element with `ceil_div(numel, work_group_size)`
+- [ ] **Pointwise launch range** — Grid-stride pointwise launches bound `global_range` by resident capacity with `xpuKernelLoopGroupRange(static_cast<int64_t>(tensor.numel()), work_group_size)`, rather than calculating one work-item per element with `ceil_div(numel, work_group_size)`
+- [ ] Claimed optimizations come with benchmark evidence or at least a concrete design rationale
+
+### Conventions
+
+- [ ] **Kernel style** — kernels newly added by the PR are free functions annotated with `SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<N>))`, accessing the item via `syclext::this_work_item::get_nd_item<N>()` (see `src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp`), not named functor structs. Exceptions: `gpu_kernel`/`opmath_gpu_kernel_with_scalars` take a functor struct (not a lambda) for SYCL compatibility. Edits to existing functor kernels are not flagged.
+- [ ] **Kernel launch** — reuse `sycl_kernel_submit` (free-function `sycl_kernel_submit<&my_kernel_fn>(...)` overloads and functor forms in `src/comm/SYCLHelpers.h`) rather than calling `.submit(...)` directly on a `sycl::queue` instance (e.g. `queue.submit(...)`, `q.submit(...)`), except inside the implementation of `sycl_kernel_submit` itself.
+- [ ] **Device properties** — use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` directly.
+- [ ] **Grid-stride loops** — Internal grid-stride loops use `XPU_KERNEL_LOOP(item, index, bound)` rather than hand-written `get_global_id`/`get_global_range` iteration, unless a documented custom mapping is required
+
+## Host-Side Performance
+
+- [ ] The hot path is not made branch-heavy just to support rare cases
+- [ ] Expensive queue, context, descriptor, or host-side setup is not repeated unnecessarily
+- [ ] **No unnecessary allocations** — Tensors are not repeatedly created in hot loops
+- [ ] **Appropriate in-place operations** — Use in-place ops where possible in performance-critical paths
 
 ## Dispatch, Fallback, And Generated Wiring
 

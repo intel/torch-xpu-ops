@@ -128,7 +128,7 @@ void triu_indices_kernel_template(
   sycl_kernel_submit<kptr>(
       total_items,
       group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       tensor,
       col_offset,
@@ -187,7 +187,7 @@ void tril_indices_kernel_template(
   sycl_kernel_submit<kptr>(
       total_items,
       group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       tensor,
       row_offset,

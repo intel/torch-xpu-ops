@@ -23,7 +23,6 @@
 #include <c10/core/MemoryFormat.h>
 #include <c10/util/SmallVector.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/cat_native.h>
 #include <ATen/ops/copy_native.h>
@@ -581,8 +580,7 @@ void parallel_cat(
             catMetaData,                                                   \
             outputParam.tensorSize[mapped_dimension],                      \
             outputParam.tensorStride[mapped_dimension]);                   \
-    auto& q = getCurrentSYCLQueue();                                       \
-    sycl_kernel_submit(vecRange, vecGroup, q, kfn);                        \
+    sycl_kernel_submit(vecRange, vecGroup, getCurrentXPUStream(), kfn);    \
     continue;                                                              \
   }
 
@@ -617,7 +615,6 @@ void parallel_cat(
 #define HANDLE_CASE(DIMS)                                                   \
   if (isContig && isAligned && isOutputAligned && sizeof(scalar_t) > 2 &&   \
       sizeof(scalar_t) <= 8) {                                              \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_aligned_k_contig_kernel_impl< \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -627,7 +624,7 @@ void parallel_cat(
         ALIGNED_VEC_LOAD_BYTES_16>>(                                        \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -636,7 +633,6 @@ void parallel_cat(
         outputParam.tensorStride[mapped_dimension]);                        \
   } else if (                                                               \
       isContig && isAligned && isOutputAligned && sizeof(scalar_t) == 2) {  \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_aligned_k_contig_kernel_impl< \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -646,7 +642,7 @@ void parallel_cat(
         ALIGNED_VEC_LOAD_BYTES_8>>(                                         \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -654,7 +650,6 @@ void parallel_cat(
         mapped_dimension,                                                   \
         outputParam.tensorStride[mapped_dimension]);                        \
   } else if (isContig) {                                                    \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_contig_kernel_impl<           \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -663,7 +658,7 @@ void parallel_cat(
         stride_size>>(                                                      \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -671,7 +666,6 @@ void parallel_cat(
         mapped_dimension,                                                   \
         outputParam.tensorStride[mapped_dimension]);                        \
   } else {                                                                  \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_kernel_impl<                  \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -680,7 +674,7 @@ void parallel_cat(
         stride_size>>(                                                      \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -1220,7 +1214,7 @@ void launch_cat_interleave(const Tensor& out, const CatLayout& layout) {
   sycl_kernel_submit<cat_interleave_kernel<U, R, K>>(
       ceil_div<int64_t>(p.nvec, kCatGroupSize) * kCatGroupSize,
       kCatGroupSize,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       out.mutable_data_ptr(),
       p);
@@ -1266,7 +1260,7 @@ void launch_cat_gather(
   sycl_kernel_submit<cat_gather_kernel<U, V, kWrap, kRegInputs, N>>(
       groups * kCatGroupSize,
       kCatGroupSize,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_bytes,
       out.mutable_data_ptr(),
       p);

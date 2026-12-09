@@ -20,7 +20,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/ceil_div.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/xpu/sycl/LaunchUtils.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/UpSample.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
@@ -29,6 +28,8 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 
 #include <ATen/native/xpu/sycl/UpSampleBilinear2dKernels.h>
 
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <limits>
 
 namespace at::native::xpu {
@@ -100,12 +101,11 @@ void launch_upsample_bilinear2d_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bilinear2d_kernel<scalar_t, accscalar_t>>();
   int num_group = at::ceil_div(n, (int)wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bilinear2d_kernel<scalar_t, accscalar_t>>(
       num_group * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       n,
       rheight,
@@ -207,13 +207,12 @@ void launch_upsample_bilinear2d_nhwc_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bilinear2d_nhwc_kernel<scalar_t, accscalar_t, index_t>>();
   int64_t num_group = at::ceil_div<int64_t>(out_numel, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<
       upsample_bilinear2d_nhwc_kernel<scalar_t, accscalar_t, index_t>>(
       num_group * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       rheight,
       rwidth,
@@ -519,7 +518,6 @@ void launch_upsample_bilinear2d_backward_kernel(
               accscalar_t,
               false>>();
       int num_group = at::ceil_div((int64_t)i_numel, (int64_t)wg_size);
-      auto queue = getCurrentSYCLQueue();
 
       sycl_kernel_submit<upsample_bilinear2d_backward_align_kernel<
           scalar_t,
@@ -527,7 +525,7 @@ void launch_upsample_bilinear2d_backward_kernel(
           false>>(
           num_group * wg_size,
           wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           (int)input_height,
           (int)input_width,
@@ -544,7 +542,6 @@ void launch_upsample_bilinear2d_backward_kernel(
               accscalar_t,
               false>>();
       int num_group = at::ceil_div((int64_t)i_numel, (int64_t)wg_size);
-      auto queue = getCurrentSYCLQueue();
 
       sycl_kernel_submit<upsample_bilinear2d_backward_not_align_kernel<
           scalar_t,
@@ -552,7 +549,7 @@ void launch_upsample_bilinear2d_backward_kernel(
           false>>(
           num_group * wg_size,
           wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           (int)input_height,
           (int)input_width,
@@ -570,13 +567,12 @@ void launch_upsample_bilinear2d_backward_kernel(
     int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
         upsample_bilinear2d_backward_kernel<scalar_t, accscalar_t>>();
     int num_group = at::ceil_div((int64_t)num_kernels, (int64_t)wg_size);
-    auto queue = getCurrentSYCLQueue();
 
     sycl_kernel_submit<
         upsample_bilinear2d_backward_kernel<scalar_t, accscalar_t>>(
         num_group * wg_size,
         wg_size,
-        queue,
+        getCurrentXPUStream(),
         0,
         input_height,
         input_width,
@@ -707,7 +703,6 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
               accscalar_t,
               true>>();
       int num_group = at::ceil_div((int64_t)i_numel, (int64_t)wg_size);
-      auto queue = getCurrentSYCLQueue();
 
       sycl_kernel_submit<upsample_bilinear2d_backward_align_kernel<
           scalar_t,
@@ -715,7 +710,7 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
           true>>(
           num_group * wg_size,
           wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           (int)input_height,
           (int)input_width,
@@ -733,7 +728,6 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
               accscalar_t,
               true>>();
       int num_group = at::ceil_div((int64_t)i_numel, (int64_t)wg_size);
-      auto queue = getCurrentSYCLQueue();
 
       sycl_kernel_submit<upsample_bilinear2d_backward_not_align_kernel<
           scalar_t,
@@ -741,7 +735,7 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
           true>>(
           num_group * wg_size,
           wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           (int)input_height,
           (int)input_width,
@@ -760,7 +754,6 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
             accscalar_t,
             index_t>>();
     int64_t num_group = at::ceil_div<int64_t>(o_numel, wg_size);
-    auto queue = getCurrentSYCLQueue();
 
     sycl_kernel_submit<upsample_bilinear2d_backward_nhwc_kernel<
         scalar_t,
@@ -768,7 +761,7 @@ void launch_upsample_bilinear2d_backward_nhwc_kernel(
         index_t>>(
         num_group * wg_size,
         wg_size,
-        queue,
+        getCurrentXPUStream(),
         0,
         (int)input_height,
         (int)input_width,
@@ -1317,8 +1310,6 @@ void launch_upsample_gen2d_aa_kernel(
     int64_t channels,
     const accscalar_t support_h,
     const accscalar_t support_w) {
-  auto queue = getCurrentSYCLQueue();
-
   const int interp_height = (int)ceilf(support_h) * 2 + 1;
   const int interp_width = (int)ceilf(support_w) * 2 + 1;
 
@@ -1369,7 +1360,7 @@ void launch_upsample_gen2d_aa_kernel(
   sycl_kernel_submit(
       sycl::range<3>(grid_z, grid_y, grid_x),
       sycl::range<3>(1, block_y, block_x),
-      queue,
+      getCurrentXPUStream(),
       kfn);
 }
 
@@ -1388,8 +1379,6 @@ void launch_upsample_gen2d_aa_backward_kernel(
     int64_t channels,
     const accscalar_t support_h,
     const accscalar_t support_w) {
-  auto queue = getCurrentSYCLQueue();
-
   int64_t sharedMemPerBlock = at::xpu::getDeviceLocalMemSize();
   int maxThreadsPerBlock = std::min<int>(
       at::xpu::getKernelMaxWorkGroupSize<
@@ -1434,7 +1423,7 @@ void launch_upsample_gen2d_aa_backward_kernel(
   sycl_kernel_submit(
       sycl::range<3>(grid_z, grid_y, grid_x),
       sycl::range<3>(1, block_y, block_x),
-      queue,
+      getCurrentXPUStream(),
       kfn);
 }
 
