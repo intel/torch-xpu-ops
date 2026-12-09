@@ -423,8 +423,6 @@ void nll_loss_forward_kernel(
         weight_.scalar_type());
   }
 
-  auto& queue = getCurrentSYCLQueue();
-
   if (reduction == at::Reduction::None && n_dims == 2) {
     at::native::resize_output(output, {batch_size});
     total_weight.zero_();
@@ -449,7 +447,7 @@ void nll_loss_forward_kernel(
                     nll_loss_forward_no_reduce_kernel<scalar_t, index_t>>(
                     xpuKernelLoopGroupRange(batch_size, 1024) * 1024,
                     1024,
-                    queue,
+                    getCurrentXPUStream(),
                     0,
                     batch_size,
                     input.packed_accessor64<scalar_t, 2>(),
@@ -492,9 +490,9 @@ void nll_loss_forward_kernel(
               [&] {
                 sycl_kernel_submit<
                     nll_loss_forward_reduce1d_kernel<scalar_t, index_t>>(
-                    sycl::range<1>(1),
-                    sycl::range<1>(1),
-                    queue,
+                    1,
+                    1,
+                    getCurrentXPUStream(),
                     0,
                     output.mutable_data_ptr<scalar_t>(),
                     total_weight.mutable_data_ptr<scalar_t>(),
@@ -509,12 +507,14 @@ void nll_loss_forward_kernel(
         });
 
   } else if (n_dims == 2) {
+    const auto stream = getCurrentXPUStream();
     const int64_t nframe = input_.size(0);
     const int64_t in_stride0 = input_.stride(0);
     const int64_t in_stride1 = input_.stride(1);
     const bool has_weight = weight_.defined();
-    const int64_t max_work_groups =
-        std::max<int64_t>(1, syclMaxComputeUnitSize());
+    const int64_t max_work_groups = std::max<int64_t>(
+        1,
+        at::xpu::getDeviceProperties(stream.device_index())->max_compute_units);
 
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
@@ -576,7 +576,7 @@ void nll_loss_forward_kernel(
                   sycl_kernel_submit(
                       num_wgs * Stage1Kernel::kWorkGroupSize,
                       Stage1Kernel::kWorkGroupSize,
-                      queue,
+                      stream,
                       kfn);
                 };
                 auto dispatch_layout = [&](auto s_tag) {
@@ -610,7 +610,7 @@ void nll_loss_forward_kernel(
                   sycl_kernel_submit(
                       Stage2Kernel::kSubgroupSize,
                       Stage2Kernel::kSubgroupSize,
-                      queue,
+                      stream,
                       stage2);
                 }
               });
@@ -657,7 +657,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_no_reduce_kernel<scalar_t, index_t>>(
                     xpuKernelLoopGroupRange(batch_size, 1024) * 1024,
                     1024,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     batch_size,
                     target.const_data_ptr<index_t>(),
@@ -687,7 +687,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_reduce1d_kernel<scalar_t, index_t>>(
                     sycl::range<1>(1),
                     sycl::range<1>(1),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     grad_input.mutable_data_ptr<scalar_t>(),
                     grad_output.const_data_ptr<scalar_t>(),
@@ -715,7 +715,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_reduce2d_kernel<scalar_t, index_t>>(
                     nll_loss_threads(input.size(0)),
                     nll_loss_threads(input.size(0)),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     grad_input.mutable_data_ptr<scalar_t>(),
                     grad_output.const_data_ptr<scalar_t>(),

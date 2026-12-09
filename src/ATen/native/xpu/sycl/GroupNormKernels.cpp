@@ -1042,7 +1042,6 @@ void group_norm_kernel_impl(
   const T* X_data = X.const_data_ptr<T>();
   T* mean_data = mean.mutable_data_ptr<T>();
   T* rstd_data = rstd.mutable_data_ptr<T>();
-  auto& queue = getCurrentSYCLQueue();
   int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
 
   // --- Fused forward path: single kernel for Welford + normalization ---
@@ -1052,6 +1051,10 @@ void group_norm_kernel_impl(
   constexpr int64_t kElemsPerWorkItem = 16;
 
   T* Y_data = Y.mutable_data_ptr<T>();
+  // The fused paths vector-load X and vector-store Y at identical offsets, so
+  // a single alignment fixup cannot satisfy both unless they already agree.
+  const bool fused_vec_ok = can_use_vectorization(X_data, FUSED_VEC_SIZE) &&
+      can_use_vectorization(Y_data, FUSED_VEC_SIZE);
   const bool gamma_beta_defined = gamma.defined() && beta.defined();
   const T* gamma_data = gamma.defined() ? gamma.const_data_ptr<T>() : nullptr;
   const T* beta_data = beta.defined() ? beta.const_data_ptr<T>() : nullptr;
@@ -1073,6 +1076,8 @@ void group_norm_kernel_impl(
   // WG = 1 SG, flat mapping over (N, G) with grid-stride loop.
   auto try_small_path = [&](auto index_tag) -> bool {
     if (!gamma_beta_defined)
+      return false;
+    if (!fused_vec_ok)
       return false;
     if (simd != SIMD32)
       return false;
@@ -1128,7 +1133,7 @@ void group_norm_kernel_impl(
       sycl_kernel_submit(
           sycl::range<1>(n_wgs * wg_sz),
           sycl::range<1>(wg_sz),
-          queue,
+          getCurrentXPUStream(),
           syclex::properties{syclex::sub_group_size<SIMD32>},
           kfn);
     };
@@ -1155,6 +1160,8 @@ void group_norm_kernel_impl(
   };
   auto try_medium_path = [&](auto index_tag) -> bool {
     if (!gamma_beta_defined)
+      return false;
+    if (!fused_vec_ok)
       return false;
     if (simd != SIMD32)
       return false;
@@ -1189,7 +1196,7 @@ void group_norm_kernel_impl(
     sycl_kernel_submit(
         sycl::range<1>(n_wgs * wg_sz),
         sycl::range<1>(wg_sz),
-        queue,
+        getCurrentXPUStream(),
         syclex::properties{syclex::sub_group_size<SIMD32>},
         kfn);
     return true;
@@ -1214,7 +1221,8 @@ void group_norm_kernel_impl(
   int64_t n_groups = N * G;
   int64_t max_wg_est = std::min((int64_t)1024, DS / FUSED_VEC_SIZE);
   bool fused_has_occupancy = (n_groups * max_wg_est >= thread_slots / 2);
-  if (fused_has_occupancy && simd == SIMD32 && gamma_beta_defined) {
+  if (fused_has_occupancy && simd == SIMD32 && gamma_beta_defined &&
+      fused_vec_ok) {
     constexpr int64_t wg_choices[] = {32, 64, 128, 256, 512, 1024};
     int64_t wg_size = 32;
     auto launch = [&](auto index_tag) {
@@ -1262,7 +1270,7 @@ void group_norm_kernel_impl(
       sycl_kernel_submit(
           sycl::range<1>(n_groups * wg_size),
           sycl::range<1>(wg_size),
-          queue,
+          getCurrentXPUStream(),
           syclex::properties{syclex::sub_group_size<SIMD32>},
           kfn);
     };
@@ -1307,7 +1315,7 @@ void group_norm_kernel_impl(
         simd,
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         prob_size,
         eps,
         X_data,
@@ -1328,7 +1336,7 @@ void group_norm_kernel_impl(
         simd,
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         prob_size,
         eps,
         X_data,
@@ -1366,7 +1374,7 @@ void group_norm_kernel_impl(
         beta_data,
         a_data,
         b_data);
-    sycl_kernel_submit(sycl::range<1>(N * C), queue, caller);
+    sycl_kernel_submit(sycl::range<1>(N * C), getCurrentXPUStream(), caller);
 
     TensorIterator iter = TensorIteratorConfig()
                               .check_all_same_dtype(std::is_same_v<T, T_ACC>)
@@ -1725,7 +1733,6 @@ void group_norm_1d_backward(
   const T* mean_data = mean.const_data_ptr<T>();
   const T* rstd_data = rstd.const_data_ptr<T>();
 
-  auto& queue = getCurrentSYCLQueue();
   int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
 
   if (dX.defined()) {
@@ -1750,7 +1757,7 @@ void group_norm_1d_backward(
         simd,
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         C,
         G,
         dY_data,
@@ -1805,7 +1812,10 @@ void group_norm_1d_backward(
           dgamma_data,
           dbeta_data);
       sycl_kernel_submit(
-          sycl::range<1>(B * wg_size), sycl::range<1>(wg_size), queue, caller);
+          sycl::range<1>(B * wg_size),
+          sycl::range<1>(wg_size),
+          getCurrentXPUStream(),
+          caller);
     } else {
       // The algorithm for colwise reduction here is to accumulate each
       // (sub_group_size) cols to a (sub_group_size^2) tile and write the tile
@@ -1821,7 +1831,7 @@ void group_norm_1d_backward(
           simd,
           global_range,
           local_range,
-          queue,
+          getCurrentXPUStream(),
           N,
           C,
           G,
@@ -2301,7 +2311,6 @@ void group_norm_backward_kernel_impl(
     return;
   }
 
-  auto& queue = getCurrentSYCLQueue();
   int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
 
   constexpr int VEC_SIZE = PREFERRED_VEC_SIZE;
@@ -2323,7 +2332,7 @@ void group_norm_backward_kernel_impl(
         simd,
         sycl::range<1>((N * C / VEC_SIZE) * wg_size),
         sycl::range<1>(wg_size),
-        queue,
+        getCurrentXPUStream(),
         HxW,
         dY_data,
         X_data,
@@ -2339,7 +2348,7 @@ void group_norm_backward_kernel_impl(
         simd,
         sycl::range<1>(N * C * wg_size),
         sycl::range<1>(wg_size),
-        queue,
+        getCurrentXPUStream(),
         HxW,
         dY_data,
         X_data,
@@ -2373,7 +2382,7 @@ void group_norm_backward_kernel_impl(
         simd,
         sycl::range<2>(G, N * wg_size),
         sycl::range<2>(1, wg_size),
-        queue,
+        getCurrentXPUStream(),
         C,
         HxW,
         G,
@@ -2427,7 +2436,7 @@ void group_norm_backward_kernel_impl(
           db_data,
           dgamma_data,
           dbeta_data);
-      sycl_kernel_submit(sycl::range<1>(C), queue, caller);
+      sycl_kernel_submit(sycl::range<1>(C), getCurrentXPUStream(), caller);
     } else {
       // The algorithm for colwise reduction here is to accumulate each
       // (subgroup_size) cols to a (subgroup_size^2) tile and write the tile
@@ -2443,7 +2452,7 @@ void group_norm_backward_kernel_impl(
           simd,
           global_range,
           local_range,
-          queue,
+          getCurrentXPUStream(),
           N,
           C,
           G,
