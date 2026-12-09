@@ -414,9 +414,7 @@ def pytest_configure(config):
     env_dir = (
         workerinput.get("xpu_diag_dir") if isinstance(workerinput, dict) else None
     ) or os.environ.get("PYTEST_XPU_DIAG_DIR")
-    # A pytest run by a test inside a worker must not adopt, and so not kill, the outer workers.
-    nested = not _worker_id and "PYTEST_XPU_WORKER_PID" in os.environ
-    if env_dir and not nested:
+    if env_dir:
         _diag_dir = Path(env_dir)
         _diag_dir.mkdir(parents=True, exist_ok=True)
     elif not _worker_id:
