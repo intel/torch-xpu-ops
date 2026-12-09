@@ -107,11 +107,21 @@ class CheckSkillsRefsTests(unittest.TestCase):
             self.root / ".claude" / "skills" / "action" / "sub" / "SKILL.md",
             "---\nname: sub\n---\n",
         )
+        _write(
+            self.root / ".claude" / "skills" / "domain-knowledge" / "domain-registry.md",
+            "# Legacy non-skill dir\n",
+        )
         errs = csr.check_skills_layout(self.root)
         self.assertTrue(any("Frontmatter name 'other-name'" in e for e in errs))
         self.assertTrue(any("Nested SKILL.md not allowed" in e for e in errs))
         self.assertTrue(
             any("Skill directory missing SKILL.md: .claude/skills/action" in e for e in errs)
+        )
+        self.assertTrue(
+            any(
+                "Skill directory missing SKILL.md: .claude/skills/domain-knowledge" in e
+                for e in errs
+            )
         )
 
     def test_rejects_broken_link_and_bare_knowledge_path(self) -> None:
