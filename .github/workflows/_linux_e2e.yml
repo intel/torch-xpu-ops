@@ -257,7 +257,6 @@ jobs:
       - name: Load results
         if: ${{ steps.creds.outputs.skip != 'true' }}
         run: |
-          python .github/scripts/e2e_db/test_db.py
           case "${{ inputs.test_type }}" in
             *nightly*) run_type=nightly ;;
             *weekly*) run_type=weekly ;;
