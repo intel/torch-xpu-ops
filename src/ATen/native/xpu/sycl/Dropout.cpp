@@ -18,7 +18,6 @@
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
 #include <comm/TensorInfo.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/zeros_like.h>

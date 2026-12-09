@@ -23,7 +23,6 @@
 #include <ATen/native/SortingUtils.h>
 #include <ATen/native/xpu/sycl/Sorting.h>
 #include <comm/TensorInfo.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/full.h>
 #include <ATen/ops/kthvalue_native.h>

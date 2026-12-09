@@ -16,14 +16,15 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/AccumulateType.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/utils/ParamUtils.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
 #include <comm/SYCLContext.h>
 
+#include <ATen/Dispatch.h>
 #include <ATen/native/quantized/sycl/QuantizedMaxPool2d.h>
+#include <ATen/ops/empty.h>
 namespace at::native::xpu {
 
 namespace {
