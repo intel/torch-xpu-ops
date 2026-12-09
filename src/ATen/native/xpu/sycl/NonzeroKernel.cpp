@@ -325,6 +325,10 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       (num_nonzeros > 0 && num_dim > 0) ? out_.data_ptr<int64_t>() : nullptr;
 
   if (out_ptr != nullptr) {
+    const int64_t max_mask_wg_size =
+        at::xpu::getKernelMaxWorkGroupSize<is_nonzero_kernel_impl<scalar_t>>();
+    const int64_t max_scatter_wg_size =
+        at::xpu::getKernelMaxWorkGroupSize<scatter_to_out_kernel_impl>();
     for (int64_t ci = 0; ci < num_chunks; ci++) {
       if (chunk_counts[ci] == 0)
         continue;
@@ -335,10 +339,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       // Fill global_mask[0..this_chunk): 1 where element is nonzero, 0
       // elsewhere.
 
-      const int64_t mask_wg_size = std::min<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<
-              is_nonzero_kernel_impl<scalar_t>>(),
-          this_chunk);
+      const int64_t mask_wg_size = std::min(max_mask_wg_size, this_chunk);
       const int64_t num_wgs = at::ceil_div(this_chunk, mask_wg_size);
 
       sycl_kernel_submit<is_nonzero_kernel_impl<scalar_t>>(
@@ -360,9 +361,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
           target_pos_ptr,
           int64_t(0));
 
-      const int64_t scatter_wg_size = std::min<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<scatter_to_out_kernel_impl>(),
-          this_chunk);
+      const int64_t scatter_wg_size = std::min(max_scatter_wg_size, this_chunk);
       const int64_t num_wgs1 = at::ceil_div(this_chunk, scatter_wg_size);
 
       sycl_kernel_submit<scatter_to_out_kernel_impl>(
