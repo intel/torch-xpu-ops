@@ -1052,10 +1052,15 @@ void index_func_large_index_kernel_impl(
     }
     if constexpr (use_smem_coalescing) {
       const int smem_idx = dstOffset & (SMEM_SIZE - 1);
-      IndexType current_offset = atomicCAS(
-          sycl_local_ptr<IndexType>(&smem_offsets[smem_idx]),
-          (IndexType)-1,
-          dstOffset);
+      IndexType current_offset =
+          sycl_atomic_ref_rlx_wg_local_t<IndexType>(smem_offsets[smem_idx])
+              .load();
+      if (current_offset == (IndexType)-1) {
+        current_offset = atomicCAS(
+            sycl_local_ptr<IndexType>(&smem_offsets[smem_idx]),
+            (IndexType)-1,
+            dstOffset);
+      }
 
       if (current_offset == dstOffset || current_offset == (IndexType)-1) {
         op.local(sycl_local_ptr<T>(&smem_values[smem_idx]), val);
