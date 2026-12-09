@@ -131,12 +131,11 @@ static void launch_upsample_bicubic2d_out_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bicubic2d_kernel<scalar_t, accscalar_t>>();
   int64_t num_wg = at::ceil_div(onum, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bicubic2d_kernel<scalar_t, accscalar_t>>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       odata,
       idata,
@@ -268,12 +267,11 @@ static void launch_upsample_bicubic2d_backward_out_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>();
   int64_t num_wg = at::ceil_div(num_elements, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       (int)num_elements,
       height_scale,
