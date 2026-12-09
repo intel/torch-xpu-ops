@@ -502,6 +502,18 @@ def _disable_crashitem_reruns_and_wrap_dsession(config):
 
     dsession._clone_node = _clone_node
 
+    orig_collectionfinish = dsession.worker_collectionfinish
+
+    def _worker_collectionfinish(node, ids):
+        # A replacement that came up during shutdown was told to stop and never scheduled; a later
+        # crash with a pending rerun resets `shuttingdown`, so its collection must not reach xdist.
+        scheduled = getattr(getattr(dsession, "sched", None), "node2pending", None)
+        if scheduled is not None and node not in scheduled:
+            return None
+        return orig_collectionfinish(node, ids)
+
+    dsession.worker_collectionfinish = _worker_collectionfinish
+
 
 def _place_pending(dsession, dead_node, clone):
     """Keep pending cases runnable after `dead_node`'s GPU went offline.
