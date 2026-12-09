@@ -89,7 +89,7 @@ If the issue is not yet triaged, run `fix-root-cause` first.
   triage (`../../knowledge/domain/<name>.md`, per the domain
   registry) for path conventions.
 - **Follow SYCL kernel coding rules** — when editing SYCL kernel code under
-  `src/ATen/native/xpu/`, read the "XPU (SYCL) Kernels" section of
+  `src/ATen/native/xpu/sycl/`, read the "XPU (SYCL) Kernels" section of
   [review-checklist.md](../pr-review/references/review-checklist.md) directly
   before making edits so the patch satisfies the blocking PR review gate.
 - **Never modify unrelated files.**

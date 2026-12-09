@@ -93,7 +93,7 @@ For each case in `cases`, use subagent to do:
        - **Existing old case** (appeared before) → `Yes`
        - **Insufficient evidence** → `Unknown` (explain why)
     - Find the code change that cause the case failure and also the guilty commit/PR.
-    - Analysis the root cause.
+    - Analysis the root cause (consult [domain/registry.md](../../knowledge/domain/registry.md) and its matched domain docs on demand for XPU/Inductor/upstream-PyTorch path conventions and known framework traps).
     - **Write root cause** in a strict 3-point structure (do not omit any point):
         - **Introduced by which PR**: Identify the most likely PR/commit that introduced the failure. If uncertain, state the top suspect and what evidence is missing.
         - **Root cause of the failure**: Explain the concrete failing mechanism on XPU using evidence from traceback/logs.

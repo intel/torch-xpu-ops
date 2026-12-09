@@ -37,7 +37,7 @@ Branch must follow: `agent/<slug>` (lowercase, hyphens, max 50 chars).
 
 ## Step 2: Write a reproducer test (mandatory)
 
-Every PR must include a pytest-compatible test under `test/repro/` if it is newly introduced. If the test is in PyTorch or torch-xpu-ops tests, you should explicitly write the run command in the PR body (see Step 3).:
+Every PR must include a pytest-compatible test under `test/repro/` if it is newly introduced. If the test is in PyTorch or torch-xpu-ops tests, you should explicitly write the run command in the PR body (see Step 3):
 
 Note: For now, if the test is in PyTorch, explicitly point it out in PR message with bold font!
 
@@ -53,13 +53,14 @@ must name existing tests that validate the change.
 
 ## Step 3: Compose the PR body
 
-Use this exact template:
+Use this template:
 
 ```
 Fixes <original_issue_link>
 <description of what the PR does and why>
 
 Test: <one of the three forms below>
+<optional standalone pytest line for form 2 when testing a torch-xpu-ops path — see rules below>
 ```
 
 **Three valid `Test:` forms:**
@@ -80,6 +81,16 @@ Test: <one of the three forms below>
    ```
 
 The `Test:` line is required in every PR body. CI reviewers look for it.
+
+**CI reproducer auto-run rules (`.github/workflows/pull.yml`):**
+- CI extracts PR body lines matching `^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]* +)*pytest ` — the line **must start at column 0** (unindented, and **not** wrapped in backticks).
+- For form 2 covering a `torch-xpu-ops` test, put the runnable command on its own unindented line in the PR body, for example:
+
+```text
+pytest test/xpu/test_bar_xpu.py -k <test_name>
+```
+
+- Reproducer commands run from the `torch-xpu-ops` repo root (`_linux_reproducer.yml`), so **do not** put an upstream `pytorch` test path (e.g. `test/nn/test_embedding.py`) on a bare column-0 `pytest ` line — mention upstream PyTorch tests in bold prose instead so the reproducer job does not fail on a missing path.
 
 ---
 
@@ -142,7 +153,7 @@ Test: <test line>
 ## Checklist before handing off
 
 - [ ] pre-commit / lintrunner passed (or not configured — noted in summary)
-- [ ] `src/`, and `test/` are consistent (if any were touched)
+- [ ] `src/` and `test/` are consistent (if any were touched)
 - [ ] Test file added to `test/repro/` or `Test: none (reason)` written
 - [ ] No unrelated files changed
 - [ ] Commit message is imperative, max 72 chars

@@ -57,6 +57,14 @@ User asks why R is abnormal, why traces disagree, or why results look suspicious
 
 Follow: `troubleshooting.md`
 
+## Shared Tools
+
+Delegate underlying environment, profiling, disassembly, and long-running job mechanics rather than duplicating them here:
+- `tool-xpu-env`: source oneAPI components and select the target GPU (`ZE_AFFINITY_MASK`).
+- `tool-unitrace`: locate or build `unitrace` when collecting XPU kernel timings.
+- `tool-asm-extract`: extract GPU ISA and map instruction offsets to SYCL source for kernel-level follow-up.
+- `tool-tmux`: launch and monitor long-running profiling or benchmark runs.
+
 ## Operating Rules
 
 1. Read `methodology.md` before computing any metric.
