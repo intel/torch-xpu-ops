@@ -1445,7 +1445,9 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
           xe_core_count * (slm_per_xe_core / slm_per_wg)),
       1);
 
-  // 1024 is the starting point of the tile_size_m search.
+  // Search tile_size_m by powers of two.
+  // TODO: refine the strategy for selecting tile_size_m after subsequent
+  // optimization.
   constexpr int64_t kMaxTileSizeM = 1024;
   constexpr float kMinWaveUtil = 0.8f;
   int64_t best_tile_size_m = 0;
@@ -1457,6 +1459,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
     // TODO: also account for idle work-items inside a WG, e.g. lanes past N
     // in the last N tile and rows past M in the last M tile.
+    // TODO: replace wave_util with eff_occupancy.
     const float wave_util = float(num_tiles) / (waves * max_num_wg);
     // Strict '>' keeps the larger tile on ties: fewer partial rows to sum.
     if (wave_util > best_wave_util) {
@@ -1666,6 +1669,8 @@ void layer_norm_backward_kernel_impl(
   // total.
   const int64_t simple_total_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
+  // TODO: update the comparison of `two_stage_wins` and add a threshold for M
+  // to ensure M is large enough for the two-stage reduction to be beneficial.
   const bool two_stage_wins = tile_config.num_resident_sg > simple_total_sg;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
