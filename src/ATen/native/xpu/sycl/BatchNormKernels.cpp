@@ -1103,14 +1103,12 @@ void batch_norm_transform_input_kernel(
 
   // WR: avoid bool train and typename std::conditional<train, stat_accscalar_t,
   // stat_scalar_t>::type as parameter of GenericPackedTensorAccessor due to
-  // compiler issue https://jira.devtools.intel.com/browse/CMPLRLLVM-71794 avoid
-  // branch since only train==true is used actually
+  // compiler issuue.
   if constexpr (train) {
     invstd = var_or_invstd[plane];
   } else {
-    invstd = static_cast<stat_accscalar_t>(1) /
-        std::sqrt(
-                 static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
   }
 
   index_t bs = input.size(0);
@@ -1177,14 +1175,12 @@ void batch_norm_transform_input_vectorized_kernel(
   stat_accscalar_t invstd;
   // WR: avoid bool train and typename std::conditional<train, stat_accscalar_t,
   // stat_scalar_t>::type as parameter of GenericPackedTensorAccessor due to
-  // compiler issue https://jira.devtools.intel.com/browse/CMPLRLLVM-71794 avoid
-  // branch since only train==true is used actually
+  // compiler issue.
   if constexpr (train) {
     invstd = var_or_invstd[plane];
   } else {
-    invstd = static_cast<stat_accscalar_t>(1) /
-        std::sqrt(
-                 static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
   }
 
   index_t bs = input.size(0);
@@ -4166,8 +4162,8 @@ void batch_norm_backward_non_vec_kernel(
     invstd = save_invstd[plane];
   } else {
     mean = static_cast<stat_accscalar_t>(running_mean[plane]);
-    invstd = static_cast<stat_accscalar_t>(1) /
-        std::sqrt(static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
   }
 
   stat_accscalar_t weight_val = weight.size(0) > 0
@@ -4297,8 +4293,8 @@ void batch_norm_backward_vectorized_kernel(
     invstd = save_invstd[plane];
   } else {
     mean = static_cast<stat_accscalar_t>(running_mean[plane]);
-    invstd = static_cast<stat_accscalar_t>(1) /
-        std::sqrt(static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
   }
 
   stat_accscalar_t weight_val = weight.size(0) > 0
@@ -4915,7 +4911,7 @@ void batch_norm_reduce_statistics_kernel(
       n += count;
     }
     mean[i] = avg;
-    invstd[i] = static_cast<accscalar_t>(1) / std::sqrt(var_n / n + epsilon);
+    invstd[i] = sycl::rsqrt(var_n / n + epsilon);
     if (running_mean.data() != NULL) {
       running_mean[i] = static_cast<scalar_t>(
           (1 - momentum) * running_mean[i] + momentum * avg);
