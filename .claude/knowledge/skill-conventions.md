@@ -20,7 +20,7 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 ## 3. Hard Rules (Enforced by `.github/scripts/check_skills_refs.py`)
 
 1. **Flat skill layout**: Every directory directly under `.claude/skills/` must contain `SKILL.md`, have no nested `SKILL.md` inside subdirectories, declare YAML frontmatter `name` matching the directory name, and use a globally unique name.
-   - *Phase 1 transition*: legacy `action/` (removed in PR 1) and `domain-knowledge/` (removed in PR 2) are temporarily exempted in `.github/scripts/check_skills_refs.py`.
+   - *Phase 1 transition*: legacy `domain-knowledge/` (removed in PR 2) is temporarily exempted in `.github/scripts/check_skills_refs.py`.
 2. **Relative paths only (prevent `cwd` drift)**:
    - From `SKILL.md` to knowledge: `../../knowledge/<layer>/<file>` (never hardcode `.claude/knowledge/...`).
    - From `references/*.md` to knowledge: `../../../knowledge/<layer>/<file>`.

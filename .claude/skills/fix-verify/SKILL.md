@@ -66,7 +66,7 @@ This step only classifies; the rebuild itself happens in Step 2.
 If any of `changed_files` are C++/SYCL (`.cpp`, `.h`, `.cu`, `.sycl`)
 or CMake (`CMakeLists.txt`, `*.cmake`), a rebuild is required so the fix
 is compiled in before the test runs. On the first rebuild (Step 2), clean
-the build cache and retry once if `xpu-build-pytorch` reports a
+the build cache and retry once if `tool-build-pytorch` reports a
 cache-related failure. For a torch-xpu-ops fix the rebuild also needs the
 `third_party/xpu.txt` pin override that makes CMake see the fix (done in
 Step 2).
@@ -116,7 +116,7 @@ if [ "$target_repo_dir" != "$PYTORCH_DIR" ]; then
     git -C $target_repo_dir rev-parse HEAD > $PYTORCH_DIR/third_party/xpu.txt
 fi
 # Rebuild WITH the fix (only if C++/SYCL or CMake changed):
-#   invoke xpu-build-pytorch skill here
+#   invoke tool-build-pytorch skill here
 # Then run the test in Step 3; its result is the "after" output.
 ```
 
@@ -306,7 +306,7 @@ On `verdict=CANNOT_VERIFY`:
 
 - `wheel_install_not_source` — Step 2 saw `torch` imported from
   `site-packages`; can't verify a source-tree fix through a wheel.
-- `rebuild_failed` — `xpu-build-pytorch` returned failure during the
+- `rebuild_failed` — `tool-build-pytorch` returned failure during the
   Step 2 rebuild.
 - `environmental_skip` — Step 3's `all skipped` had an environmental
   reason (missing dep, no accelerator).

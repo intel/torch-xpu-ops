@@ -1,30 +1,34 @@
 ---
-name: extract-xpu-kernel-asm
+name: tool-asm-extract
 description: >
-  Extract Intel GPU ISA (assembly) from any XPU kernel. Classifies the codegen
-  path (SYCL AOT, SYCL JIT, Triton, or oneDNN ngen) and delegates to the
-  matching extraction skill. Use when asked to extract ASM, disassemble XPU
-  kernels, get GPU ISA for an aten op, dump shader for PyTorch XPU, or
-  disassemble a standalone DPC++/Triton binary.
+  Extract Intel GPU ISA (assembly) from any XPU kernel and map GPU instruction
+  addresses back to SYCL/DPC++ source lines. Classifies the codegen path
+  (SYCL AOT via DumpZEBin/ocloc, SYCL JIT via IGC_ShaderDumpEnable, Triton
+  torch.compile/@triton.jit, or oneDNN ngen via ONEDNN_JIT_DUMP/IGA) and
+  dispatches to the matching reference, plus DWARF .debug_line / inline-comment
+  / pattern-recognition source mapping. Use when asked to extract ASM,
+  disassemble XPU kernels, dump shaders for PyTorch XPU or standalone
+  DPC++/Triton binaries, or map GPU ISA offsets to source file:line.
 ---
 
-# Extract XPU Kernel ASM (Dispatcher)
+# Extract XPU Kernel ASM
 
-Classify which codegen path produced the kernel and delegate to the matching
-atomic skill to extract its Intel GPU ISA.
+Classify which codegen path produced the kernel, follow the matching extraction
+reference to obtain Intel GPU ISA, and optionally map instruction addresses back
+to source lines.
 
 ## Compilation Stack
 
 All XPU kernel compilation ultimately produces the same thing: **GPU ISA bytes**.
-The skills are separated not by compilation logic (which is largely identical),
-but by **where the zebin lives**:
+The extraction paths differ not in compilation logic (which is largely identical),
+but in **where the zebin lives**:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │              Shared Compilation Stack                            │
 │  SYCL/C++ → LLVM IR → SPIR-V → IGC → zebin (GPU ISA)          │
 │                                                                 │
-│  • -g / -gline-tables-only acts at frontend (SYCL → LLVM IR)   │
+│  • -g acts at frontend (SYCL → LLVM IR; -gline-tables-only no) │
 │  • Debug info flows: !dbg → OpLine → DebugLoc → .debug_line    │
 │  • JIT vs AOT: same IR pipeline, different WHEN it runs         │
 └─────────────────────────────────────────────────────────────────┘
@@ -68,11 +72,13 @@ but by **where the zebin lives**:
 
 ### Step 0: Locate tools
 
-Key tools are NOT always on PATH. Probe before proceeding:
+Key tools are NOT always on PATH. Use `tool-xpu-env` if oneAPI is not sourced,
+then probe before proceeding:
 
 ```bash
 # Detect oneAPI root: check env vars first, then common install locations
-ONEAPI=${ONEAPI_ROOT:-${CMPLR_ROOT:+${CMPLR_ROOT%/*}}}
+# (CMPLR_ROOT is <oneapi_root>/compiler/<version>, so strip two levels)
+ONEAPI=${ONEAPI_ROOT:-${CMPLR_ROOT:+${CMPLR_ROOT%/*/*}}}
 if [ -z "$ONEAPI" ]; then
   for d in /opt/intel/oneapi ~/intel/oneapi /usr/local/oneapi; do
     [ -d "$d" ] && ONEAPI="$d" && break
@@ -80,7 +86,7 @@ if [ -z "$ONEAPI" ]; then
 fi
 
 # ocloc (for disassembling zebin ELFs)
-command -v ocloc >/dev/null || echo "ocloc not found; source oneapi-vars.sh"
+command -v ocloc >/dev/null || echo "ocloc not found; use tool-xpu-env to source oneAPI"
 
 # libiga64.so (for oneDNN ngen disassembly only)
 IGA_LIB=$(test -n "$ONEAPI" && find "$ONEAPI" -name 'libiga64.so' 2>/dev/null | head -1)
@@ -89,9 +95,10 @@ IGA_LIB=$(test -n "$ONEAPI" && find "$ONEAPI" -name 'libiga64.so' 2>/dev/null | 
 ### Step 1: Pin the actually-launched kernel
 
 Identify which kernel was executed on the GPU. The kernel name determines
-which sub-skill to dispatch to (oneDNN vs Triton vs SYCL).
+which extraction reference to follow (oneDNN vs Triton vs SYCL).
 
-**Preferred: unitrace** (covers ALL code paths including native-handle):
+**Preferred: unitrace** (covers ALL code paths including native-handle; use
+`tool-unitrace` to install if missing):
 
 ```bash
 unitrace -d <repro_cmd>
@@ -113,7 +120,7 @@ SYCL_UR_TRACE=-1 <repro_cmd> 2>&1 | grep -oP 'pKernelName = 0x[0-9a-f]+ \(\K[^)]
 **WARNING**: `SYCL_UR_TRACE` is BLIND to kernels created via
 `urKernelCreateWithNativeHandle` (oneDNN ngen, SYCL-TLA, Triton-xpu ≥ 3.7.0).
 If the list is empty but the workload clearly ran GPU kernels, you MUST install
-unitrace before proceeding. Do NOT extract ASM blindly.
+unitrace (`tool-unitrace`) before proceeding. Do NOT extract ASM blindly.
 
 ### Step 2: Classify scenario
 
@@ -142,9 +149,10 @@ IGC is only invoked at runtime for JIT compilation. If IGC dump files appear,
 the kernel was JIT-compiled:
 
 ```bash
-# Quick test: if IGC produces dump files, JIT path is active
+# Quick test: if IGC produces dump files, JIT path is active.
+# NEO_CACHE_PERSISTENT=0 keeps a cached binary from skipping IGC (no dump).
 rm -rf /tmp/igc_probe && mkdir -p /tmp/igc_probe
-IGC_ShaderDumpEnable=1 IGC_ShaderDumpPidDisable=1 IGC_DumpToCustomDir=/tmp/igc_probe <repro_cmd> 2>/dev/null
+NEO_CACHE_PERSISTENT=0 IGC_ShaderDumpEnable=1 IGC_ShaderDumpPidDisable=1 IGC_DumpToCustomDir=/tmp/igc_probe <repro_cmd> 2>/dev/null
 if ls /tmp/igc_probe/*.asm 2>/dev/null | grep -q .; then
   SCENARIO=sycl-jit
 else
@@ -159,14 +167,14 @@ regardless of how it was produced).
 
 If ambiguous → ask the user.
 
-### Step 3: Dispatch to atomic skill
+### Step 3: Follow the matching extraction reference
 
-```
-onednn   → extract-asm-onednn
-triton   → extract-asm-triton
-sycl-aot → extract-asm-syclkernel-aot
-sycl-jit → extract-asm-syclkernel-jit
-```
+| Scenario | Reference |
+|---|---|
+| `onednn` | [references/onednn.md](references/onednn.md) |
+| `triton` | [references/triton.md](references/triton.md) |
+| `sycl-aot` | [references/syclkernel-aot.md](references/syclkernel-aot.md) |
+| `sycl-jit` | [references/syclkernel-jit.md](references/syclkernel-jit.md) |
 
 ### Step 4: Emit normalized outputs
 
@@ -181,12 +189,18 @@ All fields REQUIRED:
 | `kernel-name` | Kernel name as it appears in `asm-file` |
 | `launch-evidence` | ≥3 sentences explaining WHY this is the correct kernel |
 
+### Step 5 (Optional): Map ASM IPs to SYCL source
+
+When you need to attribute GPU instruction addresses (IPs) to SYCL/DPC++
+`file:line` or structural constructs, follow
+[references/source-mapping.md](references/source-mapping.md).
+
 ## Examples
 
 Each example shows the **dispatcher's classification** — how to identify the
 scenario and what output to expect. The detailed extraction steps are in the
-respective sub-skill; these examples only demonstrate the classification signal
-and final result.
+respective reference under `references/`; these examples only demonstrate the
+classification signal and final result.
 
 ### Example 1 — oneDNN ngen: BF16 GEMM via `aten::matmul`
 
@@ -199,7 +213,7 @@ c = a @ b; torch.xpu.synchronize()
 ```
 
 **Classification signal:** unitrace shows `gemm_kernel` → scenario = `onednn`
-→ delegate to `extract-asm-onednn`.
+→ follow [references/onednn.md](references/onednn.md).
 
 **Expected result:**
 ```
@@ -221,7 +235,7 @@ fn(x); torch.xpu.synchronize()
 ```
 
 **Classification signal:** `TORCH_LOGS=output_code` shows a `triton_per_fused_*softmax*`
-kernel name → scenario = `triton` → delegate to `extract-asm-triton`.
+kernel name → scenario = `triton` → follow [references/triton.md](references/triton.md).
 
 **Expected result:**
 ```
@@ -252,7 +266,7 @@ icpx -fsycl -O2 -fsycl-targets=spir64_gen -Xs "-device <dev>" vec_add.cpp -o vec
 ```
 
 **Classification signal:** unitrace shows `VecAddKernel` with `Compiled = AOT`
-→ scenario = `sycl-aot` → delegate to `extract-asm-syclkernel-aot`.
+→ scenario = `sycl-aot` → follow [references/syclkernel-aot.md](references/syclkernel-aot.md).
 
 **Expected result:**
 ```
@@ -272,7 +286,7 @@ y = x + 1.0; torch.xpu.synchronize()
 ```
 
 **Classification signal:** unitrace shows the kernel with `Compiled = AOT`
-→ scenario = `sycl-aot` → delegate to `extract-asm-syclkernel-aot`.
+→ scenario = `sycl-aot` → follow [references/syclkernel-aot.md](references/syclkernel-aot.md).
 
 **Expected result:**
 ```
@@ -305,10 +319,11 @@ icpx -fsycl -O2 -g -fsycl-targets=spir64 shift_reduce.cpp -o shift_reduce
 ```
 
 **Classification signal:** unitrace shows `ShiftReduceKernel` with `Compiled = JIT`
-→ scenario = `sycl-jit` → delegate to `extract-asm-syclkernel-jit`.
+→ scenario = `sycl-jit` → follow [references/syclkernel-jit.md](references/syclkernel-jit.md).
 
-Alternatively: `IGC_ShaderDumpEnable=1 ./shift_reduce` produces `.asm` files
-in the IGC dump directory (confirming IGC was invoked at runtime = JIT).
+Alternatively: `NEO_CACHE_PERSISTENT=0 IGC_ShaderDumpEnable=1 ./shift_reduce`
+produces `.asm` files in the IGC dump directory (confirming IGC was invoked at
+runtime = JIT).
 
 **Expected result:**
 ```
@@ -330,8 +345,8 @@ icpx -fsycl -O2 -g -fsycl-targets=spir64_gen -Xs "-device pvc" vec_add.cpp -o ve
 ```
 
 **Classification signal:** unitrace may crash on cross-device AOT binaries.
-Use IGC probe instead: `IGC_ShaderDumpEnable=1 ./vec_add_pvc` produces `.asm`
-files → IGC was called at runtime → JIT fallback confirmed.
+Use IGC probe instead: `NEO_CACHE_PERSISTENT=0 IGC_ShaderDumpEnable=1 ./vec_add_pvc`
+produces `.asm` files → IGC was called at runtime → JIT fallback confirmed.
 
 
 **Expected result:**
