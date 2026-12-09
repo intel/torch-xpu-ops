@@ -4,7 +4,7 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 
 ## 1. Three-Layer Architecture
 
-- **Knowledge (`.claude/knowledge/`)**: Static shared facts, review checklists, domain rules, and hardware tables. Not skills; loaded on demand via `Read`.
+- **Knowledge (`.claude/knowledge/`)**: Static shared facts, domain registries/rules, and newly added cross-workflow rules shared by multiple skills (e.g., review checklists and implementation). Not skills; loaded on demand via `Read`.
 - **Tools (`.claude/skills/tool-*`)**: Flat, reusable atomic skills prefixed with `tool-` (e.g., `tool-xpu-env`, `tool-build-pytorch`, `tool-tmux`, `tool-unitrace`, `tool-asm-extract`). Can run standalone or be delegated to by workflows.
 - **Workflows (`.claude/skills/<workflow>`)**: End-to-end task orchestration and output contracts. Keep existing CI entry names unchanged.
 
@@ -15,18 +15,18 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 | `CLAUDE.md` (`AGENTS.md`) | Short repo-wide conventions loaded in every session |
 | `<subdir>/REVIEW.md` | Directory-scoped code/API review rules maintained next to source code |
 | `.github/instructions/` | Path-triggered lightweight Copilot summaries |
-| `.claude/knowledge/` | Cross-directory, cross-workflow deep reference docs (`domain/`, `review/`, `hardware/`) |
+| `.claude/knowledge/` | Cross-directory, cross-workflow shared reference docs (`domain/`, `skill-conventions.md`, and newly added rules shared by review and implementation) |
 
 ## 3. Hard Rules (Enforced by `.github/scripts/check_skills_refs.py`)
 
 1. **Flat skill layout**: Every directory directly under `.claude/skills/` must contain `SKILL.md`, have no nested `SKILL.md` inside subdirectories, declare YAML frontmatter `name` matching the directory name, and use a globally unique name.
-   - *Phase 1 transition*: legacy `action/` (removed in PR 1) and `domain-knowledge/` (removed in PR 2) are temporarily exempted in `.github/scripts/check_skills_refs.py`.
+   - *Phase 1 transition*: legacy `action/` (removed in PR 1) is temporarily exempted in `.github/scripts/check_skills_refs.py`.
 2. **Relative paths only (prevent `cwd` drift)**:
    - From `SKILL.md` to knowledge: `../../knowledge/<layer>/<file>` (never hardcode `.claude/knowledge/...`).
    - From `references/*.md` to knowledge: `../../../knowledge/<layer>/<file>`.
    - Within `.claude/knowledge/`: use relative links (e.g., `../domain/<file>`). Keep UT review checklists free of outbound links so `ut_refactor_review.yml` can keep a minimal `sparse-checkout`.
    - Helper scripts inside a skill directory should be referenced relative to the skill directory.
-3. **One-way dependencies**: `workflow -> tool-* / knowledge/`, `tool-* -> knowledge/`, and within `knowledge/` only `review/ -> domain/`.
+3. **One-way dependencies**: `workflow -> tool-* / knowledge/` and `tool-* -> knowledge/`. Keep single-skill references inside their skill directory; put newly added rules shared by review and implementation under `.claude/knowledge/`.
 4. **Protected CI entries**: CI-referenced skills (`auto-label`, `issue-handler`, `issue-triage`, `label-issue`, `pr-review`, `skill-writer`, `ut-check`, `ut-issue-authoring`, `ut-refactor-review`, `xpu-alignment`) must remain present unless all workflows and `PROTECTED_SKILLS` are updated together.
 5. **`sparse-checkout` closure**: Workflows using `sparse-checkout` (`auto_label.yml`, `ut_refactor_review.yml`) must include every file in their skill's transitive reference closure.
 6. **Data contracts**: `.github/scripts/apply_labels.py` `LABELS_JSON` and every `reference_file` listed in the domain registry must exist on disk.
