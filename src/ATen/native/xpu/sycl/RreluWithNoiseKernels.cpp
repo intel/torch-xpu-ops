@@ -16,6 +16,12 @@
 #include <ATen/native/xpu/sycl/DistributionTemplates.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/leaky_relu.h>
+#endif
+
 #include <ATen/native/xpu/sycl/RreluWithNoiseKernels.h>
 
 #include <concepts>
