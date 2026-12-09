@@ -12,12 +12,14 @@
 
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Array.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

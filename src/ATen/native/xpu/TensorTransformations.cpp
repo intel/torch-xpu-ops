@@ -15,7 +15,7 @@
 #include <ATen/native/IndexKernel.h>
 #include <ATen/native/TensorTransformations.h>
 #include <ATen/native/xpu/sycl/TensorTransformationsKernels.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty_like.h>
 
 #include <ATen/ops/roll_native.h>
 

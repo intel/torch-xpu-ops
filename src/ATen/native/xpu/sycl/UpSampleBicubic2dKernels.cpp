@@ -21,7 +21,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/UpSample.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/UpSampleBicubic2dKernels.h>
 

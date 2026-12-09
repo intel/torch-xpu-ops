@@ -12,7 +12,8 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/native/xpu/sycl/BatchNormKernels.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 
 namespace at {
 namespace native {

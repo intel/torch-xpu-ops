@@ -18,6 +18,7 @@
 #include <ATen/native/Pool.h>
 #include <c10/util/safe_conv.h>
 
+#include <ATen/Dispatch.h>
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>

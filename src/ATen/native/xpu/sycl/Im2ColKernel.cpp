@@ -13,7 +13,6 @@
  */
 
 #include <ATen/Dispatch.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>

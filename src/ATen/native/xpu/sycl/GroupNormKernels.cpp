@@ -17,10 +17,11 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/SharedReduceOps.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/MemoryFormat.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/GroupNormKernels.h>
 
