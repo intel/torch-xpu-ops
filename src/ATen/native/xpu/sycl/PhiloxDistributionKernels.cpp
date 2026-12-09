@@ -307,7 +307,7 @@ void submit_philox_kernel(
   sycl_kernel_submit(
       sycl::range<1>(work_group_num * work_group_size),
       sycl::range<1>(work_group_size),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       functor);
 }
 

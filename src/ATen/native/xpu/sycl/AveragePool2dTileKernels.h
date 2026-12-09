@@ -249,7 +249,7 @@ static bool mixed_block_launch(const Tensor& go, const Tensor& out) {
   using Kernel = AvgPoolMixedBlockTile<scalar_t, W, S, Rows, Channels>;
   constexpr auto kptr =
       avg_pool_mixed_block_kernel<scalar_t, W, S, Rows, Channels>;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   constexpr size_t local_bytes = Channels * Kernel::Plane * sizeof(uint32_t);
   if (!can_launch_block<kptr, Channels, local_bytes>(queue)) {
     return false;
@@ -381,7 +381,7 @@ void avg_pool_planar_tile7_kernel(
 template <typename scalar_t>
 static bool planar_tile7_launch(const Tensor& go, const Tensor& out) {
   constexpr auto kptr = avg_pool_planar_tile7_kernel<scalar_t>;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   constexpr size_t local_bytes = 64 * 51 * sizeof(uint32_t);
   if (!can_launch_block<kptr, 64, local_bytes>(queue)) {
     return false;

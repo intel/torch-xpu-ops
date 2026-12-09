@@ -87,7 +87,7 @@ skip_files_list = [
     # "test_torch_xpu.py",
     # "test_transformers_xpu.py",
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py",
-    # "test_unary_ufuncs_xpu.py",
+    # f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py",
     # f"{PYTORCH_TEST_DIR}/test_view_ops.py",
     f"{PYTORCH_TEST_DIR}/functorch/test_ops.py",
 ]

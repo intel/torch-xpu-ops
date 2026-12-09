@@ -18,7 +18,6 @@
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/MultiTensorApply.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 namespace at::native::xpu {
 
