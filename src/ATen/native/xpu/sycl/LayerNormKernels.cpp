@@ -1584,7 +1584,7 @@ void do_layer_norm_backward_kernel(
           elements_per_thread,
           local_size_x,
           M,
-          N);      
+          N);
     } else if (!dgamma->defined() && dbeta->defined()) {
       sycl_kernel_submit<gamma_beta_reduce_kernel_impl<
           scalar_t,
