@@ -1674,8 +1674,10 @@ void layer_norm_backward_kernel_impl(
       (simple_total_sg + thread_slots - 1) / thread_slots;
   const float simple_eff_occupancy =
       float(simple_total_sg) / (simple_waves * thread_slots);
-  // TODO: update the comparison of `two_stage_wins` and add a threshold for M
-  // to ensure M is large enough for the two-stage reduction to be beneficial.
+  // TODO: add a threshold for M to ensure M is large enough for the two-stage
+  // reduction to be beneficial.
+  // TODO: both the simple path and the two-stage reduce path should use the
+  // same work-item-based effective occupancy estimate.
   const bool two_stage_wins = tile_config.eff_occupancy > simple_eff_occupancy;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
