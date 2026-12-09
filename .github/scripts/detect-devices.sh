@@ -47,8 +47,12 @@ EOF
 require_command() {
   local cmd="$1"
   local package="$2"
-  sudo -E apt-get update -qq
-  sudo -E apt-get install -y -qq "${package}"
+  local sudo=""
+  command -v "$cmd" >/dev/null 2>&1 && return 0
+  # containers such as OMIX run as root without sudo
+  [ "$(id -u)" -eq 0 ] || sudo="sudo -E"
+  ${sudo} apt-get update -qq
+  ${sudo} apt-get install -y -qq "${package}"
   if ! command -v "$cmd" >/dev/null 2>&1; then
     log "[Error] Missing required command: ${cmd}"
     exit 1
@@ -137,7 +141,7 @@ detect_available_gpu_ids() {
   local joined_ids=""
 
   for ((gpu_id = 0; gpu_id < total_count; gpu_id++)); do
-    probe_output="$(ZE_AFFINITY_MASK=${gpu_id} clinfo --list | grep 'Graphics' || true)"
+    probe_output="$(ZE_AFFINITY_MASK=${gpu_id} timeout 30 clinfo --list | grep 'Graphics' || true)"
     if [ -n "${probe_output}" ] && [[ "${probe_output}" != *" UHD "* ]]; then
       gpu_ids+=("${gpu_id}")
     fi

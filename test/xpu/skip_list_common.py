@@ -83,17 +83,13 @@ skip_dict = {
         "test_learnable_forward_per_channel_cpu_xpu",
     ),
     "test_autograd_xpu.py": (
-        # skipped due to #2536, torch._C._scatter or torch._C._gather
-        "test_profiler_emit_nvtx_xpu",
-        "test_checkpointing_without_reentrant_dataparallel",
-        "test_dataparallel_saved_tensors_hooks",
         # CUDA-specific bogus autograd registration tests, not applicable to XPU
         # As noted in pytorch/pytorch#180969, this test is not applicable to XPU.
         "test_view_copy_xpu",
         "test_autograd_multiple_dispatch_registrations_xpu",
         "test_foward_mode_AD_xpu",
     ),
-    "test_binary_ufuncs_xpu.py": ("_jiterator_",),
+    "test_binary_ufuncs_xpu.py": None,
     "test_cuda_nvml_based_avail_xpu.py": None,
     "test_cuda_primary_ctx_xpu.py": None,
     "test_cuda_sanitizer_xpu.py": None,
@@ -122,6 +118,7 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
+    "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
     "test_fx_xpu.py": None,
     "test_linalg_xpu.py": (
@@ -164,9 +161,9 @@ skip_dict = {
     ),
     "test_nestedtensor_xpu.py": None,
     "test_nn_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/2531
-        # cuDNN CTC test uses CUDA-only backend/device assumptions.
-        "test_ctc_loss_cudnn_tensor_cuda_xpu",
+        # https://github.com/intel/torch-xpu-ops/issues/6393
+        # Device-side assert can hang the GPU instead of aborting the subprocess.
+        "test_cross_entropy_loss_2d_out_of_bounds_class_index",
     ),
     "test_numba_integration_xpu.py": None,
     "test_ops_xpu.py": (
@@ -178,12 +175,6 @@ skip_dict = {
         "_efficient_attention_",
         # Exception: The supported dtypes for linalg.multi_dot on device type xpu are incorrect!
         "test_dtypes_linalg_multi_dot_xpu",
-        # XPU dot now supports integral dtypes; the OpInfo claim lands
-        # in stock pytorch separately. Remove after that PR + pin bump.
-        # https://github.com/intel/torch-xpu-ops/issues/4452
-        "test_dtypes_dot_xpu",
-        "test_dtypes_vdot_xpu",
-        "test_dtypes_inner_xpu",
         # For CUDA it's skipped explicitly in common_methods_invocations.py in upstream. We can skip it here
         "test_out_mean_xpu_float32",
         # FakeTensor mismatch in outputs_alias_inputs for aten.view.default
@@ -254,9 +245,7 @@ skip_dict = {
         "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3126
         "test_nested_fails_on_padding_head_dim_xpu",
-        "test_flash_fail_fp32_xpu",
         "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu",
-        "test_flash_attention_fail_with_non_square_causal_attention_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3137
         "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu",
         "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu",
@@ -276,7 +265,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/3326
         "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
     ),
-    "test_unary_ufuncs_xpu.py": None,
     "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
@@ -444,6 +432,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
+    f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }

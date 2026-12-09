@@ -84,7 +84,7 @@ void launch_cross_kernel(
         sycl_kernel_submit<cross_ff_kernel<scalar_t>>(
             work_group_num * work_group_size,
             work_group_size,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             ostride,
             x1_stride,

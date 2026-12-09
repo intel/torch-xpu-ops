@@ -117,7 +117,7 @@ inline void _rrelu_with_noise_xpu_train(
     sycl_kernel_submit<kptr>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
@@ -135,7 +135,7 @@ inline void _rrelu_with_noise_xpu_train(
     sycl_kernel_submit<kptr>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
