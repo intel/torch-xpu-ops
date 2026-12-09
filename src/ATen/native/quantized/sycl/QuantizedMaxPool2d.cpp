@@ -21,8 +21,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <ATen/native/quantized/sycl/QuantizedMaxPool2d.h>
 namespace at::native::xpu {
@@ -136,7 +135,6 @@ void launch_quantized_max_pool2d_kernel(
     int64_t pW,
     int64_t dH,
     int64_t dW) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int outputSize = nBatch * oH * oW;
   int stride = oH * oW;
   BatchKernelConfig cfg = BatchKernelConfig::make_config<
@@ -145,7 +143,7 @@ void launch_quantized_max_pool2d_kernel(
   sycl_kernel_submit<quantized_max_pool2d_kernel_impl<scalar_t>>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       output,
       input,

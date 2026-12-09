@@ -23,6 +23,9 @@
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <comm/SYCLContext.h>
 
+#define SYCL_EXT_ONEAPI_COMPLEX
+#include <sycl/ext/oneapi/experimental/complex/complex.hpp>
+
 #include <ATen/native/xpu/sycl/UnaryKernels.h>
 
 namespace at::native::xpu {
@@ -66,7 +69,15 @@ template <typename scalar_t, typename acc_t = at::opmath_type<scalar_t>>
 struct ExpFunctor {
   scalar_t operator()(scalar_t a) const {
     if constexpr (c10::is_complex<acc_t>::value) {
-      return std::exp(static_cast<acc_t>(a));
+      // std::complex::exp on Windows/MSVC returns 0 instead of nan for
+      // exp(finite + inf*i) if the real part exceeds some threshold;
+      // the SYCL complex extension avoids this.
+      using value_t = typename acc_t::value_type;
+      const auto a_ = static_cast<acc_t>(a);
+      namespace syclex = sycl::ext::oneapi::experimental;
+      const syclex::complex<value_t> z(a_.real(), a_.imag());
+      const auto e = syclex::exp(z);
+      return acc_t(e.real(), e.imag());
     } else {
       return sycl::exp(static_cast<acc_t>(a));
     }

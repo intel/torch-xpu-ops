@@ -153,7 +153,7 @@ void searchsorted_template(
   sycl_kernel_submit<searchsorted_kernel_impl<input_t, output_t>>(
       grng,
       tile_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       right,
       numel_in,

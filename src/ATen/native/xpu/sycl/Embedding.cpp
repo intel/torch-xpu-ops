@@ -165,11 +165,10 @@ void embedding_renorm_template(
   const int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   constexpr auto kfn = renorm_kernel<scalar_t, accscalar_t, index_t>;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   sycl_kernel_submit<kfn>(
       work_group_size * num_unique_indices,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       (work_group_size / 8) * sizeof(accscalar_t),
       weights,
       indices,

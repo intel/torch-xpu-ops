@@ -154,7 +154,7 @@ Tensor& max_unpooling2d_forward_kernel(
                       true>>(
                       num_groups * group_size,
                       group_size,
-                      getCurrentSYCLQueue(),
+                      getCurrentXPUStream(),
                       0,
                       count,
                       self.const_data_ptr<scalar_t>(),
@@ -177,7 +177,7 @@ Tensor& max_unpooling2d_forward_kernel(
                       false>>(
                       num_groups * group_size,
                       group_size,
-                      getCurrentSYCLQueue(),
+                      getCurrentXPUStream(),
                       0,
                       count,
                       self.const_data_ptr<scalar_t>(),
@@ -269,7 +269,7 @@ void max_unpooling3d_forward_template(
   sycl_kernel_submit<max_unpooling_3d_forward_kernel_impl<scalar_t, index_t>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       input,
       indices,
@@ -339,7 +339,7 @@ void max_unpooling3d_cl_forward_template(
       max_unpooling_3d_cl_forward_kernel_impl<scalar_t, index_t>>(
       total_items,
       group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numInputElements,
       input,

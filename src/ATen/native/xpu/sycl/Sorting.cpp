@@ -349,7 +349,7 @@ void gatherMedian(
   sycl_kernel_submit<gather_median_kernel_func<scalar_t, index_t, Dim>>(
       numInputSlices * local_size,
       local_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_size,
       values,
       indices,
@@ -386,7 +386,7 @@ void gatherKthValue(
   sycl_kernel_submit<gather_kth_value_kernel_func<scalar_t, index_t, Dim>>(
       numInputSlices * local_size,
       local_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_size,
       kthValue,
       indices,
