@@ -265,7 +265,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/3326
         "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
     ),
-    "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
@@ -434,6 +433,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
+    f"{PYTORCH_TEST_DIR}/test_utils.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }
