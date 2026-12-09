@@ -911,6 +911,13 @@ std::shared_ptr<onecclComm_t> ProcessGroupXCCL::initXCCLComm(
 
 void ProcessGroupXCCL::eagerConnectSingleDevice(at::Device device) {
   const auto key = std::to_string(device.index());
+  // This is reachable from init_process_group/new_group, split() and the
+  // public eager_connect_single_device binding, and a collective may already
+  // have created the comm. initXCCLComm would run another collective init and
+  // emplace() would keep the old entry, leaking the new comm.
+  if (getXCCLComm(key) != nullptr) {
+    return;
+  }
   LOG(INFO) << logPrefix() << "Eagerly connecting xccl backend with device "
             << device;
   initXCCLComm(key, device, OpType::ALLREDUCE);
@@ -952,10 +959,19 @@ c10::intrusive_ptr<Backend> ProcessGroupXCCL::split(
   // orders the child by parent rank, so any other order would leave c10d and
   // oneCCL disagreeing about who is who. The child is therefore built like
   // new_group() does, by rendezvous on the Store the caller prefixed for it.
-  // The communicator itself is created lazily on the child's first operation.
   auto pg = c10::make_intrusive<ProcessGroupXCCL>(
       store, groupRank, static_cast<int>(ranks.size()), xcclOpts);
   pg->setGroupDesc(xcclOpts->group_desc);
+  // A child of an initialized parent connects eagerly on the parent's device,
+  // as in ProcessGroupNCCL/nccl2. ProcessGroup::splitGroup() requires the
+  // parent to be initialized, so a lazy child could not be split before its
+  // first op. All members are inside this split() call, so the members-only
+  // rendezvous cannot deadlock.
+  if (isInitialized()) {
+    auto device = at::Device(at::DeviceType::XPU, guessDeviceId());
+    pg->setBoundDeviceId(device);
+    pg->eagerConnectSingleDevice(device);
+  }
   ++xcclCommSplitCounter_;
   return c10::static_intrusive_pointer_cast<Backend>(pg);
 }
