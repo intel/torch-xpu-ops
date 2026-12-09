@@ -7,6 +7,10 @@ on:
         required: true
         type: string
         description: Runner label
+      image:
+        required: true
+        type: string
+        description: Test container image, the `<type>_image` output of .github/actions/ci-config
       test_type:
         type: string
         default: "build-cicd"
@@ -68,7 +72,7 @@ jobs:
       artifact: ${{ steps.archive.outputs.name }}
       started_at: ${{ steps.start.outputs.started_at }}
     container:
-      image: ${{ contains(inputs.runner, 'bmg') && 'intel/omix:0.5.0-devel-ubuntu26.04' || 'intelgpu/ubuntu-24.04-lts2:2523.40' }}
+      image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
         - /opt/xpu-test/_cache:/github/home/.cache/:rw
@@ -80,7 +84,7 @@ jobs:
               -e ZE_AFFINITY_MASK
       env:
         MODEL_ONLY_NAME: ${{ inputs.model }}
-        E2E_CONTAINER_IMAGE: ${{ contains(inputs.runner, 'bmg') && 'intel/omix:0.5.0-devel-ubuntu26.04' || 'intelgpu/ubuntu-24.04-lts2:2523.40' }}
+        E2E_CONTAINER_IMAGE: ${{ inputs.image }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -109,7 +113,7 @@ jobs:
           scenario: ${{ inputs.scenario }}
           test_scope: p0
 
-      # Nihglty launch
+      # Nightly launch
       - name: Nightly Test (p0, p1)
         if: ${{ contains(inputs.test_type, 'nightly') && (contains(inputs.suite, 'huggingface') || contains(inputs.suite, 'timm_models') || contains(inputs.suite, 'torchbench')) }}
         uses: ./.github/actions/linux-e2etest
@@ -168,7 +172,7 @@ jobs:
         run: |
           rm -rf ${{ github.workspace }}/upload_files
           cp -r ${{ github.workspace }}/pytorch/inductor_log ${{ github.workspace }}/upload_files
-          artifact_name="Inductor-${{ inputs.test_type }}-LTS2-XPU-E2E-Data"
+          artifact_name="Inductor-${{ inputs.test_type }}-${{ contains(inputs.runner, 'pvc') && 'PVC' || 'BMG' }}-XPU-E2E-Data"
           artifact_name+="-${{ github.event.pull_request.number || github.sha }}"
           artifact_name+="-${{ inputs.suite }}"
           if [[ "${{ inputs.scenario }}" != *,* ]]; then
@@ -200,7 +204,8 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          chown 1000:1000 /__w /github ./ -R
+          # Runner user's uid differs per node; /__e is its read-only externals mount.
+          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
       - name: Upload Inductor XPU E2E Data
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
@@ -252,7 +257,6 @@ jobs:
       - name: Load results
         if: ${{ steps.creds.outputs.skip != 'true' }}
         run: |
-          python .github/scripts/e2e_db/test_db.py
           case "${{ inputs.test_type }}" in
             *nightly*) run_type=nightly ;;
             *weekly*) run_type=weekly ;;

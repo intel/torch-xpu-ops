@@ -133,7 +133,7 @@ void apply_triu_tril_kernel(
     sycl_kernel_submit<kfn>(                                  \
         sycl::range<1>(global_range),                         \
         sycl::range<1>(local_range),                          \
-        getCurrentSYCLQueue(),                                \
+        getCurrentXPUStream(),                                \
         0,                                                    \
         result_info,                                          \
         self_info,                                            \
