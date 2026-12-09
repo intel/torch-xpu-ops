@@ -310,7 +310,7 @@ Do not commit the `xpu.txt` change. This is a local-only override for
 development builds.
 
 For full XPU build setup — oneAPI environment, XPU configuration, and build
-verification — use the `/xpu-build-pytorch` skill.
+verification — use the `/tool-build-pytorch-xpu` skill.
 
 ## Lint Commands
 
@@ -444,31 +444,10 @@ Follow these rules for all code changes in this repository:
 
 #### SYCL Kernel Pattern
 
-- **Custom SYCL kernels:** Prefer free functions annotated with `SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<N>))` (accessing the item via `syclext::this_work_item::get_nd_item<N>()`) and submitted via the free-function `sycl_kernel_submit<&my_kernel_fn>(...)` overloads in `src/comm/SYCLHelpers.h` over named functor structs or direct `queue.submit(...)` (see `src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp`).
-- **TensorIterator (`gpu_kernel` / `opmath_gpu_kernel_with_scalars`) kernels:** Define a functor struct (not a lambda) for SYCL compatibility:
-
-```cpp
-// 1. Define a functor for gpu_kernel / opmath_gpu_kernel_with_scalars
-template <typename opmath_t>
-struct MyFunctor {
-  opmath_t operator()(opmath_t a, opmath_t b) const {
-    return a + alpha_ * b;
-  }
-  MyFunctor(opmath_t alpha) : alpha_(alpha) {}
- private:
-  opmath_t alpha_;
-};
-
-// 2. Dispatch by dtype and submit via opmath_gpu_kernel_with_scalars
-void my_kernel(TensorIteratorBase& iter, const Scalar& alpha) {
-  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
-      kHalf, kBFloat16, kBool, iter.common_dtype(), "my_xpu", [&]() {
-        using opmath_t = opmath_type<scalar_t>;
-        opmath_gpu_kernel_with_scalars<scalar_t>(
-            iter, MyFunctor<opmath_t>(alpha.to<opmath_t>()));
-      });
-}
-```
+Kernel rules (style, launch, device properties, dtype, performance) live in
+the "XPU (SYCL) Kernels" section of
+[review-checklist.md](.claude/skills/pr-review/references/review-checklist.md);
+follow them when writing kernel code.
 
 #### Header API Pattern
 ```cpp
@@ -483,9 +462,6 @@ TORCH_XPU_API void my_kernel(TensorIteratorBase& iter, const Scalar& alpha);
 // In <Op>.cpp — register kernel stub to XPU dispatch
 REGISTER_XPU_DISPATCH(my_stub, &xpu::my_kernel);
 ```
-
-#### Device Property Queries
-- Use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` or legacy `sycl*` wrappers in `src/comm/DeviceProperties.h`.
 
 #### Deprecated Macros (lint-enforced)
 - Use `[[maybe_unused]]` instead of `C10_UNUSED`

@@ -23,9 +23,8 @@ struct BadCase1NamedFunctorKernel {
 };
 
 void launch_bad_case1(float* out, const float* in, int64_t n) {
-  auto q = at::xpu::getCurrentSYCLQueue();
   BadCase1NamedFunctorKernel kfn{out, in, n};
-  sycl_kernel_submit(n, 256, q, kfn);
+  sycl_kernel_submit(n, 256, at::xpu::getCurrentXPUStream(), kfn);
 }
 
 // ============================================================
@@ -36,7 +35,7 @@ void launch_bad_case2_direct_queue_submit(
     float* out,
     const float* in,
     int64_t n) {
-  auto q = at::xpu::getCurrentSYCLQueue();
+  auto& q = at::xpu::getCurrentXPUStream().queue();
   // BAD: direct queue.submit(...) bypasses sycl_kernel_submit
   q.submit([&](sycl::handler& cgh) {
     cgh.parallel_for(sycl::nd_range<1>(n, 256), [=](sycl::nd_item<1> item) {
@@ -65,8 +64,7 @@ void good_case3_scale_kernel(
 }
 
 void launch_good_case3(float* out, const float* in, int64_t n) {
-  auto q = at::xpu::getCurrentSYCLQueue();
-  sycl_kernel_submit<&good_case3_scale_kernel>(n, 256, q, 0, out, in, n);
+  sycl_kernel_submit<&good_case3_scale_kernel>(n, 256, at::xpu::getCurrentXPUStream(), 0, out, in, n);
 }
 
 // ============================================================

@@ -23,7 +23,6 @@
 #include <c10/core/MemoryFormat.h>
 #include <c10/util/SmallVector.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/cat_native.h>
 #include <ATen/ops/copy_native.h>
@@ -581,8 +580,7 @@ void parallel_cat(
             catMetaData,                                                   \
             outputParam.tensorSize[mapped_dimension],                      \
             outputParam.tensorStride[mapped_dimension]);                   \
-    auto& q = getCurrentSYCLQueue();                                       \
-    sycl_kernel_submit(vecRange, vecGroup, q, kfn);                        \
+    sycl_kernel_submit(vecRange, vecGroup, getCurrentXPUStream(), kfn);    \
     continue;                                                              \
   }
 
@@ -617,7 +615,6 @@ void parallel_cat(
 #define HANDLE_CASE(DIMS)                                                   \
   if (isContig && isAligned && isOutputAligned && sizeof(scalar_t) > 2 &&   \
       sizeof(scalar_t) <= 8) {                                              \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_aligned_k_contig_kernel_impl< \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -627,7 +624,7 @@ void parallel_cat(
         ALIGNED_VEC_LOAD_BYTES_16>>(                                        \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -636,7 +633,6 @@ void parallel_cat(
         outputParam.tensorStride[mapped_dimension]);                        \
   } else if (                                                               \
       isContig && isAligned && isOutputAligned && sizeof(scalar_t) == 2) {  \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_aligned_k_contig_kernel_impl< \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -646,7 +642,7 @@ void parallel_cat(
         ALIGNED_VEC_LOAD_BYTES_8>>(                                         \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -654,7 +650,6 @@ void parallel_cat(
         mapped_dimension,                                                   \
         outputParam.tensorStride[mapped_dimension]);                        \
   } else if (isContig) {                                                    \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_contig_kernel_impl<           \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -663,7 +658,7 @@ void parallel_cat(
         stride_size>>(                                                      \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -671,7 +666,6 @@ void parallel_cat(
         mapped_dimension,                                                   \
         outputParam.tensorStride[mapped_dimension]);                        \
   } else {                                                                  \
-    auto& q = getCurrentSYCLQueue();                                        \
     sycl_kernel_submit<cat_array_batched_copy_kernel_impl<                  \
         scalar_t,                                                           \
         unsigned int,                                                       \
@@ -680,7 +674,7 @@ void parallel_cat(
         stride_size>>(                                                      \
         catRange,                                                           \
         applyGroup,                                                         \
-        q,                                                                  \
+        getCurrentXPUStream(),                                              \
         0,                                                                  \
         data,                                                               \
         catMetaData,                                                        \
@@ -946,6 +940,50 @@ void cat_gather_kernel(void* out_ptr, CatParams<N> p) {
   }
 }
 
+// Stack along the last dim: K inputs each give one unit per output row of K
+// units (cat_dim 0, size[0] == K). A work-item writes R rows (16 bytes) with
+// one R-unit load per input, interleaved in registers; the gather kernel
+// would load unit by unit.
+template <int U, int R, int K>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void cat_interleave_kernel(void* out_ptr, CatParams<K> p) {
+  using T = OpaqueType<U>;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t vid = item.get_global_linear_id();
+  if (vid >= p.nvec) {
+    return;
+  }
+  uint32_t c[kCatMaxDims];
+  cat_decompose(p, vid * (R * K), c);
+  memory::aligned_vector<T, R * K> v;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const CatInputMeta& m = p.in[k];
+    int32_t off = 0;
+#pragma unroll
+    for (int d = 1; d < kCatMaxDims; ++d) {
+      if (d < p.ndim) {
+        off += static_cast<int32_t>(c[d]) * m.stride[d];
+      }
+    }
+    const T* src = reinterpret_cast<const T*>(m.ptr) + off;
+    memory::aligned_vector<T, R> r;
+    if (m.vec_ok) {
+      r = *reinterpret_cast<const memory::aligned_vector<T, R>*>(src);
+    } else {
+#pragma unroll
+      for (int j = 0; j < R; ++j) {
+        r[j] = src[j * m.stride[1]];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      v[j * K + k] = r[j];
+    }
+  }
+  static_cast<decltype(v)*>(out_ptr)[vid] = v;
+}
+
 namespace {
 
 inline int64_t cat_addr(const Tensor& t) {
@@ -1155,6 +1193,58 @@ void cat_fill_params(
   }
 }
 
+template <int U, int R, int K>
+void launch_cat_interleave(const Tensor& out, const CatLayout& layout) {
+  CatParams<K> p{};
+  p.ndim = layout.nd;
+  p.nvec = static_cast<uint32_t>(layout.total_bytes / (U * R * K));
+  for (int d = 0; d < layout.nd; ++d) {
+    p.size[d] = at::detail::IntDivider<uint32_t>(layout.size[d]);
+  }
+  for (int k = 0; k < K; ++k) {
+    CatInputMeta& m = p.in[k];
+    m = CatInputMeta{};
+    m.ptr = static_cast<uint64_t>(cat_addr(*layout.in[k]));
+    m.vec_ok = layout.stride[k][1] == 1 && m.ptr % (R * U) == 0;
+    for (int d = 0; d < layout.nd; ++d) {
+      m.stride[d] = static_cast<int32_t>(layout.stride[k][d]);
+      m.vec_ok &= d < 2 || layout.stride[k][d] % R == 0;
+    }
+  }
+  sycl_kernel_submit<cat_interleave_kernel<U, R, K>>(
+      ceil_div<int64_t>(p.nvec, kCatGroupSize) * kCatGroupSize,
+      kCatGroupSize,
+      getCurrentXPUStream(),
+      0,
+      out.mutable_data_ptr(),
+      p);
+}
+
+// Interleave: every input gives one unit per row (e.g. stack along the last
+// dim). Launches cat_interleave_kernel and returns true if it applies.
+bool cat_try_interleave(const Tensor& out, const CatLayout& layout) {
+  const int nin = layout.nin;
+  const int64_t u = layout.u;
+  const int64_t rows = 16 / (nin * u);
+  if (layout.cat_dim != 0 || layout.size[0] != nin || layout.nd < 2 ||
+      (nin != 2 && nin != 4) || rows * nin * u != 16 || rows < 2 ||
+      layout.size[1] % rows != 0 || layout.out_addr % 16 != 0) {
+    return false;
+  }
+  switch (u * 8 + nin) {
+    case 2 * 8 + 2:
+      launch_cat_interleave<2, 4, 2>(out, layout);
+      return true;
+    case 2 * 8 + 4:
+      launch_cat_interleave<2, 2, 4>(out, layout);
+      return true;
+    case 4 * 8 + 2:
+      launch_cat_interleave<4, 2, 2>(out, layout);
+      return true;
+  }
+  return false;
+}
+
 template <int U, int V, bool kWrap, int kRegInputs>
 void launch_cat_gather(
     const Tensor& out,
@@ -1170,7 +1260,7 @@ void launch_cat_gather(
   sycl_kernel_submit<cat_gather_kernel<U, V, kWrap, kRegInputs, N>>(
       groups * kCatGroupSize,
       kCatGroupSize,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_bytes,
       out.mutable_data_ptr(),
       p);
@@ -1232,7 +1322,7 @@ bool cat_dispatch_gather(
 }
 
 // Cat of same-dtype `inputs` along `dim` into the dense `out` with
-// cat_gather_kernel. Returns false if unsupported.
+// cat_interleave_kernel or cat_gather_kernel. Returns false if unsupported.
 bool cat_output_driven(
     const MaterializedITensorListRef& inputs,
     int64_t dim,
@@ -1243,6 +1333,9 @@ bool cat_output_driven(
     return false;
   }
   cat_to_units(out, layout);
+  if (cat_try_interleave(out, layout)) {
+    return true;
+  }
   return cat_dispatch_gather(out, layout, cat_pick_vector(layout));
 }
 
