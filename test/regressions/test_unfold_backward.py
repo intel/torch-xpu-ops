@@ -147,6 +147,25 @@ class TestUnfoldBackward(TestCase):
         torch.xpu.synchronize()
         self.assertEqual(x_lg_xpu.grad.cpu(), x_lg.grad)
 
+        # Mismatched non-fold axes with equal numel must be rejected (matching CPU)
+        g_bad = torch.randn(3, 3, 2, 2, dtype=torch.float32, device="xpu")
+        with self.assertRaises(RuntimeError):
+            torch.ops.aten.unfold_backward(g_bad, [2, 4, 3], 1, 2, 1)
+
+        # Empty output with mismatched non-fold axis must also be rejected
+        g_bad_empty = torch.empty(0, 3, 2, 2, dtype=torch.float32, device="xpu")
+        with self.assertRaises(RuntimeError):
+            torch.ops.aten.unfold_backward(g_bad_empty, [0, 4, 3], 1, 2, 1)
+
+        # Singleton grad along a non-fold axis must broadcast via fallback
+        g_bcast = torch.randn(1, 3, 3, 2, dtype=torch.float32)
+        ref_bcast = torch.ops.aten.unfold_backward(g_bcast, [2, 4, 3], 1, 2, 1)
+        out_bcast = torch.ops.aten.unfold_backward(
+            g_bcast.to("xpu"), [2, 4, 3], 1, 2, 1
+        )
+        torch.xpu.synchronize()
+        self.assertEqual(out_bcast.cpu(), ref_bcast)
+
 
 if __name__ == "__main__":
     run_tests()

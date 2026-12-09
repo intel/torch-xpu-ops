@@ -248,8 +248,8 @@ void unfold_backward_vectorized_kernel_impl(
         const int last_fold = sycl::min(
             static_cast<int>(div_step.div(dim_idx)),
             static_cast<int>(num_windows) - 1);
-        const int start_offset = static_cast<int>(dim_idx) +
-            static_cast<int>(window_step) - static_cast<int>(window_size);
+        const int start_offset = static_cast<int>(dim_idx) -
+            static_cast<int>(window_size - window_step);
         const int first_fold = start_offset >= 0
             ? static_cast<int>(
                   div_step.div(static_cast<uint32_t>(start_offset)))
@@ -323,6 +323,33 @@ bool try_unfold_backward_fast_path(
   if (out_ndim <= 0 || grad_in.dim() != out_ndim + 1) {
     return false;
   }
+
+  // Verify every axis matches (returning false on mismatch so TensorIterator
+  // handles legitimate singleton broadcasting or reports shape errors).
+  int64_t outer_size = 1;
+  int64_t inner_size = 1;
+  for (int64_t d = 0; d < dim; ++d) {
+    if (grad_in.size(d) != grad_out.size(d)) {
+      return false;
+    }
+    outer_size *= grad_out.size(d);
+  }
+  for (int64_t d = dim + 1; d < out_ndim; ++d) {
+    if (grad_in.size(d) != grad_out.size(d)) {
+      return false;
+    }
+    inner_size *= grad_out.size(d);
+  }
+  const int64_t dim_size = grad_out.size(dim);
+  if (size > dim_size) {
+    return false;
+  }
+  const int64_t num_windows = (dim_size - size) / step + 1;
+  if (num_windows <= 0 || grad_in.size(dim) != num_windows ||
+      grad_in.size(out_ndim) != size) {
+    return false;
+  }
+
   const int64_t output_numel = grad_out.numel();
   if (output_numel == 0) {
     return true;
@@ -337,22 +364,8 @@ bool try_unfold_backward_fast_path(
     return false;
   }
 
-  int64_t outer_size = 1;
-  int64_t inner_size = 1;
-  for (int64_t d = 0; d < dim; ++d) {
-    outer_size *= grad_out.size(d);
-  }
-  for (int64_t d = dim + 1; d < out_ndim; ++d) {
-    inner_size *= grad_out.size(d);
-  }
-  const int64_t dim_size = grad_out.size(dim);
-  if (size > dim_size || step > max_int32 || size > max_int32 ||
-      dim_size > max_int32 || inner_size > max_int32) {
-    return false;
-  }
-  const int64_t num_windows = (dim_size - size) / step + 1;
-  if (num_windows <= 0 || num_windows > max_int32 ||
-      grad_in.size(dim) != num_windows || grad_in.size(out_ndim) != size) {
+  if (step > max_int32 || size > max_int32 || dim_size > max_int32 ||
+      inner_size > max_int32 || num_windows > max_int32) {
     return false;
   }
   if (inner_size > max_int32 / size || dim_size > max_int32 / inner_size) {
