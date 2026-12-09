@@ -1413,14 +1413,16 @@ struct LayerNormBwdTileConfig {
   int num_tile_m;
   int num_tile_n;
   int num_wg;
-  // Sub-groups of the persistent reduce kernel resident on the device.
-  int64_t num_resident_sg;
+  // Active HW threads over HW thread slots across all waves of the persistent
+  // reduce kernel.
+  float eff_occupancy;
 };
 
 // Tiles along M by powers of two; along N a tile is one row segment of
-// lanes_n * vec columns. Picks the tile_size_m with the highest wave
-// utilization, i.e. tiles over WG slots launched across all waves: occupancy
-// for a single partial wave; with more waves only the last one can idle.
+// lanes_n * vec columns. Picks the tile_size_m with the highest effective
+// occupancy, i.e. active HW threads over HW thread slots across all waves:
+// occupancy for a single partial wave; with more waves only the last one can
+// idle.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
@@ -1449,9 +1451,9 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
   // TODO: refine the strategy for selecting tile_size_m after subsequent
   // optimization.
   constexpr int64_t kMaxTileSizeM = 1024;
-  constexpr float kMinWaveUtil = 0.8f;
+  constexpr float kMinEffOccupancy = 0.8f;
   int64_t best_tile_size_m = 0;
-  float best_wave_util = 0.f;
+  float best_eff_occupancy = 0.f;
   for (int64_t tile_size_m = std::max<int64_t>(kMaxTileSizeM, rows_per_iter);
        tile_size_m >= rows_per_iter;
        tile_size_m /= 2) {
@@ -1459,14 +1461,14 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
     // TODO: also account for idle work-items inside a WG, e.g. lanes past N
     // in the last N tile and rows past M in the last M tile.
-    // TODO: replace wave_util with eff_occupancy.
-    const float wave_util = float(num_tiles) / (waves * max_num_wg);
+    const float eff_occupancy =
+        float(num_tiles * sg_per_wg) / (waves * thread_slots);
     // Strict '>' keeps the larger tile on ties: fewer partial rows to sum.
-    if (wave_util > best_wave_util) {
+    if (eff_occupancy > best_eff_occupancy) {
       best_tile_size_m = tile_size_m;
-      best_wave_util = wave_util;
+      best_eff_occupancy = eff_occupancy;
     }
-    if (best_wave_util > kMinWaveUtil) {
+    if (best_eff_occupancy > kMinEffOccupancy) {
       break;
     }
   }
@@ -1479,7 +1481,7 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
       static_cast<int>(num_tile_m),
       num_tile_n,
       static_cast<int>(num_wg),
-      num_wg * sg_per_wg};
+      best_eff_occupancy};
 }
 
 template <
@@ -1664,14 +1666,17 @@ void layer_norm_backward_kernel_impl(
       sizeof(accscalar_t));
   const int num_tile_m = tile_config.num_tile_m;
 
-  // Compare occupancy: sub-groups the two-stage reduce kernel keeps resident
-  // (capped by HW thread slots) vs. sub-groups the simple path launches in
-  // total.
+  // Compare effective occupancy (active HW threads over HW thread slots across
+  // all waves) of the two-stage reduce kernel and the simple path.
   const int64_t simple_total_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
+  const int64_t simple_waves =
+      (simple_total_sg + thread_slots - 1) / thread_slots;
+  const float simple_eff_occupancy =
+      float(simple_total_sg) / (simple_waves * thread_slots);
   // TODO: update the comparison of `two_stage_wins` and add a threshold for M
   // to ensure M is large enough for the two-stage reduction to be beneficial.
-  const bool two_stage_wins = tile_config.num_resident_sg > simple_total_sg;
+  const bool two_stage_wins = tile_config.eff_occupancy > simple_eff_occupancy;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
       two_stage_wins) {
