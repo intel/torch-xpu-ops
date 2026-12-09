@@ -1,7 +1,6 @@
 ---
-name: setup
+name: tool-unitrace
 description: Set up Intel GPU unitrace profiling tool. Use this skill whenever the user mentions unitrace, Intel GPU tracing, pti-gpu tracing tool, GPU profiling with unitrace, or wants to build/install unitrace from source. Also trigger when the user asks about tracing Intel GPU workloads with unitrace, profiling SYCL/Level Zero/OpenCL applications on Intel GPUs using unitrace, or setting up pti-gpu tools. This skill handles checking if unitrace is already available, and if not, cloning and building it from source.
-license: MIT
 metadata:
   unitrace: Intel PTI-GPU
   oneAPI: Intel oneAPI
@@ -36,7 +35,7 @@ python3 --version 2>/dev/null || echo "NO_PYTHON"
 Required:
 - CMake 3.22+
 - C++17 compiler (g++ or icpx)
-- Intel oneAPI (use the "source-oneapi" skill if not initialized)
+- Intel oneAPI (use the `tool-xpu-env` skill if not initialized)
 - Python 3.9+
 
 ### Step 3: Clone and build

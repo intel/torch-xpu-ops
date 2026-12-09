@@ -5,7 +5,7 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 ## 1. Three-Layer Architecture
 
 - **Knowledge (`.claude/knowledge/`)**: Static shared facts, domain registries/rules, and newly added cross-workflow rules shared by multiple skills (e.g., review checklists and implementation). Not skills; loaded on demand via `Read`.
-- **Tools (`.claude/skills/tool-*`)**: Flat, reusable atomic skills prefixed with `tool-` (e.g., `tool-xpu-env`, `tool-build-pytorch`, `tool-tmux`, `tool-unitrace`, `tool-asm-extract`). Can run standalone or be delegated to by workflows.
+- **Tools (`.claude/skills/tool-*`)**: Flat, reusable atomic skills prefixed with `tool-` (e.g., `tool-xpu-env`, `tool-build-pytorch-xpu`, `tool-tmux`, `tool-unitrace`, `tool-asm-extract`). Can run standalone or be delegated to by workflows.
 - **Workflows (`.claude/skills/<workflow>`)**: End-to-end task orchestration and output contracts. Keep existing CI entry names unchanged.
 
 ## 2. Source-of-Truth Boundaries
@@ -20,7 +20,6 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 ## 3. Hard Rules (Enforced by `.github/scripts/check_skills_refs.py`)
 
 1. **Flat skill layout**: Every directory directly under `.claude/skills/` must contain `SKILL.md`, have no nested `SKILL.md` inside subdirectories, declare YAML frontmatter `name` matching the directory name, and use a globally unique name.
-   - *Phase 1 transition*: legacy `action/` (removed in PR 1) is temporarily exempted in `.github/scripts/check_skills_refs.py`.
 2. **Relative paths only (prevent `cwd` drift)**:
    - From `SKILL.md` to knowledge: `../../knowledge/<layer>/<file>` (never hardcode `.claude/knowledge/...`).
    - From `references/*.md` to knowledge: `../../../knowledge/<layer>/<file>`.
