@@ -620,7 +620,6 @@ void batch_norm_stats_template(
       packed_accessor_or_dummy<accscalar_t, 1, RestrictPtrTraits, index_t>(
           out_invstd, "out_invstd");
 
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(input.size(1), input.size(0) * input.size(2));
 
   if (simd == SIMD32) {
@@ -644,7 +643,7 @@ void batch_norm_stats_template(
     sycl_kernel_submit(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
+        getCurrentXPUStream(),
         kfn);
   } else {
     using KernelClass = BatchNormCollectStatisticsKernelFunctor<
@@ -667,7 +666,7 @@ void batch_norm_stats_template(
     sycl_kernel_submit(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
+        getCurrentXPUStream(),
         kfn);
   }
 }
@@ -964,7 +963,7 @@ void batch_norm_stats_channels_last_template(
     if (use_row_outer) {
       kfn.set_semaphores(semaphores_ptr);
       sycl_kernel_submit(
-          kfn.global_range(), kfn.local_range(), getCurrentSYCLQueue(), kfn);
+          kfn.global_range(), kfn.local_range(), getCurrentXPUStream(), kfn);
       return;
     }
   }
@@ -997,7 +996,7 @@ void batch_norm_stats_channels_last_template(
       sycl_kernel_submit<kptr, 2>(
           cfg.global_range(),
           cfg.local_range(),
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           cfg.scratch_size(),
           input_ptr,
           out_mean_ptr,
@@ -1052,7 +1051,7 @@ void batch_norm_stats_channels_last_template(
         epsilon,
         wg_size_y * wg_size_x);
 
-    sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
 }
 
@@ -1373,7 +1372,6 @@ void batch_norm_elemt_template(
   auto invstd =
       packed_accessor_or_dummy<stat_accscalar_t, 1, RestrictPtrTraits, index_t>(
           invstd_, "invstd");
-  auto& queue = getCurrentSYCLQueue();
 
   // NOTE: We use transform_input_kernel in training mode, which ignores
   // epsilon
@@ -1407,7 +1405,7 @@ void batch_norm_elemt_template(
         stat_accscalar_t,
         true,
         index_t>(input, output, mean, invstd, weight, bias, dummy_epsilon);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     auto kfn = BatchNormTransformInputKernelFunctor<
         input_scalar_t,
@@ -1415,7 +1413,7 @@ void batch_norm_elemt_template(
         stat_accscalar_t,
         true,
         index_t>(input, output, mean, invstd, weight, bias, dummy_epsilon);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
 }
 
@@ -1595,7 +1593,6 @@ static void launch_batch_norm_transform_channels_last_1d(
     int64_t reduction_size,
     int64_t stride,
     bool fuse_relu) {
-  auto& queue = getCurrentSYCLQueue();
   auto kfn = BatchNormTransformInputChannelsLast1DKernelFunctor<
       scalar_t,
       accscalar_t,
@@ -1622,7 +1619,7 @@ static void launch_batch_norm_transform_channels_last_1d(
       std::min<int64_t>(
           at::ceil_div(work_items, wg_size),
           static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems()) / wg_size));
-  sycl_kernel_submit(num_wg * wg_size, wg_size, queue, kfn);
+  sycl_kernel_submit(num_wg * wg_size, wg_size, getCurrentXPUStream(), kfn);
 }
 
 // Selects vector width and SLM usage for the channels-last forward transform.
@@ -2081,7 +2078,6 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
 
   auto batch_size = input_reshaped.size(0);
   auto feature_size = input_reshaped.size(2);
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
@@ -2112,7 +2108,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
         grad_bias,
         wg_size_y * wg_size_x);
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     using KernelClass = BatchNormBackwardReduceKernelFunctor<
         SIMD16,
@@ -2140,7 +2136,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
         grad_bias,
         wg_size_y * wg_size_x);
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
   return std::make_tuple(sum_dy_, sum_dy_xmu_, grad_weight_, grad_bias_);
 }
@@ -2501,7 +2497,6 @@ batch_norm_backward_reduce_channels_last_template(
     staging_data = at::empty({(long)(2 * stride * nwg_y)}, mean.options());
     semaphores = at::zeros({(long)nwg_x}, input.options().dtype(at::kInt));
   }
-  auto& queue = getCurrentSYCLQueue();
 
   if (weight.defined() && input.scalar_type() != weight.scalar_type()) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -2537,7 +2532,8 @@ batch_norm_backward_reduce_channels_last_template(
                   reduction_size,
                   stride,
                   wg_size_y * wg_size_x);
-              sycl_kernel_submit(global_range, local_range, queue, kfn);
+              sycl_kernel_submit(
+                  global_range, local_range, getCurrentXPUStream(), kfn);
               return;
             }
           }
@@ -2560,7 +2556,8 @@ batch_norm_backward_reduce_channels_last_template(
               reduction_size,
               stride,
               wg_size_y * wg_size_x);
-          sycl_kernel_submit(global_range, local_range, queue, kfn);
+          sycl_kernel_submit(
+              global_range, local_range, getCurrentXPUStream(), kfn);
         });
   } else {
     if (weight.defined()) {
@@ -2607,7 +2604,8 @@ batch_norm_backward_reduce_channels_last_template(
                   reduction_size,
                   stride,
                   wg_size_y * wg_size_x);
-              sycl_kernel_submit(global_range, local_range, queue, kfn);
+              sycl_kernel_submit(
+                  global_range, local_range, getCurrentXPUStream(), kfn);
               return;
             }
           }
@@ -2632,7 +2630,8 @@ batch_norm_backward_reduce_channels_last_template(
               reduction_size,
               stride,
               wg_size_y * wg_size_x);
-          sycl_kernel_submit(global_range, local_range, queue, kfn);
+          sycl_kernel_submit(
+              global_range, local_range, getCurrentXPUStream(), kfn);
         });
   }
 
@@ -3093,7 +3092,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -3137,7 +3135,7 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy_xmu,
         grad_input,
         norm_fct);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     auto kfn = BatchNormBackwardElemtKernelFunctor<
         input_scalar_t,
@@ -3153,7 +3151,7 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy_xmu,
         grad_input,
         norm_fct);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
   return grad_input_reshaped.view(input_.sizes());
 }
@@ -3202,8 +3200,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
-
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -3248,7 +3244,7 @@ Tensor batch_norm_backward_elemt_template(
         0,
         count.const_data_ptr<int>(),
         count.numel());
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     auto kfn = BatchNormBackwardElemtKernelFunctor<
         input_scalar_t,
@@ -3267,7 +3263,7 @@ Tensor batch_norm_backward_elemt_template(
         0,
         count.const_data_ptr<int>(),
         count.numel());
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
 
   return grad_input_reshaped.view(input_.sizes());
@@ -3486,7 +3482,6 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
     int64_t stride,
     const int* numel = nullptr,
     int64_t world_size = 0) {
-  auto& queue = getCurrentSYCLQueue();
   constexpr auto kptr = batch_norm_backward_elemt_channels_last_1d_kernel<
       scalar_t,
       accscalar_t,
@@ -3510,7 +3505,7 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
   sycl_kernel_submit<kptr, 1>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       slm_sz,
       grad_output,
       input,
@@ -4875,67 +4870,65 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
-  auto& queue = getCurrentSYCLQueue();
-
-#define LAUNCH_KERNEL_WITH_SIMD(SIMD_W)                           \
-  {                                                               \
-    using KernelClass = BatchNormBackwardKernelFunctor<           \
-        SIMD_W,                                                   \
-        input_scalar_t,                                           \
-        stat_scalar_t,                                            \
-        accscalar_t,                                              \
-        index_t>;                                                 \
-    int max_group_size = get_max_group_size<KernelClass>(SIMD_W); \
-    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W); \
-    int wg_sz_y = std::max<int>(1, max_group_size / tf);          \
-    sycl::range<2> local_range(wg_sz_y, tf);                      \
-    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf); \
-    auto kfn = KernelClass(                                       \
-        input,                                                    \
-        grad_output,                                              \
-        grad_input,                                               \
-        grad_weight,                                              \
-        grad_bias,                                                \
-        weight,                                                   \
-        running_mean,                                             \
-        running_var,                                              \
-        save_mean,                                                \
-        save_invstd,                                              \
-        train,                                                    \
-        epsilon,                                                  \
-        wg_sz_y * tf);                                            \
-    sycl_kernel_submit(global_range, local_range, queue, kfn);    \
+#define LAUNCH_KERNEL_WITH_SIMD(SIMD_W)                                        \
+  {                                                                            \
+    using KernelClass = BatchNormBackwardKernelFunctor<                        \
+        SIMD_W,                                                                \
+        input_scalar_t,                                                        \
+        stat_scalar_t,                                                         \
+        accscalar_t,                                                           \
+        index_t>;                                                              \
+    int max_group_size = get_max_group_size<KernelClass>(SIMD_W);              \
+    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W);              \
+    int wg_sz_y = std::max<int>(1, max_group_size / tf);                       \
+    sycl::range<2> local_range(wg_sz_y, tf);                                   \
+    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf);              \
+    auto kfn = KernelClass(                                                    \
+        input,                                                                 \
+        grad_output,                                                           \
+        grad_input,                                                            \
+        grad_weight,                                                           \
+        grad_bias,                                                             \
+        weight,                                                                \
+        running_mean,                                                          \
+        running_var,                                                           \
+        save_mean,                                                             \
+        save_invstd,                                                           \
+        train,                                                                 \
+        epsilon,                                                               \
+        wg_sz_y * tf);                                                         \
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn); \
   }
 
-#define LAUNCH_VEC_KERNEL_WITH_SIMD(SIMD_W)                       \
-  {                                                               \
-    using KernelClass = BatchNormBackwardVectorizedKernelFunctor< \
-        SIMD_W,                                                   \
-        PREFERRED_VEC_SIZE,                                       \
-        input_scalar_t,                                           \
-        stat_scalar_t,                                            \
-        accscalar_t,                                              \
-        index_t>;                                                 \
-    int max_group_size = get_max_group_size<KernelClass>(SIMD_W); \
-    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W); \
-    int wg_sz_y = std::max<int>(1, max_group_size / tf);          \
-    sycl::range<2> local_range(wg_sz_y, tf);                      \
-    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf); \
-    auto kfn = KernelClass(                                       \
-        input,                                                    \
-        grad_output,                                              \
-        grad_input,                                               \
-        grad_weight,                                              \
-        grad_bias,                                                \
-        weight,                                                   \
-        running_mean,                                             \
-        running_var,                                              \
-        save_mean,                                                \
-        save_invstd,                                              \
-        train,                                                    \
-        epsilon,                                                  \
-        wg_sz_y * tf);                                            \
-    sycl_kernel_submit(global_range, local_range, queue, kfn);    \
+#define LAUNCH_VEC_KERNEL_WITH_SIMD(SIMD_W)                                    \
+  {                                                                            \
+    using KernelClass = BatchNormBackwardVectorizedKernelFunctor<              \
+        SIMD_W,                                                                \
+        PREFERRED_VEC_SIZE,                                                    \
+        input_scalar_t,                                                        \
+        stat_scalar_t,                                                         \
+        accscalar_t,                                                           \
+        index_t>;                                                              \
+    int max_group_size = get_max_group_size<KernelClass>(SIMD_W);              \
+    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W);              \
+    int wg_sz_y = std::max<int>(1, max_group_size / tf);                       \
+    sycl::range<2> local_range(wg_sz_y, tf);                                   \
+    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf);              \
+    auto kfn = KernelClass(                                                    \
+        input,                                                                 \
+        grad_output,                                                           \
+        grad_input,                                                            \
+        grad_weight,                                                           \
+        grad_bias,                                                             \
+        weight,                                                                \
+        running_mean,                                                          \
+        running_var,                                                           \
+        save_mean,                                                             \
+        save_invstd,                                                           \
+        train,                                                                 \
+        epsilon,                                                               \
+        wg_sz_y * tf);                                                         \
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn); \
   }
 
   auto input_ptr = (char*)input_reshaped.const_data_ptr();
@@ -5438,7 +5431,7 @@ std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel_template(
       epsilon,
       momentum,
       counts);
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), caller);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), caller);
 
   return std::make_tuple(save_mean_, save_invstd_);
 }

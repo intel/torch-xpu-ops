@@ -26,8 +26,7 @@
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/PhiloxXpuState.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <concepts>
 
@@ -158,7 +157,7 @@ void distribution_nullary_kernel(
         decltype(stride0)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
@@ -177,7 +176,7 @@ void distribution_nullary_kernel(
         decltype(offset_calc)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
@@ -259,7 +258,7 @@ void distribution_unary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -279,7 +278,7 @@ void distribution_unary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -378,7 +377,7 @@ void distribution_binary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -400,7 +399,7 @@ void distribution_binary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,

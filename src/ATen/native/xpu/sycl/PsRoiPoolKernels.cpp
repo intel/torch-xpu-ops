@@ -137,7 +137,7 @@ std::tuple<Tensor, Tensor> ps_roi_pool_kernel(
         sycl_kernel_submit<ps_roi_pool_forward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             output_size,
             input_.const_data_ptr<scalar_t>(),
@@ -255,7 +255,7 @@ Tensor ps_roi_pool_backward_kernel(
         sycl_kernel_submit<ps_roi_pool_backward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             grad.numel(),
             grad_.const_data_ptr<scalar_t>(),

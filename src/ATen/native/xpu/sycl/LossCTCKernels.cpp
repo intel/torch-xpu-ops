@@ -382,7 +382,7 @@ std::tuple<Tensor, Tensor> ctc_loss_kernel_template(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       log_alpha.mutable_data_ptr<scalar_t>(),
       log_probs.const_data_ptr<scalar_t>(),
@@ -831,7 +831,6 @@ Tensor ctc_loss_backward_kernel_template(
     threads_target /= 2;
   }
   int threads_batch = std::min(max_threads / threads_target, (int)batch_size);
-  auto queue = at::xpu::getCurrentSYCLQueue();
 
   {
     auto group_size_x = threads_target;
@@ -843,7 +842,7 @@ Tensor ctc_loss_backward_kernel_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         log_beta.mutable_data_ptr<scalar_t>(),
         log_probs.const_data_ptr<scalar_t>(),
@@ -922,7 +921,7 @@ Tensor ctc_loss_backward_kernel_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         grad.mutable_data_ptr<scalar_t>(),
         grad_out.const_data_ptr<scalar_t>(),
@@ -967,7 +966,7 @@ Tensor ctc_loss_backward_kernel_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         grad.mutable_data_ptr<scalar_t>(),
         grad_out.const_data_ptr<scalar_t>(),
@@ -1019,7 +1018,7 @@ Tensor ctc_loss_backward_kernel_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         grad.mutable_data_ptr<scalar_t>(),
         input_lengths_t.const_data_ptr<int64_t>(),

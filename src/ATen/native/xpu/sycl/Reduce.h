@@ -1107,14 +1107,13 @@ template <typename R>
 static void launch_reduce_kernel(
     const ReduceConfig& config,
     const R& reduction) {
-  auto& queue = getCurrentSYCLQueue();
   size_t shared_memory = config.slm_sz();
   switch (config.output_vec_size) {
     case 4: {
       sycl_kernel_submit<reduce_kernel<4, R>>(
           config.global_sz(),
           config.group_sz(),
-          queue,
+          getCurrentXPUStream(),
           shared_memory,
           reduction);
       break;
@@ -1123,7 +1122,7 @@ static void launch_reduce_kernel(
       sycl_kernel_submit<reduce_kernel<2, R>>(
           config.global_sz(),
           config.group_sz(),
-          queue,
+          getCurrentXPUStream(),
           shared_memory,
           reduction);
       break;
@@ -1132,7 +1131,7 @@ static void launch_reduce_kernel(
       sycl_kernel_submit<reduce_kernel<1, R>>(
           config.global_sz(),
           config.group_sz(),
-          queue,
+          getCurrentXPUStream(),
           shared_memory,
           reduction);
       break;

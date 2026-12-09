@@ -61,7 +61,7 @@ void weight_to_int4pack_kernel(
   sycl_kernel_submit<kptr>(
       sycl::range<1>(global_range),
       sycl::range<1>(local_range),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       weight_packed_data,
       weight_data,

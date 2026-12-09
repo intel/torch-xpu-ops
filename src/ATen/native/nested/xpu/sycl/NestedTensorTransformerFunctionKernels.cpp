@@ -153,7 +153,6 @@ void remove_padding_kernel(
     const int* output_sizes,
     int64_t output_dim,
     const int64_t batch_size) {
-  auto queue = getCurrentSYCLQueue();
   if (output_dim == 2) {
     constexpr auto kptr = remove_padding2_fn<T>;
     int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -162,7 +161,7 @@ void remove_padding_kernel(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -179,7 +178,7 @@ void remove_padding_kernel(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -204,7 +203,6 @@ void remove_padding_transform0213_kernel(
       output_dim == 2,
       "remove padding transform0213 only support output dim == 2");
 
-  auto queue = getCurrentSYCLQueue();
   constexpr auto kptr = remove_padding_transform0213_fn<T>;
 
   int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -214,7 +212,7 @@ void remove_padding_transform0213_kernel(
   sycl_kernel_submit<kptr>(
       global_range,
       local_range,
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -451,7 +449,6 @@ void add_padding_kernel_impl(
     const std::vector<int64_t>& output_sizes,
     const int batch_size,
     const int output_batch_size) {
-  auto queue = getCurrentSYCLQueue();
   if (input_dim == 1) {
     constexpr auto kptr = add_padding1_fn<T>;
     int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -460,7 +457,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -479,7 +476,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -499,7 +496,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -808,7 +805,7 @@ void jagged_dense_elementwise_dense_template(
     sycl_kernel_submit<kptr>(                                                \
         global_range,                                                        \
         local_range,                                                         \
-        getCurrentSYCLQueue(),                                               \
+        getCurrentXPUStream(),                                               \
         0,                                                                   \
         x_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),        \
         x_offset_ptrs,                                                       \
@@ -987,7 +984,7 @@ void jagged_dense_elementwise_jagged_output_template(
     sycl_kernel_submit<kptr>(                                              \
         global_range,                                                      \
         local_range,                                                       \
-        getCurrentSYCLQueue(),                                             \
+        getCurrentXPUStream(),                                             \
         0,                                                                 \
         x_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),      \
         x_offset_ptrs,                                                     \

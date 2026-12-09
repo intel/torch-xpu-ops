@@ -475,7 +475,7 @@ void masked_scatter_kernel(
   sycl_kernel_submit<masked_scatter_size_check_kernel_impl>(
       (size_t)1,
       (size_t)1,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       &maskPrefixSum_data[mask_numel - 1],
       &mask_data[mask_numel - 1],
@@ -811,7 +811,7 @@ void take_put_kernel_template(
       (N + wg_sz * TAKE_PUT_UNROLL_SZIE - 1) / (wg_sz * TAKE_PUT_UNROLL_SZIE);
   sycl_kernel_submit<
       take_put_kernel_impl<TAKE_PUT_UNROLL_SZIE, decltype(loop_fn)>>(
-      num_wg * wg_sz, wg_sz, getCurrentSYCLQueue(), 0, N, loop_fn);
+      num_wg * wg_sz, wg_sz, getCurrentXPUStream(), 0, N, loop_fn);
 }
 
 template <typename scalar_t, typename index_t>
@@ -1259,7 +1259,7 @@ void index_reduce_add_xpu_template(
       FUNC_T>>(                                                             \
       num_wg * wg_size,                                                     \
       wg_size,                                                              \
-      getCurrentSYCLQueue(),                                                \
+      getCurrentXPUStream(),                                                \
       0,                                                                    \
       selfInfo,                                                             \
       sourceInfo,                                                           \
@@ -1297,7 +1297,7 @@ void index_reduce_add_xpu_template(
         USE_SMEM_COALESCING>>(                                           \
         num_wg * wg_size,                                                \
         wg_size,                                                         \
-        getCurrentSYCLQueue(),                                           \
+        getCurrentXPUStream(),                                           \
         smem_size,                                                       \
         selfInfo,                                                        \
         sourceInfo,                                                      \
@@ -1595,7 +1595,7 @@ void index_reduce_func_xpu_template(
       FUNC_T>>(                                                             \
       num_wg * wg_size,                                                     \
       wg_size,                                                              \
-      getCurrentSYCLQueue(),                                                \
+      getCurrentXPUStream(),                                                \
       0,                                                                    \
       selfInfo,                                                             \
       sourceInfo,                                                           \
@@ -1633,7 +1633,7 @@ void index_reduce_func_xpu_template(
         USE_SMEM_COALESCING>>(                                           \
         num_wg * wg_size,                                                \
         wg_size,                                                         \
-        getCurrentSYCLQueue(),                                           \
+        getCurrentXPUStream(),                                           \
         smem_size,                                                       \
         selfInfo,                                                        \
         sourceInfo,                                                      \
@@ -2243,7 +2243,7 @@ void index_select_out_impl(
       IDX_DIM>>(                                                \
       num_wg * wg_size,                                         \
       wg_size,                                                  \
-      getCurrentSYCLQueue(),                                    \
+      getCurrentXPUStream(),                                    \
       0,                                                        \
       outInfo,                                                  \
       selfInfo,                                                 \

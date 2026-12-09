@@ -281,7 +281,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -299,7 +299,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -317,7 +317,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -337,7 +337,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -355,7 +355,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
