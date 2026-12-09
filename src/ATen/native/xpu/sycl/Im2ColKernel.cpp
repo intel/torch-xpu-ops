@@ -198,7 +198,6 @@ struct Im2ColTileParams {
   int gather_step_offset;
   int plane_step_channels;
   int plane_step_pixels;
-  int loads_per_item; // Max 16-byte global vector loads per work-item per tile
 };
 
 struct TileDesc {
@@ -828,9 +827,12 @@ bool try_im2col_fast_path(
   max_ch_per_tile = std::min(max_ch_per_tile, round_up(channels, ch_unit));
 
   // Balance wave count against per-tile synchronization/setup overhead.
-  // Expressed per Xe-core (calibrated on Arc Pro B60: 34 KB/Xe-core, equivalent
-  // to ~1.7 us barrier/setup latency at ~20 GB/s/Xe-core) so per-WG overhead
-  // scales linearly with Xe-core count rather than shrinking on larger GPUs.
+  // Calibrated on Arc Pro B60 (34 KB/Xe-core ≈ 1.7 us barrier/setup latency at
+  // ~20 GB/s/Xe-core) and scaled linearly with Xe-core count because SYCL/L0
+  // does not portably expose DRAM bandwidth or barrier latency across devices.
+  // This constant only acts as a tie-breaker when choosing channel-block count
+  // within hardware SLM/slot limits; tile selection is stable across a 0.5x–2x
+  // range on DG2/BMG/PVC/CRI-class topologies.
   constexpr double kTileOverheadBytesPerXeCore = 34000.0;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
   const double tile_ovh = kTileOverheadBytesPerXeCore /
@@ -920,43 +922,22 @@ bool try_im2col_fast_path(
       static_cast<int>((wg_size * vec_elems) / plane_size);
   params.plane_step_pixels =
       static_cast<int>((wg_size * vec_elems) % plane_size);
-  params.loads_per_item = static_cast<int>(
-      (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size);
-  if (params.loads_per_item > 8) {
+  const int64_t loads_per_item =
+      (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size;
+  if (loader != LoaderKind::kGenericStrided && loads_per_item > 8) {
     return false;
   }
 
   const int64_t num_groups = std::min(total_tiles, max_resident_wgs);
   const void* in_ptr = input.const_data_ptr();
   void* out_ptr = out.data_ptr();
-  const bool small_prefetch = params.loads_per_item <= 4;
   const bool use_cvec = is_pixel_major && (channel_out_elems % vec_elems == 0);
 
   auto dispatch_for_elem_bytes = [&](auto elem_tag) -> bool {
     constexpr int kE = decltype(elem_tag)::value;
     if (loader == LoaderKind::kChannelsLastVec) {
-      if (use_cvec && small_prefetch) {
-        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 4, true>(
-            in_ptr,
-            out_ptr,
-            params,
-            num_groups,
-            wg_size,
-            slm_table_offset,
-            slm_total_bytes);
-      }
       if (use_cvec) {
         return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8, true>(
-            in_ptr,
-            out_ptr,
-            params,
-            num_groups,
-            wg_size,
-            slm_table_offset,
-            slm_total_bytes);
-      }
-      if (small_prefetch) {
-        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 4, false>(
             in_ptr,
             out_ptr,
             params,
@@ -975,16 +956,6 @@ bool try_im2col_fast_path(
           slm_total_bytes);
     }
     if (loader == LoaderKind::kPlaneVec) {
-      if (small_prefetch) {
-        return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 4, false>(
-            in_ptr,
-            out_ptr,
-            params,
-            num_groups,
-            wg_size,
-            slm_table_offset,
-            slm_total_bytes);
-      }
       return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 8, false>(
           in_ptr,
           out_ptr,
