@@ -124,7 +124,6 @@ Tensor reduce_sparse_csr_dim0_xpu_template(
   Tensor new_values_acc = std::get<1>(acc_buffer);
   scalar_t* values_ptr = values.data_ptr<scalar_t>();
   acc_t* new_values_acc_ptr = new_values_acc.data_ptr<acc_t>();
-  auto queue = getCurrentSYCLQueue();
 
   AT_DISPATCH_INDEX_TYPES(
       col_indices.scalar_type(), "reduce_sparse_csr_dim0_xpu_indices", [&]() {
@@ -142,7 +141,7 @@ Tensor reduce_sparse_csr_dim0_xpu_template(
         sycl_kernel_submit<kernel_func>(
             sycl::range<1>(work_group_num * work_group_size),
             sycl::range<1>(work_group_size),
-            queue,
+            getCurrentXPUStream(),
             0,
             new_values_acc_ptr,
             new_col_indices_ptr,
@@ -227,7 +226,6 @@ Tensor reduce_sparse_csr_dim1_xpu_template(
       values.options(), values.scalar_type());
   Tensor new_values = std::get<0>(acc_buffer);
   Tensor new_values_acc = std::get<1>(acc_buffer);
-  auto queue = getCurrentSYCLQueue();
 
   AT_DISPATCH_INDEX_TYPES(
       crow_indices.scalar_type(), "reduce_sparse_csr_dim1_xpu_indices", [&]() {
@@ -250,7 +248,7 @@ Tensor reduce_sparse_csr_dim1_xpu_template(
         sycl_kernel_submit<crow_kernel_func>(
             sycl::range<1>(1),
             sycl::range<1>(1),
-            queue,
+            getCurrentXPUStream(),
             0,
             new_crow_indices_ptr,
             row_map_ptr,
@@ -268,7 +266,7 @@ Tensor reduce_sparse_csr_dim1_xpu_template(
         sycl_kernel_submit<kernel_func>(
             sycl::range<1>(work_group_num * work_group_size),
             sycl::range<1>(work_group_size),
-            queue,
+            getCurrentXPUStream(),
             0,
             new_values_acc_ptr,
             values_ptr,
@@ -467,7 +465,7 @@ void launch_convert_indices_from_coo_to_csr_xpu_kernel(
   sycl_kernel_submit<kernel_func>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numel,
       data_in,
@@ -521,7 +519,7 @@ void launch_convert_indices_from_csr_to_coo_xpu_kernel(
   sycl_kernel_submit<kernel_func>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       data_out,
       crow_indices_data_in,

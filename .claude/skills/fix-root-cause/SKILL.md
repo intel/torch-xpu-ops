@@ -157,7 +157,7 @@ Skip deep analysis if any of these apply:
 ## Step 1: Classify the failure type and domain
 
 Domain values come from the shared knowledge base registry at
-`../domain-knowledge/domain-registry.md`. Read that file first — it
+`../../knowledge/domain/registry.md`. Read that file first — it
 is the closed set of valid values, their `target_repo` mapping, and
 the authoritative loading contract. The knowledge base lives in its
 own folder rather than co-located here because `fix-implement`
@@ -187,9 +187,9 @@ because of a missing XPU kernel matches both `inductor` and
 `xpu-kernel`). Load **every** matching reference file, not just the
 first:
 
-- `domain: xpu-kernel` → `../domain-knowledge/domain-xpu-kernel.md`
-- `domain: inductor` → `../domain-knowledge/domain-inductor.md`
-- `domain: upstream-pytorch` → `../domain-knowledge/domain-upstream-pytorch.md`
+- `domain: xpu-kernel` → `../../knowledge/domain/xpu-kernel.md`
+- `domain: inductor` → `../../knowledge/domain/inductor.md`
+- `domain: upstream-pytorch` → `../../knowledge/domain/upstream-pytorch.md`
 
 Emit every matched domain in the `domains` array, **root-cause
 domain first**. That first entry owns the root cause and its registry
@@ -244,7 +244,7 @@ of which need the full history reachable. `--filter=blob:none`
 gives you the speed of a shallow clone without the pin-unreachable
 failure mode.
 
-See the matched `../domain-knowledge/domain-<name>.md` file(s)
+See the matched `../../knowledge/domain/<name>.md` file(s)
 (loaded in Step 1) for upstream path mappings.
 
 ## Step 3: Investigate
@@ -352,7 +352,7 @@ can be isolated to a single repo:
   that must land **first**, `companion_repo` = the other, and put the
   order and the reason for it in `fix_strategy`.
 
-See the matched `../domain-knowledge/domain-<name>.md` file(s) for path conventions.
+See the matched `../../knowledge/domain/<name>.md` file(s) for path conventions.
 
 ## Step 5: Assess fixability
 
@@ -383,7 +383,7 @@ Before emitting output, confirm all five:
    pytorch core code, `target_repo` must be `"pytorch"`, not
    `"torch-xpu-ops"`.
 3. **`target_repo` matches the domain registry** — re-load
-   `../domain-knowledge/domain-registry.md` via the Read tool at this
+   `../../knowledge/domain/registry.md` via the Read tool at this
    step (do not rely on what you remember from Step 1) and cross-check
    the `target_repo` column for the first entry in `domains` (the
    root-cause domain). A mismatch means one of them is wrong; fix it

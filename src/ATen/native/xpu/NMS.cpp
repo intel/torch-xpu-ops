@@ -14,7 +14,8 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/NMSKernel.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
 
 namespace at::native::xpu {

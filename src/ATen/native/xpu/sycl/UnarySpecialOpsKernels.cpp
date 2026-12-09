@@ -20,7 +20,6 @@
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/complex.h>
-#include <comm/xpu_aten.h>
 #include <numbers>
 
 #define SYCL_EXT_ONEAPI_COMPLEX

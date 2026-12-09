@@ -310,7 +310,7 @@ Do not commit the `xpu.txt` change. This is a local-only override for
 development builds.
 
 For full XPU build setup — oneAPI environment, XPU configuration, and build
-verification — use the `/xpu-build-pytorch` skill.
+verification — use the `/tool-build-pytorch-xpu` skill.
 
 ## Lint Commands
 

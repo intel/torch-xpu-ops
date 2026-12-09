@@ -1,0 +1,202 @@
+# Copyright 2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+
+"""Unit tests for check_skills_refs.py."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import check_skills_refs as csr  # noqa: E402
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _make_minimal_repo(root: Path) -> None:
+    """Create a valid minimal repository tree satisfying all checks."""
+    for name in csr.PROTECTED_SKILLS:
+        _write(
+            root / ".claude" / "skills" / name / "SKILL.md",
+            f"---\nname: {name}\ndescription: test skill\n---\n\n# {name}\n",
+        )
+
+    _write(
+        root / ".claude" / "skills" / "label-issue" / "reference" / "labels.json",
+        "{}\n",
+    )
+    _write(
+        root / ".github" / "scripts" / "apply_labels.py",
+        "import os\n"
+        "HERE = os.path.dirname(os.path.abspath(__file__))\n"
+        "LABELS_JSON = os.path.join(\n"
+        "    HERE, '..', '..', '.claude', 'skills', 'label-issue', 'reference', 'labels.json'\n"
+        ")\n",
+    )
+    _write(
+        root / ".claude" / "knowledge" / "domain" / "registry.md",
+        "# Registry\n\n"
+        "| domain | reference_file |\n"
+        "|---|---|\n"
+        "| `xpu-kernel` | `xpu-kernel.md` |\n\n"
+        "```json\n"
+        '["xpu-kernel"]\n'
+        "```\n",
+    )
+    _write(
+        root / ".claude" / "knowledge" / "domain" / "xpu-kernel.md",
+        "# XPU Kernel\n",
+    )
+    _write(
+        root / ".github" / "workflows" / "auto_label.yml",
+        "jobs:\n"
+        "  auto-label:\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          sparse-checkout: .claude/skills/auto-label\n",
+    )
+    _write(
+        root / ".github" / "workflows" / "ut_refactor_review.yml",
+        "jobs:\n"
+        "  ut-review:\n"
+        "    steps:\n"
+        "      - name: External\n"
+        "        uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          repository: pytorch/pytorch\n"
+        "          sparse-checkout: .claude/skills/does-not-exist-locally\n"
+        "      - name: Local\n"
+        "        uses: actions/checkout@v7\n"
+        "        with:\n"
+        "          path: torch-xpu-ops\n"
+        "          sparse-checkout: .claude/skills/ut-refactor-review\n",
+    )
+    _write(root / "CLAUDE.md", "# Guide\n")
+
+
+class CheckSkillsRefsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        _make_minimal_repo(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_minimal_repo_passes(self) -> None:
+        self.assertEqual(csr.run_all_checks(self.root), [])
+
+    def test_rejects_nested_and_mismatched_skills(self) -> None:
+        _write(
+            self.root / ".claude" / "skills" / "bad-name" / "SKILL.md",
+            "---\nname: other-name\n---\n",
+        )
+        _write(
+            self.root / ".claude" / "skills" / "pr-review" / "sub" / "SKILL.md",
+            "---\nname: sub\n---\n",
+        )
+        _write(
+            self.root / ".claude" / "skills" / "action" / "sub" / "SKILL.md",
+            "---\nname: sub\n---\n",
+        )
+        _write(
+            self.root / ".claude" / "skills" / "domain-knowledge" / "domain-registry.md",
+            "# Legacy non-skill dir\n",
+        )
+        errs = csr.check_skills_layout(self.root)
+        self.assertTrue(any("Frontmatter name 'other-name'" in e for e in errs))
+        self.assertTrue(any("Nested SKILL.md not allowed" in e for e in errs))
+        self.assertTrue(
+            any("Skill directory missing SKILL.md: .claude/skills/action" in e for e in errs)
+        )
+        self.assertTrue(
+            any(
+                "Skill directory missing SKILL.md: .claude/skills/domain-knowledge" in e
+                for e in errs
+            )
+        )
+
+    def test_rejects_broken_link_and_bare_knowledge_path(self) -> None:
+        _write(
+            self.root / ".claude" / "skills" / "pr-review" / "SKILL.md",
+            "---\nname: pr-review\n---\n\n"
+            "Placeholder ok: `../../knowledge/...` and `../../knowledge/<layer>/<file>`.\n"
+            "See [missing](missing.md) and `.claude/knowledge/domain/xpu-kernel.md`.\n"
+            "```markdown\n"
+            "```bash\necho hi\n```\n"
+            "[ignored](does-not-exist.md) `.claude/knowledge/ignored.md`\n"
+            "```\n",
+        )
+        errs = csr.check_markdown_links(self.root)
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(any("missing.md" in e for e in errs))
+        self.assertTrue(any(".claude/knowledge/domain/xpu-kernel.md" in e for e in errs))
+
+    def test_sparse_checkout_closure_catches_missing_knowledge_dir(self) -> None:
+        _write(
+            self.root / ".claude" / "knowledge" / "review" / "ut-review-checklist.md",
+            "# Checklist\n",
+        )
+        _write(
+            self.root / ".claude" / "skills" / "ut-refactor-review" / "SKILL.md",
+            "---\nname: ut-refactor-review\n---\n\n"
+            "Read [checklist](../../knowledge/review/ut-review-checklist.md).\n",
+        )
+        errs = csr.check_sparse_checkout_closure(self.root)
+        self.assertTrue(
+            any("sparse-checkout missing target" in e and "ut-review-checklist.md" in e for e in errs)
+        )
+
+        # Adding .claude/knowledge/review to multi-line sparse-checkout fixes it.
+        _write(
+            self.root / ".github" / "workflows" / "ut_refactor_review.yml",
+            "jobs:\n"
+            "  ut-review:\n"
+            "    steps:\n"
+            "      - name: Local\n"
+            "        uses: actions/checkout@v7\n"
+            "        with:\n"
+            "          path: torch-xpu-ops\n"
+            "          sparse-checkout: |\n"
+            "            .claude/skills/ut-refactor-review\n"
+            "            .claude/knowledge/review\n",
+        )
+        self.assertEqual(csr.check_sparse_checkout_closure(self.root), [])
+
+    def test_ci_ref_check_ignores_external_repo_and_catches_broken_local(self) -> None:
+        _write(
+            self.root / ".github" / "copilot-instructions.md",
+            "External: pytorch/.claude/skills/nonexistent/SKILL.md\n"
+            "Local broken: .claude/skills/nonexistent/SKILL.md\n",
+        )
+        errs = csr.check_ci_and_doc_refs(self.root)
+        self.assertEqual(len(errs), 1)
+        self.assertIn(".claude/skills/nonexistent/SKILL.md", errs[0])
+
+    def test_contracts_catch_missing_labels_and_registry_mismatch(self) -> None:
+        (self.root / ".claude" / "skills" / "label-issue" / "reference" / "labels.json").unlink()
+        _write(
+            self.root / ".claude" / "knowledge" / "domain" / "registry.md",
+            "| domain | reference_file |\n"
+            "|---|---|\n"
+            "| `xpu-kernel` | `missing.md` |\n\n"
+            "```json\n"
+            '["other"]\n'
+            "```\n",
+        )
+        errs = csr.check_contracts(self.root)
+        self.assertTrue(any("LABELS_JSON" in e for e in errs))
+        self.assertTrue(any("missing.md" in e for e in errs))
+        self.assertTrue(any("JSON domain list" in e for e in errs))
+
+
+if __name__ == "__main__":
+    unittest.main()
