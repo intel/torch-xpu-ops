@@ -387,10 +387,9 @@ template <
     bool TrivialOffCal = false,
     bool KnownProblemInner = false>
 static inline void launch_index_kernel(IdxConfig& cfg) {
-  auto& queue = getCurrentXPUStream();
   sycl_kernel_submit<
       index_kernel_impl<IdxConfig, TrivialOffCal, KnownProblemInner>>(
-      cfg.global_size(), cfg.group_size(), queue, 0, cfg);
+      cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), 0, cfg);
 }
 
 template <typename func_t, typename index_buf_type>
