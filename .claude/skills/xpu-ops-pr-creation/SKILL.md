@@ -81,6 +81,7 @@ Test: <one of the three forms below>
    ```
 
 The `Test:` line is required in every PR body. CI reviewers look for it.
+Keep `<description>` concise: state **Why** and **How** (and root cause for bug fixes) in 1–3 sentences rather than recapping every edited file.
 
 **CI reproducer auto-run rules (`.github/workflows/pull.yml`):**
 - CI extracts PR body lines matching `^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]* +)*pytest ` — the line **must start at column 0** (unindented, and **not** wrapped in backticks).

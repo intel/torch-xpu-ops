@@ -55,12 +55,6 @@ axis's sources before deciding it; never decide from memory.
 `categories.type` is inventory only — the `type` axis comes from
 `issue_type_field`. This table is the complete map of `reference/`.
 
-For XPU / Inductor / upstream-PyTorch repository boundaries, path conventions,
-and domain-to-`module:` groupings, you may also read
-[domain/registry.md](../../knowledge/domain/registry.md) on demand (keep
-`reference/labels.json` authoritative for exact label spellings and evidence
-rules).
-
 ## Workflow
 
 Everything is written under

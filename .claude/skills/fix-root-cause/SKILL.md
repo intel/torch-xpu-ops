@@ -321,9 +321,7 @@ See the matched `../../knowledge/domain/<name>.md` file(s)
    PRs may push it to 4-5 sentences and that is acceptable — do
    not truncate the citation to keep the count.
 5. **Trace the failing code path** with `read`/`grep`. Stop when you
-   have enough to make a call. When diagnosing GPU codegen or kernel ISA
-   anomalies on XPU, delegate disassembly and source mapping to
-   `tool-asm-extract`.
+   have enough to make a call.
 6. **Determine root cause by where the fix must be made**, not by
    keywords:
     - A symbol named `nan` is not a NaN bug unless the bug is about

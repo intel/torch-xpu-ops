@@ -44,11 +44,7 @@ immutable collection artifact plus read-only GitHub access for source details,
 and `review` needs those artifacts plus read-only GitHub access. Only the
 deterministic runner needs the XPU environment in automation. Do not install or
 upgrade packages implicitly; ask in interactive mode or record a blocker for the
-role whose required input is missing. In interactive mode, use `tool-xpu-env`
-and `tool-build-pytorch-xpu` when setting up oneAPI/GPU selection or building
-PyTorch from source; during triage and review, consult
-[domain/registry.md](../../knowledge/domain/registry.md) on demand for XPU vs
-upstream PyTorch ownership and path conventions.
+role whose required input is missing.
 
 ## Invariants
 

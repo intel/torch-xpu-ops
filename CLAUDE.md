@@ -139,6 +139,15 @@ If a commit message contains `ghstack-source-id` or `Pull-Request` trailers,
 you MUST preserve them when rewriting or splitting commit messages. ghstack
 will update the source id automatically when needed.
 
+## PR Descriptions
+
+Keep PR descriptions concise and scannable:
+
+- Lead with **Why** and **How** (1–3 sentences), not a file-by-file recap of what the diff already shows.
+- For bug fixes, link the issue and state the root cause in one sentence.
+- For multi-file changes, use one compact summary table instead of repeating lists across multiple sections; fold long mapping tables or logs into `<details>`.
+- Include a short `## Test Plan` with the literal commands run and disclose AI assistance.
+
 ## ghstack Workflow
 
 ghstack commits follow a different workflow than the conventional GitHub branch
