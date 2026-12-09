@@ -28,7 +28,7 @@ but in **where the zebin lives**:
 │              Shared Compilation Stack                            │
 │  SYCL/C++ → LLVM IR → SPIR-V → IGC → zebin (GPU ISA)          │
 │                                                                 │
-│  • -g acts at frontend (SYCL → LLVM IR; -gline-tables-only no) │
+│  • -g acts at frontend (SYCL → LLVM IR)                         │
 │  • Debug info flows: !dbg → OpLine → DebugLoc → .debug_line    │
 │  • JIT vs AOT: same IR pipeline, different WHEN it runs         │
 └─────────────────────────────────────────────────────────────────┘
