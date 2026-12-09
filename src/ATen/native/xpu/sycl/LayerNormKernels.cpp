@@ -917,8 +917,8 @@ void gamma_beta_reduce_kernel_impl(
     const mean_t* var_data,
     const scalar_t* dY_data,
     const scalar_t* X_data,
-    weight_t* dg_data,
-    weight_t* db_data,
+    accscalar_t* dg_data,
+    accscalar_t* db_data,
     int64_t num_tile_m,
     int64_t num_tile_n,
     int64_t tile_size_m,
@@ -1027,13 +1027,11 @@ void gamma_beta_reduce_kernel_impl(
         }
       }
       if constexpr (have_beta && !rms_norm) {
-        db_data[tile_id_m * N + actual_column] =
-            static_cast<weight_t>(output_sum_beta);
+        db_data[tile_id_m * N + actual_column] = output_sum_beta;
       }
 
       if constexpr (have_gamma) {
-        dg_data[tile_id_m * N + actual_column] =
-            static_cast<weight_t>(output_sum_gamma);
+        dg_data[tile_id_m * N + actual_column] = output_sum_gamma;
       }
     }
   }
