@@ -452,27 +452,24 @@ inline std::vector<int> bounded_candidates(int step, int limit, int full_dim) {
     return vals;
   }
   if (limit >= step) {
+    const int top_mult = (limit / step) * step;
     const int count = limit / step;
     if (count <= 64) {
-      for (int v = step; v <= limit; v += step) {
+      for (int v = step; v <= top_mult; v += step) {
         vals.push_back(v);
       }
     } else {
       for (int i = 1; i <= 32; ++i) {
         vals.push_back(i * step);
       }
-      for (int v = 32 * step; v < limit;) {
+      for (int v = 32 * step; v < top_mult;) {
         int next =
-            std::min(limit, std::max(v + step, (v * 5 / 4) / step * step));
+            std::min(top_mult, std::max(v + step, (v * 5 / 4) / step * step));
         if (next <= v) {
-          next = std::min(limit, v + step);
+          next = std::min(top_mult, v + step);
         }
         vals.push_back(next);
         v = next;
-      }
-      const int top_mult = (limit / step) * step;
-      if (vals.empty() || vals.back() != top_mult) {
-        vals.push_back(top_mult);
       }
     }
   }
@@ -484,9 +481,10 @@ inline std::vector<int> bounded_candidates(int step, int limit, int full_dim) {
 
 // Select (channels_per_tile, rows_per_tile, wg_size) balancing halo overlap,
 // work-item tail efficiency, and SLM-constrained occupancy on the active GPU.
-// Caps each WG to <= 3/16 of per-Xe-core SLM (24 KB on 128 KB BMG/PVC, 48 KB on
-// 256 KB architectures) to sustain >= 5 resident WGs/core while keeping at
-// least 24 KB (clamped to dev_slm_bytes) on 64 KB devices.
+// Caps each WG to <= 3/16 of device local memory size (getDeviceLocalMemSize(),
+// which matches per-Xe-core SLM on BMG/PVC: 24 KB on 128 KB devices; >128 KB
+// scales proportionally, e.g. 48 KB on 256 KB, and has not been hardware-tuned)
+// while keeping at least 24 KB (clamped to dev_slm_bytes) on 64 KB devices.
 inline TilePlan make_tile_plan(
     bool is_permuted,
     int channels,
@@ -514,10 +512,15 @@ inline TilePlan make_tile_plan(
   const int num_blocks = col_height * col_width;
   const int vec_elems = 16 / elem_bytes;
   // Align contiguous channel tiles to whole 64-byte output cache lines.
-  int ch_quantum = 64 / std::gcd(64, out_height * out_width * elem_bytes);
+  int ch_quantum = static_cast<int>(
+      64 /
+      std::gcd<int64_t>(
+          64, static_cast<int64_t>(out_height) * out_width * elem_bytes));
   int row_quantum = out_height;
   if (is_permuted) {
-    ch_quantum = 16 / std::gcd(16, kernel_area * elem_bytes);
+    ch_quantum = static_cast<int>(
+        16 /
+        std::gcd<int64_t>(16, static_cast<int64_t>(kernel_area) * elem_bytes));
     row_quantum = vec_elems / std::gcd(vec_elems, out_width);
   }
 
@@ -849,6 +852,10 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
       for (int hh = kMaxCoverH - 1; hh >= 0; --hh) {
 #pragma unroll
         for (int ww = kMaxCoverW - 1; ww >= 0; --ww) {
+          // Valid SLM element offsets are strictly < zero_slot_elem <
+          // kInvalidOffset (2^28), whereas any out-of-bounds row or column
+          // entry adds kInvalidOffset; clamping to zero_slot_elem safely reads
+          // the zero-filled sentinel vector without branching.
           const uint32_t idx =
               sycl::min(row_offs[hh] + col_offs[ww], zero_slot_elem);
           acc += slm_elems[idx];
@@ -871,7 +878,10 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
 }
 
 // Specialized 1-D permuted 16-bit unit-stride fold (kKernelH in {3, 5, 7, 9}).
-// Subgroup size 16 is required by the even/odd channel-parity subgroup mapping.
+// Subgroup size 16 maps each subgroup to 2 adjacent channels (even/odd parity
+// across lanes 0..7 and 8..15), where each lane computes 8 consecutive output
+// rows via paired 32-bit SLM reads; staging adds +1 vector skew per 8 rows
+// (kSkewVecs) to avoid SLM bank conflicts across adjacent rows.
 template <typename T, int kKernelH>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
@@ -1446,6 +1456,11 @@ void col2im_kernel(
   Tensor input = input_;
   if (input.dim() == 2) {
     batched_input = false;
+    // Snapshot aliased input (e.g. out=self with transposed strides) before
+    // output.resize_() overwrites its strides or storage.
+    if (output.is_alias_of(input)) {
+      input = input.clone(at::MemoryFormat::Contiguous);
+    }
     input = input.view({1, input.size(0), input.size(1)});
   }
 

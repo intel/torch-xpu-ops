@@ -154,6 +154,56 @@ class TestCol2Im(TestCase):
         x_f64 = torch.randn((2, 18, 16), dtype=torch.float64)
         self._assert_col2im_matches_cpu(x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2))
 
+        # Regression: bounded_candidates must cap at top_mult (aligned to ch_quantum),
+        # never an unaligned limit (3412 channels -> 1706 unaligned vs 1704 aligned).
+        x_unaligned_lim = (
+            torch.arange(1 * 3 * 3412, dtype=torch.float32)
+            .reshape(1, 3, 3412)
+            .transpose(1, 2)
+        )
+        self._assert_col2im_matches_cpu(
+            x_unaligned_lim, (4, 3), (1, 1), (1, 1), (0, 0), (4, 1)
+        )
+
+        # Regression: aliased out=self with transposed input must preserve original
+        # strides before output.resize_().
+        x_alias_cpu = (
+            torch.arange(16, dtype=torch.float32).reshape(1, 4, 4).transpose(1, 2)
+        )
+        ref_alias = F.fold(x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)).clone()
+        x_alias_xpu = (
+            torch.arange(16, dtype=torch.float32, device="xpu")
+            .reshape(1, 4, 4)
+            .transpose(1, 2)
+        )
+        torch.ops.aten.col2im.out(
+            x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
+        )
+        torch.xpu.synchronize()
+        self.assertTrue(torch.equal(x_alias_xpu.cpu(), ref_alias))
+
+        # Regression: out_height * out_width * elem_bytes == 2^31 must not overflow
+        # signed 32-bit int in ch_quantum before SLM budget falls back cleanly.
+        free_bytes, _ = torch.xpu.mem_get_info()
+        if free_bytes >= 3 * (1 << 30):
+            x_ovf = torch.tensor(
+                [[[1.0, 2.0, 3.0, 4.0]]], dtype=torch.float32, device="xpu"
+            )
+            out_ovf = F.fold(
+                x_ovf,
+                output_size=(32768, 16384),
+                kernel_size=(1, 1),
+                stride=(8192, 16384),
+            )
+            torch.xpu.synchronize()
+            self.assertEqual(out_ovf.shape, torch.Size([1, 1, 32768, 16384]))
+            self.assertEqual(out_ovf[0, 0, 0, 0].item(), 1.0)
+            self.assertEqual(out_ovf[0, 0, 8192, 0].item(), 2.0)
+            self.assertEqual(out_ovf[0, 0, 16384, 0].item(), 3.0)
+            self.assertEqual(out_ovf[0, 0, 24576, 0].item(), 4.0)
+            self.assertEqual(out_ovf.sum().item(), 10.0)
+            del out_ovf
+
     def test_col2im_bounded_planner_and_thread_safety(self):
         # Large C x OH permuted shape that previously triggered 4M+ planner checks
         x_plan = torch.randn((1, 256, 8192), dtype=torch.float32).transpose(1, 2)
