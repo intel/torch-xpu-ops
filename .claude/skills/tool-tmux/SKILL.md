@@ -1,7 +1,6 @@
 ---
-name: tmux-long-tasks
+name: tool-tmux
 description: Use tmux to launch and manage long-running jobs that must survive beyond the bash tool timeout. Use this skill when the user mentions long-running commands, background tasks, training jobs, large builds, or any command expected to exceed the bash tool timeout.
-license: MIT
 metadata:
   tmux: long-running jobs
   bash: background tasks
@@ -42,10 +41,10 @@ tmux new-session -d -s <session>
 
 ```bash
 tmux new-window -d -n <job_name> -t <session>
-tmux send-keys -t <session>:<job_name> 'cd /work/dir || exit 1; CMD 2>&1 | tee run.log' Enter
+tmux send-keys -t <session>:<job_name> 'cd /work/dir && CMD 2>&1 | tee run.log' Enter
 ```
 
-Use `cd <dir> || exit 1` (not `&&`) so failures are visible in pane output.
+Use `cd <dir> && CMD` (not `cd <dir> || exit 1; CMD`): `exit` closes the window, so a failed `cd` would leave no pane output to inspect.
 
 If a window with the same name already exists, append a suffix (e.g., `_2`).
 

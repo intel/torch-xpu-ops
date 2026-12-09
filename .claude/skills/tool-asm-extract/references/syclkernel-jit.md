@@ -1,13 +1,3 @@
----
-name: extract-asm-syclkernel-jit
-description: >
-  Extract GPU ISA from JIT-compiled SYCL kernels. The binary only contains
-  SPIR-V; IGC compiles it to native ISA at first launch. The zebin only exists
-  in memory at runtime, so IGC_ShaderDumpEnable=1 is required to capture it.
-  Use when extracting ASM from SYCL JIT kernels, torch-xpu-ops built with
-  TORCH_XPU_ARCH_LIST=none, or standalone DPC++ without AOT flags.
----
-
 # Extract ASM from JIT-Compiled SYCL Kernels
 
 Same compilation stack as AOT (SYCL → LLVM IR → SPIR-V → IGC → zebin), but
@@ -50,19 +40,19 @@ memory. Without the dump flag, it's never written to disk.
 
 ## When NOT to use
 
-- Binary has AOT code **matching current device** → use `extract-asm-syclkernel-aot`
-- Kernel is oneDNN ngen → use `extract-asm-onednn` (different stack)
-- Kernel is Triton → use `extract-asm-triton`
+- Binary has AOT code **matching current device** → see [syclkernel-aot.md](syclkernel-aot.md)
+- Kernel is oneDNN ngen → see [onednn.md](onednn.md) (different stack)
+- Kernel is Triton → see [triton.md](triton.md)
 
 ## Steps
 
-**Prerequisite**: The router (`extract-xpu-kernel-asm`) has already confirmed
-that the JIT path is active for the current device. This skill assumes IGC will
-be invoked at runtime.
+**Prerequisite**: The dispatcher ([tool-asm-extract](../SKILL.md)) has already
+confirmed that the JIT path is active for the current device. This reference
+assumes IGC will be invoked at runtime.
 
 1. **Pin the actually-launched kernel.**
 
-   Use unitrace (preferred) or SYCL_UR_TRACE (fallback):
+   Use unitrace (preferred; install via `tool-unitrace`) or `SYCL_UR_TRACE` (fallback):
 
    ```bash
    unitrace -d <repro_cmd>
@@ -70,12 +60,16 @@ be invoked at runtime.
    SYCL_UR_TRACE=-1 <repro_cmd> 2>&1 | grep -oP 'pKernelName = 0x[0-9a-f]+ \(\K[^)]+' | sort -u
    ```
 
-   Pick the hot kernel name (`<KERNEL>`).
+   Pick the hot kernel name and keep it for step 3:
+
+   ```bash
+   KERNEL="<hot-kernel-name>"
+   ```
 
 2. **Re-run with IGC dump (cold cache).**
 
    ```bash
-   OUT="<workdir>/$(basename "$BIN")_$(date +%Y%m%d_%H%M%S)"
+   OUT="<workdir>/jit_$(date +%Y%m%d_%H%M%S)"
    mkdir -p "$OUT/igc"
 
    NEO_CACHE_PERSISTENT=0 \

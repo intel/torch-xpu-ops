@@ -20,7 +20,6 @@
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/RangeFactoriesKernel.h>
-#include <comm/xpu_aten.h>
 #include <torch/library.h>
 
 #include <ATen/ops/arange_native.h>

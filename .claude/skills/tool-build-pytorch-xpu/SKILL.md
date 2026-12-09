@@ -1,5 +1,5 @@
 ---
-name: xpu-build-pytorch
+name: tool-build-pytorch-xpu
 description: Build PyTorch from source with Intel XPU (GPU) support. Use when the user asks to build PyTorch, set up the XPU build environment, rebuild after code changes, install PyTorch for XPU, or configure oneAPI. Handles prerequisites check, build_pytorch.env setup, build verification, and torch-xpu-ops development pin override.
 ---
 
@@ -22,14 +22,15 @@ before running the build. Apply what you find; if nothing applicable is in memor
 ```bash
 # Confirm in PyTorch root (xpu.txt is unique to this repo)
 test -f third_party/xpu.txt || echo "ERROR: Not in PyTorch root"
-
-# Verify oneAPI installation (icpx not in PATH before sourcing vars — check directory instead)
-test -d /opt/intel/oneapi/compiler || echo "WARNING: oneAPI not found at /opt/intel/oneapi/compiler"
 ```
+
+For oneAPI root discovery, per-component sourcing, and optional GPU device
+selection (`ZE_AFFINITY_MASK`), use the `tool-xpu-env` skill.
 
 ### 2. Configure `build_pytorch.env`
 
-Create in PyTorch root. Adjust paths for your system.
+Create in PyTorch root. Adjust `<oneapi_root>` to the installation root found
+via `tool-xpu-env` (commonly `$HOME/intel/oneapi` or `/opt/intel/oneapi`):
 
 ```bash
 # Target hardware: pvc (Data Center GPU Max), dg2 (Arc GPU), etc.
@@ -39,10 +40,9 @@ Create in PyTorch root. Adjust paths for your system.
 export USE_XPU=1
 export USE_CUDA=0
 
-# Adjust to your oneAPI installation path
-source /opt/intel/oneapi/compiler/latest/env/vars.sh
-# Alternative: source /opt/intel/oneapi/setvars.sh
-# Optional PTI support: source /opt/intel/oneapi/pti/latest/env/vars.sh
+# Source oneAPI components individually (do not use setvars.sh; see tool-xpu-env)
+source <oneapi_root>/compiler/latest/env/vars.sh
+# Optional PTI support: source <oneapi_root>/pti/latest/env/vars.sh
 ```
 
 ### 3. Build

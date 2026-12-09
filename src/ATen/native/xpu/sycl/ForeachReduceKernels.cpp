@@ -22,6 +22,8 @@
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/ForeachReduceKernels.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 
 namespace at::native::xpu {
 
@@ -225,7 +227,7 @@ void launch_lpnorm_chunk_reduce_kernel(
       apply_root>>(
       sycl::range<1>(n_tensor * wg_size),
       sycl::range<1>(wg_size),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       output_per_tensor,
       ret_per_tensor,
@@ -292,7 +294,7 @@ std::vector<Tensor> foreach_norm_kernel_impl(
   for (int i = 0; i < ntensors; i++) {
     ret_per_tensor.push_back(at::empty({}, res_option));
   }
-  auto& q = getCurrentSYCLQueue();
+  auto& q = getCurrentXPUStream().queue();
   auto addressStorage =
       at::empty({(int)(sizeof(void*) * ntensors)}, options.dtype(at::kByte));
   auto metaAddress = static_cast<void**>(addressStorage.mutable_data_ptr());
@@ -598,7 +600,7 @@ void launch_lpmax_chunk_reduce_kernel(
   sycl_kernel_submit<lpmax_chunk_reduce_kernel<T, SIMD>>(
       sycl::range<1>(n_tensor * wg_size),
       sycl::range<1>(wg_size),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       output_per_tensor,
       ret_per_tensor,
@@ -610,7 +612,7 @@ std::vector<Tensor> foreach_max_kernel(TensorList tensors) {
   const size_t ntensors = tensors.size();
   const auto options = tensors[0].options();
 
-  auto& q = getCurrentSYCLQueue();
+  auto& q = getCurrentXPUStream().queue();
   // Store output address for each tensor
   auto addressStorage =
       at::empty({(int)(sizeof(void*) * ntensors)}, options.dtype(at::kByte));

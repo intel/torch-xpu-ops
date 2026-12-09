@@ -24,7 +24,6 @@
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/ScanKernels.h>
 #include <ATen/native/xpu/sycl/ReduceMaxValuesKernels.h>

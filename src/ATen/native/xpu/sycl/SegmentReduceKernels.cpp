@@ -138,7 +138,7 @@ void segment_reduce_forward_kernel_impl(
   sycl_kernel_submit<segment_reduce_forward_kernel<scalar_t, index_t>>(
       work_group_size * work_group_num,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       reduction,
       output_data,
@@ -427,7 +427,7 @@ void segment_reduce_backward_kernel_impl(
   sycl_kernel_submit<segment_reduce_backward_kernel<scalar_t, index_t>>(
       work_group_size * work_group_num,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       reduction,
       grad_input_data,

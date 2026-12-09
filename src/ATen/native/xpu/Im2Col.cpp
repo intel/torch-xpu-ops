@@ -16,7 +16,7 @@
 #include <ATen/ops/im2col_native.h>
 
 #include <ATen/native/xpu/sycl/Im2ColKernel.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty_like.h>
 
 namespace at::native {
 Tensor& im2col_out_xpu(
