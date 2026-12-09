@@ -165,23 +165,28 @@ class TestCol2Im(TestCase):
             x_unaligned_lim, (4, 3), (1, 1), (1, 1), (0, 0), (4, 1)
         )
 
-        # Regression: aliased out=self with transposed input must preserve original
-        # strides before output.resize_().
-        x_alias_cpu = (
-            torch.arange(16, dtype=torch.float32).reshape(1, 4, 4).transpose(1, 2)
-        )
-        ref_alias = F.fold(x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)).clone()
-        x_alias_xpu = (
-            torch.arange(16, dtype=torch.float32, device="xpu")
-            .reshape(1, 4, 4)
-            .transpose(1, 2)
-        )
-        torch.ops.aten.col2im.out(
-            x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
-        )
-        torch.xpu.synchronize()
-        self.assertTrue(torch.equal(x_alias_xpu.cpu(), ref_alias))
+        # Regression: aliased out=self with transposed 3-D and 2-D inputs must
+        # preserve original strides before output.resize_().
+        for shape in ((1, 4, 4), (4, 4)):
+            t_dims = (1, 2) if len(shape) == 3 else (0, 1)
+            x_alias_cpu = (
+                torch.arange(16, dtype=torch.float32).reshape(shape).transpose(*t_dims)
+            )
+            ref_alias = F.fold(
+                x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)
+            ).clone()
+            x_alias_xpu = (
+                torch.arange(16, dtype=torch.float32, device="xpu")
+                .reshape(shape)
+                .transpose(*t_dims)
+            )
+            torch.ops.aten.col2im.out(
+                x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
+            )
+            torch.xpu.synchronize()
+            self.assertTrue(torch.equal(x_alias_xpu.cpu(), ref_alias))
 
+    def test_col2im_int32_quantum_overflow_fallback(self):
         # Regression: out_height * out_width * elem_bytes == 2^31 must not overflow
         # signed 32-bit int in ch_quantum before SLM budget falls back cleanly.
         free_bytes, _ = torch.xpu.mem_get_info()

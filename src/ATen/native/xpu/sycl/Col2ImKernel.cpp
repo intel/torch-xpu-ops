@@ -1453,15 +1453,14 @@ void col2im_kernel(
       stride_width);
 
   bool batched_input = true;
-  Tensor input = input_;
+  // Snapshot aliased input (e.g. out=self with transposed strides) before
+  // unsqueeze()/output.resize_() can overwrite its strides or storage.
+  Tensor input = output.is_alias_of(input_)
+      ? input_.clone(at::MemoryFormat::Contiguous)
+      : input_;
   if (input.dim() == 2) {
     batched_input = false;
-    // Snapshot aliased input (e.g. out=self with transposed strides) before
-    // output.resize_() overwrites its strides or storage.
-    if (output.is_alias_of(input)) {
-      input = input.clone(at::MemoryFormat::Contiguous);
-    }
-    input = input.view({1, input.size(0), input.size(1)});
+    input = input.unsqueeze(0);
   }
 
   auto batch_size = input.size(0);
