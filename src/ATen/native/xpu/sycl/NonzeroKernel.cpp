@@ -239,8 +239,9 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
 
   // ---- Pass 1: count nonzeros per chunk via work-group reduction ----
   // The count reduction halves the work-group, so it must be a power of two.
-  const int64_t count_wg_size = last_pow2(at::xpu::getKernelMaxWorkGroupSize<
-      count_nonzeros_kernel_impl<scalar_t>>());
+  const int64_t count_wg_size =
+      last_pow2(at::xpu::getKernelMaxWorkGroupSize<
+                count_nonzeros_kernel_impl<scalar_t>>());
 
   // Pre-allocate a single device buffer wide enough to hold every WG's partial
   // sum for every chunk. All count kernels are enqueued without blocking so
