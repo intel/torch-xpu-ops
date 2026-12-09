@@ -16,13 +16,13 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/Pool.h>
+#include <c10/util/safe_conv.h>
 
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -800,7 +800,6 @@ void launch_avg_pool2d_channels_last_kernel(
   scalar_t* top_data = output.mutable_data_ptr<scalar_t>();
   const scalar_t* bottom_data = input.const_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -920,7 +919,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                            \
         gr,                                                                   \
         group_size,                                                           \
-        queue,                                                                \
+        at::xpu::getCurrentXPUStream(),                                       \
         0,                                                                    \
         reinterpret_cast<vec_t*>(top_data),                                   \
         reinterpret_cast<const vec_t*>(bottom_data),                          \
@@ -970,7 +969,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                     \
         gr,                                                            \
         group_size,                                                    \
-        queue,                                                         \
+        at::xpu::getCurrentXPUStream(),                                \
         0,                                                             \
         reinterpret_cast<vec_t*>(top_data),                            \
         reinterpret_cast<const vec_t*>(bottom_data),                   \
@@ -1018,7 +1017,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                      \
         gr,                                                             \
         group_size,                                                     \
-        queue,                                                          \
+        at::xpu::getCurrentXPUStream(),                                 \
         0,                                                              \
         reinterpret_cast<vec_t*>(top_data),                             \
         reinterpret_cast<const vec_t*>(bottom_data),                    \
@@ -1089,7 +1088,7 @@ void launch_avg_pool2d_channels_last_kernel(
             index_t>>(
             global_range,
             group_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             0,
             top_data,
             bottom_data,
@@ -1145,7 +1144,6 @@ void launch_avg_pool2d_kernel(
   scalar_t* top_data = output.mutable_data_ptr<scalar_t>();
   const scalar_t* bottom_data = input.const_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1155,7 +1153,7 @@ void launch_avg_pool2d_kernel(
   sycl_kernel_submit<avg_pool2d_kernel_impl<scalar_t, accscalar_t, index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,
@@ -1335,7 +1333,6 @@ void launch_avg_pool2d_backward_channels_last_kernel(
   const scalar_t* top_data = grad_output.const_data_ptr<scalar_t>();
   scalar_t* bottom_data = grad_input.mutable_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1348,7 +1345,7 @@ void launch_avg_pool2d_backward_channels_last_kernel(
       index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,
@@ -1391,7 +1388,6 @@ void launch_avg_pool2d_backward_kernel(
   const scalar_t* top_data = grad_output.const_data_ptr<scalar_t>();
   scalar_t* bottom_data = grad_input.mutable_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1402,7 +1398,7 @@ void launch_avg_pool2d_backward_kernel(
       avg_pool2d_backward_kernel_impl<scalar_t, accscalar_t, index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,
@@ -1446,7 +1442,7 @@ void avg_pool2d_kernel(
   const auto memory_format = input_.suggest_memory_format();
 
   Tensor input = input_.contiguous(memory_format);
-  const auto count = safe_downcast<int32_t, int64_t>(output.numel());
+  const auto count = c10::safe_conv<int32_t>(output.numel(), "int32_t");
 
   bool use_divisor = divisor_override.has_value();
   const auto divisor_override_value =
@@ -1530,19 +1526,18 @@ void avg_pool2d_backward_kernel(
     bool count_include_pad,
     std::optional<int64_t> divisor_override,
     const Tensor& gradInput) {
-  const int kH = safe_downcast<int, int64_t>(kernel_size[0]);
-  const int kW = kernel_size.size() == 1
-      ? kH
-      : safe_downcast<int, int64_t>(kernel_size[1]);
+  const int kH = c10::safe_conv<int>(kernel_size[0], "int");
+  const int kW =
+      kernel_size.size() == 1 ? kH : c10::safe_conv<int>(kernel_size[1], "int");
 
-  const int dH = stride.empty() ? kH : safe_downcast<int, int64_t>(stride[0]);
+  const int dH = stride.empty() ? kH : c10::safe_conv<int>(stride[0], "int");
   const int dW = stride.empty() ? kW
       : stride.size() == 1      ? dH
-                                : safe_downcast<int, int64_t>(stride[1]);
+                                : c10::safe_conv<int>(stride[1], "int");
 
-  const int padH = safe_downcast<int, int64_t>(padding[0]);
+  const int padH = c10::safe_conv<int>(padding[0], "int");
   const int padW =
-      padding.size() == 1 ? padH : safe_downcast<int, int64_t>(padding[1]);
+      padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
   const auto memory_format = input_.suggest_memory_format();
   const Tensor input = input_.contiguous(memory_format);

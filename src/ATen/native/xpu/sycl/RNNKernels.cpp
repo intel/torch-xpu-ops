@@ -452,7 +452,7 @@ void lstm_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -474,7 +474,7 @@ void lstm_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -526,7 +526,7 @@ void lstm_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         workspaceI,
         grad_gatesI,
@@ -547,7 +547,7 @@ void lstm_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         workspaceI,
         grad_gatesI,
@@ -610,7 +610,7 @@ void gru_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -631,7 +631,7 @@ void gru_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -680,7 +680,7 @@ void gru_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         grad_input_gatesI,
         grad_hidden_gatesI,
@@ -699,7 +699,7 @@ void gru_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         grad_input_gatesI,
         grad_hidden_gatesI,

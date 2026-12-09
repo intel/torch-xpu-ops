@@ -13,7 +13,6 @@
 #include <ATen/native/xpu/sycl/LaunchUtils.h>
 #include <ATen/native/xpu/sycl/UpSampleNearest2dKernels.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -84,7 +83,6 @@ void upsample_nearest2d_backward_frame(
     float height_scale,
     float width_scale,
     index_bw_op_t index_bw_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t global_range =
@@ -93,7 +91,7 @@ void upsample_nearest2d_backward_frame(
       upsample_nearest2d_backward_kernel<scalar_t, accscalar_t, index_bw_op_t>>(
       global_range,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       grad_o,
       dim_b,
@@ -160,7 +158,6 @@ void upsample_nearest2d_backward_channels_last_frame(
     const float width_scale,
     const size_t gi_numel,
     index_bw_op_t index_bw_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t global_range =
@@ -171,7 +168,7 @@ void upsample_nearest2d_backward_channels_last_frame(
       index_bw_op_t>>(
       global_range,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       go,
       gi,
@@ -388,8 +385,6 @@ void upsample_nearest2d_frame(
     float height_scale,
     float width_scale,
     index_op_t index_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
-
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int local_x = std::min<int>(lastPow2(width2), work_group_size);
@@ -404,7 +399,7 @@ void upsample_nearest2d_frame(
   sycl_kernel_submit<upsample_nearest2d_kernel<scalar_t, index_op_t>>(
       sycl::range<3>(global_z, global_y, global_x),
       sycl::range<3>(local_z, local_y, local_x),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       idata,
       odata,
@@ -464,8 +459,6 @@ void upsample_nearest2d_channels_last_frame(
     float width_scale,
     const size_t out_numel,
     index_op_t index_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
-
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t global_range =
@@ -478,7 +471,7 @@ void upsample_nearest2d_channels_last_frame(
       upsample_nearest2d_channels_last_kernel<scalar_t, index_op_t>>(
       global_range,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       idata,
       odata,

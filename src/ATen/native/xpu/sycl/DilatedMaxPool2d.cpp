@@ -22,14 +22,14 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/Dispatch.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/utils/ParamUtils.h>
+#include <c10/util/safe_conv.h>
 
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
 
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/DilatedMaxPool2d.h>
 
@@ -536,7 +536,6 @@ void launch_max_pool2d_kernel(
     int padW,
     int dilationH,
     int dilationW) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t outputSize = static_cast<int64_t>(numBatch) *
       static_cast<int64_t>(numPlane) * static_cast<int64_t>(outputSizeH) *
       static_cast<int64_t>(outputSizeW);
@@ -570,7 +569,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -597,7 +596,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -624,7 +623,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -657,7 +656,7 @@ void launch_max_pool2d_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       output,
       indices,
@@ -758,7 +757,6 @@ void launch_max_pool2d_backward_kernel(
     int pad_w,
     int dilation_h,
     int dilation_w) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t gradInputSize = numBatch * numPlane * gradInputSizeH * gradInputSizeW;
   auto out_cf_c_stride = gradOutputSizeH * gradOutputSizeW;
   auto in_cf_c_stride = gradInputSizeH * gradInputSizeW;
@@ -806,7 +804,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -833,7 +831,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -860,7 +858,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -896,7 +894,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,
@@ -930,7 +928,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,
@@ -965,24 +963,23 @@ void max_pool2d_with_indices_kernel(
   auto memory_format = input_.suggest_memory_format();
   Tensor input = input_.contiguous(memory_format);
 
-  const int kH = safe_downcast<int, int64_t>(kernel_size[0]);
-  const int kW = kernel_size.size() == 1
-      ? kH
-      : safe_downcast<int, int64_t>(kernel_size[1]);
+  const int kH = c10::safe_conv<int>(kernel_size[0], "int");
+  const int kW =
+      kernel_size.size() == 1 ? kH : c10::safe_conv<int>(kernel_size[1], "int");
 
-  const int dH = stride.empty() ? kH : safe_downcast<int, int64_t>(stride[0]);
+  const int dH = stride.empty() ? kH : c10::safe_conv<int>(stride[0], "int");
   const int dW = stride.empty() ? kW
       : stride.size() == 1      ? dH
-                                : safe_downcast<int, int64_t>(stride[1]);
+                                : c10::safe_conv<int>(stride[1], "int");
 
-  const int padH = safe_downcast<int, int64_t>(padding[0]);
+  const int padH = c10::safe_conv<int>(padding[0], "int");
   const int padW =
-      padding.size() == 1 ? padH : safe_downcast<int, int64_t>(padding[1]);
+      padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
-  const int dilationH = safe_downcast<int, int64_t>(dilation[0]);
+  const int dilationH = c10::safe_conv<int>(dilation[0], "int");
   const int dilationW = dilation.size() == 1
       ? dilationH
-      : safe_downcast<int, int64_t>(dilation[1]);
+      : c10::safe_conv<int>(dilation[1], "int");
 
   const int64_t nbatch = input_.ndimension() == 4 ? input_.size(-4) : 1;
   const int64_t nInputPlane = input_.size(-3);
@@ -1133,21 +1130,20 @@ void max_pool2d_with_indices_backward_kernel(
   Tensor indices = indices_.contiguous(memory_format);
   gradInput.zero_();
 
-  const int kH = safe_downcast<int, int64_t>(kernel_size[0]);
-  const int kW = kernel_size.size() == 1
-      ? kH
-      : safe_downcast<int, int64_t>(kernel_size[1]);
-  const int dH = stride.empty() ? kH : safe_downcast<int, int64_t>(stride[0]);
+  const int kH = c10::safe_conv<int>(kernel_size[0], "int");
+  const int kW =
+      kernel_size.size() == 1 ? kH : c10::safe_conv<int>(kernel_size[1], "int");
+  const int dH = stride.empty() ? kH : c10::safe_conv<int>(stride[0], "int");
   const int dW = stride.empty() ? kW
       : stride.size() == 1      ? dH
-                                : safe_downcast<int, int64_t>(stride[1]);
-  const int padH = safe_downcast<int, int64_t>(padding[0]);
+                                : c10::safe_conv<int>(stride[1], "int");
+  const int padH = c10::safe_conv<int>(padding[0], "int");
   const int padW =
-      padding.size() == 1 ? padH : safe_downcast<int, int64_t>(padding[1]);
-  const int dilationH = safe_downcast<int, int64_t>(dilation[0]);
+      padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
+  const int dilationH = c10::safe_conv<int>(dilation[0], "int");
   const int dilationW = dilation.size() == 1
       ? dilationH
-      : safe_downcast<int, int64_t>(dilation[1]);
+      : c10::safe_conv<int>(dilation[1], "int");
 
   /* sizes */
   const int64_t nbatch = input.ndimension() == 4 ? input.size(-4) : 1;

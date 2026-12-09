@@ -154,7 +154,7 @@ static void launch_transpose_kernel(
   sycl_kernel_submit<kernel>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       src,
       dst,
