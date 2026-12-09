@@ -239,8 +239,9 @@ inline bool large_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
   return true;
 }
 
-template <typename scalar_t, int K, int P, int CB, int XB>
+template <typename scalar_t, int K, int P>
 struct BlockBackward {
+  static constexpr int CB = 64, XB = 8;
   const uint32_t* go;
   const int64_t* idx;
   uint32_t* gi;
@@ -334,21 +335,26 @@ struct BlockBackward {
     }
   }
 };
-template <typename scalar_t, int K, int P, int CB, int XB>
-void block_launch_impl(
+template <typename scalar_t, int K, int P>
+bool block_launch(
     const at::Tensor& x,
     const at::Tensor& v,
     const at::Tensor& idx,
     const at::Tensor& out) {
+  using Kernel = BlockBackward<scalar_t, K, P>;
+  constexpr int CB = Kernel::CB, XB = Kernel::XB;
+  constexpr int entries = (K == 2 ? XB : 2 * (XB + 1)) * (CB + 1);
+  if (!can_launch(256, 0, entries * sizeof(int)))
+    return false;
   int H = x.size(2), W = x.size(3), C = x.size(1) / 2, OH = v.size(2),
       OW = v.size(3), XT = (W + 2 * XB - 1) / (2 * XB), YT = (H + 1) / 2,
       CT = (C * 2 + CB - 1) / CB;
   auto& q = c10::xpu::getCurrentXPUStream().queue();
   q.submit([&](sycl::handler& h) {
-    sycl::local_accessor<int, 1> li((K == 2 ? XB : 2 * (XB + 1)) * (CB + 1), h);
+    sycl::local_accessor<int, 1> li(entries, h);
     h.parallel_for(
         sycl::nd_range<1>(x.size(0) * XT * YT * CT * 256, 256),
-        BlockBackward<scalar_t, K, P, CB, XB>{
+        Kernel{
             (const uint32_t*)v.data_ptr(),
             idx.data_ptr<int64_t>(),
             (uint32_t*)out.data_ptr(),
@@ -366,25 +372,6 @@ void block_launch_impl(
             at::detail::IntDivider<uint32_t>(YT),
             li});
   });
-}
-template <typename scalar_t, int K, int P>
-bool block_launch(
-    const at::Tensor& x,
-    const at::Tensor& v,
-    const at::Tensor& idx,
-    const at::Tensor& out) {
-  constexpr int channel_tile = 64;
-  const int column_tile = x.size(3) <= 16 ? 8 : (x.size(3) <= 32 ? 16 : 32);
-  const size_t local_bytes = (K == 2 ? column_tile : 2 * (column_tile + 1)) *
-      (channel_tile + 1) * sizeof(int);
-  if (!can_launch(256, 0, local_bytes))
-    return false;
-  if (x.size(3) <= 16)
-    block_launch_impl<scalar_t, K, P, channel_tile, 8>(x, v, idx, out);
-  else if (x.size(3) <= 32)
-    block_launch_impl<scalar_t, K, P, channel_tile, 16>(x, v, idx, out);
-  else
-    block_launch_impl<scalar_t, K, P, channel_tile, 32>(x, v, idx, out);
   return true;
 }
 

@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 
+
 aten = torch.ops.aten
 
 
@@ -217,6 +218,8 @@ class TestMaxPool2dLayouts(TestCase):
         [
             subtest(((2, 24, 56, 56), 3, 2, 1, 1, False, 8), name="packed_channels"),
             subtest(((2, 26, 56, 56), 3, 2, 1, 1, False, 6), name="unaligned_channels"),
+            subtest(((2, 66, 15, 17), 2, 2, 0, 1, True, 4), name="nonoverlap_tail"),
+            subtest(((2, 130, 19, 33), 3, 2, 0, 1, False, 4), name="overlap_tail"),
             subtest(((2, 32, 56, 56), 2, 2, 0, 1, False, 8), name="nonoverlap"),
             subtest(((2, 96, 17, 17), 3, 2, 0, 1, False, 8), name="odd_spatial"),
             subtest(((2, 160, 16, 17), 3, 2, 0, 1, False, 8), name="whole_row"),
