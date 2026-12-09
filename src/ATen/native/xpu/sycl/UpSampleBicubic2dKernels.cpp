@@ -109,7 +109,7 @@ void upsample_bicubic2d_kernel(
         }
 
         out_data[n][c][output_y][output_x] =
-            static_cast<scalar_t>(cubic_interp1d<scalar_t, accscalar_t>(
+            static_cast<scalar_t>(cubic_interp1d<accscalar_t, accscalar_t>(
                 coefficients[0],
                 coefficients[1],
                 coefficients[2],
