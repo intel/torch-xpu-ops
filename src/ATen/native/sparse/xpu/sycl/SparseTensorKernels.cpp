@@ -160,7 +160,7 @@ SparseTensor coalesce_sparse_kernel(const SparseTensor& self) {
           sycl_kernel_submit<coalesce_values_kernel<scalar_t, accscalar_t>>(
               global_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               uniqueOffsets.data_ptr<int64_t>(),
               origIndices.data_ptr<int64_t>(),

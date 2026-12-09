@@ -54,7 +54,6 @@ template <typename func_t>
 void elementwise_kernel(int total_n_elems, func_t f) {
   constexpr auto kfn = elementwise_sub_kernel<func_t>;
 
-  auto& queue = getCurrentSYCLQueue();
   int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kfn>();
   const int64_t target_global_size = at::xpu::getDeviceMaxWorkItems();
   int work_group_size =
@@ -72,7 +71,7 @@ void elementwise_kernel(int total_n_elems, func_t f) {
   sycl_kernel_submit<kfn>(
       sycl::range<1>(total_work_items),
       sycl::range<1>(work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       loops,
       total_n_elems,
@@ -276,7 +275,7 @@ void launch_shifted_copy(
   sycl_kernel_submit<kfn>(
       sycl::range<1>(groups * wg),
       sycl::range<1>(wg),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       static_cast<const T*>(input.const_data_ptr()),
       static_cast<T*>(output.mutable_data_ptr()),

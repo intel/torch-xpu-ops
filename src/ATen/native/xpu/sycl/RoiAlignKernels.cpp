@@ -420,7 +420,7 @@ Tensor roi_align_kernel(
         sycl_kernel_submit<roi_align_forward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             input_.const_data_ptr<scalar_t>(),
             (scalar_t)spatial_scale,
@@ -479,7 +479,7 @@ Tensor roi_align_backward_kernel(
         sycl_kernel_submit<roi_align_backward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             (int)grad.numel(),
             grad.const_data_ptr<scalar_t>(),

@@ -268,9 +268,8 @@ void launch_rowwise_moments_kernel(
   int64_t wg_size = get_group_reduce_group_size(sg_size);
   sycl::range<1> local_range{size_t(wg_size)};
   sycl::range<1> global_range{size_t(M * wg_size)};
-  auto queue = getCurrentSYCLQueue();
 
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm>
@@ -338,9 +337,8 @@ void launch_layer_norm_forward_kernel(
   int64_t wg_size = get_group_reduce_group_size(sg_size);
   sycl::range<1> local_range{size_t(wg_size)};
   sycl::range<1> global_range(M * size_t(wg_size));
-  auto queue = getCurrentSYCLQueue();
 
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 struct WelfordDataLN {
@@ -820,7 +818,7 @@ void launch_vectorized_layer_norm_small_kernel(
   const int64_t num_wg = (M + ROWS_PER_WG - 1) / ROWS_PER_WG;
   sycl::range<1> local_range{size_t(SIMD)};
   sycl::range<1> global_range{size_t(num_wg) * SIMD};
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm>
@@ -897,8 +895,7 @@ void launch_vectorized_layer_norm_kernel(
       wg_size);
   sycl::range<2> local_range{size_t(wg_size / SIMD), SIMD};
   sycl::range<2> global_range(size_t(wg_size / SIMD), M * SIMD);
-  auto queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm = false>
@@ -1380,7 +1377,7 @@ void vec_gamma_beta_bwd_simple_kernel(
       rms_norm>
       kfn(mean_data, var_data, cfg, dY_data, X_data, dg_data, db_data);
 
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1665,7 +1662,7 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
     } else if (dgamma->defined() && !dbeta->defined()) {
       GammaBetaReduceFunctor<
@@ -1707,7 +1704,7 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
     } else if (!dgamma->defined() && dbeta->defined()) {
       GammaBetaReduceFunctor<
@@ -1749,7 +1746,7 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
     } else {
       return;
@@ -1762,7 +1759,7 @@ void layer_norm_backward_kernel_impl(
     sycl_kernel_submit<gamma_beta_finalize_kernel<accscalar_t, weight_t>>(
         sycl::range<2>(kGammaBetaFinalizeRows, finalize_cols),
         sycl::range<2>(kGammaBetaFinalizeRows, kGammaBetaFinalizeCols),
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         dgamma_blocks_ptr,
         dbeta_blocks_ptr,

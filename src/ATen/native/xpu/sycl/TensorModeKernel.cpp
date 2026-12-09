@@ -462,7 +462,7 @@ void handle_fused_mode(
   sycl_kernel_submit<compute_mode_kernel<scalar_t, size>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       self.const_data_ptr<scalar_t>(),
       ti_values,

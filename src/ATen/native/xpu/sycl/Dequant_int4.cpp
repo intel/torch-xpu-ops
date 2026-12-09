@@ -85,8 +85,6 @@ void dequant_int4_kernel(
     Tensor& weight,
     int qGroupSize,
     const Tensor& qScaleAndZeros) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
-
   int constexpr SgSize = 16;
   int constexpr TileK = 1;
   int constexpr TileN = 16;
@@ -115,7 +113,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -131,7 +129,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -147,7 +145,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -167,7 +165,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -187,7 +185,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
