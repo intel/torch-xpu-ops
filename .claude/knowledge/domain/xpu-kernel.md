@@ -65,5 +65,5 @@ kernel is implemented **and** its dispatch is registered in
 
 When writing, fixing, or root-causing SYCL kernel code, follow the
 "XPU (SYCL) Kernels" section of the `pr-review`
-[review-checklist.md](../pr-review/references/review-checklist.md).
+[review-checklist.md](../../skills/pr-review/references/review-checklist.md).
 The same checklist gates the PR.

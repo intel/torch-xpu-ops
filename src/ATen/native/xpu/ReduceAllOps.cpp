@@ -15,7 +15,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/ReduceMaxValuesKernels.h>
 #include <ATen/native/xpu/sycl/ReduceMinValuesKernels.h>
-#include <comm/xpu_aten.h>
 #include <torch/library.h>
 
 namespace at {

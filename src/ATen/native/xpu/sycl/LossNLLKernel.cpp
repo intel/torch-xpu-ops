@@ -15,7 +15,6 @@
 #include <ATen/core/Reduction.h>
 #include <ATen/core/Tensor.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>

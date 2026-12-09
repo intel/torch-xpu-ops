@@ -15,8 +15,8 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <ATen/native/xpu/sycl/Reduce.h>
+#include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/Norm.h>

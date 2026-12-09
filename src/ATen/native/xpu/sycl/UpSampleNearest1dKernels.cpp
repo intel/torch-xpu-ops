@@ -9,6 +9,7 @@
  */
 
 #include <ATen/AccumulateType.h>
+#include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/UpSampleNearest1dKernels.h>
 #include <ATen/xpu/XPUContext.h>

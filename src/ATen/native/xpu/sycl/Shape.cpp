@@ -23,7 +23,6 @@
 #include <c10/core/MemoryFormat.h>
 #include <c10/util/SmallVector.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/cat_native.h>
 #include <ATen/ops/copy_native.h>
