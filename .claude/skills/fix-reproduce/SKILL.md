@@ -127,7 +127,7 @@ Stage 2 reuses the same tree and builds it there.
 If the reproducer targets `test/xpu/...`, make the working torch-xpu-ops
 tree available at `$PYTORCH_DIR/third_party/torch-xpu-ops`. The build's
 dev-override recipe (symlink or replace-clone) applies; see
-`tool-build-pytorch`. From here on, Stage 1's cwd for pytest is
+`tool-build-pytorch-xpu`. From here on, Stage 1's cwd for pytest is
 `$PYTORCH_DIR/third_party/torch-xpu-ops/test/xpu/`.
 
 ### Collect-only check (pytest form)
@@ -333,7 +333,7 @@ whatever this stage settled on).
 
 ### Build and run
 
-Load the `tool-build-pytorch` skill and follow it for the build. Do not
+Load the `tool-build-pytorch-xpu` skill and follow it for the build. Do not
 hand-roll the build here.
 
 If the `origin/main` build fails for a reason unrelated to the bug
@@ -345,7 +345,7 @@ git -C $PYTORCH_DIR checkout --detach $ci_commit
 git -C $PYTORCH_DIR submodule update --init --recursive
 ```
 
-Rebuild via `tool-build-pytorch`. If this succeeds, proceed with the
+Rebuild via `tool-build-pytorch-xpu`. If this succeeds, proceed with the
 test on `ci_commit` and record `base=<ci_commit_sha>` in the output so
 the orchestrator branches its fix off the same base. If the fallback
 build also fails, escalate as
@@ -623,7 +623,7 @@ off `origin/main` (see Stage 2), so this stage still reports
 For torch-xpu-ops test paths, ensure the working torch-xpu-ops tree is
 at `$PYTORCH_DIR/third_party/torch-xpu-ops` (Prepare already handled
 this if `needs_tree=yes`; if it didn't, do it now via the
-`tool-build-pytorch` dev-override recipe).
+`tool-build-pytorch-xpu` dev-override recipe).
 
 ### Run the reproducer
 

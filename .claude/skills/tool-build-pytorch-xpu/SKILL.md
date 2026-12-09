@@ -1,5 +1,5 @@
 ---
-name: tool-build-pytorch
+name: tool-build-pytorch-xpu
 description: Build PyTorch from source with Intel XPU (GPU) support. Use when the user asks to build PyTorch, set up the XPU build environment, rebuild after code changes, install PyTorch for XPU, or configure oneAPI. Handles prerequisites check, build_pytorch.env setup, build verification, and torch-xpu-ops development pin override.
 ---
 

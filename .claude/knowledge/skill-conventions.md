@@ -5,7 +5,7 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
 ## 1. Three-Layer Architecture
 
 - **Knowledge (`.claude/knowledge/`)**: Static shared facts, review checklists, domain rules, and hardware tables. Not skills; loaded on demand via `Read`.
-- **Tools (`.claude/skills/tool-*`)**: Flat, reusable atomic skills prefixed with `tool-` (e.g., `tool-xpu-env`, `tool-build-pytorch`, `tool-tmux`, `tool-unitrace`, `tool-asm-extract`). Can run standalone or be delegated to by workflows.
+- **Tools (`.claude/skills/tool-*`)**: Flat, reusable atomic skills prefixed with `tool-` (e.g., `tool-xpu-env`, `tool-build-pytorch-xpu`, `tool-tmux`, `tool-unitrace`, `tool-asm-extract`). Can run standalone or be delegated to by workflows.
 - **Workflows (`.claude/skills/<workflow>`)**: End-to-end task orchestration and output contracts. Keep existing CI entry names unchanged.
 
 ## 2. Source-of-Truth Boundaries
