@@ -952,8 +952,8 @@ void layer_norm_kernel_impl(
 }
 
 // Each work-item loads vec contiguous columns per row; a work-group covers
-// rows_per_iter rows of lanes_n * vec columns per iteration, so a sub-group
-// reads SIMD / lanes_n row segments of lanes_n * vec elements each.
+// rows_per_iter * (lanes_n * vec) elements per iteration, so each sub-group
+// reads SIMD / lanes_n rows.
 template <
     typename scalar_t,
     typename accscalar_t,
