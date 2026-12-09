@@ -1,21 +1,11 @@
----
-name: extract-asm-triton
-description: >
-  Extract GPU ISA from Triton kernels on XPU. Triton compiles through the same
-  IGC backend as SYCL (Triton IR → SPIR-V → IGC → zebin). Extraction is
-  identical to sycl-jit: IGC_ShaderDumpEnable=1 captures the zebin at runtime.
-  Use when extracting ASM from torch.compile fusions (triton_per_fused,
-  triton_poi, triton_red), standalone @triton.jit kernels, or Inductor-generated
-  XPU kernels.
----
-
 # Extract ASM from Triton Kernels on XPU
 
 Triton on XPU uses the **same IGC backend** as SYCL JIT. The path is:
 `Triton IR → ttgir → SPIR-V → IGC → zebin`. Extraction is mechanically
-identical to `extract-asm-syclkernel-jit` — both use `IGC_ShaderDumpEnable=1`
-to capture the runtime-compiled zebin. The only difference is how the kernel
-enters the pipeline (Triton Python compiler vs DPC++ clang frontend).
+identical to [syclkernel-jit.md](syclkernel-jit.md) — both use
+`IGC_ShaderDumpEnable=1` to capture the runtime-compiled zebin. The only
+difference is how the kernel enters the pipeline (Triton Python compiler vs
+DPC++ clang frontend).
 
 ## How this fits the compilation stack
 
@@ -44,8 +34,8 @@ The back half (SPIR-V → IGC → zebin) is IDENTICAL.
 
 ## When NOT to use
 
-- Kernel is `_ZTS…` (SYCL) → use `extract-asm-syclkernel-{aot,jit}`
-- Kernel is oneDNN ngen → use `extract-asm-onednn` (different stack)
+- Kernel is `_ZTS…` (SYCL) → see [syclkernel-aot.md](syclkernel-aot.md) or [syclkernel-jit.md](syclkernel-jit.md)
+- Kernel is oneDNN ngen → see [onednn.md](onednn.md) (different stack)
 - You only need Triton IR → read `${TRITON_CACHE_DIR:-~/.triton/cache}/` directly
 
 ## Steps
@@ -76,6 +66,7 @@ The back half (SPIR-V → IGC → zebin) is IDENTICAL.
    OUT="<workdir>/triton_$(date +%Y%m%d_%H%M%S)"
    mkdir -p "$OUT/igc"
 
+   NEO_CACHE_PERSISTENT=0 \
    IGC_ShaderDumpEnable=1 \
    IGC_DumpToCustomDir="$OUT/igc" \
    ONEAPI_DEVICE_SELECTOR=level_zero:0 \

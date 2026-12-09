@@ -22,9 +22,8 @@ import re
 import sys
 from pathlib import Path
 
-# Temporary Phase 1 exemptions (see issue #6513):
-# remove "action" in PR 1 and "domain-knowledge" in PR 2.
-EXEMPT_NESTED_SKILL_DIRS = frozenset({"action"})
+# Temporary Phase 1 exemption (see issue #6513):
+# remove "domain-knowledge" in PR 2.
 EXEMPT_NON_SKILL_DIRS = frozenset({"domain-knowledge"})
 
 # Allowed top-level non-directory files directly under .claude/skills/.
@@ -187,15 +186,6 @@ def check_skills_layout(root: Path) -> list[str]:
             continue
 
         found = sorted(entry.rglob("SKILL.md"))
-        if entry.name in EXEMPT_NESTED_SKILL_DIRS:
-            if not found:
-                errors.append(
-                    f"Exempt nested dir {entry.relative_to(root)} contains no SKILL.md "
-                    "(remove it from EXEMPT_NESTED_SKILL_DIRS if migrated)"
-                )
-            skill_mds.extend(found)
-            continue
-
         top_skill = entry / "SKILL.md"
         if not top_skill.is_file():
             errors.append(
