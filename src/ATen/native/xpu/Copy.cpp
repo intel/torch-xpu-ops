@@ -271,7 +271,7 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
   void* src = iter.data_ptr(1);
   int64_t nbytes = iter.numel() * iter.element_size(0);
 
-  auto& q = getCurrentSYCLQueue();
+  auto& q = getCurrentXPUStream().queue();
   if (non_blocking) {
     if (copy_kind == _H2D_) {
       if (at::detail::getXPUHooks().isPinnedPtr(src)) {

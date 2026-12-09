@@ -438,7 +438,6 @@ bool dispatch_softmax_forward_kernel(
     const bool* mask_data = nullptr,
     calc_t input_calc = nullptr) {
   using vec_t = at::native::memory::aligned_vector<inscalar_t, vec_size>;
-  auto& queue = getCurrentSYCLQueue();
 
   accscalar_t neginf = -std::numeric_limits<accscalar_t>::infinity();
   accscalar_t nan = std::numeric_limits<accscalar_t>::quiet_NaN();
@@ -492,7 +491,7 @@ bool dispatch_softmax_forward_kernel(
         local_size,
         neginf,
         nan);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     DummyFunctor dummy;
     using KernelClass = DispatchSoftmaxForwardKernelFunctor<
@@ -542,7 +541,7 @@ bool dispatch_softmax_forward_kernel(
         local_size,
         neginf,
         nan);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
   return true;
 }
@@ -727,8 +726,7 @@ void softmax_forward_kernel(
 
   auto kfn = KernelClass(in_data, out_data, dim_size, outer_size, local_size);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -955,8 +953,7 @@ void spatial_softmax_forward(
       local_size,
       block_row,
       group_num);
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1132,7 +1129,6 @@ bool dispatch_softmax_backward_kernel(
     const bool* mask_data = nullptr,
     calc_t input_calc = nullptr) {
   using vec_t = at::native::memory::aligned_vector<outscalar_t, vec_size>;
-  auto& queue = getCurrentSYCLQueue();
   constexpr int NUM = INNER_LOOP / vec_size * (SIMD32 / SIMD);
 
   int sub_group_num, global_size_row, local_size_row, range, local_size;
@@ -1182,7 +1178,7 @@ bool dispatch_softmax_backward_kernel(
     int64_t local_range{local_size_row * local_size};
     int64_t global_range{global_size_row * local_size_row * local_size};
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     DummyFunctor dummy;
     using KernelClass = DispatchSoftmaxBackwardKernelFunctor<
@@ -1230,7 +1226,7 @@ bool dispatch_softmax_backward_kernel(
     int64_t local_range{local_size_row * local_size};
     int64_t global_range{global_size_row * local_size_row * local_size};
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
 
   return true;
@@ -1390,8 +1386,7 @@ void softmax_backward_kernel(
   auto kfn = KernelClass(
       gradInput, output, gradOutput, dim_size, outer_size, local_size);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1572,8 +1567,7 @@ void spatial_softmax_backward_kernel(
       local_size,
       block_row);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1592,7 +1586,10 @@ void spatial_softmax_forward(
   auto outer_size = input.numel() / (inner_size * dim_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
+  // Size the config by the wider dtype so half_to_float reduces in the same
+  // order as the float path and gives bitwise-identical results.
+  constexpr int max_vec_size =
+      float4_size / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr int INNER_LOOP = max_vec_size * 2;
 
   // decide vec_size: max_vec_size or 1
@@ -1769,7 +1766,10 @@ void spatial_softmax_backward(
   auto outer_size = output.numel() / (dim_size * inner_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
+  // Size the config by the wider dtype so half_to_float reduces in the same
+  // order as the float path and gives bitwise-identical results.
+  constexpr int max_vec_size =
+      float4_size / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr int INNER_LOOP = max_vec_size;
 
   // decide vec_size: max_vec_size or 1

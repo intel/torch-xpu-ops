@@ -162,7 +162,7 @@ Tensor nms_kernel(const Tensor& dets_sorted, float iou_threshold) {
         sycl_kernel_submit<kernelFunc>(
             global_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             nms_items_per_group * 4 * sizeof(acc_t),
             dets_num,
             iou_threshold,
@@ -176,7 +176,7 @@ Tensor nms_kernel(const Tensor& dets_sorted, float iou_threshold) {
   sycl_kernel_submit<kernelFunc>(
       std::min(col_blocks, nms_items_per_group),
       std::min(col_blocks, nms_items_per_group),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       col_blocks * sizeof(unsigned long long),
       keep.data_ptr<bool>(),
       (unsigned long long*)mask.data_ptr<int64_t>(),

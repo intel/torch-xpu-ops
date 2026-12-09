@@ -391,7 +391,7 @@ void adaptive_avg_pool2d_backward_kernel(
                       scalar_t>>(
                   global_range,
                   local_range,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   shmem_size,
                   grad_input.mutable_data_ptr<scalar_t>(),
                   grad_output.const_data_ptr<scalar_t>(),
@@ -434,7 +434,6 @@ void adaptive_avg_pool2d_backward_kernel(
           bool using_shared =
               at::xpu::getDeviceLocalMemSize() >= total_shared_size;
 
-          auto& q = getCurrentSYCLQueue();
           int ib = gxacc.size(0);
           int ic = gxacc.size(1);
           int ih = gxacc.size(2);
@@ -455,7 +454,7 @@ void adaptive_avg_pool2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                q,
+                getCurrentXPUStream(),
                 total_shared_size,
                 gyacc,
                 gxacc,
@@ -478,7 +477,7 @@ void adaptive_avg_pool2d_backward_kernel(
                 adaptive_avg_pool2d_bwd_kernel_impl<scalar_t, opmath_t>>(
                 global_range,
                 local_range,
-                q,
+                getCurrentXPUStream(),
                 0,
                 gyacc,
                 gxacc,
@@ -689,7 +688,7 @@ void launch_adaptive_avg_pool2d_kernel_cl(const Tensor& input, Tensor& output) {
           8,
           num_wg,
           wg_size,
-          at::xpu::getCurrentSYCLQueue(),
+          at::xpu::getCurrentXPUStream(),
           output,
           input,
           ih,
@@ -707,7 +706,7 @@ void launch_adaptive_avg_pool2d_kernel_cl(const Tensor& input, Tensor& output) {
           4,
           num_wg,
           wg_size,
-          at::xpu::getCurrentSYCLQueue(),
+          at::xpu::getCurrentXPUStream(),
           output,
           input,
           ih,
@@ -725,7 +724,7 @@ void launch_adaptive_avg_pool2d_kernel_cl(const Tensor& input, Tensor& output) {
           2,
           num_wg,
           wg_size,
-          at::xpu::getCurrentSYCLQueue(),
+          at::xpu::getCurrentXPUStream(),
           output,
           input,
           ih,
@@ -743,7 +742,7 @@ void launch_adaptive_avg_pool2d_kernel_cl(const Tensor& input, Tensor& output) {
           1,
           num_wg,
           wg_size,
-          at::xpu::getCurrentSYCLQueue(),
+          at::xpu::getCurrentXPUStream(),
           output,
           input,
           ih,
@@ -782,7 +781,7 @@ void launch_adaptive_avg_pool2d_kernel(
       adaptive_avg_pool2d_kernel_impl<scalar_t, opmath_t, is_channels_last>>(
       sycl::range<1>(global_range),
       sycl::range<1>(local_range),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       ih,
       iw,
