@@ -9,8 +9,11 @@
 # Owner(s): ["module: intel"]
 import torch
 import torch.nn as nn
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, TestCase
 
 xpu_device = torch.device("xpu")
 
@@ -162,6 +165,40 @@ class TestRMSNorm(TestCase):
         )
 
 
+class TestRMSNormBackwardFp16(TestCase):
+    @parametrize("n", [8192, 20001, 65536])
+    @parametrize("affine", [True, False])
+    def test_backward_large_n(self, device, n, affine):
+        """Regression test for https://github.com/intel/torch-xpu-ops/issues/6310.
+
+        rms_norm backward shares the fH * gamma * dY expression that overflowed
+        float16 for large N.
+        """
+        torch.manual_seed(0)
+        shape, normalized_shape = (2, n), (n,)
+        x = torch.randn(shape, dtype=torch.half)
+        grad = torch.randn(shape, dtype=torch.half)
+        weight = torch.randn(normalized_shape, dtype=torch.half) if affine else None
+
+        def grads(dev, dtype):
+            tensors = [t for t in (x, weight) if t is not None]
+            inputs = [t.to(dev, dtype).requires_grad_() for t in tensors]
+            out = nn.functional.rms_norm(
+                inputs[0], normalized_shape, *inputs[1:], eps=1e-6
+            )
+            return torch.autograd.grad(out, inputs, grad.to(dev, dtype))
+
+        for actual, expected in zip(
+            grads(device, torch.half), grads("cpu", torch.float)
+        ):
+            self.assertEqual(
+                actual.cpu().float(),
+                expected,
+                atol=2e-3 * expected.abs().max().item(),
+                rtol=0,
+            )
+
+
 class TestRMSNormMultidimBackward(TestCase):
     def test_rms_norm_backward_multidim_normalized_shape_large_rows(self, device):
         """Multidimensional input and weight gradients match the CPU reference."""
@@ -189,6 +226,55 @@ class TestRMSNormMultidimBackward(TestCase):
                 self.assertEqual(grad.cpu(), ref, name, atol=1e-3, rtol=1e-3)
 
 
+class TestRMSNormWideRows(TestCase):
+    # Wide rows reach the SLM subgroup tree in compute_stats, sized from the
+    # kernel max work-group size (not always a power of two).
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize("n", (384, 768, 1536, 3072, 12288))
+    def test_rms_norm_wide_rows(self, device, dtype, n):
+        x = torch.randn(64, n) * 3 + 1
+        expected = nn.functional.rms_norm(x.to(dtype).float(), (n,))
+        actual = nn.functional.rms_norm(x.to(device, dtype), (n,))
+        self.assertEqual(actual.cpu().float(), expected, atol=5e-2, rtol=1e-2)
+
+
+class TestRMSNormGammaBackward(TestCase):
+    # N == 1 used to divide by zero in the host-side tile selection; the
+    # small-M shapes take the two-stage gamma column reduction.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("M,N", [(10, 1), (8192, 1), (3136, 64), (2048, 128)])
+    @parametrize("has_weight", [True, False])
+    def test_rms_norm_backward_gamma(self, device, dtype, M, N, has_weight):
+        torch.manual_seed(0)
+        x = torch.randn(M, N).to(dtype)
+        weight = torch.randn(N).to(dtype) if has_weight else None
+        grad_out = torch.randn(M, N).to(dtype)
+
+        def grads(dev, dt):
+            tensors = [t for t in (x, weight) if t is not None]
+            inputs = [t.to(dev, dt).requires_grad_() for t in tensors]
+            out = nn.functional.rms_norm(inputs[0], (N,), *inputs[1:], eps=1e-6)
+            return torch.autograd.grad(out, inputs, grad_out.to(dev, dt))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(grads(device, dtype), grads("cpu", torch.float)):
+            self.assertEqual(
+                actual.cpu().float(),
+                expected,
+                atol=tol * max(expected.abs().max().item(), 1.0),
+                rtol=0,
+            )
+
+
+instantiate_device_type_tests(
+    TestRMSNormGammaBackward, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     TestRMSNormMultidimBackward, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestRMSNormBackwardFp16, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestRMSNormWideRows, globals(), only_for="xpu", allow_xpu=True
 )

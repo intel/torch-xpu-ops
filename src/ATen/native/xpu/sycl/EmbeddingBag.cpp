@@ -17,7 +17,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/EmbeddingBackwardKernel.h>
@@ -93,7 +92,7 @@ void embedding_bag(
   sycl_kernel_submit<kfn>(
       num_work_group * work_group_size,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       index,
       offset,
@@ -673,7 +672,7 @@ void EmbeddingBag_accGradParametersKernel_max(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       max_indices_data,
       gradOutput_data,
@@ -736,7 +735,7 @@ void _embedding_bag_per_sample_weights_backward_impl(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       grad,
       grad_stride0,

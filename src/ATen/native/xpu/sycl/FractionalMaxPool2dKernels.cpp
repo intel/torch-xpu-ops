@@ -171,7 +171,7 @@ void fractional_max_pool2d_kernel(
             fractional_max_pool2d_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             devOutput,
             devIndices,
@@ -276,7 +276,7 @@ void fractional_max_pool2d_backward_kernel(
             fractional_max_pool2d_backward_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             devGradInput,
             devGradOutput,

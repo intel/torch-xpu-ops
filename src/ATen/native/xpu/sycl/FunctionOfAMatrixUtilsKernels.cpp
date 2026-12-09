@@ -51,7 +51,7 @@ void _elemwise_kernel(int total_n_elems, func_t f) {
   sycl_kernel_submit<elem_wise_kernel_impl<n_elems_per_work_item, func_t>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       total_n_elems,
       f,

@@ -11,6 +11,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/xpu/XPUContext.h>
 
 #include <ATen/native/xpu/sycl/pstl/PSTLFunctions.h>
@@ -167,7 +168,6 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   const int64_t num_dim = self.dim();
   const int64_t N = self.numel();
   const scalar_t* self_data = self.const_data_ptr<scalar_t>();
-  auto& queue = getCurrentSYCLQueue();
   auto long_options = out.options().dtype(at::kLong).memory_format(
       LEGACY_CONTIGUOUS_MEMORY_FORMAT);
 
@@ -217,7 +217,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       sycl_kernel_submit<flatten_idx_to_real_idx_kernel_impl>(
           wg_sz * num_wg,
           wg_sz,
-          queue,
+          getCurrentXPUStream(),
           0,
           total,
           num_nonzeros,
@@ -238,8 +238,9 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   const int64_t num_chunks = at::ceil_div(N, scatter_chunk_size);
 
   // ---- Pass 1: count nonzeros per chunk via work-group reduction ----
-  const int64_t count_wg_size = at::xpu::getKernelMaxWorkGroupSize<
-      count_nonzeros_kernel_impl<scalar_t>>();
+  // The count reduction halves the work-group, so it must be a power of two.
+  const int64_t count_wg_size = last_pow2(at::xpu::getKernelMaxWorkGroupSize<
+      count_nonzeros_kernel_impl<scalar_t>>());
 
   // Pre-allocate a single device buffer wide enough to hold every WG's partial
   // sum for every chunk. All count kernels are enqueued without blocking so
@@ -261,7 +262,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
     sycl_kernel_submit<count_nonzeros_kernel_impl<scalar_t>>(
         num_wgs * count_wg_size,
         count_wg_size,
-        queue,
+        getCurrentXPUStream(),
         count_wg_size * sizeof(int64_t),
         self_data + start,
         this_chunk,
@@ -272,7 +273,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   // Single device to host sync: retrieve all partial sums at once.
   const int64_t total_partial_sums = num_chunks * max_wgs_per_chunk;
   std::vector<int64_t> psums(total_partial_sums);
-  memcpyDeviceToHost(
+  ::xpu::sycl::memcpyDeviceToHost(
       psums.data(),
       all_partial_sums_ptr,
       total_partial_sums * sizeof(int64_t),
@@ -345,7 +346,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       sycl_kernel_submit<is_nonzero_kernel_impl<scalar_t>>(
           num_wgs * mask_wg_size,
           mask_wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           self_data + start,
           global_mask_ptr,
@@ -367,7 +368,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       sycl_kernel_submit<scatter_to_out_kernel_impl>(
           num_wgs1 * scatter_wg_size,
           scatter_wg_size,
-          queue,
+          getCurrentXPUStream(),
           0,
           global_mask_ptr,
           target_pos_ptr,

@@ -14,8 +14,9 @@
 #include <ATen/native/Math.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
+#include <ATen/native/xpu/sycl/Reduce.h>
+#include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/Norm.h>
@@ -151,7 +152,7 @@ class LayerNormBackward
     mean_t mean_val = NB::mean_data[group_id];
     mean_t var_val = NB::var_data[group_id];
 
-    int fH = cfg.problem_size;
+    accscalar_t fH = cfg.problem_size;
     accscalar_t term1 = (accscalar_t(1) / fH) * var_val;
     for (index_t j = local_id * vec_size; j < cfg.workgroup_work_size;
          j += cfg.workgroup_size * vec_size) {
@@ -170,8 +171,9 @@ class LayerNormBackward
         vec_t dX_val;
         for (int v = 0; v < vec_size; ++v) {
           accscalar_t f_grad_input = (NB::gamma_data == nullptr)
-              ? static_cast<accscalar_t>(fH * dY_val[v])
-              : static_cast<accscalar_t>(fH * gamma_val[v] * dY_val[v]);
+              ? fH * static_cast<accscalar_t>(dY_val[v])
+              : fH * static_cast<accscalar_t>(gamma_val[v]) *
+                  static_cast<accscalar_t>(dY_val[v]);
           if constexpr (!rms_norm) {
             f_grad_input -= (X_val[v] - mean_val) * var_val * sum2;
             f_grad_input -= sum1;
@@ -266,9 +268,8 @@ void launch_rowwise_moments_kernel(
   int64_t wg_size = get_group_reduce_group_size(sg_size);
   sycl::range<1> local_range{size_t(wg_size)};
   sycl::range<1> global_range{size_t(M * wg_size)};
-  auto queue = getCurrentSYCLQueue();
 
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm>
@@ -336,9 +337,8 @@ void launch_layer_norm_forward_kernel(
   int64_t wg_size = get_group_reduce_group_size(sg_size);
   sycl::range<1> local_range{size_t(wg_size)};
   sycl::range<1> global_range(M * size_t(wg_size));
-  auto queue = getCurrentSYCLQueue();
 
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 struct WelfordDataLN {
@@ -768,9 +768,12 @@ struct VectorizedLayerNormKernelSmallFunctor {
 };
 
 int64_t layer_norm_wg_size_select(
-    const int64_t max_wg_size,
+    int64_t max_wg_size,
     const int64_t M,
     const int n) {
+  // compute_stats tree-reduces subgroups by halving, so keep wg_size a power
+  // of two even if the kernel max work-group size is not (e.g. 768).
+  max_wg_size = last_pow2(max_wg_size);
   if (n >= max_wg_size)
     return max_wg_size;
 
@@ -815,7 +818,7 @@ void launch_vectorized_layer_norm_small_kernel(
   const int64_t num_wg = (M + ROWS_PER_WG - 1) / ROWS_PER_WG;
   sycl::range<1> local_range{size_t(SIMD)};
   sycl::range<1> global_range{size_t(num_wg) * SIMD};
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm>
@@ -892,8 +895,7 @@ void launch_vectorized_layer_norm_kernel(
       wg_size);
   sycl::range<2> local_range{size_t(wg_size / SIMD), SIMD};
   sycl::range<2> global_range(size_t(wg_size / SIMD), M * SIMD);
-  auto queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <typename T, typename T_ACC, bool rms_norm = false>
@@ -1052,13 +1054,11 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
           }
         }
         if constexpr (have_beta && !rms_norm) {
-          db_data_[tile_id_m * N_ + actual_column] =
-              static_cast<weight_t>(output_sum_beta);
+          db_data_[tile_id_m * N_ + actual_column] = output_sum_beta;
         }
 
         if constexpr (have_gamma) {
-          dg_data_[tile_id_m * N_ + actual_column] =
-              static_cast<weight_t>(output_sum_gamma);
+          dg_data_[tile_id_m * N_ + actual_column] = output_sum_gamma;
         }
       }
     }
@@ -1078,8 +1078,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       const mean_t* var_data,
       const scalar_t* dY_data,
       const scalar_t* X_data,
-      weight_t* dg_block_data,
-      weight_t* db_block_data,
+      accscalar_t* dg_block_data,
+      accscalar_t* db_block_data,
       int64_t num_tile_m,
       int64_t num_tile_n,
       int64_t tile_size_m,
@@ -1110,8 +1110,8 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   const mean_t* var_data_;
   const scalar_t* dY_data_;
   const scalar_t* X_data_;
-  weight_t* dg_data_;
-  weight_t* db_data_;
+  accscalar_t* dg_data_;
+  accscalar_t* db_data_;
   int64_t num_tile_m_;
   int64_t num_tile_n_;
   int64_t tile_size_m_;
@@ -1123,6 +1123,67 @@ struct GammaBetaReduceFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   sycl_local_acc_t<accscalar_t, 1> local_sum_beta_;
   sycl_local_acc_t<accscalar_t, 1> local_sum_gamma_;
 };
+
+// Row strands per column: each work-item sums ceil(num_rows / 8) partials.
+// Sized for num_tile_m from layer_norm_bwd_tile_config_select; revisit if that
+// selection changes how many tiles it produces along M.
+constexpr int kGammaBetaFinalizeRows = 8;
+// One sub-group reads one contiguous row segment of the partials.
+constexpr int kGammaBetaFinalizeCols = SIMD;
+
+// Sums the [num_rows, N] per-tile partials of GammaBetaReduceFunctor into
+// dgamma / dbeta; a null pointer skips that gradient.
+template <typename accscalar_t, typename weight_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+void gamma_beta_finalize_kernel(
+    const accscalar_t* dg_blocks,
+    const accscalar_t* db_blocks,
+    weight_t* dg_out,
+    weight_t* db_out,
+    int64_t num_rows,
+    int64_t N) {
+  constexpr int kRows = kGammaBetaFinalizeRows;
+  constexpr int kCols = kGammaBetaFinalizeCols;
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  syclexp::work_group_static<accscalar_t[kRows * kCols]> local_gamma;
+  syclexp::work_group_static<accscalar_t[kRows * kCols]> local_beta;
+
+  const int local_m = item.get_local_id(0);
+  const int local_n = item.get_local_id(1);
+  const int64_t col = item.get_group(1) * kCols + local_n;
+  accscalar_t sum_gamma = accscalar_t(0);
+  accscalar_t sum_beta = accscalar_t(0);
+
+  if (col < N) {
+    for (int64_t r = local_m; r < num_rows; r += kRows) {
+      if (dg_blocks != nullptr) {
+        sum_gamma += dg_blocks[r * N + col];
+      }
+      if (db_blocks != nullptr) {
+        sum_beta += db_blocks[r * N + col];
+      }
+    }
+  }
+
+  local_gamma[local_m * kCols + local_n] = sum_gamma;
+  local_beta[local_m * kCols + local_n] = sum_beta;
+
+  sycl::group_barrier(item.get_group());
+
+  if (local_m == 0 && col < N) {
+    for (int i = 1; i < kRows; ++i) {
+      sum_gamma += local_gamma[i * kCols + local_n];
+      sum_beta += local_beta[i * kCols + local_n];
+    }
+    if (dg_out != nullptr) {
+      dg_out[col] = static_cast<weight_t>(sum_gamma);
+    }
+    if (db_out != nullptr) {
+      db_out[col] = static_cast<weight_t>(sum_beta);
+    }
+  }
+}
 
 template <
     typename scalar_t,
@@ -1316,7 +1377,7 @@ void vec_gamma_beta_bwd_simple_kernel(
       rms_norm>
       kfn(mean_data, var_data, cfg, dY_data, X_data, dg_data, db_data);
 
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1358,6 +1419,47 @@ void gamma_beta_bwd_simple_kernel(
     }
   }
 #undef VECTORIZE_KERNEL
+}
+
+struct LayerNormBwdTileConfig {
+  int tile_size_m;
+  int tile_size_n;
+  int num_tile_m;
+  int num_tile_n;
+};
+
+inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
+    int64_t M,
+    int64_t N,
+    int64_t thread_slots,
+    size_t local_size_x = 8) {
+  int tile_size_m = 1024;
+  int tile_size_n = N < 32 ? static_cast<int>(N) : 32;
+  int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
+  int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
+  bool adjust_m = true;
+
+  // for M = 64*1024, N = 1, we choose tile size (256, 16) on pvc
+  for (int i = 0; i < 3; ++i) {
+    // each work-group has local_size_x * SIMD work-items, i.e. local_size_x
+    // sub-groups (HW threads) of size SIMD
+    if (num_tile_m * num_tile_n * local_size_x * 2 > thread_slots) {
+      break;
+    }
+
+    // occupancy <= 50%
+    if (adjust_m) {
+      tile_size_m /= 2;
+      num_tile_m = (M + tile_size_m - 1) / tile_size_m;
+      adjust_m = false;
+    } else {
+      tile_size_n = std::max(1, tile_size_n / 2);
+      num_tile_n = (N + tile_size_n - 1) / tile_size_n;
+      adjust_m = true;
+    }
+  }
+
+  return {tile_size_m, tile_size_n, num_tile_m, num_tile_n};
 }
 
 template <
@@ -1455,44 +1557,45 @@ void layer_norm_backward_kernel_impl(
        dY.dtype() == kHalf) &&
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize() * 2 <=
           thread_slots;
-  // cuda uses condition M > 64 * 1024 && N / 32 < sm_count / 2 to parallelize
-  // in the M dimension
+  // The original dispatch condition was copied from cuda, which uses
+  // M > 64 * 1024 && N / 32 < sm_count / 2 to parallelize in the M dimension
+  // (32 is the SIMD size). On XPU it was
+  // M > xe_core_count * 1024 && N / 32 < xe_core_count * 2. The M check is now
+  // replaced by the serial chain cost model below.
   int xe_core_count = at::xpu::getDeviceXeCoreCount();
   int tile_n = N / 32;
-  if (use_two_stage_col_reduction && M > xe_core_count * 1024 &&
-      tile_n < xe_core_count * 2) {
-    const size_t local_size_x = 8;
-    const size_t SIMD = 32;
-    // workgroup size is 256
-    // slm is 16KB, 64*32 float * 2
-    // elements_per_thread is at least 16
-    const int elements_per_thread = 16;
-    int tile_size_m = 1024;
-    int tile_size_n = N < 32 ? N : 32;
-    int num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-    int num_tile_n = (N + tile_size_n - 1) / tile_size_n;
-    bool adjust_m = true;
-    // for M = 64*1024, N = 1, we choose tile size (256, 16) on pvc
-    // TODO: Consider tuning the tile size selection logic (tile_size_m,
-    // tile_size_n) and occupancy calculation
-    for (auto i = 0; i < 3; i++) {
-      // occupancy <= 50%
-      if (num_tile_m * num_tile_n * local_size_x * SIMD /
-              at::xpu::getDeviceMaxSubGroupSize() * 2 <=
-          thread_slots) {
-        if (adjust_m) {
-          tile_size_m /= 2;
-          num_tile_m = (M + tile_size_m - 1) / tile_size_m;
-          adjust_m = false;
-        } else {
-          tile_size_n /= 2;
-          num_tile_n = (N + tile_size_n - 1) / tile_size_n;
-          adjust_m = true;
-        }
-      } else {
-        break;
-      }
-    }
+
+  const size_t local_size_x = 8;
+  const size_t SIMD = 32;
+  // workgroup size is 256
+  // slm is 16KB, 64*32 float * 2
+  // elements_per_thread is at least 16
+  const int elements_per_thread = 16;
+  // TODO: Consider tuning the tile size selection logic (tile_size_m,
+  // tile_size_n) and occupancy calculation
+  const auto tile_config =
+      layer_norm_bwd_tile_config_select(M, N, thread_slots, local_size_x);
+  const int tile_size_m = tile_config.tile_size_m;
+  const int tile_size_n = tile_config.tile_size_n;
+  const int num_tile_m = tile_config.num_tile_m;
+  const int num_tile_n = tile_config.num_tile_n;
+
+  size_t num_workgroup = std::min(
+      num_tile_m * num_tile_n, static_cast<int>(thread_slots / local_size_x));
+
+  // Choose two-stage path when its serial chain of each work-item is shorter.
+  // Assumption: the serial row iterations per work-item dominate the cost, so
+  // only those are compared. The fixed costs of the two-stage path (two
+  // {num_tile_m, N} scratch allocations, the finalize kernel launch) are not
+  // modeled, so near the crossover point the two-stage path may be chosen
+  // even if it is slightly slower end to end.
+  int64_t simple_serial_iters_per_item =
+      (M + config_w.block_row - 1) / config_w.block_row;
+  int64_t two_stage_serial_iters_per_item = tile_size_m / local_size_x *
+      ((num_tile_m * num_tile_n + num_workgroup - 1) / num_workgroup);
+
+  if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
+      simple_serial_iters_per_item > two_stage_serial_iters_per_item) {
     // tile size can be (1024,32), (512,32), (512,16), (256, 16)
     // Modifying these parameters (num_subgroup, workgroup_size, tile_size,
     // elements_per_thread) will alter the kernel configuration, potentially
@@ -1501,24 +1604,24 @@ void layer_norm_backward_kernel_impl(
     const scalar_t* X_data = X.const_data_ptr<scalar_t>();
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
-    weight_t* dgamma_blocks_ptr = nullptr;
-    weight_t* dbeta_blocks_ptr = nullptr;
+    accscalar_t* dgamma_blocks_ptr = nullptr;
+    accscalar_t* dbeta_blocks_ptr = nullptr;
+    // Keep per-tile partials in accscalar_t; rounding them to a low-precision
+    // weight_t before the final sum loses accuracy.
+    constexpr auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
     if (dgamma->defined()) {
-      auto options = dgamma->options();
-      // TODO: how to set dgamma_blocks dtype = float32?
-      dgamma_blocks = at::empty({num_tile_m, N}, options);
-      dgamma_blocks_ptr = dgamma_blocks.data_ptr<weight_t>();
+      dgamma_blocks =
+          at::empty({num_tile_m, N}, dgamma->options().dtype(acc_dtype));
+      dgamma_blocks_ptr = dgamma_blocks.data_ptr<accscalar_t>();
     }
     if (dbeta->defined()) {
       if constexpr (!rms_norm) {
-        auto options = dbeta->options();
-        dbeta_blocks = at::empty({num_tile_m, N}, options);
-        dbeta_blocks_ptr = dbeta_blocks.data_ptr<weight_t>();
+        dbeta_blocks =
+            at::empty({num_tile_m, N}, dbeta->options().dtype(acc_dtype));
+        dbeta_blocks_ptr = dbeta_blocks.data_ptr<accscalar_t>();
       }
     }
 
-    size_t num_workgroup = std::min(
-        num_tile_m * num_tile_n, static_cast<int>(thread_slots / local_size_x));
     if (dgamma->defined() && dbeta->defined()) {
       GammaBetaReduceFunctor<
           scalar_t,
@@ -1559,13 +1662,8 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
-      // sum(0) is flat {N}; the gradient may be multi-dimensional.
-      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma);
-      if constexpr (!rms_norm) {
-        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta);
-      }
     } else if (dgamma->defined() && !dbeta->defined()) {
       GammaBetaReduceFunctor<
           scalar_t,
@@ -1606,9 +1704,8 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
-      *dgamma = dgamma_blocks.sum(0).view_as(*dgamma);
     } else if (!dgamma->defined() && dbeta->defined()) {
       GammaBetaReduceFunctor<
           scalar_t,
@@ -1649,14 +1746,27 @@ void layer_norm_backward_kernel_impl(
           {1,
            local_size_x,
            static_cast<size_t>(tile_size_n < SIMD ? tile_size_n : SIMD)},
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           kfn);
-      if constexpr (!rms_norm) {
-        *dbeta = dbeta_blocks.sum(0).view_as(*dbeta);
-      }
     } else {
       return;
     }
+
+    // Output pointer is non-null iff its partials buffer was allocated; for
+    // rms_norm dbeta is never written. Do not gate on dbeta->defined().
+    const size_t finalize_cols = (N + kGammaBetaFinalizeCols - 1) /
+        kGammaBetaFinalizeCols * kGammaBetaFinalizeCols;
+    sycl_kernel_submit<gamma_beta_finalize_kernel<accscalar_t, weight_t>>(
+        sycl::range<2>(kGammaBetaFinalizeRows, finalize_cols),
+        sycl::range<2>(kGammaBetaFinalizeRows, kGammaBetaFinalizeCols),
+        getCurrentXPUStream(),
+        0,
+        dgamma_blocks_ptr,
+        dbeta_blocks_ptr,
+        dgamma_blocks_ptr ? dgamma->data_ptr<weight_t>() : nullptr,
+        dbeta_blocks_ptr ? dbeta->data_ptr<weight_t>() : nullptr,
+        int64_t(num_tile_m),
+        N);
 
   } else {
     gamma_beta_bwd_simple_kernel<

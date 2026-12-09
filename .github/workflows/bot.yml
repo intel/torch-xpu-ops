@@ -26,8 +26,13 @@ permissions:
 # GitHub keeps only one pending run per group and cancels older pending ones.
 # #5272 receives every DISABLED-queue trigger, so give each comment its own group
 # there; runs then wait on the xpu-agent runner pool instead of cancelling each other.
+# Non-command comments (including the bot's own review replies) also get their own
+# group, so they cannot replace a queued `@torchxpubot review` and skip it.
+# The gate's automatic `@torchxpubot review` (bot_review_label.yml, marked by its
+# `_Automated review (` footer) queues apart from other commands, so a push
+# cannot replace a pending maintainer command such as `merge` or `rebase`.
 concurrency:
-  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ github.event.issue.number == 5272 && format('-{0}', github.event.comment.id) || '' }}
+  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || contains(github.event.comment.body, '_Automated review (') && '-auto-review' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -58,6 +63,8 @@ jobs:
       invalid_reason: ${{ steps.parse.outputs.invalid_reason }}
       actor: ${{ steps.parse.outputs.actor }}
       authorized: ${{ steps.parse.outputs.authorized }}
+      enter_gate: ${{ steps.parse.outputs.enter_gate }}
+      skip_review: ${{ steps.parse.outputs.skip_review }}
     steps:
       - name: Acknowledge Command
         uses: actions/github-script@v9
@@ -104,7 +111,7 @@ jobs:
 
             const command = match[1].toLowerCase();
             const args = (match[2] || '').trim();
-            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
+            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'dispute', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
 
             if (!validCommands.includes(command)) {
               reject('Unknown command. Use `@torchxpubot help` to see available commands.');
@@ -144,7 +151,9 @@ jobs:
               // fix drives an autonomous agent with write access, so it is
               // gated like `merge -f` rather than like the read-only commands.
               authorized = maintainerOnly.includes(assoc);
-            } else if (!privileged.includes(assoc)) {
+            } else if (!privileged.includes(assoc)
+                       && !(command === 'dispute' && actor === context.payload.issue.user.login)) {
+              // `dispute` is also for the PR author, who may lack write access.
               authorized = false;
             }
 
@@ -167,6 +176,11 @@ jobs:
                 if (!maintainerOnly.includes(assoc)) {
                   authorized = false;
                 }
+              }
+            } else if (command === 'dispute') {
+              if (!args) {
+                reject('`dispute` needs a reason: `@torchxpubot dispute <why the blocking findings do not apply>`.');
+                return;
               }
             } else if (command === 'revert') {
               const reasonMatch = args.match(/-m\s+["']([^"']+)["']/);
@@ -280,6 +294,21 @@ jobs:
             core.setOutput('fix_image', fixImage);
             core.setOutput('omix_note', omixNote);
             core.setOutput('authorized', String(authorized));
+            // `@torchxpubot review` on an open PR with no gate label enters the gate
+            // (adds `in progress`) instead of running a one-off review.
+            const gateLabels = ['in progress', 'ready for review', 'no automated review'];
+            // Drafts stay out of the gate and get the one-off review as before.
+            // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
+            const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
+            core.setOutput('skip_review', String(skipReview));
+            let enterGate = !skipReview && isPR && normalizedCommand === 'review'
+              && context.payload.issue.state === 'open'
+              && !context.payload.issue.labels.some(l => gateLabels.includes(l.name));
+            if (enterGate) {
+              const { owner, repo } = context.repo;
+              enterGate = !(await github.rest.pulls.get({ owner, repo, pull_number: issueNumber })).data.draft;
+            }
+            core.setOutput('enter_gate', String(enterGate));
 
   invalid-command:
     needs: parse-command
@@ -356,8 +385,10 @@ jobs:
             | \`@torchxpubot rerun\` | Re-trigger full CI |
             | \`@torchxpubot rerun failed\` | Re-run only failed CI jobs |
             | \`@torchxpubot rerun -b <branch_or_commit>\` | Rerun CI against a pytorch ref |
-            | \`@torchxpubot review\` (or \`pr-review\`) | AI-powered PR code review |
+            | \`@torchxpubot review\` (or \`pr-review\`) | AI-powered PR code review; on a PR with no gate label, adds \`in progress\` (bot review gate) |
+            | \`@torchxpubot review --skip\` | Skip the bot review gate (urgent PR): adds \`no automated review\` |
             | \`@torchxpubot ut-check\` (or \`check-ut\`, \`ut\`) | Analyze UT results: new failures, relevance, coverage |
+            | \`@torchxpubot dispute <reason>\` | PR author: the bot review's blocking findings stop blocking \`ready for review\`; reviewers judge the reason |
             | \`@torchxpubot cherry-pick --onto release/x.xx -c <class>\` | Cherry-pick this merged PR onto a release branch |
             | \`@torchxpubot help\` | Show this help message |
 
@@ -464,7 +495,7 @@ jobs:
                 owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
               }),
               github.rest.repos.getCombinedStatusForRef({
-                owner: context.repo.owner, repo: context.repo.repo, ref: sha
+                owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
               })
             ]);
             const latestByName = new Map();
@@ -487,12 +518,14 @@ jobs:
             }
             const acceptable = new Set(['success', 'skipped', 'neutral']);
             const failedChecks = latestChecks.filter(c => !acceptable.has(c.conclusion));
-            const statusFailed = statuses.data.state !== 'success' && statuses.data.total_count > 0;
+            // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+            const blockingStatuses = statuses.data.statuses.filter(s => s.context !== 'bot-review');
+            const statusFailed = blockingStatuses.some(s => s.state !== 'success');
             if (failedChecks.length > 0 || statusFailed) {
               const failedNames = failedChecks.map(c => `${c.name}: ${c.conclusion}`).join(', ');
               const msg = [
                 failedChecks.length > 0 ? `Failed checks: ${failedNames}` : '',
-                statusFailed ? `Combined commit status: ${statuses.data.state}` : ''
+                statusFailed ? `Failed statuses: ${blockingStatuses.filter(s => s.state !== 'success').map(s => `${s.context}: ${s.state}`).join(', ')}` : ''
               ].filter(Boolean).join('\n');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
@@ -909,6 +942,98 @@ jobs:
               core.setFailed(e.message);
             }
 
+  # Second entry to the bot review gate, for those who cannot add labels:
+  # adding `in progress` fires bot_review_label.yml, which starts the review.
+  review-enter-gate:
+    needs: parse-command
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      needs.parse-command.outputs.enter_gate == 'true'
+      && needs.parse-command.outputs.authorized == 'true'
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = ${{ needs.parse-command.outputs.pr_number }};
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
+            await github.rest.issues.createComment({ owner, repo, issue_number, body:
+              'Added `in progress`, so the bot review starts now. From here:\n' +
+              '- Every push is reviewed again automatically. Comment `@torchxpubot review` only to re-run without pushing.\n' +
+              '- When the review finds no blocking issues, the PR moves to `ready for review`.\n' +
+              '- If a finding is wrong, reply in a comment naming it and saying why. The next review reads it.\n' +
+              '- Put `Reviewers: @alice @bob` in the PR description. The bot requests them at `ready for review`; do not request them yourself before that.\n' +
+              '- Urgent PR: comment `@torchxpubot review --skip` to skip the bot review.' });
+
+  # `@torchxpubot review --skip`: add `no automated review`, so that
+  # bot_review_label.yml moves the PR straight to `ready for review`
+  # (for a draft, once it is marked ready) and requests reviewers.
+  review-skip:
+    needs: parse-command
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      needs.parse-command.outputs.skip_review == 'true'
+      && needs.parse-command.outputs.authorized == 'true'
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = ${{ needs.parse-command.outputs.pr_number }};
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['no automated review'] });
+            await github.rest.issues.createComment({ owner, repo, issue_number, body:
+              'Added `no automated review`: this PR skips the bot review and goes straight to `ready for review` ' +
+              '(once it is no longer a draft). Reviewers come from the `Reviewers: @alice @bob` line in the PR description. ' +
+              'Merging still needs two maintainer approvals.' });
+
+  # `@torchxpubot dispute <reason>`: the author overrides the blocking verdict
+  # of the bot review on the current commit. The bot does not judge the reason;
+  # the promotion comment asks the human reviewers to. A push re-reviews.
+  dispute:
+    needs: parse-command
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      needs.parse-command.outputs.command == 'dispute'
+      && needs.parse-command.outputs.authorized == 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - id: status
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = ${{ needs.parse-command.outputs.pr_number }};
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
+            const sha = pr.head.sha;
+            const reply = (body) => github.rest.issues.createComment({ owner, repo, issue_number, body });
+            if (pr.state !== 'open' || !pr.labels.some(l => l.name === 'in progress')) {
+              return reply('Nothing to dispute: this PR is not `in progress` in the bot review gate.');
+            }
+            const review = (await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha }))
+              .data.statuses.find(s => s.context === 'bot-review');
+            if (!review || review.state !== 'failure' || !review.description?.startsWith('Blocking issues found')) {
+              return reply(`Nothing to dispute: the bot review of ${sha.slice(0, 7)} did not report blocking issues.`);
+            }
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha, context: 'bot-review', state: 'success',
+              target_url: context.payload.comment.html_url,
+              description: review.description.replace('Blocking issues found', 'Author disputed findings')
+            });
+            await reply(`The blocking findings of the bot review on ${sha.slice(0, 7)} no longer block \`ready for review\`. ` +
+              'The bot did not judge the reason; the reviewers are asked to. A new push is reviewed again.');
+            core.setOutput('disputed', 'true');
+      - name: Promote to ready for review
+        if: steps.status.outputs.disputed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
+
   review:
     needs: parse-command
     runs-on: ubuntu-latest
@@ -916,18 +1041,46 @@ jobs:
     if: >-
       needs.parse-command.outputs.command == 'review'
       && needs.parse-command.outputs.authorized == 'true'
+      && needs.parse-command.outputs.enter_gate != 'true'
+      && needs.parse-command.outputs.skip_review != 'true'
+    # The model reads untrusted PR text, so it gets a read-only token; posting
+    # and labeling happen in the `review-post` job, which holds MERGE_TOKEN.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      head_sha: ${{ steps.head.outputs.sha }}
+      started_at: ${{ steps.head.outputs.started_at }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      # The commit this review is about; the `bot-review` status lands on it,
+      # so a push during or after the review leaves the new head without one.
+      - name: Record PR head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(gh api repos/${{ github.repository }}/pulls/${{ needs.parse-command.outputs.pr_number }} --jq .head.sha)" >> "$GITHUB_OUTPUT"
 
       - name: Run AI review
         id: ai-review
         uses: anthropics/claude-code-action@v1
         with:
           use_bedrock: "true"
-          github_token: ${{ secrets.MERGE_TOKEN }}
+          # The action skips fork PRs by default. These two commands only run
+          # for a commenter with write access, and the checkout above is the
+          # base branch, so opting in does not run fork code; the action's
+          # restrict_untrusted_prs default still applies to untrusted authors.
+          allow_fork_prs: "true"
+          github_token: ${{ github.token }}
           settings: '{"alwaysThinkingEnabled": true}'
-          claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_REVIEW || env.AWS_BEDROCK_MODEL }} --max-turns 60 --allowedTools ${{ env.CLAUDE_ALLOWED_TOOLS }}"
+          # --max-turns only stops a runaway session. A review that reaches it is
+          # lost with its whole cost, so keep it well above what a review needs.
+          claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_REVIEW || env.AWS_BEDROCK_MODEL }} --max-turns 150 --allowedTools ${{ env.CLAUDE_ALLOWED_TOOLS }}"
           prompt: |
             Use the /pr-review skill to review PR #${{ needs.parse-command.outputs.pr_number }}
             in the ${{ github.repository }} repository.
@@ -935,18 +1088,69 @@ jobs:
             Start your output with a single line `VERDICT: <one sentence>`
             summarising the outcome. Everything after it is folded behind a
             summary in the posted comment, so that line has to stand alone.
+            Follow it with the skill's `GATE:` line.
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          # Sub-agents start in the background by default, and the action stops
+          # at the first result message. A review that ends its turn waiting for
+          # them is cut off there, and "the reviewers are still running" gets
+          # posted as the review. With this set, Claude waits for each sub-agent.
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
 
+      # Hand the result to `review-post` as data. Steps that hold MERGE_TOKEN run
+      # in a separate job on a fresh runner, so nothing the model did on this
+      # runner (edited files, leftover processes) can reach that token.
+      # The transcript holds tool outputs (e.g. `env`), and artifacts are not
+      # masked: keep only the final result entry and redact secrets from it.
+      - name: Save review output
+        id: save
+        if: always() && steps.ai-review.outputs.execution_file
+        env:
+          TRANSCRIPT: ${{ steps.ai-review.outputs.execution_file }}
+          SECRETS: |
+            ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+            ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p review-output
+          out=review-output/execution.json
+          jq '[.[] | select(.type == "result")] | .[-1:] | map({type, subtype, is_error, result, total_cost_usd, modelUsage})' "$TRANSCRIPT" > "$out"
+          while IFS= read -r secret; do
+            [ -n "$secret" ] || continue
+            b64="$(printf 'x-access-token:%s' "$secret" | base64 -w0)"
+            SECRET="$secret" perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' "$out"
+            SECRET="$b64"    perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' "$out"
+          done <<< "$SECRETS"
+      - name: Upload review output
+        if: always() && steps.save.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-output
+          path: review-output/execution.json
+          retention-days: 7
+
+  review-post:
+    needs: [parse-command, review]
+    if: always() && needs.review.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download review output
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: review-output
+          path: review-output
       - name: Post review comment
-        if: steps.ai-review.outputs.execution_file
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = '${{ steps.ai-review.outputs.execution_file }}';
+            const file = 'review-output/execution.json';
             if (!file || !fs.existsSync(file)) return;
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
             const result = data.filter(e => e.type === 'result').pop();
@@ -958,23 +1162,73 @@ jobs:
             const jobUrl = job?.html_url || `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const trigger = context.payload.comment;
             const header = `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n`;
-            const footer = `\n\n---\n_Generated by [\`review\` job](${jobUrl})._`;
             // require() reads the tree actions/checkout populated, and that
             // checkout pins no ref -- so on issue_comment it lands on the default
             // branch, and a helper added by a PR is absent until that PR merges.
             // Fall back to raw text: losing the fold beats losing the comment.
+            // Without parseGate the verdict cannot be read, so the gate fails closed.
             let foldDetails = (text) => text;
+            let parseGate = () => null;
             try {
-              ({ foldDetails } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
+              ({ foldDetails, parseGate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
             } catch (error) {
               core.warning(`fold_details.js unavailable (${error.message}); posting unfolded`);
             }
+            // Bot review gate, same labels as pytorch: a passing review moves the
+            // PR from `in progress` to `ready for review`; otherwise it stays.
+            const { owner, repo } = context.repo;
+            const issue_number = ${{ needs.parse-command.outputs.pr_number }};
+            // Only the GATE line right after VERDICT counts (tested in test_fold_details.js).
+            // null: no verdict could be read, so the output is not a finished review.
+            const gate = parseGate(result.result);
+            const ready = gate === 'ready_for_human_review';
+            const sha = '${{ needs.review.outputs.head_sha }}';
+            const startedAt = '${{ needs.review.outputs.started_at }}';
+            // The gate covers open, non-draft PRs labeled `in progress`. A manual
+            // review elsewhere still gets its comment, but no status or labels.
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
+            const labels = pr.labels.map(l => l.name);
+            const inGate = pr.state === 'open' && !pr.draft
+              && labels.includes('in progress') && !labels.includes('no automated review');
+            // Per-commit record of the verdict, read by bot_review_promote.py
+            // together with the review start time. Not a required check: it
+            // never blocks merging.
+            if (!inGate) {
+              core.info('PR is not in the bot review gate; no bot-review status');
+            } else if (/^[0-9a-f]{40}$/.test(sha)) {
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha, context: 'bot-review', target_url: jobUrl,
+                state: ready ? 'success' : 'failure',
+                description: `${ready ? 'No blocking issues' : gate ? 'Blocking issues found' : 'Review did not finish'} (review started ${startedAt})`
+              });
+            } else {
+              core.warning(`no valid head sha (${sha}); skipping bot-review status`);
+            }
+            // Promotion (labels, reviewers) is bot_review_promote.py, run next.
+            const banner = !gate
+              ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
+              : !ready
+              ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
+                `If, after careful consideration, you are confident a finding is wrong, comment \`@torchxpubot dispute <reason>\` with a concrete technical reason: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
+              : !inGate
+              ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
+              : pr.head.sha !== sha
+              ? `**Bot review: no blocking issues** in ${sha.slice(0, 7)}, but new commits were pushed since; they are reviewed next.\n\n`
+              : '**Bot review: no blocking issues.** The PR moves to `ready for review`; reviewers check CI.\n\n';
+            const footer = `\n\n---\n_Generated by [\`review\` job](${jobUrl})._`;
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: header + foldDetails(result.result, core.warning) + footer
+              body: header + banner + foldDetails(result.result, core.warning) + footer
             });
+            if (!gate) core.setFailed('The review output has no readable VERDICT/GATE lines.');
+
+      - name: Promote to ready for review
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
       - name: "Verify: AI review succeeded"
         uses: actions/github-script@v9
@@ -984,20 +1238,27 @@ jobs:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = '${{ steps.ai-review.outputs.execution_file }}';
-            let ok = false;
+            const file = 'review-output/execution.json';
+            let result;
             if (file && fs.existsSync(file)) {
               const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-              const result = data.filter(e => e.type === 'result').pop();
+              result = data.filter(e => e.type === 'result').pop();
               console.log('Result:', JSON.stringify(result, null, 2));
-              ok = result && !result.is_error && result.total_cost_usd > 0;
             }
+            const ok = result && result.subtype === 'success' && !result.is_error && result.total_cost_usd > 0;
             if (!ok) {
+              // A review that ran into a limit says nothing about the PR or the AWS token.
+              const reason = !result
+                ? 'the `review` job ended as `${{ needs.review.result }}` without a result: it was cancelled, ran past `timeout-minutes`, or never started Claude.'
+                : result.subtype === 'error_max_turns'
+                ? 'the review reached its turn limit (`--max-turns`) before it finished, so there is no verdict. Re-run it, or raise the limit if large PRs keep reaching it.'
+                : 'Bedrock returned an error or no output. Please check AWS token validity.';
+              const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: ${{ needs.parse-command.outputs.pr_number }},
-                body: `${process.env.BOT_ESCALATION_USERS} \`@torchxpubot review\` failed: Bedrock returned an error or no output. Please check AWS token validity.`
+                body: `${process.env.BOT_ESCALATION_USERS} \`@torchxpubot review\` failed: ${reason} ([run](${runUrl}))`
               });
               core.setFailed('AI review failed.');
             }
@@ -1011,7 +1272,7 @@ jobs:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const fs = require('fs');
-            const file = '${{ steps.ai-review.outputs.execution_file }}';
+            const file = 'review-output/execution.json';
             if (!file || !fs.existsSync(file)) return;
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
             const result = data.filter(e => e.type === 'result').pop();
@@ -1072,6 +1333,11 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           use_bedrock: "true"
+          # The action skips fork PRs by default. These two commands only run
+          # for a commenter with write access, and the checkout above is the
+          # base branch, so opting in does not run fork code; the action's
+          # restrict_untrusted_prs default still applies to untrusted authors.
+          allow_fork_prs: "true"
           github_token: ${{ secrets.MERGE_TOKEN }}
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_UT_CHECK || env.AWS_BEDROCK_MODEL }} --max-turns 40 --allowedTools ${{ env.CLAUDE_ALLOWED_TOOLS }}"
@@ -1083,6 +1349,7 @@ jobs:
             Start your output with a single line `VERDICT: <one sentence>`
             summarising the outcome. Everything after it is folded behind a
             summary in the posted comment, so that line has to stand alone.
+            Follow it with the skill's `GATE:` line.
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
@@ -1266,7 +1533,7 @@ jobs:
       CI_TRACKING_ISSUE: "5272"
       # One wheel AOT-compiled for both archs runs on either runner (--on bmg|pvc)
       # without the cost of AOT-compiling every supported arch (the default when
-      # TORCH_XPU_ARCH_LIST is unset). Matches _linux_build.yml.
+      # TORCH_XPU_ARCH_LIST is unset).
       TORCH_XPU_ARCH_LIST: "bmg,pvc"
       # A cold PyTorch+SYCL source build runs 1-3h; the Bash tool caps a call
       # at max(BASH_MAX_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS). Raise MAX so the
@@ -1792,7 +2059,8 @@ jobs:
       # form used by the repo's other container jobs (e.g. _linux_ut.yml).
       - name: Cleanup workspace
         if: ${{ always() }}
-        run: chown 1000:1000 /__w /github ./ -R
+        # Runner user's uid differs per node; /__e is its read-only externals mount.
+        run: chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
 
   label:
     needs: parse-command

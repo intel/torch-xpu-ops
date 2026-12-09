@@ -60,3 +60,10 @@ fallback information at runtime.
 Only remove an entry from `fallback_list` after the native XPU
 kernel is implemented **and** its dispatch is registered in
 `aten/src/ATen/native/native_functions.yaml` in PyTorch.
+
+## SYCL kernel coding rules
+
+When writing, fixing, or root-causing SYCL kernel code, follow the
+"XPU (SYCL) Kernels" section of the `pr-review`
+[review-checklist.md](../pr-review/references/review-checklist.md).
+The same checklist gates the PR.
