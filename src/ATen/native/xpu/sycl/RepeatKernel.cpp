@@ -56,12 +56,10 @@ static void compute_xpu(
   int64_t local_range = size < wg_size ? size : wg_size;
   int64_t global_range = ((size + local_range - 1) / local_range) * local_range;
 
-  auto queue = getCurrentSYCLQueue();
-
   sycl_kernel_submit<repeat_interleave_kernel_implement<index_t>>(
       global_range,
       local_range,
-      queue,
+      getCurrentXPUStream(),
       0,
       repeat_ptr,
       cumsum_ptr,

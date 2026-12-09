@@ -111,7 +111,7 @@ void launch_adaptive_max_pool2d_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -268,7 +268,7 @@ void launch_adaptive_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       grad_output,
       indices,

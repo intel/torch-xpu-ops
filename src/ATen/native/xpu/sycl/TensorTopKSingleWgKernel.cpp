@@ -576,7 +576,7 @@ static void single_wg_launch_impl(
   sycl_kernel_submit<kernel>(
       static_cast<int64_t>(numSlices) * SBTOPK_BLOCK,
       static_cast<int64_t>(SBTOPK_BLOCK),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_sz,
       input,
       topK,

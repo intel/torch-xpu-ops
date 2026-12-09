@@ -20,7 +20,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/SYCLGroupAlgorithm.h>
 #include <ATen/xpu/EmptyTensor.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -87,7 +86,6 @@ inline void renormRows(Tensor& t) {
   int hw_max_groups = at::xpu::getDeviceMaxWorkItems() / group_size;
   num_groups = num_groups > hw_max_groups ? hw_max_groups : num_groups;
 
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::BFloat16,
       at::ScalarType::Half,
@@ -99,7 +97,7 @@ inline void renormRows(Tensor& t) {
         sycl_kernel_submit<renorm_rows_kernel<scalar_t>>(
             num_groups * group_size,
             group_size,
-            sycl_queue,
+            at::xpu::getCurrentXPUStream(),
             slm_sz,
             rows,
             cols,
@@ -230,7 +228,6 @@ void multinomial_kernel(
     // By value to match multinomial_with_replacement_stub
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
     std::optional<Generator> generator) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   auto gen = get_generator_or_default<at::XPUGeneratorImpl>(
       generator, at::xpu::detail::getDefaultXPUGenerator());
 
@@ -293,7 +290,7 @@ void multinomial_kernel(
         sycl_kernel_submit<multinomial_with_replacement_kernel<scalar_t>>(
             sycl::range<2>(group_range_y, group_range_x * group_size),
             sycl::range<2>(1, group_size),
-            sycl_queue,
+            at::xpu::getCurrentXPUStream(),
             0,
             rng_engine_inputs,
             (int)n_sample,

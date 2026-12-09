@@ -173,7 +173,7 @@ void fractional_max_pool3d_kernel(
             fractional_max_pool3d_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             input_.packed_accessor64<const scalar_t, 5>(),
             output_.packed_accessor64<scalar_t, 5>(),
@@ -301,7 +301,7 @@ void fractional_max_pool3d_backward_kernel(
             fractional_max_pool3d_backward_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             gradInput_.packed_accessor64<scalar_t, 5>(),
             gradOutput_.packed_accessor64<const scalar_t, 5>(),
