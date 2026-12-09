@@ -29,8 +29,8 @@ using namespace at::native::memory;
 using namespace at::xpu;
 
 // The device max work-group size is allowed for launching Norm kernels, only if
-// SIMD is 32. Related kernels include fused_norm_kernel and
-// row_wise_moments_kernel. Don't change SIMD, unless refactor the kernels.
+// SIMD is 32. Related kernels include fused_norm_kernel_impl and
+// row_wise_moments_kernel_impl. Don't change SIMD, unless refactor the kernels.
 constexpr int SIMD = 32;
 
 template <
