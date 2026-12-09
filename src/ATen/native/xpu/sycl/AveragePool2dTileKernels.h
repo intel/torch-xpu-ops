@@ -1,7 +1,8 @@
+#pragma once
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
-#include <ATen/native/xpu/sycltla/AveragePool2dBlockKernels.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <sycl/ext/oneapi/weak_object.hpp>
@@ -10,25 +11,54 @@
 #include <mutex>
 #include <vector>
 
-#define CUTLASS_SYCL_BUILTIN_ENABLE
-// Keep dependency-header diagnostics separate from kernel diagnostics.
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-local-typedef"
-#endif
-#include <cute/tensor.hpp>
-
-#include <cute/atom/copy_traits_xe_2d.hpp>
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
-
 namespace at::native::xpu::avg_pool_backward {
 
-static bool can_use_block_io(const Tensor& go) {
-  return reinterpret_cast<uintptr_t>(go.const_data_ptr()) % 64 == 0 &&
-      at::xpu::getDeviceProperties(go.get_device())->has_subgroup_2d_block_io;
+#ifdef __SYCL_DEVICE_ONLY__
+using BlockCoord = int __attribute__((ext_vector_type(2)));
+using BlockU16 = uint16_t __attribute__((ext_vector_type(16)));
+using BlockU32 = uint32_t __attribute__((ext_vector_type(8)));
+extern "C" SYCL_EXTERNAL BlockU16
+__builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord);
+extern "C" SYCL_EXTERNAL BlockU32
+__builtin_IB_subgroup_block_read_flat_transform_u16_k16(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord);
+#endif
+
+template <bool Transform, typename scalar_t>
+inline auto load_mixed_tile(
+    const scalar_t* base,
+    int channels,
+    int pixels,
+    int channel,
+    int pixel) {
+  using Result = memory::aligned_vector<
+      std::conditional_t<Transform, uint32_t, scalar_t>,
+      Transform ? 8 : 16>;
+#ifdef __SYCL_DEVICE_ONLY__
+  const auto address = reinterpret_cast<intptr_t>(base);
+  const int width = channels * sizeof(scalar_t) - 1;
+  const BlockCoord coord{channel, pixel};
+  if constexpr (Transform) {
+    return sycl::bit_cast<Result>(
+        __builtin_IB_subgroup_block_read_flat_transform_u16_k16(
+            address, width, pixels - 1, width, coord));
+  } else {
+    return sycl::bit_cast<Result>(
+        __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+            address, width, pixels - 1, width, coord));
+  }
+#else
+  return Result{};
+#endif
 }
 
 template <auto* Kernel, size_t WorkGroupSize, size_t LocalBytes>
@@ -50,11 +80,11 @@ static bool can_launch_block(const sycl::queue& queue) {
   }
   std::erase_if(
       cache, [](const Entry& entry) { return entry.context.expired(); });
-  const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
+  const auto* props = at::xpu::getDeviceProperties(at::xpu::current_device());
+  const auto& sizes = props->sub_group_sizes;
   const auto id = syclexp::get_kernel_id<Kernel>();
   constexpr auto state = sycl::bundle_state::executable;
-  bool supported =
-      LocalBytes <= device.get_info<sycl::info::device::local_mem_size>() &&
+  bool supported = LocalBytes <= props->local_mem_size &&
       std::find(sizes.begin(), sizes.end(), 16) != sizes.end() &&
       sycl::has_kernel_bundle<state>(context, {device}, {id});
   if (supported) {
@@ -87,15 +117,13 @@ struct AvgPoolMixedBlockTile {
     Term normalized[S == 1 ? InputSize : InputSize / 2];
 #pragma unroll
     for (int b = 0; b < InputSize / 16; ++b) {
+      const auto input = load_mixed_tile<S == 2>(
+          src + n * OH * OH * C,
+          C,
+          OH * OH,
+          cb + lid / 16 * 16,
+          sy0 * OH + b * 16);
       if constexpr (S == 1) {
-        memory::aligned_vector<scalar_t, 16> input;
-        cute::XE_2D_U16x16x16_LD_N::copy(
-            src + n * OH * OH * C,
-            C * 2,
-            OH * OH,
-            C * 2,
-            cute::intel::coord_t{cb + lid / 16 * 16, sy0 * OH + b * 16},
-            input.val);
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
           const int sy = sy0 + (b * 16 + j) / OH, sx = (b * 16 + j) % OH;
@@ -107,14 +135,6 @@ struct AvgPoolMixedBlockTile {
               : scalar_t(0);
         }
       } else {
-        memory::aligned_vector<uint32_t, 8> input;
-        cute::XE_2D_U16x16x16_LD_V::copy(
-            src + n * OH * OH * C,
-            C * 2,
-            OH * OH,
-            C * 2,
-            cute::intel::coord_t{cb + lid / 16 * 16, sy0 * OH + b * 16},
-            reinterpret_cast<scalar_t*>(input.val));
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           auto pair =
@@ -251,7 +271,7 @@ static bool mixed_block_launch(const Tensor& go, const Tensor& out) {
 }
 
 template <typename scalar_t>
-struct AvgPoolPlanarBlock7 {
+struct AvgPoolPlanarTile7 {
   const scalar_t* src;
   scalar_t* dst;
   int pairs;
@@ -259,36 +279,27 @@ struct AvgPoolPlanarBlock7 {
   template <int Part>
   void compute(sycl::nd_item<1> it) const {
     const int lane = it.get_local_linear_id() % 16;
-    const int row = it.get_group_linear_id() * 16;
-    uint32_t words[56];
+    const int row = it.get_group_linear_id() * 16 + lane;
+    using Words = memory::aligned_vector<uint32_t, 4>;
+    constexpr int first = Part * 49 / 4 * 4;
+    uint32_t words[52];
 #pragma unroll
-    for (int b = 0; b < 7; ++b) {
-      memory::aligned_vector<uint32_t, 8> raw;
-      using Copy = cute::XE_LOAD_2D_TRANSPOSE<32, 16, 8>;
-      auto source = cute::make_tensor(
-          cute::make_gmem_ptr(reinterpret_cast<const uint32_t*>(src)),
-          cute::make_layout(
-              cute::make_shape(196, pairs / 4),
-              cute::make_stride(cute::_1{}, 196)));
-      cute::Copy_Traits<
-          Copy,
-          cute::_0,
-          cute::_1,
-          uint32_t,
-          cute::Stride<cute::_0, cute::_0>>
-          copy(source);
-      copy.template update_payload<32>(
-          cute::make_coord(Part * 49 / 8 * 8 + b * 8, row));
-      Copy::copy(copy.payload, raw.val);
+    for (int offset = 0; offset < 52; offset += 4) {
+      Words loaded{};
+      if (row < pairs / 4) {
+        loaded = *reinterpret_cast<const Words*>(
+            reinterpret_cast<const uint32_t*>(src) + row * 196 + first +
+            offset);
+      }
 #pragma unroll
-      for (int j = 0; j < 8; ++j)
-        words[b * 8 + j] = raw[j];
+      for (int component = 0; component < 4; ++component)
+        words[offset + component] = loaded[component];
     }
     scalar_t normalized[98];
 #pragma unroll
     for (int p = 0; p < 49; ++p) {
       auto input = sycl::bit_cast<memory::aligned_vector<scalar_t, 2>>(
-          words[p + Part * 49 % 8]);
+          words[p + Part * 49 % 4]);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const int pos = (p * 2 + j) % 49, y = pos / 7, x = pos % 7;
@@ -358,18 +369,18 @@ struct AvgPoolPlanarBlock7 {
 template <typename scalar_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
-void avg_pool_planar_block7_kernel(
+void avg_pool_planar_tile7_kernel(
     const scalar_t* src,
     scalar_t* dst,
     int pairs) {
   auto* tile = static_cast<uint32_t*>(syclexp::get_work_group_scratch_memory());
-  AvgPoolPlanarBlock7<scalar_t>{
+  AvgPoolPlanarTile7<scalar_t>{
       src, dst, pairs, tile}(syclext::this_work_item::get_nd_item<1>());
 }
 
 template <typename scalar_t>
-static bool planar_block7_launch(const Tensor& go, const Tensor& out) {
-  constexpr auto kptr = avg_pool_planar_block7_kernel<scalar_t>;
+static bool planar_tile7_launch(const Tensor& go, const Tensor& out) {
+  constexpr auto kptr = avg_pool_planar_tile7_kernel<scalar_t>;
   auto& queue = at::xpu::getCurrentSYCLQueue();
   constexpr size_t local_bytes = 64 * 51 * sizeof(uint32_t);
   if (!can_launch_block<kptr, 64, local_bytes>(queue)) {
@@ -387,14 +398,13 @@ static bool planar_block7_launch(const Tensor& go, const Tensor& out) {
   return true;
 }
 
-bool try_planar_block7(const Tensor& go, const Tensor& out) {
-  if (out.size(2) != 7 || out.size(3) != 7 || (out.size(0) * out.size(1)) % 8 ||
-      !can_use_block_io(go)) {
+static bool try_planar_tile7(const Tensor& go, const Tensor& out) {
+  if (out.size(2) != 7 || out.size(3) != 7 || (out.size(0) * out.size(1)) % 8) {
     return false;
   }
   return go.scalar_type() == kHalf
-      ? planar_block7_launch<sycl::half>(go, out)
-      : planar_block7_launch<c10::BFloat16>(go, out);
+      ? planar_tile7_launch<sycl::half>(go, out)
+      : planar_tile7_launch<c10::BFloat16>(go, out);
 }
 
 template <typename scalar_t>
@@ -423,8 +433,11 @@ static bool dispatch_mixed_block(
   }
 }
 
-bool try_mixed_block(const Tensor& go, const Tensor& out, int stride) {
-  if (out.size(2) != out.size(3) || !can_use_block_io(go)) {
+static bool try_mixed_block(const Tensor& go, const Tensor& out, int stride) {
+  if (out.size(2) != out.size(3) ||
+      reinterpret_cast<uintptr_t>(go.const_data_ptr()) % 64 ||
+      !at::xpu::getDeviceProperties(go.get_device())
+           ->has_subgroup_2d_block_io) {
     return false;
   }
   return go.scalar_type() == kHalf

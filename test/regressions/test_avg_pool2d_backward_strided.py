@@ -51,6 +51,9 @@ _BACKWARD_CASES = [
         "planar7_offset", (2, 20, 7, 7), 3, 1, False, "planar", grad_offset=8
     ),
     _BackwardCase(
+        "planar7_last_group", (1, 136, 7, 7), 3, 1, False, "planar", grad_offset=8
+    ),
+    _BackwardCase(
         "mixed_offset_s1", (2, 96, 14, 14), 3, 1, False, "mixed", grad_offset=8
     ),
     _BackwardCase(

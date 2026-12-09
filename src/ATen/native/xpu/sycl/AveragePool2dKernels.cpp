@@ -21,13 +21,11 @@
 #include <c10/util/safe_conv.h>
 
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
+#include <ATen/native/xpu/sycl/AveragePool2dTileKernels.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
-#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
-#include <ATen/native/xpu/sycltla/AveragePool2dBlockKernels.h>
-#endif
 #include <ATen/xpu/XPUContext.h>
 
 #include <comm/Runtime.h>
@@ -644,11 +642,9 @@ struct AvgPoolMixedTile {
 template <typename scalar_t, int S>
 bool mixed_tile_launch(const Tensor& go, const Tensor& out) {
   using Kernel = AvgPoolMixedTile<scalar_t, S>;
-#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
   if (try_mixed_block(go, out, S)) {
     return true;
   }
-#endif
   const size_t slm_bytes = Kernel::Channels / 2 * sizeof(uint32_t) *
       (Kernel::InputRows * go.size(3) + 1);
   const int C = out.size(1), H = out.size(2),
@@ -719,11 +715,9 @@ struct AvgPoolPlanarGather {
 
 template <typename scalar_t>
 bool planar_gather_launch(const Tensor& go, const Tensor& out) {
-#ifdef XPU_AVG_POOL2D_HAS_BLOCK_KERNELS
-  if (try_planar_block7(go, out)) {
+  if (try_planar_tile7(go, out)) {
     return true;
   }
-#endif
   const int height = out.size(2), width = out.size(3),
             columns = at::ceil_div(width, 4);
   const int count = out.numel() / width * columns;
