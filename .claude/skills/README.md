@@ -27,7 +27,6 @@ End-to-end task orchestrators and output contracts. Skills marked **CI** are inv
 |---|:---:|---|
 | [pr-review](pr-review/SKILL.md) | CI | XPU PR code review and automated `bot_review_label.yml` gate (`VERDICT:` / `GATE:`) |
 | [ut-refactor-review](ut-refactor-review/SKILL.md) | CI | Review upstream PyTorch UT refactor PRs against the XPU UT checklist (`ut_refactor_review.yml`) |
-| [xpu-ops-pr-creation](xpu-ops-pr-creation/SKILL.md) | | Prepare branch, lint, and concise PR description for `torch-xpu-ops` PRs |
 | [auto-label](auto-label/SKILL.md) | CI | Self-contained PR auto-labeling prompt for `disable_*` CI skip labels (`auto_label.yml`) |
 
 ### Issue Triage & Automated Fix Pipeline
