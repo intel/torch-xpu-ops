@@ -29,7 +29,7 @@ staging-only, see HARD RULES.
     (per AGENTS.md "Commit Pin & Development Override"; the caller
     is expected to have cloned the working branch there ahead of
     time).
-  All git and edit operations in this skill run against
+  All git and edit operations in this stage run against
   `target_repo_dir`, never against `PYTORCH_DIR` when the two differ.
 - `allow_skip` — controls skip decorator strategy:
   - `false` (UT and everything else): never add skip decorators; must
@@ -332,11 +332,11 @@ On `verdict=NEEDS_HUMAN`:
   or adding a skip when `allow_skip=false`.
 - `other` — fallback; put full explanation in `reason_detail`.
 
-**Contract:** this leaf leaves the changes **staged** (`git add`) and
-does not commit — leaves never commit, branch, or push. What the caller
-does with the staged diff (commit it onto a branch, or hand the staged
-diff straight to its workflow) is the caller's business; this skill only
-stages.
+**Contract:** this stage leaves the changes **staged** (`git add`) and
+does not commit — Stage 4 never commits, branches, or pushes. What the
+orchestrator does with the staged diff (commit it onto a branch, or hand
+the staged diff straight to its workflow) is the orchestrator's business;
+this stage only stages.
 
 ### HARD RULE: every upstream/CUDA claim in "Why" must cite a source
 

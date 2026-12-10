@@ -20,11 +20,11 @@ once at the start of a run and keep it for every stage.
 - **Pipeline mode (explicit).** Selected only when the caller states
   the run is automated / non-interactive / "in the pipeline". No
   human to ask, so: write status into the issue body, advance the
-  `agent:status` marker and labels, let leaf skills leave their
-  own `<!-- agent:<name> -->` comments, and stop when the pipeline
-  reaches a terminal verdict.
+  `agent:status` marker and labels, append each stage's
+  `<!-- agent:<name> -->` block to the session comment, and stop when
+  the pipeline reaches a terminal verdict.
 
-Whenever a skill says "leave a comment and stop" or "update the
+Whenever a stage reference says "leave a comment and stop" or "update the
 issue body", that is the **pipeline-mode** action. The
 **interactive-mode** equivalent is to surface the same information
 to the user and ask how to proceed.
@@ -58,7 +58,7 @@ Terminal alternates:
 
 - `SKIPPED` — non-bug (Stage 1), no longer reproduces (Stage 2),
   reproduction_missing (Stage 1).
-- `NEEDS_HUMAN` — any leaf returned `NEEDS_HUMAN`, `CANNOT_VERIFY`,
+- `NEEDS_HUMAN` — any stage returned `NEEDS_HUMAN`, `CANNOT_VERIFY`,
   or attempts exhausted (Stage 5 loop bound).
 - `DONE` — pipeline reached Stage 5 with `PASSED`.
 
@@ -86,10 +86,10 @@ being worked on" cleanly.
 Check off `- [ ]` items as stages complete and fill the matching log
 placeholders in the template.
 
-**One comment per fix session (leaves produce text, the orchestrator
-posts).** Leaf skills do NOT post to the issue — each returns its
-`<!-- agent:<name> -->` report block on stdout (per each leaf's own
-"the skill does not post comments" contract). The `issue-handler`
+**One comment per fix session (stages produce blocks, the orchestrator
+posts).** Individual stages do NOT post to the issue — each produces its
+`<!-- agent:<name> -->` report block (per each stage reference's
+"does not post comments" contract). The `issue-handler`
 orchestrator owns **a single session comment**, edits it in place as each
 stage completes, and never creates a second one:
 
@@ -153,7 +153,7 @@ work:
 <details>
 <summary><b>Root Cause</b></summary>
 
-<the block body the leaf skill returned, unchanged>
+<the block body the stage produced, unchanged>
 
 </details>
 ```
@@ -164,7 +164,7 @@ as literal text.
 
 The `<summary>` titles are **fixed strings** — use the table below
 verbatim, do not reword them per run. The body keeps the shape defined by
-the producing skill's own `## Output` template.
+the producing stage's own `## Output` template.
 
 For re-run detection (Stage 0), locate the single session comment by
 its `<!-- agent:session -->` marker; the per-stage `<!-- agent:<name> -->`
@@ -218,7 +218,7 @@ Objective, Current Status`.
   report block — a **diff**, not prose — returned to the orchestrator,
   which appends it to the session comment.
 - **Stage 5** (`verify.md`) owns: the `<!-- agent:verify -->` block.
-- **Stage 6** (the orchestrator's own wrap-up, not a leaf) owns: advancing
+- **Stage 6** (the orchestrator's own wrap-up) owns: advancing
   `agent:status` to the terminal value; final Action Items check; the
   `<!-- agent:summary -->` closing block appended to the session comment;
   in batch fan-out runs (Stage 1u), the `<!-- agent:batch-fanout -->`
@@ -280,7 +280,7 @@ When there is no new human feedback, it is a **bare re-run**: run only
 Stage 1 (triage) + Stage 2 (reproduce), then lean on Stage 3 (`root-cause.md`)'s
 `<!-- agent:root-cause -->` `analyzed_sha` fast-path — if reproduce is
 identical and `target_repo` HEAD sha equals the recorded `analyzed_sha`,
-the leaf re-emits the prior verdict and the orchestrator stops. Reproduce
+Stage 3 re-emits the prior verdict and the orchestrator stops. Reproduce
 differing, or the sha having moved, resumes the pipeline from Stage 3.
-This is the only cross-run "skip redundant work" mechanism; it reuses the
-leaf's existing sha check rather than adding orchestrator-side caching.
+This is the only cross-run "skip redundant work" mechanism; it reuses
+Stage 3's existing sha check rather than adding orchestrator-side caching.

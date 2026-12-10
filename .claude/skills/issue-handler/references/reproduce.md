@@ -25,7 +25,7 @@ the result.
   Stage 1/2/3 execution flow.
 
   Providers (set by the orchestrator, not this stage):
-  - **Issue body** — extracted by Stage 1 ([triage.md](triage.md)) from the reproducer section
+  - **Issue body** — extracted by [triage.md](triage.md) from the reproducer section
     (via `issue-handler`).
   - **CI failure log** — the failing pytest node id from the nightly CI report,
     passed through as a batch sub-item.
@@ -51,7 +51,7 @@ the result.
 
 ## Preflight
 
-`NO_REPRODUCER` is a pre-execution verdict — the skill decides that
+`NO_REPRODUCER` is a pre-execution verdict — this stage decides that
 there is nothing to run before touching any stage. Every other verdict
 (REPRODUCED / NOT_REPRODUCED / CANNOT_VERIFY) comes from Stage 1/2/3
 execution.
@@ -60,7 +60,7 @@ execution.
 `NO_REPRODUCER(reason=no_command)`. Stop.
 
 If the input is a stack trace without a command, the orchestrator should
-not enter this stage in the first place (that is Stage 1 (`triage.md`)'s
+not enter this stage in the first place (that is `triage.md`'s
 `reproduction_missing=yes` case); if it slips through, this check
 catches it.
 
@@ -259,7 +259,7 @@ Run according to the reproducer form matched in "Reproducer forms":
   - `all skipped` by `@skipIfXpu` → the marker is likely hiding the
     actual failure. Temporarily remove it in place, re-run once to
     check what happens without the skip, then revert the file so no
-    change escapes this skill:
+    change escapes this stage:
 
     ```bash
     # Remove @skipIfXpu from the target test file(s), then:
@@ -366,14 +366,14 @@ environment variables set by CI.
 
 Both pytorch/pytorch and torch-xpu-ops run their XPU tests **inside**
 a container (declared as `container: image:` in the workflow yaml).
-When this skill is invoked from within CI (e.g. via `@torchxpubot
+When this stage runs from within CI (e.g. via `@torchxpubot
 fix`), the agent is already inside that container — kernel modules,
 `/dev/dri`, oneAPI stack, and python are already the CI ones. This
 stage does **not** `docker pull` or `docker run`. It aligns the
 installed wheels + pytorch source checkout to the CI wheel, then runs
 the reproducer directly.
 
-The skill logs the CI image reference it identified (for context in the
+This stage logs the CI image reference it identified (for context in the
 report), but does not exec into it.
 
 ### Clean up Stage 2 artifacts
@@ -437,7 +437,7 @@ if [[ "$RUN" == "[]" ]]; then
     --json databaseId,headSha,createdAt)
 fi
 # Empty here → report CANNOT_VERIFY per the paragraph below (do not
-# `exit`; the skill returns a verdict, it does not terminate the shell).
+# `exit`; this stage returns a verdict, it does not terminate the shell).
 RUN_ID=$(jq -r '.[0].databaseId' <<<"$RUN")
 ```
 
@@ -463,7 +463,7 @@ gh run download "$RUN_ID" --repo intel/torch-xpu-ops \
 # gh unpacks each artifact into its own subdir; flatten:
 find "$WHEELS_DIR" -mindepth 2 -name '*.whl' -exec mv {} "$WHEELS_DIR" \;
 # Empty here → CANNOT_VERIFY(stage=ci_env, blocker=no_wheel_in_artifact).
-# Do not `exit`; return the verdict via the skill's Output section.
+# Do not `exit`; return the verdict via this stage's Output section.
 find "$WHEELS_DIR" -maxdepth 1 -name '*.whl' | grep -q .
 ```
 
@@ -473,8 +473,8 @@ For torch-xpu-ops the test container is
 `intelgpu/ubuntu-24.04-lts2:2523.40` (see
 `.github/workflows/_linux_ut.yml`). Record the tag for the report;
 do not pull. Kept for local-investigation convenience (someone
-reproducing outside CI can `docker run` this image manually) — the
-skill itself relies on the Assumption above.
+reproducing outside CI can `docker run` this image manually) — this
+stage itself relies on the Assumption above.
 
 ### Path B — `ci_repo=pytorch`
 
@@ -517,7 +517,7 @@ Per the Assumption above, the agent is **already inside** a
 compatible CI container — the image column below is a lookup for
 the report only, not a pull target. It is kept in case a local
 investigation (outside CI) wants to spin up the same image
-manually to reproduce; the skill itself does not use it.
+manually to reproduce; this stage itself does not use it.
 
 pytorch/pytorch's `xpu.yml` currently defines only `py3.10` linux builds:
 
@@ -538,7 +538,7 @@ determinism.
 `<docker-tree-hash>` is the git tree hash of `.ci/docker/` at the run's
 commit (see upstream `_runner-determinator.yml` "Compute .ci/docker
 tree hash"). Only needed if the report wants a fully-qualified image
-reference; skill does not pull the image.
+reference; this stage does not pull the image.
 
 #### B3. Download wheel artifacts
 
@@ -684,8 +684,8 @@ One row per test case (for a batch, label rows by sub-item number:
 backticked — never a pasted traceback.
 
 **`refined_command` contract.** A single shell-executable string that,
-run by itself, reliably triggers the failure. A downstream skill (a
-fix-verifier, a skip-list per-entry runner, etc.) invokes it directly
+run by itself, reliably triggers the failure. Downstream stages
+([verify.md](verify.md), a skip-list per-entry runner, etc.) invoke it directly
 (e.g. via `bash -c "$refined_command"`) after applying a candidate fix
 to check whether the failure is gone. Consequences:
 

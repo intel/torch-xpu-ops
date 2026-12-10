@@ -85,6 +85,16 @@ sub-item is labeled; the loop is identical.
 | 5. Verify | [references/verify.md](references/verify.md) | Run the refined command against source build, PASSED/FAILED/CANNOT_VERIFY |
 | 6. Report | this skill | Summarize outcome to the user (or into the issue in pipeline mode) |
 
+> **Reading stage references:** Relative paths inside `references/*.md`
+> resolve from `references/` (relative to the reference file, not this
+> skill's root directory). Inside an `issue-handler` pipeline run, treat
+> each stage reference's "return to orchestrator / emit to stdout" block
+> as the report block you append to `$SESSION_COMMENT_ID` (per
+> [references/execution-modes.md](references/execution-modes.md)) and pass
+> to the next stage — do **not** stop after Stage 1 (`references/triage.md`'s
+> stdout-only rule applies only when invoked standalone via
+> `@torchxpubot triage` or a triage-only request).
+
 ## Inputs
 
 - A GitHub issue on `intel/torch-xpu-ops` or `pytorch/pytorch` (URL,
@@ -93,14 +103,16 @@ sub-item is labeled; the loop is identical.
   described in [references/reproduce.md](references/reproduce.md) Prepare. If absent, this skill lets
   Stage 2 / Stage 3 (`reproduce.md` / `root-cause.md`) clone it into
   `$XPU_OPS_ROOT/agent_space_xpu/pytorch/`.
-- Mode (see below).
+- Mode (see below) and scope (full fix pipeline by default; if the user
+  asks only to triage an issue without reproducing or fixing it, run
+  Stage 1 (`references/triage.md`) only and stop).
 
 ## Execution modes
 
 The pipeline runs in one of two modes — **interactive (default)** or
 **pipeline** — which changes how every stage reports results and
 whether it writes to the GitHub issue. Decide the mode at the start
-and pass it to every leaf. See
+and apply it to every stage. See
 [references/execution-modes.md](references/execution-modes.md) for
 the full contract.
 
@@ -108,9 +120,9 @@ the full contract.
   conversationally; do not touch the issue body / labels / comments
   unless the user asks.
 - **Pipeline (explicit):** no human to interrupt — advance the
-  issue's `agent:status` marker, update stage labels, let leaf
-  skills leave their `<!-- agent:<name> -->` comments, and stop when
-  the pipeline settles on a terminal verdict.
+  issue's `agent:status` marker, update stage labels, append each
+  stage's `<!-- agent:<name> -->` block to the session comment, and
+  stop when the pipeline settles on a terminal verdict.
 
 ## Branch naming
 
@@ -230,7 +242,10 @@ comments. It emits `issue_type` (`single-bug` / `batch-bug` / `nonbug`),
 (`yes` / `no`), `scope`, `runtime_dependencies`, and a preliminary `handling`
 (`agent-fixable` / `needs-human`).
 
-Branch on `issue_type` (triage already made the batch-vs-nonbug call;
+If the caller asked **only to triage** the issue (not fix it), return the
+triage report and **stop here** — do not continue to Stage 2.
+
+Otherwise, branch on `issue_type` (triage already made the batch-vs-nonbug call;
 no re-detection here):
 
 - `nonbug` → stop the fix pipeline; skip to Stage 6 Report with
@@ -732,7 +747,7 @@ skill.**
 ### `batch-fanout` and `summary` block templates
 
 Both are this skill's own blocks, so write them collapsed as shown —
-there is no `##` heading to strip, unlike the leaf blocks this skill
+there is no `##` heading to strip, unlike the stage blocks this skill
 wraps.
 
 Batch runs only:
@@ -819,7 +834,7 @@ The pipeline is not strictly linear. Loop when a later stage
 invalidates an earlier assumption:
 
 - Stage 5 `FAILED` → return to Stage 4 (refine the fix).
-- Stage 4's Step 3.5 skip-guard rejects → the leaf itself re-runs
+- Stage 4's Step 3.5 skip-guard rejects → Stage 4 itself re-runs
   once; a second rejection returns `NEEDS_HUMAN` and the
   orchestrator does not retry.
 
@@ -832,7 +847,7 @@ Do **not** loop on:
 
 - `CANNOT_VERIFY` at any stage (environment problem, not fix
   problem).
-- `NEEDS_HUMAN` from any leaf (contract: the leaf already decided
+- `NEEDS_HUMAN` from any stage (contract: the stage already decided
   it needs a human).
 - Stage 3 `no_registered_domain` (domain registry is a fixed set,
   looping won't unstick it).
@@ -854,6 +869,6 @@ VERIFYING → DONE
 with terminal alternates `NEEDS_HUMAN` and `SKIPPED`. Stage-by-stage
 mapping to labels is in
 [references/execution-modes.md](references/execution-modes.md); each
-leaf skill owns its own `<!-- agent:<name> -->` comment/log slot,
+stage owns its own `<!-- agent:<name> -->` comment/log slot,
 this orchestrator owns the overall `agent:status` marker + the
 Action Items checklist.

@@ -32,7 +32,7 @@ local code.
   output; if any are C++/SYCL (`.cpp`, `.h`, `.cu`, `.sycl`) or CMake
   (`CMakeLists.txt`, `*.cmake`), a rebuild is required before running.
 
-This skill always rebuilds if needed (Step 2) and runs the test with the
+This stage always rebuilds if needed (Step 2) and runs the test with the
 fix applied (Step 3), then lints a passing result (Step 4); there are no
 flags to toggle any of these off.
 
@@ -46,7 +46,7 @@ the orchestrators do:
 abort() { echo "ABORT: $*" >&2; exit 1; }
 ```
 
-An `abort` in this skill means "return `CANNOT_VERIFY` to the
+An `abort` in this stage means "return `CANNOT_VERIFY` to the
 orchestrator with that message as the `blocker`", never "continue
 silently".
 
@@ -145,7 +145,7 @@ summary, not a single-build A/B.
 > with the fix, a PASSED verdict means "the test passes on a source build
 > that includes the fix" — it does **not** prove the fix is what made it
 > pass. If the bug was already resolved upstream after the nightly was
-> cut, the source build passes regardless of the fix. This skill does not
+> cut, the source build passes regardless of the fix. This stage does not
 > re-run the source build without the fix to rule that out (that would
 > cost a second cold build). State this limitation in the report; a human
 > reviewing the patch should confirm the change is actually responsible.
