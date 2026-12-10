@@ -1418,11 +1418,15 @@ struct LayerNormBwdTileConfig {
   float eff_occupancy;
 };
 
+constexpr int64_t kMaxTileSizeM = 1024;
+constexpr int64_t kMinTileSizeM = 32;
+constexpr float kMinEffOccupancy = 0.8f;
+
 // Tiles along M by powers of two; along N a tile is one row segment of
 // lanes_n * vec columns. Picks the tile_size_m with the highest effective
 // occupancy, i.e. active HW threads over HW thread slots across all waves:
 // occupancy for a single partial wave; with more waves only the last one can
-// idle.
+// idle. Work-items on rows past M in the tail M tile count as idle.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
@@ -1450,25 +1454,28 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
   // Search tile_size_m by powers of two.
   // TODO: refine the strategy for selecting tile_size_m after subsequent
   // optimization.
-  constexpr int64_t kMaxTileSizeM = 1024;
-  constexpr float kMinEffOccupancy = 0.8f;
   int64_t best_tile_size_m = 0;
   float best_eff_occupancy = 0.f;
   for (int64_t tile_size_m = std::max<int64_t>(kMaxTileSizeM, rows_per_iter);
-       tile_size_m >= rows_per_iter;
+       tile_size_m >= std::max<int64_t>(kMinTileSizeM, rows_per_iter);
        tile_size_m /= 2) {
-    const int64_t num_tiles = (M + tile_size_m - 1) / tile_size_m * num_tile_n;
+    const int64_t num_tile_m = (M + tile_size_m - 1) / tile_size_m;
+    const int64_t num_tiles = num_tile_m * num_tile_n;
     const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
-    // TODO: also account for idle work-items inside a WG, e.g. lanes past N
-    // in the last N tile and rows past M in the last M tile.
+    // Rows past M.
+    const int64_t tail_idle_rows = num_tile_m * tile_size_m - M;
+    // Tail idle threads in the last M tile.
+    const float tail_idle_threads =
+        float(tail_idle_rows) / tile_size_m * sg_per_wg * num_tile_n;
+    // TODO: also account for idle lanes past N in the last N tile.
     const float eff_occupancy =
-        float(num_tiles * sg_per_wg) / (waves * thread_slots);
+        (num_tiles * sg_per_wg - tail_idle_threads) / (waves * thread_slots);
     // Strict '>' keeps the larger tile on ties: fewer partial rows to sum.
     if (eff_occupancy > best_eff_occupancy) {
       best_tile_size_m = tile_size_m;
       best_eff_occupancy = eff_occupancy;
     }
-    if (best_eff_occupancy > kMinEffOccupancy) {
+    if (waves > 1 && best_eff_occupancy > kMinEffOccupancy) {
       break;
     }
   }
@@ -1674,14 +1681,12 @@ void layer_norm_backward_kernel_impl(
       (simple_total_sg + thread_slots - 1) / thread_slots;
   const float simple_eff_occupancy =
       float(simple_total_sg) / (simple_waves * thread_slots);
-  // TODO: add a threshold for M to ensure M is large enough for the two-stage
-  // reduction to be beneficial.
   // TODO: both the simple path and the two-stage reduce path should use the
   // same work-item-based effective occupancy estimate.
   const bool two_stage_wins = tile_config.eff_occupancy > simple_eff_occupancy;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
-      two_stage_wins) {
+      M >= kMinTileSizeM * 2 && two_stage_wins) {
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
     accscalar_t* dgamma_blocks_ptr = nullptr;
