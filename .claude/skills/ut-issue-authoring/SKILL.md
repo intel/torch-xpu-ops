@@ -60,19 +60,36 @@ GitHub access.
       // That case's failure text, copied verbatim from evidence.json
       // `tracebacks`. Omit when the case has no entry there.
       "traceback": ["Traceback (most recent call last):", "..."],
+      "reproduce": "python -m pytest -sv pytorch/test/foo/test_bar.py::TestBar::test_baz",  // see Reproduce
+      "existing_issue": 6123, // optional: see Appending to an open issue
       "related": ["g2"]        // drafts sharing this root cause, if any
     }
   ],
-  "notes": "Anything you were unsure about, and anything you did not place."
+  "notes": "Anything you were unsure about."
 }
 ```
 
-Only `title_text` and `summary` are yours to write. The prefixes
-(`[Bug Skip]: `, `[Regression] `, `[Failed to collect] `), the labels, the
-`Cases:` block, the traceback, the baseline table, the reproduce command and
-the marker are added by the filing step, from the evidence. A group is one root
-cause, not one message, so it may hold several: name the case whose traceback
-shows that cause most clearly in `error_case`.
+Only `title_text` and `summary` are yours to write (and `reproduce`, see
+below). The prefixes (`[Bug Skip]: `, `[Regression] `, `[Failed to collect] `),
+the labels, the `Cases:` block, the traceback, the baseline table, the
+reproduce command the run recorded and the marker are added by the filing
+step, from the evidence. A group is one root cause, not one message, so it may
+hold several: name the case whose traceback shows that cause most clearly in
+`error_case`.
+
+**Analyse every case.** Each one goes in exactly one draft, and `drafts.json`
+must end complete with no placeholders (such as `"@@PART2@@"`): the filing
+step files nothing from a file that has one. A night with many failures still
+has to fit one session, so:
+
+- Read evidence.json once. Start from the sets of cases sharing a test file
+  and exact message - most groups are one or a few such sets - and spend your
+  effort on which sets merge and whether to file.
+- Read repository source only when the failure text cannot settle a grouping
+  or a filing decision.
+- `Write` drafts.json as soon as the first category is done, then `Edit` in
+  each next one (allowed on that file only), rather than one large write at
+  the end.
 
 Both the grouping and the summary are read off the failure text, so the draft
 carries the text they were read off: `traceback` is what `summary` argues from,
@@ -98,7 +115,9 @@ issue.
 
 **Whole-module rows never share a group with ordinary cases.** A row with
 `is_collection_error: true` is a test *file* that would not import, standing in
-for every case in it. An issue cannot be both.
+for every case in it. An issue cannot be both. One whose message starts `no
+case of this module ran` was synthesized by the evidence step and has no
+traceback.
 
 One root cause can fall either side: a kernel change breaks `test_foo_float32`,
 which passed yesterday, while a new `test_foo_bfloat16` fails the first time it
@@ -134,6 +153,10 @@ fell off the bus. What does separate them:
 - **The traceback.** One ending inside a test's own allocation or a specific
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
+- **The history.** A machine-like failure whose `module_history` entry is
+  `recurring: true` - the same kind in the same module had new failures on at
+  least 3 of the last 5 nightlies with data, on 2+ runners in all - is not a
+  machine fault. Always file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
@@ -145,6 +168,15 @@ nothing, but it does mean nobody looks. Withdraw a whole UT job the same way,
 every group from it marked `file: false`, when its failures are mostly such
 messages spread across unrelated files - on a night the machine misbehaved the
 ordinary-looking failures are not trustworthy either.
+
+## Appending to an open issue
+
+A fault can hit different cases each night. When an issue in `open_issues` for
+one of the group's modules is the same root cause - judged from its title
+and the tracebacks, not just the shared module - set `existing_issue` to its
+number: the cases are appended there instead of opening a new issue. Any other
+number rejects the draft. Still write `title_text` and `summary`, used if that
+issue is full.
 
 ## When `cls` is `unknown` because the module's names moved
 
@@ -161,6 +193,30 @@ issue as a test that never worked, and takes the commit range for the onset of
 a failure that may be years old. You cannot move a case out of `unknown`: if
 one looks to you like a `regression` or a `new_case_failure`, say so in
 `notes`, and do not act on it.
+
+## Reproduce
+
+Only when evidence.json `reproduce` has no entry for the category; otherwise
+leave `reproduce` out. Write it for `error_case` (else the first case), from
+how CI ran that case, never from the failure text:
+
+1. Find the command that ran the case's file: the `ut_job`'s step in
+   `.github/actions/linux-uttest/action.yml`, and for `upstream_*` the
+   `*_jobs` functions and `*_ENV` dicts of `.github/scripts/run_upstream_ut.py`
+   it calls.
+2. From the workspace root (`${GITHUB_WORKSPACE}` is `$PWD`): `export` what
+   changes the test - every variable CI set for it, including the shared
+   ones (`COMMON_ENV` and the category's `*_ENV` for `upstream_*`) - `cd`
+   where it ran, then that `python -m pytest` on the file plus
+   `::<class>::<test_name>` (a whole-module row: the file alone).
+3. Leave out what only serves CI: junit, logs, `tee`, timeouts, xdist, reruns,
+   `PATH`, `PYTEST_ADDOPTS`.
+
+Allowed: `cd <dir>`, `export NAME=value`, `# comment`, and
+`[NAME=value ...] python -m pytest ...` or `pytest ...`; no `;&|<>`,
+backticks, `$(` or `\`; no plugin, config or file-writing pytest options;
+at most 20 lines and 2000 characters; a pytest line must contain `test_name`
+(`test_file` for a whole-module row). Anything else is dropped.
 
 ## Finally
 

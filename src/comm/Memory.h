@@ -30,7 +30,7 @@ inline void memcpyHostToDevice(
   if (n_bytes == 0)
     return;
 
-  auto& queue = getCurrentSYCLQueue();
+  auto& queue = getCurrentXPUStream().queue();
   if (!async) {
     c10::xpu::memcpy_and_sync(dst, src, n_bytes, queue);
   } else {
@@ -70,7 +70,7 @@ inline void memcpyDeviceToHost(
   if (n_bytes == 0)
     return;
 
-  auto& queue = getCurrentSYCLQueue();
+  auto& queue = getCurrentXPUStream().queue();
   if (!async) {
     c10::xpu::memcpy_and_sync(dst, src, n_bytes, queue);
   } else {
@@ -90,7 +90,7 @@ inline void memcpyDeviceToDevice(
   if (n_bytes == 0)
     return;
 
-  auto& queue = getCurrentSYCLQueue();
+  auto& queue = getCurrentXPUStream().queue();
   if (!async) {
     c10::xpu::memcpy_and_sync(dst, src, n_bytes, queue);
   } else {

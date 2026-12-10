@@ -9,7 +9,10 @@
 # Owner(s): ["module: intel"]
 import torch
 import torch.nn as nn
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -271,11 +274,199 @@ class TestLayerNormMultidimBackward(TestCase):
                 self.assertEqual(grad.cpu(), ref, name, atol=1e-3, rtol=1e-3)
 
 
+class TestLayerNormWideRows(TestCase):
+    # Wide rows reach the SLM subgroup tree in compute_stats, sized from the
+    # kernel max work-group size (not always a power of two).
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize("n", (384, 768, 1536, 3072, 12288))
+    def test_layer_norm_wide_rows(self, device, dtype, n):
+        x = torch.randn(64, n) * 3 + 1
+        expected = nn.functional.layer_norm(x.to(dtype).float(), (n,))
+        actual = nn.functional.layer_norm(x.to(device, dtype), (n,))
+        self.assertEqual(actual.cpu().float(), expected, atol=5e-2, rtol=1e-2)
+
+
+class TestLayerNormGammaBetaBackward(TestCase):
+    # N == 1 used to divide by zero in the host-side tile selection; the
+    # small-M shapes take the two-stage gamma/beta column reduction.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("M,N", [(10, 1), (8192, 1), (3136, 64), (2048, 128)])
+    @parametrize("has_weight,has_bias", [(True, True), (True, False), (False, True)])
+    def test_layer_norm_backward_gamma_beta(
+        self, device, dtype, M, N, has_weight, has_bias
+    ):
+        torch.manual_seed(0)
+        x = torch.randn(M, N).to(dtype)
+        weight = torch.randn(N).to(dtype) if has_weight else None
+        bias = torch.randn(N).to(dtype) if has_bias else None
+        grad_out = torch.randn(M, N).to(dtype)
+
+        def grads(dev, dt):
+            tensors = [t for t in (x, weight, bias) if t is not None]
+            inputs = [t.to(dev, dt).requires_grad_() for t in tensors]
+            w = inputs[1] if has_weight else None
+            b = inputs[-1] if has_bias else None
+            out = nn.functional.layer_norm(inputs[0], (N,), w, b)
+            return torch.autograd.grad(out, inputs, grad_out.to(dev, dt))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        # float64 reference: with N == 1, grad_input is exactly 0 but a float32
+        # CPU reference leaves ~1e-4 rounding noise amplified by rstd=1/sqrt(eps).
+        for actual, expected in zip(grads(device, dtype), grads("cpu", torch.double)):
+            self.assertEqual(
+                actual.cpu().double(),
+                expected,
+                atol=tol * max(expected.abs().max().item(), 1.0),
+                rtol=0,
+            )
+
+
+class TestLayerNormGammaBetaBackwardMultiWave(TestCase):
+    # Shapes where the two-stage reduce kernel has more tiles than work-groups,
+    # so each work-group loops over several tiles and reuses SLM. The odd M
+    # leaves a partial tail tile whose out-of-range rows write 0 to SLM without
+    # global loads, racing a reader still on the previous tile if the
+    # end-of-tile barrier is missing. m_base=None means _over_threshold_rows.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("m_base,N", [(16384, 320), (32768, 320), (None, 128)])
+    def test_layer_norm_backward_gamma_beta_multi_wave(self, device, dtype, m_base, N):
+        if m_base is None:
+            m_base = _over_threshold_rows(device)
+        M = m_base + 37
+        torch.manual_seed(0)
+        x = torch.randn(M, N)
+        weight = torch.randn(N)
+        bias = torch.randn(N)
+        grad_out = torch.randn(M, N)
+
+        def param_grads(dev, dt):
+            w = weight.to(dev, dt).requires_grad_()
+            b = bias.to(dev, dt).requires_grad_()
+            out = nn.functional.layer_norm(x.to(dev, dt), (N,), w, b)
+            return torch.autograd.grad(out, (w, b), grad_out.to(dev, dt))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(
+            param_grads(device, dtype), param_grads("cpu", torch.double)
+        ):
+            self.assertEqual(
+                actual.cpu().double(),
+                expected,
+                atol=tol * expected.abs().max().item(),
+                rtol=0,
+            )
+
+
+def _misaligned(t, device, dtype):
+    """Copy t to device as a contiguous view one element past an aligned base."""
+    buf = torch.empty(t.numel() + 1, device=device, dtype=dtype)
+    view = buf[1:].view(t.shape)
+    view.copy_(t)
+    return view
+
+
+class TestNormGammaBetaBackwardScalarFallback(TestCase):
+    # The gamma/beta reduce loads vec_size (4 for fp32, 8 for fp16/bf16)
+    # columns per work-item only when N % vec_size == 0 and X/dY are aligned;
+    # otherwise it falls back to vec=1. Cover both fallback triggers on the
+    # small-M and over-threshold row counts.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("m_base,N", [(3136, 66), (2048, 130), (None, 132), (None, 321)])
+    @parametrize("misaligned", [False, True])
+    @parametrize("norm", ["layer_norm", "rms_norm"])
+    def test_norm_backward_gamma_beta_scalar_fallback(
+        self, device, dtype, m_base, N, misaligned, norm
+    ):
+        if m_base is None:
+            m_base = _over_threshold_rows(device)
+        M = m_base + 37
+        torch.manual_seed(0)
+        x = torch.randn(M, N)
+        weight = torch.randn(N)
+        bias = torch.randn(N)
+        grad_out = torch.randn(M, N)
+
+        def param_grads(dev, dt, misalign):
+            if misalign:
+                x_d, dy_d = _misaligned(x, dev, dt), _misaligned(grad_out, dev, dt)
+                # vec_size * sizeof(scalar_t) is 16 bytes for all tested dtypes.
+                self.assertNotEqual(x_d.data_ptr() % 16, 0)
+            else:
+                x_d, dy_d = x.to(dev, dt), grad_out.to(dev, dt)
+            w = weight.to(dev, dt).requires_grad_()
+            if norm == "layer_norm":
+                b = bias.to(dev, dt).requires_grad_()
+                out = nn.functional.layer_norm(x_d, (N,), w, b)
+                return torch.autograd.grad(out, (w, b), dy_d)
+            out = nn.functional.rms_norm(x_d, (N,), w, eps=1e-6)
+            return torch.autograd.grad(out, (w,), dy_d)
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(
+            param_grads(device, dtype, misaligned),
+            param_grads("cpu", torch.double, False),
+        ):
+            self.assertEqual(
+                actual.cpu().double(),
+                expected,
+                atol=tol * expected.abs().max().item(),
+                rtol=0,
+            )
+
+
+class TestRMSNormGammaBackward(TestCase):
+    # rms_norm reuses the gamma/beta reduce with rms_norm=true: no mean
+    # subtraction and no dbeta. Cover the vectorized path on the small-M,
+    # multi-wave, and over-threshold row counts.
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize(
+        "m_base,N", [(10, 1), (3136, 64), (2048, 128), (16384, 320), (None, 128)]
+    )
+    def test_rms_norm_backward_dgamma(self, device, dtype, m_base, N):
+        if m_base is None:
+            m_base = _over_threshold_rows(device)
+        M = m_base + 37
+        torch.manual_seed(0)
+        x = torch.randn(M, N)
+        weight = torch.randn(N)
+        grad_out = torch.randn(M, N)
+
+        def grads(dev, dt):
+            x_d = x.to(dev, dt).requires_grad_()
+            w = weight.to(dev, dt).requires_grad_()
+            out = nn.functional.rms_norm(x_d, (N,), w, eps=1e-6)
+            return torch.autograd.grad(out, (x_d, w), grad_out.to(dev, dt))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(grads(device, dtype), grads("cpu", torch.double)):
+            self.assertEqual(
+                actual.cpu().double(),
+                expected,
+                atol=tol * max(expected.abs().max().item(), 1.0),
+                rtol=0,
+            )
+
+
+instantiate_device_type_tests(
+    TestLayerNormGammaBetaBackward, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestNormGammaBetaBackwardScalarFallback, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestRMSNormGammaBackward, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormGammaBetaBackwardMultiWave, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     TestLayerNormMultidimBackward, globals(), only_for="xpu", allow_xpu=True
 )
 instantiate_device_type_tests(
     TestLayerNormBackwardFp16, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormWideRows, globals(), only_for="xpu", allow_xpu=True
 )
 
 

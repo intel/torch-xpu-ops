@@ -123,7 +123,7 @@ void launch_glu_backward_kernel(
   sycl_kernel_submit<glu_backward_kernel<scalar_t, OffsetCalc>>(
       global_size,
       local_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numel,
       gI,
