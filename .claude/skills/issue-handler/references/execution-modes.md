@@ -1,8 +1,9 @@
 # Execution Modes (shared reference)
 
-Shared contract for the `issue-handler` orchestrator and its leaf
-skills (`issue-triage`, `fix-reproduce`, `fix-root-cause`,
-`fix-implement`, `fix-verify`). Every skill that reports results or
+Shared contract for the `issue-handler` orchestrator, `issue-triage`,
+and `issue-handler`'s stage references ([reproduce.md](reproduce.md),
+[root-cause.md](root-cause.md), [implement.md](implement.md),
+[verify.md](verify.md)). Every stage that reports results or
 touches a GitHub issue follows the mode rules below. Decide the mode
 once at the start of a run and keep it for every stage.
 
@@ -171,14 +172,14 @@ markers are sub-headings within that one comment.
 
 Blocks in append order:
 
-| Block within the session comment | `<summary>` title | Producing skill |
+| Block within the session comment | `<summary>` title | Producing stage / skill |
 |---|---|---|
 | `<!-- agent:session -->` | expanded, no `<details>` | `issue-handler` (Stage 1 intro line) |
 | `<!-- agent:triage -->` | `Issue Triage` | `issue-triage` |
-| `<!-- agent:reproduce -->` | `Reproduce` | `fix-reproduce` |
-| `<!-- agent:root-cause -->` | `Root Cause` | `fix-root-cause` |
-| `<!-- agent:implement -->` | `Implement Result` | `fix-implement` (diff, not prose) |
-| `<!-- agent:verify -->` | `Verify` | `fix-verify` |
+| `<!-- agent:reproduce -->` | `Reproduce` | `issue-handler` Stage 2 ([reproduce.md](reproduce.md)) |
+| `<!-- agent:root-cause -->` | `Root Cause` | `issue-handler` Stage 3 ([root-cause.md](root-cause.md)) |
+| `<!-- agent:implement -->` | `Implement Result` | `issue-handler` Stage 4 ([implement.md](implement.md)) (diff, not prose) |
+| `<!-- agent:verify -->` | `Verify` | `issue-handler` Stage 5 ([verify.md](verify.md)) |
 | `<!-- agent:batch-fanout -->` | `Batch fan-out results` | `issue-handler` (batch runs only, skip-list or heterogeneous) |
 | `<!-- agent:summary -->` | `Summary` | `issue-handler` (Stage 6 closing summary) |
 | `<!-- agent:review -->` | `Review` | the `fix` workflow — the template a human fills in to review the fix |
@@ -203,20 +204,20 @@ Objective, Current Status`.
   report block (returned to the orchestrator, which fills the session
   comment with it); the `agent:status:DISCOVERED → TRIAGING`
   transition; section-heading skeleton.
-- **Stage 2** (`fix-reproduce`) owns: the `<!-- agent:reproduce -->`
+- **Stage 2** (`reproduce.md`) owns: the `<!-- agent:reproduce -->`
   report block (returned to the orchestrator, which appends it to the
   session comment); the `refined_command` extracted for downstream
   stages; the `agent:status:REPRODUCING → TRIAGED` transition (via the
   orchestrator's reading of the reproduce verdict).
-- **Stage 3** (`fix-root-cause`) owns: the `<!-- agent:root-cause -->`
+- **Stage 3** (`root-cause.md`) owns: the `<!-- agent:root-cause -->`
   report block (returned to the orchestrator, which appends it to the
   session comment); `Root Cause Analysis`, `Proposed
   Fix Strategy`, `Target Repository` sections filled in the issue
   body.
-- **Stage 4** (`fix-implement`) owns: the `<!-- agent:implement -->`
+- **Stage 4** (`implement.md`) owns: the `<!-- agent:implement -->`
   report block — a **diff**, not prose — returned to the orchestrator,
   which appends it to the session comment.
-- **Stage 5** (`fix-verify`) owns: the `<!-- agent:verify -->` block.
+- **Stage 5** (`verify.md`) owns: the `<!-- agent:verify -->` block.
 - **Stage 6** (the orchestrator's own wrap-up, not a leaf) owns: advancing
   `agent:status` to the terminal value; final Action Items check; the
   `<!-- agent:summary -->` closing block appended to the session comment;
@@ -270,13 +271,13 @@ decides first-run vs re-run using two comment queries, shared here so the
   the bot account (`$BOT_LOGIN`, the author of the `agent:*` comments)
   **and** created after the last agent comment. Its presence makes the
   run a **human-feedback re-run**: read the feedback verbatim and
-  prepend it to the failure description handed to `fix-root-cause`
-  (no new leaf input — the leaf already takes a free-form description),
+  prepend it to the failure description handed to Stage 3 (`root-cause.md`)
+  (no new stage input — Stage 3 already takes a free-form description),
   then run the full pipeline (no skip fast-paths). Human feedback
   outranks any cached verdict.
 
 When there is no new human feedback, it is a **bare re-run**: run only
-Stage 1 (triage) + Stage 2 (reproduce), then lean on `fix-root-cause`'s
+Stage 1 (triage) + Stage 2 (reproduce), then lean on Stage 3 (`root-cause.md`)'s
 `<!-- agent:root-cause -->` `analyzed_sha` fast-path — if reproduce is
 identical and `target_repo` HEAD sha equals the recorded `analyzed_sha`,
 the leaf re-emits the prior verdict and the orchestrator stops. Reproduce

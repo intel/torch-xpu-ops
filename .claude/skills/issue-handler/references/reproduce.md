@@ -1,21 +1,11 @@
----
-name: fix-reproduce
-description: >
-  Use when asked to reproduce a bug, verify a nightly CI failure, or
-  confirm a failure still exists on latest source. Verifies whether a
-  bug still reproduces before an orchestrator commits time to a fix.
-  Runs a three-stage fallback (nightly wheel -> source build -> CI
-  environment alignment) and returns REPRODUCED / NOT_REPRODUCED /
-  NO_REPRODUCER / CANNOT_VERIFY. Called by the issue-handler orchestrator.
----
-
 # Reproduce — Verify the Bug Exists
 
-Runs a test and determines whether the bug reproduces. Uses a three-stage
-approach: nightly wheel first (fast), source build at CI commit second (precise),
-CI environment alignment third (last resort).
+Stage 2 reference for `issue-handler`. Runs a test and determines whether the
+bug reproduces. Uses a three-stage approach: nightly wheel first (fast), source
+build at CI commit second (precise), CI environment alignment third (last
+resort).
 
-The orchestrator decides what to do with the output — this skill only reports
+The orchestrator decides what to do with the output — this stage only reports
 the result.
 
 ## Inputs
@@ -686,7 +676,7 @@ source sha — and which device.>
 <optional: one paragraph tying the signature to the CI job log, with a
 link to the failing job; or naming what blocked a stage.>
 
-*Automated by fix-reproduce.*
+*Automated by issue-handler (reproduce).*
 ```
 
 One row per test case (for a batch, label rows by sub-item number:
