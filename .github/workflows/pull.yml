@@ -372,7 +372,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [huggingface, timm_models, torchbench]
+        suite: [huggingface, timm_models, torchbench, key_models]
         scenario: [accuracy, performance]
     uses: ./.github/workflows/_linux_e2e.yml
     with:
