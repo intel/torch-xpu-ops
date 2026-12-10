@@ -260,14 +260,16 @@ void gather_median_kernel_func(
   }
   sycl::group_barrier(item.get_group());
 
+  sycl_atomic_ref_rlx_wg_local_t<index_t> min_index_ref(*min_index_ptr);
+
   for (index_t i = item.get_local_id(0); i < inputSliceSize;
        i += item.get_local_range(0)) {
-    if (i >= min_index_ptr[0]) {
+    if (i >= min_index_ref.load()) {
       break;
     }
     scalar_t val = inputSliceStart[i * inputWithinSliceStride];
     if (val == median || (at::_isnan(val) && at::_isnan(median))) {
-      atomicMin(static_cast<sycl_local_ptr<index_t>>(min_index_ptr), i);
+      min_index_ref.fetch_min(i);
       break;
     }
   }
