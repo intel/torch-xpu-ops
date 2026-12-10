@@ -14,7 +14,7 @@ on:
       device:
         type: string
         default: 'BMG'
-        description: Device tag of the reference-run key (BMG for CI; PVC for on-demand PVC runs)
+        description: Device family (BMG or PVC), used to pick the saved accuracy reference when the target env is unknown
 
 permissions:
   contents: read
@@ -25,7 +25,8 @@ defaults:
 
 jobs:
   summary:
-    runs-on: ubuntu-24.04
+    # Fork PR code must not run on the runner that hosts the E2E database.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-24.04' || (vars.E2E_DB_RUNNER || 'xpu-e2e-db') }}
     permissions:
       actions: read
       contents: read
@@ -33,7 +34,11 @@ jobs:
       pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
-      REFERENCE_ISSUE_ID: 1645
+      E2E_DB_HOST: ${{ vars.E2E_DB_HOST || '/var/run/e2e-db' }}
+      E2E_DB_PORT: ${{ vars.E2E_DB_PORT || '5432' }}
+      E2E_DB_USER: ${{ vars.E2E_DB_USER || 'e2e_loader' }}
+      E2E_DB_PASSWORD: ${{ secrets.E2E_DB_PASSWORD }}
+      E2E_ENV_KEY: ${{ secrets.E2E_ENV_KEY }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -41,68 +46,95 @@ jobs:
         uses: ./.github/actions/setup-python
         with:
           python: ${{ inputs.python }}
-      - name: Install gh-cli
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install gh rsync ca-certificates -y
-          uv pip install pandas requests pygithub
+          if ! command -v gh >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install gh rsync ca-certificates -y
+          fi
+          uv pip install 'psycopg[binary]'
       - name: Download Target Artifact
         run: |
           mkdir target/
           cd target/
           gh --repo ${GITHUB_REPOSITORY} run download ${GITHUB_RUN_ID} -p "Inductor-*-XPU-E2E-*"
+          env_enc="$(find Inductor-*-XPU-E2E-*/ -maxdepth 1 -name e2e-env.json.enc |sort -V |head -n 1)"
+          if [ -n "${env_enc}" ];then
+            cp "${env_enc}" ../target-env.json.enc
+          fi
           find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
                   while read line; do rsync -az $line/ $(basename $line)/; done
           rm -rf Inductor-*-XPU-E2E-* || true
-      - name: Download Baseline Artifact
+      - name: Export Baseline Reference from E2E Database
         run: |
-          mkdir baseline/
-          cd baseline/
-          if [[ "${{ inputs.test_type }}" != *"ly" ]];then
-            artifact_type="$(echo ${{ inputs.test_type }} |awk -F '-' '{print $1}')-nightly"
-          else
-            artifact_type="${{ inputs.test_type }}"
+          mkdir -p baseline/
+          case "${{ inputs.test_type }}" in
+            *nightly*) run_type=nightly ;;
+            *weekly*) run_type=weekly ;;
+            *ondemand*) run_type=on-demand ;;
+            *acceptance*) run_type=acceptance ;;
+            *) run_type=ci ;;
+          esac
+          echo "E2E_RUN_TYPE=${run_type}" >> "${GITHUB_ENV}"
+          # Reference = same device id (b60, pvc1550, ...) as the target, any machine.
+          device=""
+          meta="${RUNNER_TEMP}/e2e-target-env.json"
+          if [ -f target-env.json.enc ] && [ -n "${E2E_ENV_KEY}" ] && \
+              openssl enc -d -aes-256-cbc -pbkdf2 -pass env:E2E_ENV_KEY -in target-env.json.enc -out "${meta}";then
+            echo "E2E_TARGET_ENV=${meta}" >> "${GITHUB_ENV}"
+            device="$(python .github/scripts/e2e_db/db.py device --meta "${meta}" || true)"
           fi
-          gh --repo intel/torch-xpu-ops issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee body.txt
-          REFERENCE_RUN_ID="$(cat body.txt |grep "Inductor-${artifact_type}-${{ inputs.device }}" |sed 's/.*: *//' || echo '')"
-          if [ "${REFERENCE_RUN_ID}" != "" ];then
-            gh --repo intel/torch-xpu-ops run download ${REFERENCE_RUN_ID} -p "Inductor-*-XPU-E2E-*"
-            find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
-                    while read line; do rsync -az $line/ $(basename $line)/; done
-            rm -rf Inductor-*-XPU-E2E-* || true
+          echo "E2E_DEVICE=${device}" >> "${GITHUB_ENV}"
+          case "${device:-${{ inputs.device }}}" in
+            b*|BMG) saved_ref=.github/ci_expected_accuracy/bmg ;;
+            *) saved_ref=.github/ci_expected_accuracy/rolling ;;
+          esac
+          if [ -d "${saved_ref}" ];then
+            echo "E2E_SAVED_REF=${saved_ref}" >> "${GITHUB_ENV}"
           fi
+          if [ -z "${E2E_DB_PASSWORD}" ];then
+            echo "::warning::E2E_DB_PASSWORD is not available, skip DB reference export"
+            exit 0
+          elif [[ "${E2E_DB_HOST}" == /* ]] && [ ! -S "${E2E_DB_HOST}/.s.PGSQL.${E2E_DB_PORT}" ];then
+            echo "::warning::E2E database socket not found, skip DB reference export"
+            exit 0
+          elif [ -z "${device}" ];then
+            echo "::warning::Target env is unknown, skip DB reference export"
+            exit 0
+          fi
+          python .github/scripts/e2e_db/db.py reference \
+            --run-type "${run_type}" \
+            --exclude-run "${GITHUB_RUN_ID}" \
+            --device "${device}" \
+            --output baseline/
       - name: Get summary
         id: summary
         if: ${{ ! cancelled() }}
         run: |
-          acc_failed=0
-          e2e_result=0
           e2e_summary_csv="$(find ./target/ -name "inductor-*.csv" |head -n 1)"
           if [ -f "${e2e_summary_csv}" ];then
-            bash -e ./.github/scripts/e2e_summary.sh ./target ./baseline
+            python .github/scripts/e2e_results.py \
+              --target ./target \
+              --baseline ./baseline \
+              ${E2E_SAVED_REF:+--saved-ref "${E2E_SAVED_REF}"} \
+              --run-type "${E2E_RUN_TYPE:-ci}"
             if [ -e e2e-test-result.html ];then
-              cat e2e-test-result.html >> ${GITHUB_STEP_SUMMARY}
-              e2e_result=1
+              cat e2e-test-result.html >> "${GITHUB_STEP_SUMMARY}"
             fi
-            if [ -e /tmp/tmp-acc-result.txt ];then
-              acc_failed=$(awk 'BEGIN{sum=0}{if($2>0){sum++}}END{print sum}' /tmp/tmp-acc-result.txt)
-            else
-              acc_failed=0
-            fi
-          fi
-          echo "acc_failed=${acc_failed}" >> ${GITHUB_ENV}
-          echo "e2e_result=${e2e_result}" >> ${GITHUB_OUTPUT}
-      - name: Upload Reference Run ID
-        if: ${{ endsWith(inputs.test_type, 'ly') && steps.summary.outputs.e2e_result == 1 }}
-        run: |
-          gh --repo ${GITHUB_REPOSITORY} issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee new_body.txt 2>&1
-          has_or_not="$(grep -c 'Inductor-${{ inputs.test_type }}-${{ inputs.device }}' new_body.txt || true)"
-          if [ ${has_or_not} -ne 0 ];then
-            sed -i "s/Inductor-${{ inputs.test_type }}-${{ inputs.device }}:.*/Inductor-${{ inputs.test_type }}-${{ inputs.device }}: ${GITHUB_RUN_ID}/" new_body.txt
           else
-            echo "Inductor-${{ inputs.test_type }}-${{ inputs.device }}: ${GITHUB_RUN_ID}" |tee -a new_body.txt
+            echo "e2e_result=0" >> "${GITHUB_OUTPUT}"
+            echo "e2e_failed=0" >> "${GITHUB_ENV}"
           fi
-          gh --repo ${GITHUB_REPOSITORY} issue edit ${REFERENCE_ISSUE_ID} --body-file new_body.txt
+      - name: Upload E2E HTML report
+        if: ${{ ! cancelled() && steps.summary.outputs.e2e_result == 1 }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            e2e_report.html
+            e2e-test-result.html
+            e2e_verdict.json
+          retention-days: 14
       - name: Add comment for performance outliers
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && steps.summary.outputs.performance_regression == 1 }}
         uses: actions/github-script@v9
@@ -121,12 +153,9 @@ jobs:
       - name: Result check
         if: ${{ ! cancelled() }}
         run: |
-          if [ ${acc_failed} -ne 0 ];then
-            grep -E "(Real failed|to passed|Warning timeout).*: [1-9]|Summary for" /tmp/tmp-*.txt |grep -E "failed|passed|timeout" -B 1
-            echo "🔴 Accuracy regression, please check!"
+          if [ -f e2e_verdict.json ];then
+            python -c 'import json,sys; sys.exit(0 if json.load(open("e2e_verdict.json"))["passed"] else 1)'
           fi
-          if [ -f ./performance.regression.pr.html ];then
-            echo "🟡 Performance regression, please check!"
-          fi
-          # only gating accuracy, others throw warning
-          exit ${acc_failed}
+      - name: Remove decrypted target env
+        if: ${{ always() }}
+        run: rm -f "${RUNNER_TEMP}/e2e-target-env.json"
