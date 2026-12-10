@@ -121,6 +121,23 @@ def _backward_reference(grad_values, shape, kernel, stride, padding, include_pad
 
 class TestAvgPool2dBackwardOrder(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("shape,offset", [((1, 32, 16, 8), 0), ((1, 128, 56, 48), 32)])
+    def test_mixed_aliased_grad_input(self, device, dtype, shape, offset):
+        batch, channels, height, width = shape
+        input = torch.empty(shape, device=device, dtype=dtype)
+        storage = input.new_empty(input.numel() + offset)
+        grad = storage[: input.numel()].view(batch, height, width, channels)
+        grad = grad.permute(0, 3, 1, 2)
+        out = storage[offset:].view(shape)
+        values = torch.arange(input.numel()).reshape(shape) % 7 - 3
+        grad.copy_(values * 36)
+        args = ([3, 3], [1, 1], [1, 1], False, False, None)
+        backward = torch.ops.aten.avg_pool2d_backward
+        expected = backward(grad, input, *args)
+        backward.grad_input(grad, input, *args, grad_input=out)
+        self.assertEqual(out, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
     @parametrize("layout,width", [("mixed", 14), ("planar", 7)])
     @parametrize("offset", [0, 8])
     def test_cancellation(self, device, dtype, layout, width, offset):

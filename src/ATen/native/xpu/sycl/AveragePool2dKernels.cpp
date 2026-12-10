@@ -78,7 +78,14 @@ template <typename scalar_t, int V>
 void store(scalar_t* p, memory::aligned_vector<scalar_t, V> v) {
   *reinterpret_cast<memory::aligned_vector<scalar_t, V>*>(p) = v;
 }
-template <typename scalar_t, int K, int S, int P, bool Include, int V>
+template <
+    typename scalar_t,
+    int K,
+    int S,
+    int P,
+    bool Include,
+    int TileW,
+    int V>
 struct Tile {
   const scalar_t* src;
   scalar_t* dst;
@@ -89,17 +96,18 @@ struct Tile {
     if (id >= count)
       return;
     int q = dc.div(id), c = (id - q * dc.divisor) * V;
-    int r = dx.div(q), x = (q - r * dx.divisor) * 2;
+    int r = dx.div(q), x = (q - r * dx.divisor) * TileW;
     int n = dy.div(r), y = (r - n * dy.divisor) * 2;
-    float acc[4][V]{};
+    float acc[2 * TileW][V]{};
     constexpr int span = K == 3 ? (S == 1 ? 4 : 2) : 1;
+    constexpr int span_x = span + (TileW - 2) / S;
     int sy0 = (S == 1) ? y - P : y / S;
     int sx0 = (S == 1) ? x - P : x / S;
 #pragma unroll
     for (int ry = 0; ry < span; ++ry) {
       int sy = sy0 + ry;
 #pragma unroll
-      for (int rx = 0; rx < span; ++rx) {
+      for (int rx = 0; rx < span_x; ++rx) {
         int sx = sx0 + rx;
         if (sy >= 0 && sy < OH && sx >= 0 && sx < OW) {
           float divisor;
@@ -133,12 +141,12 @@ struct Tile {
 #pragma unroll
           for (int yy = 0; yy < 2; ++yy) {
 #pragma unroll
-            for (int xx = 0; xx < 2; ++xx) {
+            for (int xx = 0; xx < TileW; ++xx) {
               if (y + yy >= sy * S - P && y + yy < sy * S - P + K &&
                   x + xx >= sx * S - P && x + xx < sx * S - P + K) {
 #pragma unroll
                 for (int j = 0; j < V; ++j)
-                  acc[yy * 2 + xx][j] += terms[j];
+                  acc[yy * TileW + xx][j] += terms[j];
               }
             }
           }
@@ -148,12 +156,12 @@ struct Tile {
 #pragma unroll
     for (int yy = 0; yy < 2; ++yy) {
 #pragma unroll
-      for (int xx = 0; xx < 2; ++xx) {
+      for (int xx = 0; xx < TileW; ++xx) {
         if (y + yy < H && x + xx < W) {
           memory::aligned_vector<scalar_t, V> v;
 #pragma unroll
           for (int j = 0; j < V; ++j)
-            v[j] = scalar_t(acc[yy * 2 + xx][j]);
+            v[j] = scalar_t(acc[yy * TileW + xx][j]);
           store<scalar_t, V>(dst + ((n * H + y + yy) * W + x + xx) * C + c, v);
         }
       }
@@ -232,14 +240,21 @@ bool linear_launch(const Tensor& go, const Tensor& out) {
           at::detail::IntDivider<uint32_t>(H)});
 }
 
-template <typename scalar_t, int K, int S, int P, bool Include, int V>
+template <
+    typename scalar_t,
+    int K,
+    int S,
+    int P,
+    bool Include,
+    int TileW,
+    int V>
 bool tile_launch(const Tensor& go, const Tensor& out) {
-  int C = out.size(1), H = out.size(2), W = out.size(3), tx = (W + 1) / 2,
-      ty = (H + 1) / 2;
+  int C = out.size(1), H = out.size(2), W = out.size(3);
+  int tx = (W - 1) / TileW + 1, ty = (H + 1) / 2;
   int count = out.size(0) * tx * ty * (C / V);
   return submit_linear(
       count,
-      Tile<scalar_t, K, S, P, Include, V>{
+      Tile<scalar_t, K, S, P, Include, TileW, V>{
           reinterpret_cast<const scalar_t*>(go.data_ptr()),
           reinterpret_cast<scalar_t*>(out.data_ptr()),
           C,
@@ -373,112 +388,6 @@ bool packed_launch(const Tensor& go, const Tensor& out) {
           at::detail::IntDivider<uint32_t>(H)});
 }
 
-template <typename scalar_t, int K, int S, int P, bool Include, int V>
-struct WideTile {
-  const scalar_t* src;
-  scalar_t* dst;
-  int C, H, W, OH, OW, CS, tx, ty, count;
-  at::detail::IntDivider<uint32_t> dc, dx, dy;
-  void operator()(sycl::nd_item<1> it) const {
-    int id = it.get_global_linear_id();
-    if (id >= count)
-      return;
-    int q = dc.div(id), c = (id - q * dc.divisor) * V;
-    int r = dx.div(q), x = (q - r * dx.divisor) * 4;
-    int n = dy.div(r), y = (r - n * dy.divisor) * 2;
-    float acc[8][V]{};
-    constexpr int span = K == 3 ? (S == 1 ? 4 : 2) : 1;
-    int sy0 = (S == 1) ? y - P : y / S;
-    int sx0 = (S == 1) ? x - P : x / S;
-#pragma unroll
-    for (int ry = 0; ry < span; ++ry) {
-      int sy = sy0 + ry;
-#pragma unroll
-      for (int rx = 0; rx < 6; ++rx) {
-        int sx = sx0 + rx;
-        if (sy >= 0 && sy < OH && sx >= 0 && sx < OW) {
-          float divisor;
-          if constexpr (Include) {
-            if constexpr (K == 3)
-              divisor = 9.f;
-            else
-              divisor = float(
-                  sycl::min(K, H + P - (sy * S - P)) *
-                  sycl::min(K, W + P - (sx * S - P)));
-          } else
-            divisor = float(
-                (sycl::min(sy * S - P + K, H) - sycl::max(sy * S - P, 0)) *
-                (sycl::min(sx * S - P + K, W) - sycl::max(sx * S - P, 0)));
-          memory::aligned_vector<scalar_t, V> v;
-          v = *reinterpret_cast<const decltype(v)*>(
-              src + ((n * OH + sy) * OW + sx) * CS + c);
-          float terms[V];
-#pragma unroll
-          for (int j = 0; j < V; ++j) {
-            if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
-              const float inv = divisor == 4.f ? .25f
-                  : divisor == 6.f             ? 1.f / 6.f
-                  : divisor == 9.f             ? 1.f / 9.f
-                                               : 1.f / divisor;
-              terms[j] = float(scalar_t(float(v[j]) * inv));
-            } else {
-              terms[j] = float(scalar_t(float(v[j]) / divisor));
-            }
-          }
-#pragma unroll
-          for (int yy = 0; yy < 2; ++yy) {
-#pragma unroll
-            for (int xx = 0; xx < 4; ++xx) {
-              if (y + yy >= sy * S - P && y + yy < sy * S - P + K &&
-                  x + xx >= sx * S - P && x + xx < sx * S - P + K) {
-#pragma unroll
-                for (int j = 0; j < V; ++j)
-                  acc[yy * 4 + xx][j] += terms[j];
-              }
-            }
-          }
-        }
-      }
-    }
-#pragma unroll
-    for (int yy = 0; yy < 2; ++yy) {
-#pragma unroll
-      for (int xx = 0; xx < 4; ++xx) {
-        if (y + yy < H && x + xx < W) {
-          memory::aligned_vector<scalar_t, V> v;
-#pragma unroll
-          for (int j = 0; j < V; ++j)
-            v[j] = scalar_t(acc[yy * 4 + xx][j]);
-          store<scalar_t, V>(dst + ((n * H + y + yy) * W + x + xx) * C + c, v);
-        }
-      }
-    }
-  }
-};
-
-template <typename scalar_t, int K, int S, int P, bool Include>
-bool wide_launch(const Tensor& go, const Tensor& out) {
-  int C = out.size(1), H = out.size(2), W = out.size(3), tx = (W + 3) / 4,
-      ty = (H + 1) / 2;
-  int count = out.size(0) * tx * ty * (C / 4);
-  return submit_linear(
-      count,
-      WideTile<scalar_t, K, S, P, Include, 4>{
-          reinterpret_cast<const scalar_t*>(go.data_ptr()),
-          reinterpret_cast<scalar_t*>(out.data_ptr()),
-          C,
-          H,
-          W,
-          int(go.size(2)),
-          int(go.size(3)),
-          int(go.stride(3)),
-          tx,
-          ty,
-          count,
-          at::detail::IntDivider<uint32_t>(C / 4),
-          at::detail::IntDivider<uint32_t>(tx),
-          at::detail::IntDivider<uint32_t>(ty)});
-}
 template <typename scalar_t, int V>
 struct StrideTwo {
   const scalar_t* src;
@@ -825,7 +734,7 @@ bool merged_launch(const Tensor& go, const Tensor& out, BackwardLayout layout) {
   }
   if constexpr (K == 3 && S == 1 && Include) {
     if (go.stride(3) == C && C % 32 == 0 && W <= 17) {
-      return wide_launch<scalar_t, K, S, P, Include>(go, out);
+      return tile_launch<scalar_t, K, S, P, Include, 4, 4>(go, out);
     }
   }
   if constexpr (K == 1) {
@@ -842,7 +751,7 @@ bool merged_launch(const Tensor& go, const Tensor& out, BackwardLayout layout) {
       }
     }
   }
-  return tile_launch<scalar_t, K, S, P, Include, 8>(go, out);
+  return tile_launch<scalar_t, K, S, P, Include, 2, 8>(go, out);
 }
 template <typename scalar_t>
 bool dispatch_backward(
@@ -925,8 +834,8 @@ inline bool try_backward(
     }
   } else {
     layout = BackwardLayout::Mixed;
-    if (!go.is_contiguous(MemoryFormat::ChannelsLast) || W % 2 || C % 32 ||
-        !pool3 || (sh == 1 && include)) {
+    if (go.is_alias_of(out) || !go.is_contiguous(MemoryFormat::ChannelsLast) ||
+        W % 2 || C % 32 || !pool3 || (sh == 1 && include)) {
       return false;
     }
   }

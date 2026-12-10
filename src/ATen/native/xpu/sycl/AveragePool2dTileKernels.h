@@ -433,8 +433,17 @@ static bool dispatch_mixed_block(
   }
 }
 
+static constexpr bool mixed_block_pitch_supported(int64_t pitch_bytes) {
+  return pitch_bytes < (int64_t{1} << 24);
+}
+
+static_assert(mixed_block_pitch_supported((1 << 24) - 64));
+static_assert(!mixed_block_pitch_supported(1 << 24));
+static_assert(!mixed_block_pitch_supported((1 << 24) + 64));
+
 static bool try_mixed_block(const Tensor& go, const Tensor& out, int stride) {
-  if (out.size(2) != out.size(3) ||
+  if (!mixed_block_pitch_supported(go.size(1) * go.element_size()) ||
+      out.size(2) != out.size(3) ||
       reinterpret_cast<uintptr_t>(go.const_data_ptr()) % 64 ||
       !at::xpu::getDeviceProperties(go.get_device())
            ->has_subgroup_2d_block_io) {
