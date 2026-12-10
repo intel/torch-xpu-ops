@@ -4438,7 +4438,6 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
-
 #define LAUNCH_KERNEL_WITH_SIMD(SIMD_W)                           \
   {                                                               \
     constexpr auto kfn = batch_norm_backward_non_vec_kernel<      \
