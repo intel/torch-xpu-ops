@@ -1386,6 +1386,61 @@ template <
     typename accscalar_t,
     typename mean_t,
     typename weight_t,
+    int vec,
+    bool have_gamma,
+    bool have_beta,
+    bool rms_norm>
+void launch_gamma_beta_reduce_kernel_impl(
+    const LayerNormBwdTileConfig& cfg,
+    const mean_t* mean_data,
+    const mean_t* var_data,
+    const scalar_t* dY_data,
+    const scalar_t* X_data,
+    accscalar_t* dg_block_data,
+    accscalar_t* db_block_data,
+    int64_t M,
+    int64_t N) {
+  constexpr auto kptr = gamma_beta_reduce_kernel_impl<
+      scalar_t,
+      accscalar_t,
+      mean_t,
+      weight_t,
+      vec,
+      have_gamma,
+      have_beta,
+      rms_norm>;
+  const sycl::range<2> local_range{
+      size_t(cfg.rows_per_iter), size_t(cfg.lanes_n)};
+  const sycl::range<2> global_range{
+      size_t(cfg.num_wg) * cfg.rows_per_iter, size_t(cfg.lanes_n)};
+  const size_t lsm_size =
+      2 * cfg.rows_per_iter * cfg.lanes_n * vec * sizeof(accscalar_t);
+
+  sycl_kernel_submit<kptr>(
+      global_range,
+      local_range,
+      getCurrentXPUStream(),
+      lsm_size,
+      mean_data,
+      var_data,
+      dY_data,
+      X_data,
+      dg_block_data,
+      db_block_data,
+      cfg.num_tile_m,
+      cfg.num_tile_n,
+      cfg.tile_size_m,
+      cfg.lanes_n,
+      cfg.rows_per_iter,
+      M,
+      N);
+}
+
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    typename mean_t,
+    typename weight_t,
     bool have_gamma,
     bool have_beta,
     bool rms_norm>
@@ -1400,46 +1455,44 @@ void launch_gamma_beta_reduce_kernel(
     accscalar_t* db_block_data,
     int64_t M,
     int64_t N) {
-  const sycl::range<2> local_range{
-      size_t(cfg.rows_per_iter), size_t(cfg.lanes_n)};
-  const sycl::range<2> global_range{
-      size_t(cfg.num_wg) * cfg.rows_per_iter, size_t(cfg.lanes_n)};
-  auto submit = [&](auto vec_c) {
-    int vec_c_value = decltype(vec_c)::value;
-    size_t lsm_size =
-        2 * cfg.rows_per_iter * cfg.lanes_n * vec_c_value * sizeof(accscalar_t);
-
-    sycl_kernel_submit<gamma_beta_reduce_kernel_impl<
+  if (vec == vec_size<scalar_t>) {
+    launch_gamma_beta_reduce_kernel_impl<
         scalar_t,
         accscalar_t,
         mean_t,
         weight_t,
-        vec_c_value,
+        vec_size<scalar_t>,
         have_gamma,
         have_beta,
-        rms_norm>>(
-        global_range,
-        local_range,
-        getCurrentXPUStream(),
-        lsm_size,
+        rms_norm>(
+        cfg,
         mean_data,
         var_data,
         dY_data,
         X_data,
         dg_block_data,
         db_block_data,
-        cfg.num_tile_m,
-        cfg.num_tile_n,
-        cfg.tile_size_m,
-        cfg.lanes_n,
-        cfg.rows_per_iter,
         M,
         N);
-  };
-  if (vec == vec_size<scalar_t>) {
-    submit(std::integral_constant<int, vec_size<scalar_t>>{});
   } else {
-    submit(std::integral_constant<int, 1>{});
+    launch_gamma_beta_reduce_kernel_impl<
+        scalar_t,
+        accscalar_t,
+        mean_t,
+        weight_t,
+        1,
+        have_gamma,
+        have_beta,
+        rms_norm>(
+        cfg,
+        mean_data,
+        var_data,
+        dY_data,
+        X_data,
+        dg_block_data,
+        db_block_data,
+        M,
+        N);
   }
 }
 
