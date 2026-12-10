@@ -20,6 +20,7 @@
 #include <xccl/ProcessGroupXCCL.hpp>
 
 #include <deque>
+#include <thread>
 
 namespace c10d {
 
@@ -34,6 +35,24 @@ bool checkSameSize(const std::vector<at::Tensor>& input_tensors) {
     }
   }
   return true;
+}
+
+// Bounded wait for teardown. Returns false on timeout or error.
+bool waitEventUntil(
+    at::xpu::XPUEvent& event,
+    std::chrono::steady_clock::time_point deadline) {
+  try {
+    while (!event.query()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "[XCCL] waiting on an event failed: " << e.what();
+    return false;
+  }
 }
 
 void checkSingleTensor(
@@ -607,6 +626,105 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
   registry.byPgId.erase(local_id_);
 }
 
+void ProcessGroupXCCL::shutdown() {
+  if (!getCvarBool(TORCH_XCCL_DESTROY_COMMS, true)) {
+    LOG(INFO) << logPrefix()
+              << "TORCH_XCCL_DESTROY_COMMS=0: leaving the oneCCL communicators "
+              << "alive.";
+    heartbeatMonitor_->stop();
+    return;
+  }
+  // Failures are logged, never thrown: destroy_process_group() loops over all
+  // PGs without a try/except, so a throw here would leave the remaining PGs'
+  // comms alive.
+  struct CommToDestroy {
+    std::string key;
+    std::shared_ptr<onecclComm_t> comm;
+    c10::Device device;
+  };
+  std::vector<CommToDestroy> comms;
+  std::set<int> devices;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (terminated_) {
+      return;
+    }
+    // Later getXCCLComm() calls fail. The map entries are kept so that a later
+    // collective cannot silently create a comm that no peer joins.
+    terminated_ = true;
+    for (auto& [key, comm] : devXCCLCommMap_) {
+      comms.push_back({key, comm, xcclStreamsMap_.at(key).device()});
+    }
+    devices = usedDeviceIdxs_;
+  }
+  // Ops queued in an open coalescing block were never submitted, and oneCCL
+  // rejects finalize inside a group.
+  if (xcclActiveGroupCounter_ > 0) {
+    heartbeatMonitor_->stop();
+    LOG(ERROR) << logPrefix() << "shutdown() called inside a coalescing "
+               << "block; leaking " << comms.size()
+               << " oneCCL communicator(s)";
+    return;
+  }
+  LOG(INFO) << logPrefix()
+            << "Starting to destroy process group, flushing operations.";
+
+  // Bounded: a peer that is gone would otherwise hang destroy_process_group()
+  // forever, and without onecclCommAbort there is no abort() to recover with.
+  const auto deadline = std::chrono::steady_clock::now() + options_->timeout;
+  std::vector<std::shared_ptr<at::xpu::XPUEvent>> lastEnds;
+  {
+    std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+    for (const auto& [stream, end] : pendingWorks_->lastEnd) {
+      lastEnds.push_back(end);
+    }
+  }
+  bool drained = std::ranges::all_of(
+      lastEnds, [&](auto& e) { return waitEventUntil(*e, deadline); });
+  // Works issued during graph capture record no end event, and a captured
+  // comm may be replayed on any stream; oneCCL's finalize is a no-op for it.
+  // Not bounded: a blocked SYCL wait cannot be abandoned cleanly.
+  if (drained && usedDuringCapture_.load()) {
+    try {
+      for (const auto device : devices) {
+        c10::xpu::syncStreamsOnDevice(device);
+      }
+    } catch (const std::exception& e) {
+      LOG(ERROR) << logPrefix()
+                 << "Waiting for the device failed: " << e.what();
+      drained = false;
+    }
+  }
+  heartbeatMonitor_->stop();
+  if (!drained) {
+    // Destroying a comm whose operations may still be running is worse than
+    // leaking it.
+    LOG(ERROR) << logPrefix() << "Timed out or failed waiting for outstanding "
+               << "operations; leaking " << comms.size()
+               << " oneCCL communicator(s)";
+    return;
+  }
+
+  // Destroying the comm also closes oneCCL's libfabric domains. Leaking them
+  // until exit crashes with the cxi provider: oneCCL dlclose()s libfabric
+  // while its memhooks are still installed. Neither call is bounded: finalize
+  // waits only for this comm's ops, which have finished above, but destroy
+  // waits for all work queued on the device. Finalize is rejected inside a
+  // group, so unlike NCCL there is no onecclGroupStart/End.
+  for (auto& c : comms) {
+    try {
+      c10::DeviceGuard gpuGuard(c.device);
+      C10D_XCCL_CHECK(onecclCommFinalize(*c.comm), *c.comm);
+      C10D_XCCL_CHECK(onecclCommDestroy(*c.comm), nullptr);
+      *c.comm = nullptr;
+    } catch (const std::exception& e) {
+      LOG(ERROR) << logPrefix() << "Leaking comm key " << c.key << ": "
+                 << e.what();
+    }
+  }
+  LOG(INFO) << logPrefix() << "Destroy complete.";
+}
+
 bool ProcessGroupXCCL::dumpDebuggingInfo(bool includeStackTrace /*=true*/) {
   STATIC_SCOPED_WAIT_COUNTER(pytorch.ProcessGroupXCCL__dumpDebuggingInfo);
   LOG(ERROR)
@@ -778,6 +896,12 @@ float ProcessGroupXCCL::WorkXCCL::getDuration() const {
 std::shared_ptr<onecclComm_t> ProcessGroupXCCL::getXCCLComm(
     const std::string& deviceKey) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (terminated_) {
+    C10_THROW_ERROR(
+        DistBackendError,
+        "ProcessGroupXCCL has been shut down; its communicators are no longer "
+        "usable");
+  }
   auto it = devXCCLCommMap_.find(deviceKey);
   if (it != devXCCLCommMap_.end()) {
     // Reuse the cached communicator if there is one.
@@ -1010,6 +1134,9 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::endCoalescing(OpType optype) {
 
   c10::xpu::CaptureStatus capture_status =
       c10::xpu::currentStreamCaptureStatusMayInitCtx();
+  if (capture_status == c10::xpu::CaptureStatus::Recording) {
+    usedDuringCapture_ = true;
+  }
 
   auto work = initWork(
       device,
@@ -1080,6 +1207,9 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
 
   c10::xpu::CaptureStatus capture_status =
       c10::xpu::currentStreamCaptureStatusMayInitCtx();
+  if (capture_status == c10::xpu::CaptureStatus::Recording) {
+    usedDuringCapture_ = true;
+  }
   errorIfCapturingNonCapturableXCCL(capture_status);
 
   const auto key = std::to_string(device.index());
@@ -1238,6 +1368,9 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
 
   c10::xpu::CaptureStatus capture_status =
       c10::xpu::currentStreamCaptureStatusMayInitCtx();
+  if (capture_status == c10::xpu::CaptureStatus::Recording) {
+    usedDuringCapture_ = true;
+  }
   errorIfCapturingNonCapturableXCCL(capture_status);
 
   bool batchP2P = xcclActiveGroupCounter_ > 0;
