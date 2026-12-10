@@ -1,11 +1,11 @@
 ---
 name: issue-handler
 description: >
-  Use when asked to fix a GitHub issue end-to-end, run the agent pipeline
-  on an issue, or process an `agent:active` / batch tracking issue.
-  Orchestrates the full pipeline: `issue-triage` → reproduce → root-cause
-  → implement → verify → report (loading stage references from
-  `references/{reproduce,root-cause,implement,verify}.md`). Handles
+  Use when asked to fix or triage a GitHub issue end-to-end, run the agent
+  pipeline on an issue, or process an `agent:active` / batch tracking issue.
+  Orchestrates the full pipeline: triage → reproduce → root-cause → implement
+  → verify → report (loading stage references from
+  `references/{triage,reproduce,root-cause,implement,verify}.md`). Handles
   single-bug issues and batch-bug issues (a parent tracking multiple
   sub-bugs — skip-list or heterogeneous — fanned out one fix branch per
   sub-bug). On re-run, prioritizes new human feedback and skips work
@@ -15,11 +15,10 @@ description: >
 # Issue Handler — End-to-End Orchestrator
 
 This is the **high-level scenario skill** for handling a single GitHub
-issue. It sequences `issue-triage` (Stage 1) and the internal stage
-references (`references/{reproduce,root-cause,implement,verify}.md`)
-into one iterative pipeline and reports the result. When you reach
-Stages 2–5, read and follow the corresponding stage reference file
-directly.
+issue. It sequences the pipeline stage references
+(`references/{triage,reproduce,root-cause,implement,verify}.md`) into one
+iterative pipeline and reports the result. When you reach Stages 1–5, read
+and follow the corresponding stage reference file directly.
 
 Every agent-produced diff is a **proposal**. This skill commits the
 staged fix onto a dedicated local branch `agent/fix-issue-<N>` (single
@@ -40,7 +39,7 @@ applies it. Stage 4 itself only stages (it never commits).
 - [Execution modes](#execution-modes)
 - [Branch naming](#branch-naming)
 - Stage 0: [Re-run gate](#stage-0--re-run-gate-first-run-vs-re-run)
-- Stage 1: [Triage](#stage-1--triage-issue-triage)
+- Stage 1: [Triage](#stage-1--triage)
 - Stage 2: [Reproduce](#stage-2--reproduce)
 - [Stage 1u: Batch-issue fan-out](#stage-1u--batch-issue-fan-out) (skip-list + heterogeneous)
 - Stage 3: [Root cause](#stage-3--root-cause)
@@ -77,9 +76,9 @@ triage → [preflight: install nightly wheel once]
 skip-list vs heterogeneous differ only in how a `NOT_REPRODUCED`
 sub-item is labeled; the loop is identical.
 
-| Stage | Skill / Reference | Purpose |
-|-------|-------------------|---------|
-| 1. Triage | `issue-triage` skill | Text-only classification: single-bug / batch-bug (+ `batch_kind`) / nonbug, `scope`, `runtime_dependencies`, preliminary verdict |
+| Stage | Reference | Purpose |
+|-------|-----------|---------|
+| 1. Triage | [references/triage.md](references/triage.md) | Text-only classification: single-bug / batch-bug (+ `batch_kind`) / nonbug, `scope`, `runtime_dependencies`, preliminary verdict |
 | 2. Reproduce | [references/reproduce.md](references/reproduce.md) | Verify the failure still reproduces against the nightly wheel (`stage=nightly`) |
 | 3. Root cause | [references/root-cause.md](references/root-cause.md) | Deep source analysis, `target_repo`, `domain`, `IMPLEMENTING`/`NEEDS_HUMAN` |
 | 4. Implement | [references/implement.md](references/implement.md) | Edit code, stage the diff (never commit) |
@@ -223,13 +222,13 @@ and are the only way to notice the failure went away. It only avoids the
 expensive Stage 3-5 rebuild+fix when both the observable failure and the
 analyzed code are unchanged.
 
-## Stage 1 — Triage (`issue-triage`)
+## Stage 1 — Triage
 
-Call `issue-triage` on the issue body + comments. It emits
-`issue_type` (`single-bug` / `batch-bug` / `nonbug`), `batch_kind`
-(`skip-list` / `heterogeneous` / `null`), `reproduction_missing`
-(`yes` / `no`), `scope`, `runtime_dependencies`, and a preliminary
-`handling` (`agent-fixable` / `needs-human`).
+Read and follow [references/triage.md](references/triage.md) on the issue body +
+comments. It emits `issue_type` (`single-bug` / `batch-bug` / `nonbug`),
+`batch_kind` (`skip-list` / `heterogeneous` / `null`), `reproduction_missing`
+(`yes` / `no`), `scope`, `runtime_dependencies`, and a preliminary `handling`
+(`agent-fixable` / `needs-human`).
 
 Branch on `issue_type` (triage already made the batch-vs-nonbug call;
 no re-detection here):
@@ -237,7 +236,7 @@ no re-detection here):
 - `nonbug` → stop the fix pipeline; skip to Stage 6 Report with
   `SKIPPED(reason=nonbug)`.
 - `single-bug` with `reproduction_missing=yes` → stop; Stage 6 Report
-  with `NEEDS_HUMAN(reason=reproduction_missing)`. `issue-triage`'s
+  with `NEEDS_HUMAN(reason=reproduction_missing)`. Stage 1 (`triage.md`)'s
   own comment already asks the reporter for a reproducer.
 - `single-bug` with `reproduction_missing=no` → continue to Stage 2.
 - `batch-bug` → **Stage 1u**, passing through `batch_kind` (the loop
@@ -250,7 +249,7 @@ no re-detection here):
 Only for the single-bug path (`issue_type=single-bug`). Read and follow
 [references/reproduce.md](references/reproduce.md) with:
 
-- `reproducer_command` — extracted by `issue-triage` from the issue
+- `reproducer_command` — extracted by Stage 1 (`triage.md`) from the issue
   body.
 - `stage=nightly` — reproduce against the nightly wheel.
 - `ci_repo` — inferred from repo (`torch-xpu-ops` for issues on
@@ -281,7 +280,7 @@ parent lists several sub-items; run the single-bug pipeline on each
 back on the parent. "Fix what you can" — a sub-item that can't be fixed
 is marked and the batch continues.
 
-Entered for `issue_type=batch-bug`. `issue-triage` already set
+Entered for `issue_type=batch-bug`. Stage 1 (`triage.md`) already set
 `batch_kind`; the two kinds share the entire loop and differ only in how
 a **`NOT_REPRODUCED`** sub-item is labeled (see step 2 below):
 

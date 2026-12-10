@@ -1,31 +1,23 @@
----
-name: issue-triage
-description: >
-  Shallow, text-only triage of a GitHub issue on pytorch or torch-xpu-ops.
-  Classifies the issue and returns a report (markdown table + JSON) for
-  the caller to act on. Read-only; the skill itself does not comment on
-  or label the issue.
----
-
 # Issue Triage — Shallow Classification & Handling Decision
 
-Text-only triage. Reads the issue title, body, and labels. Does NOT read
-source code, does NOT run tests, does NOT open PRs, does NOT modify the
-issue in any way (no comments, no labels, no body edits).
+Stage 1 reference for `issue-handler` (also invoked directly by
+`@torchxpubot triage`). Text-only triage. Reads the issue title, body, and
+labels. Does NOT read source code, does NOT run tests, does NOT open PRs,
+does NOT modify the issue in any way (no comments, no labels, no body edits).
 
 Produces a single **report** returned to the caller, containing:
 
 1. A markdown table with the classification fields.
 2. A JSON summary with the same fields as structured data.
 
-The caller (a bot job, an orchestrator skill, or a human) decides what to
-do with the report: post it as a comment, apply labels, feed it into a
-larger pipeline, or just read it.
+The caller (a bot job, the `issue-handler` orchestrator, or a human) decides
+what to do with the report: post it as a comment, apply labels, feed it into
+a larger pipeline, or just read it.
 
 `Handling` (agent-fixable vs needs-human) is derived from the other
 signals — see "Step 5" below. Deep root-cause analysis and any override
-of this decision happens later in a downstream skill (out of scope for
-this skill).
+of this decision happens later in Stage 3 ([root-cause.md](root-cause.md))
+(out of scope for this stage).
 
 ## Inputs
 
@@ -187,7 +179,7 @@ caller would paste as a comment:
 
 **Reason:** <one-line, only when handling=needs-human>
 
-*Automated by issue-triage.*
+*Automated by issue-handler (triage).*
 ```
 
 Each `Value` cell above lists the allowed choices; emit exactly one of

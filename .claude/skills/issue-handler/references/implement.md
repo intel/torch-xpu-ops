@@ -243,7 +243,7 @@ each other.
 Return to the orchestrator a report (markdown block plus JSON block).
 This stage does not commit, push, or open PRs — the caller consumes
 stdout and decides what to do, per the pattern established by
-`issue-triage`, Stage 2 (`reproduce.md`), and Stage 3 (`root-cause.md`).
+Stages 1–3 (`triage.md`, `reproduce.md`, `root-cause.md`).
 
 Include the `<!-- agent:implement -->` marker on the first line of the
 markdown block so a downstream caller can locate its own previous

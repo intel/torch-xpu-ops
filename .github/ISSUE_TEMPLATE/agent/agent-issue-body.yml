@@ -1,5 +1,5 @@
-# The issue-handler orchestrator (and its stage references: reproduce,
-# root-cause, implement, verify) plus issue-triage fill this
+# The issue-handler orchestrator and its stage references (triage,
+# reproduce, root-cause, implement, verify) fill this
 # template directly. Placeholders use Python str.format()
 # syntax: {field_name}. The HTML comment markers (<!-- agent:* -->) are the
 # backward-compatible status/log anchors the legacy Python pipeline used; keep

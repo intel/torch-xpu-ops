@@ -205,8 +205,8 @@ spin lint 2>&1 | tail -40
 
 Return to the orchestrator a report (markdown block plus JSON block).
 This stage does not commit or push — the caller consumes stdout and
-decides what to do, per the pattern established by `issue-triage` and
-Stages 2–4 (`reproduce.md`, `root-cause.md`, `implement.md`).
+decides what to do, per the pattern established by Stages 1–4
+(`triage.md`, `reproduce.md`, `root-cause.md`, `implement.md`).
 
 Include the `<!-- agent:verify -->` marker on the first line of the
 markdown block so a downstream caller can locate its own previous

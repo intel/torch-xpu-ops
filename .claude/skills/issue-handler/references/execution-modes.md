@@ -1,7 +1,7 @@
 # Execution Modes (shared reference)
 
-Shared contract for the `issue-handler` orchestrator, `issue-triage`,
-and `issue-handler`'s stage references ([reproduce.md](reproduce.md),
+Shared contract for the `issue-handler` orchestrator and its stage
+references ([triage.md](triage.md), [reproduce.md](reproduce.md),
 [root-cause.md](root-cause.md), [implement.md](implement.md),
 [verify.md](verify.md)). Every stage that reports results or
 touches a GitHub issue follows the mode rules below. Decide the mode
@@ -172,10 +172,10 @@ markers are sub-headings within that one comment.
 
 Blocks in append order:
 
-| Block within the session comment | `<summary>` title | Producing stage / skill |
+| Block within the session comment | `<summary>` title | Producing stage |
 |---|---|---|
 | `<!-- agent:session -->` | expanded, no `<details>` | `issue-handler` (Stage 1 intro line) |
-| `<!-- agent:triage -->` | `Issue Triage` | `issue-triage` |
+| `<!-- agent:triage -->` | `Issue Triage` | `issue-handler` Stage 1 ([triage.md](triage.md)) |
 | `<!-- agent:reproduce -->` | `Reproduce` | `issue-handler` Stage 2 ([reproduce.md](reproduce.md)) |
 | `<!-- agent:root-cause -->` | `Root Cause` | `issue-handler` Stage 3 ([root-cause.md](root-cause.md)) |
 | `<!-- agent:implement -->` | `Implement Result` | `issue-handler` Stage 4 ([implement.md](implement.md)) (diff, not prose) |
@@ -189,7 +189,7 @@ two collapsed directly — templates in `SKILL.md`, sign-off included.
 
 ### 4. Canonical section headings
 
-The `issue-triage` skill lays out the skeleton headings; their
+Stage 1 (`triage.md`) lays out the skeleton headings; their
 content is filled across later stages. Bug issues use exactly:
 `Description, Reproducer, Error Log, Environment, Test Info, Root
 Cause Analysis, Proposed Fix Strategy, Target Repository,
@@ -200,7 +200,7 @@ Objective, Current Status`.
 
 ## Per-stage ownership summary
 
-- **Stage 1** (`issue-triage`) owns: the `<!-- agent:triage -->`
+- **Stage 1** (`triage.md`) owns: the `<!-- agent:triage -->`
   report block (returned to the orchestrator, which fills the session
   comment with it); the `agent:status:DISCOVERED → TRIAGING`
   transition; section-heading skeleton.

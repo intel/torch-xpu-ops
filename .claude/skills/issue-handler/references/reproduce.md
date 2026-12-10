@@ -24,8 +24,8 @@ the result.
   "## Preflight" below. Non-`NO_REPRODUCER` verdicts come from the
   Stage 1/2/3 execution flow.
 
-  Providers (set by the orchestrator, not this skill):
-  - **Issue body** — extracted by `issue-triage` from the reproducer section
+  Providers (set by the orchestrator, not this stage):
+  - **Issue body** — extracted by Stage 1 ([triage.md](triage.md)) from the reproducer section
     (via `issue-handler`).
   - **CI failure log** — the failing pytest node id from the nightly CI report,
     passed through as a batch sub-item.
@@ -60,7 +60,7 @@ execution.
 `NO_REPRODUCER(reason=no_command)`. Stop.
 
 If the input is a stack trace without a command, the orchestrator should
-not call this skill in the first place (that is `issue-triage`'s
+not enter this stage in the first place (that is Stage 1 (`triage.md`)'s
 `reproduction_missing=yes` case); if it slips through, this check
 catches it.
 

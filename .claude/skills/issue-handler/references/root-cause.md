@@ -9,7 +9,7 @@ tracked files, or push anything to any remote. After returning
 
 ## Contents
 
-- [Scope vs `issue-triage`](#scope-vs-issue-triage)
+- [Scope vs Stage 1 (`triage.md`)](#scope-vs-stage-1-triagemd)
 - [Inputs](#inputs)
 - [Untrusted inputs](#untrusted-inputs)
 - [Your task](#your-task)
@@ -24,12 +24,12 @@ tracked files, or push anything to any remote. After returning
 - [Output](#output)
 - [HARD RULES](#hard-rules)
 
-## Scope vs `issue-triage`
+## Scope vs Stage 1 (`triage.md`)
 
-`issue-triage` and Stage 3 (`root-cause.md`) both "classify", but at different
-depths and on different inputs:
+Stage 1 ([triage.md](triage.md)) and Stage 3 (`root-cause.md`) both "classify",
+but at different depths and on different inputs:
 
-- **`issue-triage`** — cheap text-only classification of the raw GitHub
+- **Stage 1 (`triage.md`)** — cheap text-only classification of the raw GitHub
   issue (single-bug / batch-bug / nonbug), initial `scope` estimate,
   `runtime_dependencies`, and a preliminary `verdict` (agent-fixable /
   NEEDS_HUMAN). No source access, no root-cause analysis. Runs first on
@@ -37,10 +37,10 @@ depths and on different inputs:
 - **Stage 3 (`root-cause.md`)** (this stage) — deep root-cause analysis on a
   confirmed failure: reads source, cross-references upstream, decides
   final `target_repo`, `domain`, and `IMPLEMENTING`/`NEEDS_HUMAN`. Has
-  authority to override `issue-triage`'s initial `scope`/`verdict`
+  authority to override Stage 1 (`triage.md`)'s initial `scope`/`verdict`
   after seeing the code. Runs on a single failure — either a
   `single-bug` issue, or one sub-item of a `batch-bug` — after
-  `issue-triage` says the failure is a bug with verdict `agent-fixable`
+  Stage 1 (`triage.md`) says the failure is a bug with verdict `agent-fixable`
   **and** Stage 2 ([reproduce.md](reproduce.md)) produces a result. Also entered directly for a
   batch sub-item that arrived as a bare node id, with no issue body to
   triage.
@@ -52,7 +52,7 @@ depths and on different inputs:
 - If a runnable test command is available, the orchestrator should
   have already run Stage 2 ([reproduce.md](reproduce.md)) before entering this stage. Do NOT
   run tests yourself.
-- Optional hints from `issue-triage` (when called via `issue-handler`):
+- Optional hints from Stage 1 (`triage.md`) (when run via `issue-handler`):
   - `preliminary_scope` — `"pytorch" | "torch-xpu-ops" | "both" |
     "unclear"`. Treat as a hint; verify against source. `"unclear"` is
     the common case, do not treat it as suspicious. `"both"` requires
@@ -331,7 +331,7 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
   belongs in the backend repo (e.g. **torch-xpu-ops**).
 
 **Cross-repo (`preliminary_scope == "both"`) handling.** When
-`issue-triage` flagged the scope as `"both"`, decide whether the fix
+Stage 1 (`triage.md`) flagged the scope as `"both"`, decide whether the fix
 can be isolated to a single repo:
 
 - If source inspection shows one repo alone suffices (the other's
@@ -411,9 +411,9 @@ If any check fails, revise before emitting.
 ## Output
 
 Return to the orchestrator a report (a markdown block plus a JSON
-block). The skill does not post comments, apply labels, or modify
+block). This stage does not post comments, apply labels, or modify
 the issue — the caller consumes stdout and handles side effects, per
-the pattern established by `issue-triage`.
+the pattern established by Stage 1 (`triage.md`).
 
 Include the `<!-- agent:root-cause -->` marker on the first line of
 the markdown block so a downstream caller can locate its own previous
