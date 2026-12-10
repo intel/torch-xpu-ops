@@ -450,5 +450,5 @@ jobs:
           find transformers/logs -name "environment-*.md" | xargs sed -i '/ZE_AFFINITY_MASK/d'
           # Shards may land on runners with different kernels; show the differences without failing
           for f in $(find transformers/logs -name "environment-*.md"); do
-             diff $f $first_md || true
+             diff "$f" "$first_md" || true
           done
