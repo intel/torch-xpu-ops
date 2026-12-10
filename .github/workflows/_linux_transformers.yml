@@ -389,7 +389,7 @@ jobs:
       - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
-          # The baseline of check-transformers.py as `class::test [flaky]` lines.
+          # The baseline of check-transformers.py as `class::test [flaky] [link]` lines.
           python - <<'EOF' > known_failures.txt
           import ast
           tree = ast.parse(open("torch-xpu-ops/.github/scripts/check-transformers.py").read())
@@ -397,7 +397,9 @@ jobs:
                        and any(getattr(t, "id", "") == "failing_cases" for t in n.targets))
           for cls, tests in cases.items():
               for name, meta in (tests or {}).items():
-                  print(f"{cls}::{name}{' flaky' if (meta or {}).get('flaky') else ''}")
+                  meta = meta or {}
+                  print(" ".join(filter(None, [f"{cls}::{name}", "flaky" if meta.get("flaky") else "",
+                                               meta.get("link", "")])))
           EOF
           # New failures already fail their tests shard; here they only go into the report.
           python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \

@@ -189,7 +189,8 @@ jobs:
           #   config for muellerzr/dummy, but the Hub API now returns `config: {}` instead of null
           pattern="not test_profiler and not test_gated and not test_dispatch_model_tied_weights_memory_with_nested_offload_cpu"
           pattern+=" and not test_invalid_model_name_transformers"
-          # loadfile: test_load_states_* resume from checkpoints that earlier tests of the same class wrote
+          # PYTEST_ADDOPTS (detect-devices.sh) runs xdist with --dist worksteal, which splits a class across
+          # workers; test_load_states_* resume from checkpoints that earlier tests of the same class wrote
           cmd=(python -m pytest --dist loadfile --junitxml=reports/accelerate.xml -k "$pattern" tests/)
           {
             echo "### Running"
