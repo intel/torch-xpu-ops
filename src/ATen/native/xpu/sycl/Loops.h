@@ -706,7 +706,7 @@ static inline void launch_strided_binary(
   using kernel_name =
       StridedElementwiseKernel<vec_size, false, func_t, in_calc_t>;
   const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
-  getCurrentSYCLQueue().submit([&](sycl::handler& handler) {
+  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
     handler.parallel_for<kernel_name>(range, [=](sycl::nd_item<1> item) {
       const int64_t index =
           int64_t(item.get_group(0)) * work_group_size + item.get_local_id(0);
