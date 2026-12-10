@@ -84,6 +84,28 @@ class TestMaxPool2dBwd(TestCase):
 
 
 class TestMaxPool2dLayouts(TestCase):
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("height,width", [(16, 16), (17, 16), (16, 17), (17, 17)])
+    def test_ceil_trailing_windows(self, device, dtype, height, width):
+        shape = (2, 32, height, width)
+        cpu = torch.randint(-4, 5, shape).to(dtype)
+        input = cpu.to(device=device, memory_format=torch.channels_last)
+        args = ([2, 2], [2, 2], [0, 0], [1, 1], True)
+        expected, indices = aten.max_pool2d_with_indices(cpu.float(), *args)
+        actual, actual_indices = aten.max_pool2d_with_indices(input, *args)
+        self.assertEqual(actual.cpu(), expected.to(dtype), atol=0, rtol=0)
+        self.assertEqual(actual_indices.cpu(), indices)
+        grad = torch.randint(-2, 3, expected.shape).to(dtype)
+        backward = aten.max_pool2d_with_indices_backward
+        expected_grad = backward(grad.float(), cpu.float(), *args, indices)
+        actual_grad = backward(
+            grad.to(device=device, memory_format=torch.channels_last),
+            input,
+            *args,
+            actual_indices.contiguous(),
+        )
+        self.assertEqual(actual_grad.cpu(), expected_grad.to(dtype), atol=0, rtol=0)
+
     @dtypes(torch.float16)
     @parametrize("pattern", ["ties", "nan", "infinity"])
     @parametrize(

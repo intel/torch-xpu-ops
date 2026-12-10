@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <ATen/native/Pool.h>
 #include <ATen/native/xpu/sycl/MaxPool2dOrdinaryKernels.h>
 
 #ifdef __linux__
@@ -44,6 +45,23 @@ inline bool parameters(
            (K == 3 && (P == 0 || P == 1)))) ||
       (S == 1 && (K == 3 || K == 5 || K == 9 || K == 13) && P == K / 2);
 }
+inline bool supports_output_shape(
+    const Tensor& input,
+    const Tensor& output,
+    int kernel,
+    int stride,
+    int padding,
+    bool ceil_mode) {
+  if (!ceil_mode || stride == 1)
+    return true;
+  for (int dim : {-2, -1}) {
+    if (output.size(dim) !=
+        pooling_output_shape<int64_t>(
+            input.size(dim), kernel, padding, stride, 1, false))
+      return false;
+  }
+  return true;
+}
 inline bool forward(
     const at::Tensor& x,
     const at::Tensor& v,
@@ -51,12 +69,14 @@ inline bool forward(
     at::IntArrayRef k,
     at::IntArrayRef s,
     at::IntArrayRef p,
-    at::IntArrayRef d) {
+    at::IntArrayRef d,
+    bool ceil_mode) {
   int K, S, P;
   if ((x.dim() != 4 && x.dim() != 3) || x.scalar_type() != at::kHalf ||
       v.scalar_type() != at::kHalf || idx.scalar_type() != at::kLong ||
       !x.numel() || !v.numel() || x.numel() > INT_MAX || v.numel() > INT_MAX ||
-      idx.sizes() != v.sizes() || !parameters(k, s, p, d, K, S, P))
+      idx.sizes() != v.sizes() || !parameters(k, s, p, d, K, S, P) ||
+      !supports_output_shape(x, v, K, S, P, ceil_mode))
     return false;
   if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 4 ||
       reinterpret_cast<uintptr_t>(v.data_ptr()) % 4 ||
@@ -130,14 +150,16 @@ inline bool backward(
     at::IntArrayRef k,
     at::IntArrayRef s,
     at::IntArrayRef p,
-    at::IntArrayRef d) {
+    at::IntArrayRef d,
+    bool ceil_mode) {
   int K, S, P;
   if (x.dim() != 4 || v.dim() != 4 || idx.dim() != 4 ||
       (x.scalar_type() != at::kHalf && x.scalar_type() != at::kBFloat16) ||
       v.scalar_type() != x.scalar_type() ||
       out.scalar_type() != x.scalar_type() || idx.scalar_type() != at::kLong ||
       !x.numel() || !v.numel() || x.numel() > INT_MAX || v.numel() > INT_MAX ||
-      !parameters(k, s, p, d, K, S, P) || K > 3 || K < 2)
+      !parameters(k, s, p, d, K, S, P) || K > 3 || K < 2 ||
+      !supports_output_shape(x, v, K, S, P, ceil_mode))
     return false;
   int64_t C = x.size(1), H = x.size(2), W = x.size(3), OH = v.size(2),
           OW = v.size(3), CS = v.stride(3);

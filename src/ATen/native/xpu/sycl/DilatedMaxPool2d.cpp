@@ -965,7 +965,14 @@ void max_pool2d_with_indices_kernel(
   }
 
   if (max_pool_optimized::forward(
-          input_, output, indices, kernel_size, stride, padding, dilation)) {
+          input_,
+          output,
+          indices,
+          kernel_size,
+          stride,
+          padding,
+          dilation,
+          ceil_mode)) {
     return;
   }
 
@@ -1141,7 +1148,8 @@ void max_pool2d_with_indices_backward_kernel(
           kernel_size,
           stride,
           padding,
-          dilation)) {
+          dilation,
+          ceil_mode)) {
     return;
   }
 

@@ -101,8 +101,9 @@ struct PackedForward {
 
 template <bool ChannelsLast>
 void packed_forward(const Tensor& x, const Tensor& v, const Tensor& idx) {
-  at::xpu::getCurrentSYCLQueue().parallel_for(
+  sycl_kernel_submit(
       sycl::range<1>(v.numel() / 2),
+      at::xpu::getCurrentSYCLQueue(),
       PackedForward<ChannelsLast>{
           reinterpret_cast<const sycl::half*>(x.const_data_ptr<Half>()),
           reinterpret_cast<uint32_t*>(v.mutable_data_ptr<Half>()),
@@ -132,17 +133,22 @@ struct WindowPair {
 };
 
 template <int K>
-struct LargeForward {
+struct LargeForward : __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int side = 16;
   static constexpr int lanes = 64 / sizeof(uint32_t);
   static constexpr int group = side * lanes;
+  static constexpr int entries = side * group;
   using Pair = memory::aligned_vector<sycl::half, 2>;
   using Indices = memory::aligned_vector<int64_t, 2>;
   const Pair* input;
   Pair* output;
   Indices* indices;
   int width, height, pairs;
-  sycl::local_accessor<WindowPair, 1> horizontal;
+  sycl::local_accessor<WindowPair, 1> horizontal{};
+
+  void sycl_ker_config_convention(sycl::handler& handler) {
+    horizontal = sycl::local_accessor<WindowPair, 1>(entries, handler);
+  }
 
   template <typename Store>
   static void scan(const WindowPair (&line)[side], Store store) {
@@ -214,40 +220,40 @@ template <int K>
 inline bool large_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
   using Kernel = LargeForward<K>;
   const int pairs = x.size(1) / 2;
-  constexpr int entries = Kernel::side * Kernel::group;
   if (x.size(2) > Kernel::side || x.size(3) > Kernel::side ||
       pairs % Kernel::lanes ||
-      !can_launch(Kernel::group, 0, entries * sizeof(WindowPair)))
+      !can_launch(Kernel::group, 0, Kernel::entries * sizeof(WindowPair)))
     return false;
-  at::xpu::getCurrentSYCLQueue().submit([&](sycl::handler& handler) {
-    sycl::local_accessor<WindowPair, 1> horizontal(entries, handler);
-    handler.parallel_for(
-        sycl::nd_range<1>(
-            x.size(0) * (pairs / Kernel::lanes) * Kernel::group, Kernel::group),
-        Kernel{
-            reinterpret_cast<const typename Kernel::Pair*>(
-                x.const_data_ptr<Half>()),
-            reinterpret_cast<typename Kernel::Pair*>(
-                v.mutable_data_ptr<Half>()),
-            reinterpret_cast<typename Kernel::Indices*>(
-                idx.mutable_data_ptr<int64_t>()),
-            int(x.size(3)),
-            int(x.size(2)),
-            pairs,
-            horizontal});
-  });
+  sycl_kernel_submit(
+      x.size(0) * (pairs / Kernel::lanes) * Kernel::group,
+      Kernel::group,
+      at::xpu::getCurrentSYCLQueue(),
+      Kernel{
+          {},
+          reinterpret_cast<const typename Kernel::Pair*>(
+              x.const_data_ptr<Half>()),
+          reinterpret_cast<typename Kernel::Pair*>(v.mutable_data_ptr<Half>()),
+          reinterpret_cast<typename Kernel::Indices*>(
+              idx.mutable_data_ptr<int64_t>()),
+          int(x.size(3)),
+          int(x.size(2)),
+          pairs});
   return true;
 }
 
 template <typename scalar_t, int K, int P>
-struct BlockBackward {
+struct BlockBackward : __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr int CB = 64, XB = 8;
+  static constexpr int entries = (K == 2 ? XB : 2 * (XB + 1)) * (CB + 1);
   const uint32_t* go;
   const int64_t* idx;
   uint32_t* gi;
   int H, W, OH, OW, C, CS, XT, YT, CT;
   at::detail::IntDivider<uint32_t> dct, dxt, dyt;
-  sycl::local_accessor<int, 1> li;
+  sycl::local_accessor<int, 1> li{};
+  void sycl_ker_config_convention(sycl::handler& handler) {
+    li = sycl::local_accessor<int, 1>(entries, handler);
+  }
   void operator()(sycl::nd_item<1> it) const {
     uint32_t g = it.get_group(0), tmp = dct.div(g);
     int cb = (g - tmp * CT) * CB;
@@ -343,35 +349,33 @@ bool block_launch(
     const at::Tensor& out) {
   using Kernel = BlockBackward<scalar_t, K, P>;
   constexpr int CB = Kernel::CB, XB = Kernel::XB;
-  constexpr int entries = (K == 2 ? XB : 2 * (XB + 1)) * (CB + 1);
-  if (!can_launch(256, 0, entries * sizeof(int)))
+  if (!can_launch(256, 0, Kernel::entries * sizeof(int)))
     return false;
   int H = x.size(2), W = x.size(3), C = x.size(1) / 2, OH = v.size(2),
       OW = v.size(3), XT = (W + 2 * XB - 1) / (2 * XB), YT = (H + 1) / 2,
       CT = (C * 2 + CB - 1) / CB;
   auto& q = c10::xpu::getCurrentXPUStream().queue();
-  q.submit([&](sycl::handler& h) {
-    sycl::local_accessor<int, 1> li(entries, h);
-    h.parallel_for(
-        sycl::nd_range<1>(x.size(0) * XT * YT * CT * 256, 256),
-        Kernel{
-            (const uint32_t*)v.data_ptr(),
-            idx.data_ptr<int64_t>(),
-            (uint32_t*)out.data_ptr(),
-            H,
-            W,
-            OH,
-            OW,
-            C,
-            int(v.stride(3) / 2),
-            XT,
-            YT,
-            CT,
-            at::detail::IntDivider<uint32_t>(CT),
-            at::detail::IntDivider<uint32_t>(XT),
-            at::detail::IntDivider<uint32_t>(YT),
-            li});
-  });
+  sycl_kernel_submit(
+      x.size(0) * XT * YT * CT * 256,
+      256,
+      q,
+      Kernel{
+          {},
+          (const uint32_t*)v.data_ptr(),
+          idx.data_ptr<int64_t>(),
+          (uint32_t*)out.data_ptr(),
+          H,
+          W,
+          OH,
+          OW,
+          C,
+          int(v.stride(3) / 2),
+          XT,
+          YT,
+          CT,
+          at::detail::IntDivider<uint32_t>(CT),
+          at::detail::IntDivider<uint32_t>(XT),
+          at::detail::IntDivider<uint32_t>(YT)});
   return true;
 }
 

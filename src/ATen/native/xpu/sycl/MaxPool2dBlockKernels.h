@@ -312,26 +312,26 @@ void nonoverlap_launch(
     const Tensor& out) {
   const int C = x.size(1), CT = (C + 31) / 32, XT = (v.size(3) + 3) / 4,
             count = x.size(0) * v.size(2) * CT * XT;
-  c10::xpu::getCurrentXPUStream()
-      .queue()
-      .parallel_for<BackwardNonoverlap<scalar_t>>(
-          sycl::nd_range<1>(int64_t(count) * 16, 16),
-          BackwardNonoverlap<scalar_t>{
-              reinterpret_cast<const uint64_t*>(idx.data_ptr()),
-              reinterpret_cast<const uint32_t*>(v.data_ptr()),
-              reinterpret_cast<uint32_t*>(out.data_ptr()),
-              int(x.size(2)),
-              int(x.size(3)),
-              int(v.size(2)),
-              int(v.size(3)),
-              C,
-              int(v.stride(3)),
-              CT,
-              XT,
-              count,
-              at::detail::IntDivider<uint32_t>(CT),
-              at::detail::IntDivider<uint32_t>(XT),
-              at::detail::IntDivider<uint32_t>(v.size(2))});
+  sycl_kernel_submit(
+      int64_t(count) * 16,
+      16,
+      c10::xpu::getCurrentXPUStream().queue(),
+      BackwardNonoverlap<scalar_t>{
+          reinterpret_cast<const uint64_t*>(idx.data_ptr()),
+          reinterpret_cast<const uint32_t*>(v.data_ptr()),
+          reinterpret_cast<uint32_t*>(out.data_ptr()),
+          int(x.size(2)),
+          int(x.size(3)),
+          int(v.size(2)),
+          int(v.size(3)),
+          C,
+          int(v.stride(3)),
+          CT,
+          XT,
+          count,
+          at::detail::IntDivider<uint32_t>(CT),
+          at::detail::IntDivider<uint32_t>(XT),
+          at::detail::IntDivider<uint32_t>(v.size(2))});
 }
 template <typename scalar_t, int K, int P, bool WholeRow = false>
 struct BackwardTile {
@@ -484,11 +484,11 @@ bool backward_tile_impl(
   auto& queue = at::xpu::getCurrentSYCLQueue();
   if (!has_block_image<Kernel, 16>(queue))
     return false;
-  queue.parallel_for<Kernel>(
-      sycl::nd_range<3>(
-          sycl::range<3>(x.size(0), YT, int64_t(CT) * XT * 16),
-          sycl::range<3>(1, 1, 16)),
-      BackwardTile<scalar_t, K, P, WholeRow>{
+  sycl_kernel_submit(
+      sycl::range<3>(x.size(0), YT, int64_t(CT) * XT * 16),
+      sycl::range<3>(1, 1, 16),
+      queue,
+      Kernel{
           reinterpret_cast<const uint64_t*>(idx.data_ptr()),
           reinterpret_cast<const uint32_t*>(v.data_ptr()),
           reinterpret_cast<uint32_t*>(out.data_ptr()),
@@ -636,8 +636,10 @@ bool compact_backward_launch(
   auto tmp = at::empty({x.size(0) * HW * CP}, v.options().dtype(at::kByte));
   if (!aligned_base(tmp))
     return false;
-  q.parallel_for<CompactIndex>(
-      sycl::nd_range<1>((int64_t(count) + 7) / 8 * 128, 128),
+  sycl_kernel_submit(
+      (int64_t(count) + 7) / 8 * 128,
+      128,
+      q,
       CompactIndex{
           reinterpret_cast<const uint64_t*>(idx.data_ptr()),
           reinterpret_cast<uint16_t*>(tmp.data_ptr()),
@@ -649,8 +651,10 @@ bool compact_backward_launch(
           at::detail::IntDivider<uint32_t>((C + 31) / 32),
           at::detail::IntDivider<uint32_t>((HW + 3) / 4)});
   const int total = x.size(0) * ((H + 1) / 2) * ((W + 1) / 2) * (C / 8);
-  q.parallel_for<CompactBackward<scalar_t>>(
-      sycl::nd_range<1>((int64_t(total) + 255) / 256 * 256, 256),
+  sycl_kernel_submit(
+      (int64_t(total) + 255) / 256 * 256,
+      256,
+      q,
       CompactBackward<scalar_t>{
           reinterpret_cast<const memory::aligned_vector<scalar_t, 8>*>(
               v.data_ptr()),

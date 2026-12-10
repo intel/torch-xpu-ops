@@ -14,6 +14,7 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <comm/SYCLContext.h>
+#include <comm/SYCLHelpers.h>
 
 namespace at::native::xpu::max_pool_optimized {
 
@@ -126,26 +127,26 @@ void forward_tile_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
             XT = (v.size(3) + (S == 1 ? 1 : 2)) / (S == 1 ? 2 : 3);
   const int YT = (v.size(2) + (S == 1 ? 1 : 0)) / (S == 1 ? 2 : 1),
             count = x.size(0) * CT * XT * YT;
-  c10::xpu::getCurrentXPUStream()
-      .queue()
-      .parallel_for<ForwardTile<K, S, P, BlockLoad>>(
-          sycl::nd_range<1>((int64_t(count) + 7) / 8 * 128, 128),
-          ForwardTile<K, S, P, BlockLoad>{
-              reinterpret_cast<const uint32_t*>(x.data_ptr()),
-              reinterpret_cast<uint32_t*>(v.data_ptr()),
-              idx.data_ptr<int64_t>(),
-              int(x.size(2)),
-              int(x.size(3)),
-              int(v.size(2)),
-              int(v.size(3)),
-              C,
-              CT,
-              XT,
-              YT,
-              count,
-              at::detail::IntDivider<uint32_t>(CT),
-              at::detail::IntDivider<uint32_t>(XT),
-              at::detail::IntDivider<uint32_t>(YT)});
+  sycl_kernel_submit(
+      (int64_t(count) + 7) / 8 * 128,
+      128,
+      c10::xpu::getCurrentXPUStream().queue(),
+      ForwardTile<K, S, P, BlockLoad>{
+          reinterpret_cast<const uint32_t*>(x.data_ptr()),
+          reinterpret_cast<uint32_t*>(v.data_ptr()),
+          idx.data_ptr<int64_t>(),
+          int(x.size(2)),
+          int(x.size(3)),
+          int(v.size(2)),
+          int(v.size(3)),
+          C,
+          CT,
+          XT,
+          YT,
+          count,
+          at::detail::IntDivider<uint32_t>(CT),
+          at::detail::IntDivider<uint32_t>(XT),
+          at::detail::IntDivider<uint32_t>(YT)});
 }
 
 } // namespace at::native::xpu::max_pool_optimized
