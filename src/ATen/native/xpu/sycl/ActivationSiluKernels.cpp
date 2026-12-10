@@ -13,7 +13,6 @@
 #include <ATen/native/Activation.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/util/complex.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <comm/XPUMathCompat.h>

@@ -9,7 +9,8 @@
  */
 
 #pragma once
-#include <comm/xpu_aten.h>
+
+#include <ATen/native/TensorIterator.h>
 
 namespace at::native::xpu {
 

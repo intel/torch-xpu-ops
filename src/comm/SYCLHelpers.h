@@ -297,25 +297,8 @@ static inline void sycl_kernel_submit(
     int64_t global_range,
     int64_t local_range,
     ::sycl::queue q,
-    int slm_sz,
+    size_t slm_sz,
     Kargs... args) {
-#if defined(SYCL_COMPILER_VERSION) && SYCL_COMPILER_VERSION < 20260100
-  sycl::context ctxt = q.get_context();
-  auto exe_bndl =
-      syclexp::get_kernel_bundle<kptr, sycl::bundle_state::executable>(ctxt);
-  sycl::kernel ker = exe_bndl.template ext_oneapi_get_kernel<kptr>();
-  if (slm_sz != 0) {
-    syclexp::launch_config cfg{
-        ::sycl::nd_range<1>(
-            ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
-        syclexp::properties{syclexp::work_group_scratch_size(slm_sz)}};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  } else {
-    syclexp::launch_config cfg{::sycl::nd_range<1>(
-        ::sycl::range<1>(global_range), ::sycl::range<1>(local_range))};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  }
-#else
   if (slm_sz != 0) {
     syclexp::launch_config cfg{
         ::sycl::nd_range<1>(
@@ -331,7 +314,6 @@ static inline void sycl_kernel_submit(
         syclexp::kernel_function<kptr>,
         args...);
   }
-#endif
 }
 
 // TODO: unify and remove the if-else for slm_sz
@@ -340,25 +322,8 @@ static inline void sycl_kernel_submit(
     ::sycl::range<dim> global_range,
     ::sycl::range<dim> local_range,
     ::sycl::queue q,
-    int slm_sz,
+    size_t slm_sz,
     Kargs... args) {
-#if defined(SYCL_COMPILER_VERSION) && SYCL_COMPILER_VERSION < 20260100
-  sycl::context ctxt = q.get_context();
-  auto exe_bndl =
-      syclexp::get_kernel_bundle<kptr, sycl::bundle_state::executable>(ctxt);
-  sycl::kernel ker = exe_bndl.template ext_oneapi_get_kernel<kptr>();
-  if (slm_sz != 0) {
-    syclexp::launch_config cfg{
-        ::sycl::nd_range<dim>(
-            ::sycl::range<dim>(global_range), ::sycl::range<dim>(local_range)),
-        syclexp::properties{syclexp::work_group_scratch_size(slm_sz)}};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  } else {
-    syclexp::launch_config cfg{::sycl::nd_range<dim>(
-        ::sycl::range<dim>(global_range), ::sycl::range<dim>(local_range))};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  }
-#else
   if (slm_sz != 0) {
     syclexp::launch_config cfg{
         ::sycl::nd_range<dim>(global_range, local_range),
@@ -372,7 +337,6 @@ static inline void sycl_kernel_submit(
         syclexp::kernel_function<kptr>,
         args...);
   }
-#endif
 }
 
 #ifdef __SYCL_DEVICE_ONLY__

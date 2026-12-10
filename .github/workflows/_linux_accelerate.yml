@@ -22,12 +22,12 @@ on:
         required: false
         type: string
         default: ''
-        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.json
+        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.yaml
       runner:
-        required: true
+        required: false
         type: string
-        default: 'pvc'
-        description: Runner label
+        default: ''
+        description: Runner label. Empty uses runner_ut of .github/ci-config/defaults.yaml
       accelerate:
         required: false
         type: string
@@ -53,14 +53,35 @@ env:
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
 
 jobs:
-  tests:
-    runs-on: ${{ inputs.runner != '' && inputs.runner || 'pvc' }}
+  config:
     if: >-
-      github.event.pull_request.draft == false
-      && !contains(github.event.pull_request.labels.*.name, 'disable_all')
-      && !contains(github.event.pull_request.labels.*.name, 'disable_accelerate')
+      github.repository_owner == 'intel'
+      && (github.event_name != 'pull_request'
+          || (!github.event.pull_request.draft
+              && !contains(github.event.pull_request.labels.*.name, 'disable_all')
+              && !contains(github.event.pull_request.labels.*.name, 'disable_accelerate')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.runner.outputs.ut }}
+      image: ${{ steps.runner.outputs.ut_image }}
+    steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      - name: Select runner and image
+        id: runner
+        uses: ./.github/actions/ci-config
+        with:
+          runner: ${{ inputs.runner }}
+
+  tests:
+    needs: config
+    runs-on: ${{ needs.config.outputs.runner }}
+    timeout-minutes: 120
     container:
-      image: intelgpu/ubuntu-24.04-lts2:2523.40
+      image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/mem --device=/dev/dri
@@ -78,6 +99,11 @@ jobs:
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
+      - name: Setup gcc
+        uses: ./.github/actions/ci-config
+        with:
+          python: ${{ inputs.python }}
+          setup_gcc: 'true'
       - name: Detect devices
         run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
       - name: Checkout Accelerate
@@ -108,11 +134,13 @@ jobs:
           echo "pip installed packages:"
           uv pip list | tee ${{ github.workspace }}/$WORK_DIR/tests_log/pip_list.txt
           echo "lspci gpu devices:"
-          lspci -d ::0380 | tee ${{ github.workspace }}/$WORK_DIR/tests_log/lspci_0380.txt
+          { lspci -d ::0300 || true; lspci -d ::0380 || true; } | tee ${{ github.workspace }}/$WORK_DIR/tests_log/lspci_0380.txt
           echo "GPU render nodes:"
-          cat /sys/class/drm/render*/device/device | tee ${{ github.workspace }}/$WORK_DIR/tests_log/device_IDs.txt
+          (cat /sys/class/drm/render*/device/device 2>/dev/null || true) | tee ${{ github.workspace }}/$WORK_DIR/tests_log/device_IDs.txt
           echo "xpu-smi output:"
-          xpu-smi discovery -y --json --dump -1
+          if command -v xpu-smi >/dev/null 2>&1; then
+            xpu-smi discovery --json --dump -1 2>/dev/null || xpu-smi discovery -y --json --dump -1 || true
+          fi
       - name: Sanity check installed packages
         run: |
           # Use latest pytest
@@ -171,4 +199,7 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown 1000:1000 /__w /github ./ -R
+          # Runner user's uid differs per node; /__e is its read-only externals mount.
+          if [ -e /__e ]; then
+            chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          fi

@@ -29,7 +29,8 @@ is `fix-verify`'s job); staging-only, see HARD RULES.
 
 - `triage_result` — JSON output from `fix-root-cause` (`root_cause`,
   `fix_strategy`, `target_repo`, `domain`, `analyzed_sha`).
-- `PYTORCH_DIR` — path to local PyTorch checkout.
+- `PYTORCH_DIR` — path to local PyTorch checkout (default
+  `agent_space_xpu/pytorch`).
 - `target_repo_dir` — path to the checkout that will be edited. Derived
   from `PYTORCH_DIR` and `triage_result.target_repo`:
   - `target_repo == "pytorch"` → `target_repo_dir = PYTORCH_DIR`.
@@ -85,8 +86,12 @@ If the issue is not yet triaged, run `fix-root-cause` first.
 - **Minimal changes** — fix only what's broken; every changed line must
   trace to the triage output.
 - **Stay in your repo** — see the domain reference file loaded during
-  triage (`../domain-knowledge/domain-<name>.md`, per the domain
+  triage (`../../knowledge/domain/<name>.md`, per the domain
   registry) for path conventions.
+- **Follow SYCL kernel coding rules** — when editing SYCL kernel code under
+  `src/ATen/native/xpu/`, read the "XPU (SYCL) Kernels" section of
+  [review-checklist.md](../pr-review/references/review-checklist.md) directly
+  before making edits so the patch satisfies the blocking PR review gate.
 - **Never modify unrelated files.**
 
 ### Fix strategies by category

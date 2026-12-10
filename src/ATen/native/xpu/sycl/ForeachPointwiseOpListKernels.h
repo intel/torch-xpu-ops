@@ -9,7 +9,8 @@
  */
 
 #pragma once
-#include <comm/xpu_aten.h>
+
+#include <ATen/core/Tensor.h>
 
 #include <ATen/native/xpu/sycl/ForeachPointwiseOpScalarListKernels.h>
 
