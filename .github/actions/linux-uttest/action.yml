@@ -14,7 +14,6 @@ runs:
       run: |
         which python && python -V
         uv pip list
-        rm -rf ${{ github.workspace }}/ut_log
     - name: Install pytest XPU custom plugin
       shell: bash -xe {0}
       run: |
@@ -79,7 +78,7 @@ runs:
       if: ${{ inputs.ut_name == 'skipped_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
-        export PYTEST_ADDOPTS="$(echo "${PYTEST_ADDOPTS}" | sed 's/--timeout 600/--timeout 3600/')"
+        export PYTEST_ADDOPTS="$(echo "${PYTEST_ADDOPTS}" | sed 's/--timeout 600/--timeout 1800/')"
         cd pytorch/third_party/torch-xpu-ops/test/xpu
         python run_test_with_skip.py --test-cases skipped \
           2>&1 | \
@@ -108,7 +107,7 @@ runs:
         cd pytorch/third_party/torch-xpu-ops
         # xdist (-n / --tx from detect-devices.sh) captures stdout and would drop
         # the profiler tables the cases print for manual check
-        export PYTEST_ADDOPTS="-v --timeout 3600 --timeout_method=thread"
+        export PYTEST_ADDOPTS="-v --timeout 1800 --timeout_method=thread"
         # RN50 Test (runs rn50.py, then checks its kernel events, runtime op time and .pt artifact)
         # the xpu_profiling_ prefix is what ut_results.py uses to group these reports;
         # it also fails the check when any --junitxml report listed here is missing

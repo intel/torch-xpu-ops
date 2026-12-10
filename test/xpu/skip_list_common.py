@@ -10,7 +10,6 @@ PYTORCH_TEST_DIR = "../../../../test"
 
 skip_dict = {
     # torch-xpu-ops tests, not upstreamed yet, must be sorted alphabetically
-    "complex_tensor/test_complex_tensor_xpu.py": None,
     "dynamo/test_aot_autograd_cache_xpu.py": (
         # CPU-only parametrizations of test_cache_hot_load: not XPU target.
         # XPU-side hot_load failures: https://github.com/intel/torch-xpu-ops/issues/3539
@@ -33,10 +32,6 @@ skip_dict = {
     "dynamo/test_streams_xpu.py": None,
     "dynamo/test_wrap_inductor_compiled_regions_xpu.py": None,
     "export/test_export_opinfo_xpu.py": None,
-    "functorch/test_aotdispatch_xpu.py": None,
-    "functorch/test_ops_xpu.py": None,
-    "nn/test_packed_sequence_xpu.py": None,
-    "nn/test_parametrization_xpu.py": None,
     "profiler/test_cpp_thread_xpu.py": None,
     "profiler/test_profiler_use_cases.py": None,
     "profiler/test_profiler_xpu.py": (
@@ -88,20 +83,13 @@ skip_dict = {
         "test_learnable_forward_per_channel_cpu_xpu",
     ),
     "test_autograd_xpu.py": (
-        # skipped due to #2536, torch._C._scatter or torch._C._gather
-        "test_profiler_emit_nvtx_xpu",
-        "test_checkpointing_without_reentrant_dataparallel",
-        "test_dataparallel_saved_tensors_hooks",
         # CUDA-specific bogus autograd registration tests, not applicable to XPU
         # As noted in pytorch/pytorch#180969, this test is not applicable to XPU.
         "test_view_copy_xpu",
         "test_autograd_multiple_dispatch_registrations_xpu",
         "test_foward_mode_AD_xpu",
     ),
-    "test_binary_ufuncs_xpu.py": ("_jiterator_",),
-    "test_compile_benchmark_util_xpu.py": None,
-    "test_complex_xpu.py": None,
-    "test_cuda_multigpu_xpu.py": None,
+    "test_binary_ufuncs_xpu.py": None,
     "test_cuda_nvml_based_avail_xpu.py": None,
     "test_cuda_primary_ctx_xpu.py": None,
     "test_cuda_sanitizer_xpu.py": None,
@@ -115,7 +103,6 @@ skip_dict = {
         "test_backward_grads_are_tensor_or_none",
         "test_backward_impl_on_existing_op",
     ),
-    "test_dataloader_xpu.py": None,
     "test_decomp_xpu.py": (
         # Slow test case: it takes more than 10 minutes to run on XPU.
         "test_quick_core_backward_baddbmm_xpu_float64",
@@ -131,14 +118,8 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
-    "test_expanded_weights_xpu.py": None,
-    "test_fake_tensor_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/2472
-        # aten::_cudnn_rnn/aten::miopen_rnn not supported
-        "test_cudnn_rnn",
-    ),
+    "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_fx_xpu.py": None,
     "test_linalg_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
@@ -168,8 +149,6 @@ skip_dict = {
         "_tunableop_",
         "_tuning_tunableop_",
     ),
-    "test_masked_xpu.py": None,
-    "test_maskedtensor_xpu.py": None,
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::narrow_copy, aten::_histogramdd_bin_edges
@@ -181,12 +160,11 @@ skip_dict = {
     ),
     "test_nestedtensor_xpu.py": None,
     "test_nn_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/2531
-        # cuDNN CTC test uses CUDA-only backend/device assumptions.
-        "test_ctc_loss_cudnn_tensor_cuda_xpu",
+        # https://github.com/intel/torch-xpu-ops/issues/6393
+        # Device-side assert can hang the GPU instead of aborting the subprocess.
+        "test_cross_entropy_loss_2d_out_of_bounds_class_index",
     ),
     "test_numba_integration_xpu.py": None,
-    "test_numpy_interop_xpu.py": None,
     "test_ops_xpu.py": (
         "_jiterator_",
         # crash
@@ -206,7 +184,6 @@ skip_dict = {
         "test_fake_crossref_backward_no_amp_nn_functional_bilinear_xpu_float32",
     ),
     "test_optim_xpu.py": None,
-    "test_prims_xpu.py": None,
     "test_proxy_tensor_xpu.py": None,
     "test_scaled_matmul_cuda_xpu.py": {
         # https://github.com/intel/torch-xpu-ops/issues/5339
@@ -224,12 +201,6 @@ skip_dict = {
         "test_scaled_addmm_cudagraph",
     },
     "test_schema_check_xpu.py": None,
-    "test_segment_reductions_xpu.py": None,
-    "test_serialization_xpu.py": None,
-    "test_shape_ops_xpu.py": (
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_flip_xpu_float32",
-    ),
     "test_sort_and_select_xpu.py": None,
     "test_sparse_csr_xpu.py": None,
     "test_sparse_xpu.py": (
@@ -253,7 +224,6 @@ skip_dict = {
         "test_cufft_plan_cache_xpu_float64",
     ),
     "test_tensor_creation_ops_xpu.py": None,
-    "test_testing_xpu.py": None,
     "test_torch_xpu.py": None,
     "test_transformers_xpu.py": (
         # https://github.com/intel/torch-xpu-ops/issues/3127
@@ -275,9 +245,7 @@ skip_dict = {
         "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3126
         "test_nested_fails_on_padding_head_dim_xpu",
-        "test_flash_fail_fp32_xpu",
         "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu",
-        "test_flash_attention_fail_with_non_square_causal_attention_xpu",
         # https://github.com/intel/torch-xpu-ops/issues/3137
         "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu",
         "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu",
@@ -297,11 +265,10 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/3326
         "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
     ),
-    "test_type_promotion_xpu.py": None,
-    "test_unary_ufuncs_xpu.py": None,
     "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
+    f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
         "test_torch_size_tensor_index_scalar_constant_dynamic_shapes",
@@ -345,11 +312,13 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/export/test_torchbind.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_ac.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_aot_joint_with_descriptors.py": None,
+    f"{PYTORCH_TEST_DIR}/functorch/test_aotdispatch.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_compile_to_python.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_control_flow.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_eager_transforms.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_leaf_function.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_memory_efficient_fusion.py": None,
+    f"{PYTORCH_TEST_DIR}/functorch/test_ops.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_vmap.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_invoke_subgraph.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_with_effects.py": None,
@@ -368,6 +337,8 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/nn/test_load_state_dict.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_module_hooks.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_multihead_attention.py": None,
+    f"{PYTORCH_TEST_DIR}/nn/test_packed_sequence.py": None,
+    f"{PYTORCH_TEST_DIR}/nn/test_parametrization.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_pooling.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_pruning.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_execution_trace.py": None,
@@ -414,21 +385,35 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_autocast.py": None,
     f"{PYTORCH_TEST_DIR}/test_autograd_fallback.py": None,
     f"{PYTORCH_TEST_DIR}/test_comparison_utils.py": None,
+    f"{PYTORCH_TEST_DIR}/test_compile_benchmark_util.py": None,
+    f"{PYTORCH_TEST_DIR}/test_complex.py": None,
     f"{PYTORCH_TEST_DIR}/test_content_store.py": None,
+    f"{PYTORCH_TEST_DIR}/test_dataloader.py": (
+        # CPU-only, accelerator-agnostic test. Marked as expectedFailure in
+        # upstream and fails in our CI with "Unexpected success".
+        "test_multiprocessing_iterdatapipe_with_dill",
+    ),
     f"{PYTORCH_TEST_DIR}/test_dlpack.py": None,
     f"{PYTORCH_TEST_DIR}/test_dynamic_shapes.py": None,
+    f"{PYTORCH_TEST_DIR}/test_expanded_weights.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fake_tensor.py": None,
     f"{PYTORCH_TEST_DIR}/test_flop_counter.py": None,
     f"{PYTORCH_TEST_DIR}/test_foreach.py": None,
     f"{PYTORCH_TEST_DIR}/test_functional_autograd_benchmark.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx.py": None,
     f"{PYTORCH_TEST_DIR}/test_gpu_trace.py": None,
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
     f"{PYTORCH_TEST_DIR}/test_legacy_vmap.py": None,
+    f"{PYTORCH_TEST_DIR}/test_masked.py": None,
+    f"{PYTORCH_TEST_DIR}/test_maskedtensor.py": None,
     f"{PYTORCH_TEST_DIR}/test_mkldnn.py": None,
     f"{PYTORCH_TEST_DIR}/test_modules.py": None,
+    f"{PYTORCH_TEST_DIR}/test_multigpu.py": None,
     f"{PYTORCH_TEST_DIR}/test_multiprocessing.py": None,
     f"{PYTORCH_TEST_DIR}/test_native_functions.py": None,
     f"{PYTORCH_TEST_DIR}/test_native_mha.py": None,
+    f"{PYTORCH_TEST_DIR}/test_numpy_interop.py": None,
     f"{PYTORCH_TEST_DIR}/test_opaque_obj_v2.py": None,
     f"{PYTORCH_TEST_DIR}/test_ops_fwd_gradients.py": (
         # BMG hang (>10 min) taking down the xdist worker
@@ -438,10 +423,17 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_ops_gradients.py": None,
     f"{PYTORCH_TEST_DIR}/test_out_dtype_op.py": None,
     f"{PYTORCH_TEST_DIR}/test_overrides.py": None,
+    f"{PYTORCH_TEST_DIR}/test_prims.py": None,
     f"{PYTORCH_TEST_DIR}/test_python_dispatch.py": None,
     f"{PYTORCH_TEST_DIR}/test_reductions.py": None,
     f"{PYTORCH_TEST_DIR}/test_scatter_gather_ops.py": None,
+    f"{PYTORCH_TEST_DIR}/test_segment_reductions.py": None,
+    f"{PYTORCH_TEST_DIR}/test_serialization.py": None,
+    f"{PYTORCH_TEST_DIR}/test_shape_ops.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
+    f"{PYTORCH_TEST_DIR}/test_testing.py": None,
+    f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
+    f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }

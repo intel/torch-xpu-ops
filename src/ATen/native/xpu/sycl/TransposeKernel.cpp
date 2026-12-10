@@ -13,7 +13,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
@@ -154,7 +153,7 @@ static void launch_transpose_kernel(
   sycl_kernel_submit<kernel>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       src,
       dst,

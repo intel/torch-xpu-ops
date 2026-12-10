@@ -403,8 +403,6 @@ inline void loop_scan_with_indices_kernel_func(LSConfig_ cfg_) {
 
 template <typename LSConfig, bool TrivialOffCal = false>
 static inline void launch_loop_scan(const LSConfig& cfg) {
-  auto& queue = getCurrentSYCLQueue();
-
   constexpr int64_t sg_size = 32;
   constexpr int64_t wg_size = 256;
   const int64_t group_num =
@@ -412,20 +410,23 @@ static inline void launch_loop_scan(const LSConfig& cfg) {
   sycl_kernel_submit<loop_scan_kernel_func<LSConfig, TrivialOffCal>>(
       sycl::range<1>(group_num * wg_size),
       sycl::range<1>(wg_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       cfg);
 }
 
 template <typename LSConfig, bool TrivialOffCal = false>
 static inline void launch_loop_scan_with_indices(const LSConfig& cfg) {
-  auto& queue = getCurrentSYCLQueue();
   int num_elments = cfg.wg_range_x_ * cfg.wg_range_y_ * 2;
   int slm_size = num_elments * sizeof(typename LSConfig::arg_t) +
       num_elments * sizeof(typename LSConfig::IndicesInfoType::scalar_t);
   sycl_kernel_submit<
       loop_scan_with_indices_kernel_func<LSConfig, TrivialOffCal>>(
-      cfg.global_size(), cfg.group_size(), queue, slm_size, cfg);
+      cfg.global_size(),
+      cfg.group_size(),
+      getCurrentXPUStream(),
+      slm_size,
+      cfg);
 }
 
 template <class T, class BinaryFunction>
@@ -855,13 +856,16 @@ template <
     bool TrivialOffCal = false,
     bool TrivialIdxCal = false>
 static inline void launch_segment_scan(const SSConfig& cfg) {
-  auto& queue = getCurrentSYCLQueue();
   // free function
   int slm_size =
       cfg.wg_range_x_ * cfg.wg_range_y_ * sizeof(typename SSConfig::arg_t);
   sycl_kernel_submit<
       segment_scan_kernel<SSConfig, TrivialOffCal, TrivialIdxCal>>(
-      cfg.global_size(), cfg.group_size(), queue, slm_size, cfg);
+      cfg.global_size(),
+      cfg.group_size(),
+      getCurrentXPUStream(),
+      slm_size,
+      cfg);
 }
 
 template <
@@ -870,7 +874,6 @@ template <
     bool TrivialIdxCal = false,
     bool is_idx_carried = false>
 static inline void launch_segment_scan_with_indices(const SSConfig& cfg) {
-  auto& queue = getCurrentSYCLQueue();
   int num_elments = cfg.wg_range_x_ * cfg.wg_range_y_;
   int slm_size = num_elments * sizeof(typename SSConfig::arg_t) +
       num_elments * sizeof(typename SSConfig::IndicesT);
@@ -879,7 +882,11 @@ static inline void launch_segment_scan_with_indices(const SSConfig& cfg) {
       TrivialOffCal,
       TrivialIdxCal,
       is_idx_carried>>(
-      cfg.global_size(), cfg.group_size(), queue, slm_size, cfg);
+      cfg.global_size(),
+      cfg.group_size(),
+      getCurrentXPUStream(),
+      slm_size,
+      cfg);
 }
 
 template <class SSConfig, bool TrivialIdxCal = false>
@@ -954,14 +961,34 @@ static inline bool dispatch_to_loop_scan_kernel(
   return false;
 }
 
+template <ScanType Type>
+static inline bool dispatch_to_loop_scan_kernel(
+    const int64_t problem,
+    const int64_t stride,
+    const int64_t batch) {
+  if constexpr (Type != INCLUSIVE_TYPE) {
+    return false;
+  }
+  if (stride > 1) {
+    return false;
+  }
+
+  // loop_scan runs 1 subgroup (size 32) per row in a single pass. Once
+  // batch >= xve_count there is at least one subgroup per XVE, and avoiding
+  // segment_scan's multi-pass launches and L3 spills on long rows outweighs
+  // the lower occupancy (tuned on Arc Pro B60).
+  const int64_t xve_count = static_cast<int64_t>(
+      at::xpu::getDeviceXeCoreCount() * at::xpu::getDeviceEUCountPerXeCore());
+  return (batch >= 128 && problem < 16384 /*1024 * 16*/) || batch >= xve_count;
+}
+
 template <class SSConfig, bool TrivialIdxCal = false>
 static inline void accumulate_carrier(const SSConfig& cfg) {
   TORCH_CHECK(
       cfg.carrier_ != nullptr, "scan: nullptr carrier in accumulation ...");
-  auto& queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<accumulate_carrier_kernel<SSConfig, TrivialIdxCal>>(
-      cfg.global_size(), cfg.group_size(), queue, 0, cfg);
+      cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), 0, cfg);
 }
 
 template <class SSConfig, bool TrivialIdxCal = false>
@@ -971,11 +998,10 @@ static inline void accumulate_carrier_with_indices(const SSConfig& cfg) {
   TORCH_CHECK(
       cfg.carrier_idx_ != nullptr,
       "scan_with_indices: nullptr carrier in accumulation ...");
-  auto& queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<
       accumulate_carrier_with_indices_kernel<SSConfig, TrivialIdxCal>>(
-      cfg.global_size(), cfg.group_size(), queue, 0, cfg);
+      cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), 0, cfg);
 }
 
 template <
@@ -1221,7 +1247,7 @@ void scan(
   int64_t stride = input_info.innerSize(dim_after_collapse);
   int64_t problem = input_info.sizes[dim_after_collapse];
 
-  if (dispatch_to_loop_scan_kernel(problem, stride, batch)) {
+  if (dispatch_to_loop_scan_kernel<Type>(problem, stride, batch)) {
     using value_t = std::remove_const_t<scalar_t>;
     if constexpr (std::is_same_v<BinaryFunction, std::plus<value_t>>) {
       // Sum in opmath precision; std::plus<value_t> would round each partial

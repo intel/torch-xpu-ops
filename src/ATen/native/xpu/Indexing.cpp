@@ -19,7 +19,6 @@
 
 #include <ATen/native/xpu/sycl/IndexingKernels.h>
 #include <comm/TensorInfo.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_native.h>
