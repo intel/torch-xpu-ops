@@ -33,13 +33,8 @@ End-to-end task orchestrators and output contracts. Skills marked **CI** are inv
 
 | Skill | CI | Purpose |
 |---|:---:|---|
-| [issue-handler](issue-handler/SKILL.md) | CI | End-to-end automated issue fix orchestrator (`@torchxpubot fix`) |
-| [issue-triage](issue-triage/SKILL.md) | CI | Lightweight issue classification and routing (`@torchxpubot triage`) |
+| [issue-handler](issue-handler/SKILL.md) | CI | End-to-end automated issue fix orchestrator (`@torchxpubot fix`), with stage references (`references/{triage,reproduce,root-cause,implement,verify}.md`; `triage.md` also serves `@torchxpubot triage`) |
 | [label-issue](label-issue/SKILL.md) | CI | Multi-axis issue grouping and label proposal (`@torchxpubot label` + `apply_labels.py`) |
-| [fix-reproduce](fix-reproduce/SKILL.md) | | Fix pipeline stage 1: three-stage reproduction (nightly, source build, CI env alignment) |
-| [fix-root-cause](fix-root-cause/SKILL.md) | | Fix pipeline stage 2: domain classification, upstream cross-reference, and root-cause analysis |
-| [fix-implement](fix-implement/SKILL.md) | | Fix pipeline stage 3: minimal staged patch and skip-guard check |
-| [fix-verify](fix-verify/SKILL.md) | | Fix pipeline stage 4: conditional rebuild, reproducer verification, and lint |
 
 ### UT, CI Health & Upstream Alignment
 

@@ -1,18 +1,8 @@
----
-name: fix-implement
-description: >
-  Use when asked to implement a fix for a root-caused failure, apply a
-  proposed patch, or produce a staged code change from triage output.
-  Takes fix-root-cause's output and edits code; leaves the change staged
-  (uncommitted) for fix-verify to check. Does NOT run tests, does NOT
-  commit, does NOT open PRs. Called by issue-handler, with `allow_skip`
-  set from the kind of issue being fixed.
----
-
 # Implement — Apply the Fix
 
-Takes triage output and makes the code change. Does not run tests (that
-is `fix-verify`'s job); staging-only, see HARD RULES.
+Stage 4 reference for `issue-handler`. Takes triage output and makes the code
+change. Does not run tests (that is Stage 5's job — see [verify.md](verify.md));
+staging-only, see HARD RULES.
 
 ## Contents
 
@@ -27,7 +17,7 @@ is `fix-verify`'s job); staging-only, see HARD RULES.
 
 ## Inputs
 
-- `triage_result` — JSON output from `fix-root-cause` (`root_cause`,
+- `triage_result` — JSON output from Stage 3 ([root-cause.md](root-cause.md)) (`root_cause`,
   `fix_strategy`, `target_repo`, `domain`, `analyzed_sha`).
 - `PYTORCH_DIR` — path to local PyTorch checkout (default
   `agent_space_xpu/pytorch`).
@@ -39,7 +29,7 @@ is `fix-verify`'s job); staging-only, see HARD RULES.
     (per AGENTS.md "Commit Pin & Development Override"; the caller
     is expected to have cloned the working branch there ahead of
     time).
-  All git and edit operations in this skill run against
+  All git and edit operations in this stage run against
   `target_repo_dir`, never against `PYTORCH_DIR` when the two differ.
 - `allow_skip` — controls skip decorator strategy:
   - `false` (UT and everything else): never add skip decorators; must
@@ -61,7 +51,7 @@ git -C $target_repo_dir status                                 # inspect current
 orchestrator), the worktree is clean.
 
 **On a loop-back attempt** (orchestrator returned here after
-`fix-verify` FAILED or the reviewer requested changes), staged
+Stage 5 (`verify.md`) FAILED or the reviewer requested changes), staged
 changes from the previous attempt are still present by design. Do
 NOT abort. Refine those changes on top; do not `git reset` or
 `git clean` — the orchestrator would have done it if a fresh start
@@ -77,7 +67,7 @@ Read `triage_result` carefully before touching any file. Understand:
 - Which `analyzed_sha` the triage was against — your edits go on top
   of that base
 
-If the issue is not yet triaged, run `fix-root-cause` first.
+If the issue is not yet triaged, run Stage 3 ([root-cause.md](root-cause.md)) first.
 
 ## Step 2: Implement the fix
 
@@ -86,17 +76,17 @@ If the issue is not yet triaged, run `fix-root-cause` first.
 - **Minimal changes** — fix only what's broken; every changed line must
   trace to the triage output.
 - **Stay in your repo** — see the domain reference file loaded during
-  triage (`../../knowledge/domain/<name>.md`, per the domain
+  triage (`../../../knowledge/domain/<name>.md`, per the domain
   registry) for path conventions.
 - **Follow SYCL kernel coding rules** — when editing SYCL kernel code under
   `src/ATen/native/xpu/sycl/`, read the "XPU (SYCL) Kernels" section of
-  [review-checklist.md](../pr-review/references/review-checklist.md) directly
+  [review-checklist.md](../../pr-review/references/review-checklist.md) directly
   before making edits so the patch satisfies the blocking PR review gate.
 - **Never modify unrelated files.**
 
 ### Fix strategies by category
 
-See `fix-root-cause` Step 1 for domain routing. Common strategies:
+See Stage 3 ([root-cause.md](root-cause.md)) Step 1 for domain routing. Common strategies:
 
 - **Tolerance:** match upstream `atol`/`rtol` values exactly.
 - **Regression:** find the guilty commit (`git log --oneline -20 -- <file>`),
@@ -136,7 +126,7 @@ first so the skip has a follow-up owner, then edit:
 issue_url=$(gh issue create \
   --repo intel/torch-xpu-ops \
   --title "[upstream_ut] <test name>: <one-line symptom>" \
-  --body "Auto-added by fix-implement (allow_skip=true) while handling
+  --body "Auto-added by issue-handler (implement, allow_skip=true) while handling
   intel/torch-xpu-ops#<the issue number this run was triggered on>.
 
   Test: <test_id>
@@ -251,9 +241,9 @@ each other.
 ## Output
 
 Return to the orchestrator a report (markdown block plus JSON block).
-The skill does not commit, push, or open PRs — the caller consumes
+This stage does not commit, push, or open PRs — the caller consumes
 stdout and decides what to do, per the pattern established by
-`issue-triage`, `fix-reproduce`, and `fix-root-cause`.
+Stages 1–3 (`triage.md`, `reproduce.md`, `root-cause.md`).
 
 Include the `<!-- agent:implement -->` marker on the first line of the
 markdown block so a downstream caller can locate its own previous
@@ -277,7 +267,7 @@ update is the **caller's** responsibility.
 65000-char comment limit>
 ```
 
-*Automated by fix-implement.*
+*Automated by issue-handler (implement).*
 ````
 
 ```json
@@ -302,7 +292,7 @@ update is the **caller's** responsibility.
   downstream stages have a self-contained record without re-reading
   triage output.
 - `changed_files` — list of paths (relative to `target_repo_dir`) that
-  are staged. `fix-verify` reads this to decide whether a C++/SYCL
+  are staged. Stage 5 (`verify.md`) reads this to decide whether a C++/SYCL
   rebuild is required. Must equal `git -C $target_repo_dir diff --cached
   --name-only` **at output time**. Re-run that command immediately
   before emitting the JSON block; do not cache a pre-Step-3.5 file list,
@@ -322,8 +312,8 @@ update is the **caller's** responsibility.
 - `ready_for_verify` — `true` when Step 3.5 (if it ran) returned
   `APPROVE` and staged changes exist; `false` if the implementer
   decided to bail out with `NEEDS_HUMAN` (in which case the
-  orchestrator should not call `fix-verify`).
-- `verdict` — `READY` (staged diff exists, fix-verify may run) or
+  orchestrator should not run Stage 5 (`verify.md`)).
+- `verdict` — `READY` (staged diff exists, Stage 5 (`verify.md`) may run) or
   `NEEDS_HUMAN` (see reason).
 
 ### `reason` values
@@ -342,11 +332,11 @@ On `verdict=NEEDS_HUMAN`:
   or adding a skip when `allow_skip=false`.
 - `other` — fallback; put full explanation in `reason_detail`.
 
-**Contract:** this leaf leaves the changes **staged** (`git add`) and
-does not commit — leaves never commit, branch, or push. What the caller
-does with the staged diff (commit it onto a branch, or hand the staged
-diff straight to its workflow) is the caller's business; this skill only
-stages.
+**Contract:** this stage leaves the changes **staged** (`git add`) and
+does not commit — Stage 4 never commits, branches, or pushes. What the
+orchestrator does with the staged diff (commit it onto a branch, or hand
+the staged diff straight to its workflow) is the orchestrator's business;
+this stage only stages.
 
 ### HARD RULE: every upstream/CUDA claim in "Why" must cite a source
 
@@ -387,7 +377,7 @@ reviewer confidence in a claim that was never verified.
   domain (xpu-kernel / inductor / upstream-pytorch).
 - NEVER cherry-pick upstream commits. If a fix already landed on trunk,
   rebase (`git rebase origin/main`) instead.
-- NEVER commit, push, tag, or open a PR. This skill only stages the
+- NEVER commit, push, tag, or open a PR. This stage only stages the
   diff (`git add`); the workflow that invoked it reads the staged diff
-  after `fix-verify` passes and exports it as a patch (no branch, no
+  after Stage 5 (`verify.md`) passes and exports it as a patch (no branch, no
   push) for a human to apply.
