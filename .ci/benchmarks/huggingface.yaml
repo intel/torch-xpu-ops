@@ -23,6 +23,7 @@ skip:
       - google/gemma-3-4b-it
       - openai/whisper-tiny
       - Qwen/Qwen3-0.6B
+      - Qwen/Qwen3.5-0.8B
       - mistralai/Mistral-7B-Instruct-v0.3
       - openai/gpt-oss-20b
 
@@ -69,8 +70,21 @@ batch_size:
     google/gemma-3-4b-it: 8
     openai/whisper-tiny: 8
     Qwen/Qwen3-0.6B: 8
+    Qwen/Qwen3.5-0.8B: 8
     mistralai/Mistral-7B-Instruct-v0.3: 8
     openai/gpt-oss-20b: 8
+
+
+# XPU-local key: not present in upstream PyTorch benchmarks/dynamo/huggingface.yaml,
+# so keep it when re-syncing from upstream. The upstream HuggingFace harness does
+# not read it; the XPU benchmark runner (.github/scripts/run_benchmarks) forwards
+# it as `--inductor-config emulate_precision_casts=True`, only for inference
+# accuracy runs of the listed models in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance).
+# It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
+# Workaround for intel/torch-xpu-ops#6293 (fp16, SDPA math decomposition rounding)
+# and #6424 (amp_bf16); remove the entry once those issues are fixed.
+emulate_precision_casts:
+  - openai/whisper-tiny
 
 
 tolerance:

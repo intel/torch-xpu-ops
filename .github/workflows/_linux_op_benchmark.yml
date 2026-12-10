@@ -7,6 +7,10 @@ on:
         required: true
         type: string
         description: Runner label
+      image:
+        required: true
+        type: string
+        description: Test container image, the `<type>_image` output of .github/actions/ci-config
       pytorch:
         type: string
         default: 'main'
@@ -14,7 +18,11 @@ on:
       python:
         type: string
         default: ''
-        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.json
+        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.yaml
+      torch_xpu_ops:
+        type: string
+        default: 'pinned'
+        description: Torch-xpu-ops wheel/source pin, or a ref, or 'repo@ref'
 
 permissions:
   contents: read
@@ -34,7 +42,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 900
     container:
-      image: intelgpu/ubuntu-24.04-lts2:2523.40
+      image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/mem --device=/dev/dri
@@ -47,6 +55,7 @@ jobs:
         uses: ./.github/actions/linux-testenv
         with:
           pytorch: ${{ inputs.pytorch }}
+          torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
           python: ${{ inputs.python }}
       - name: Fixed frequency
         run: |
@@ -70,7 +79,8 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          chown 1000:1000 /__w /github ./ -R
+          # Runner user's uid differs per node; /__e is its read-only externals mount.
+          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
       - name: Upload Inductor XPU OP benchmark Log
         if: always()
         uses: actions/upload-artifact@v7
