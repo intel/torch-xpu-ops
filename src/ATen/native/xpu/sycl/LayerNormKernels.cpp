@@ -1024,7 +1024,6 @@ void gamma_beta_reduce_kernel_impl(
     sycl::group_barrier(item.get_group());
   }
 }
-}
 
 // Row strands per column: each work-item sums ceil(num_rows / 8) partials.
 constexpr int kGammaBetaFinalizeRows = 8;
