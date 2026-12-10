@@ -1094,7 +1094,44 @@ NEW_FAILURES_TXT = "new_failures.txt"
 NEW_FAILURES_CSV = "new_failures.csv"
 KNOWN_FAILURES_CSV = "known_failures.csv"
 NEW_PASSES_CSV = "new_passes.csv"
+PATTERN_RERUNS_CSV = "pattern_reruns.csv"
+GPU_OFFLINE_CSV = "gpu_offline.csv"
+PATTERN_HEADER = ["Result", "Test", "Pattern", "Reruns", "GPU", "Message"]
+GPU_OFFLINE_HEADER = ["GPU", "Worker", "Detail"]
 CASE_LOG_KINDS = ("all_cases", "passed", "failures", "category")
+
+
+def read_xpu_events(artifacts: list[Path]) -> list[dict]:
+    """Events the pytest XPU plugin wrote: pattern reruns and GPU health."""
+    events = []
+    for artifact in artifacts:
+        for path in sorted(artifact.rglob("xpu_events/*.jsonl")):
+            for line in read_lines(path):
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    continue
+    return events
+
+
+def xpu_event_rows(ut_job: str, events: list[dict]) -> tuple[list[str], list[str]]:
+    """(pattern rerun rows, offline GPU rows), and a warning for each."""
+    reruns, offline = [], []
+    for e in events:
+        if e.get("event") == "pattern_result":
+            final = e.get("final", "unknown")
+            result = "⚠️ passed on rerun" if e.get("flaky") else f"❌ {final} after rerun"
+            gpus = ",".join(map(str, e.get("cards") or [])) or "-"
+            reruns.append(md_row([result, e.get("nodeid", ""), e.get("pattern", ""),
+                                  str(e.get("reruns", 0)), gpus,
+                                  (e.get("message") or "").replace("|", "\\|")[:200]]))
+            if e.get("flaky"):
+                warn(f"{ut_job}: {e.get('nodeid')} hit '{e.get('pattern')}' and passed on rerun")
+        elif e.get("event") == "gpu_offline":
+            offline.append(md_row([str(e.get("card")), str(e.get("worker", "")),
+                                   (e.get("detail") or "").replace("|", "\\|")[:200]]))
+            warn(f"{ut_job}: GPU {e.get('card')} went offline: {e.get('detail')}")
+    return reruns, offline
 
 
 def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: Path,
@@ -1187,6 +1224,12 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         write_lines(out_job / NEW_PASSES_CSV,
                     [md_row([category, *case_fields(line), links[category, line]])
                      for category, line in pass_lines])
+        rerun_rows, offline_rows = xpu_event_rows(
+            ut_job, read_xpu_events([artifact for artifact, _ in members]))
+        write_lines(out_job / PATTERN_RERUNS_CSV, rerun_rows)
+        write_lines(out_job / GPU_OFFLINE_CSV, offline_rows)
+        verdict["pattern_reruns"] = len(rerun_rows)
+        verdict["gpu_offline"] = len(offline_rows)
         (out_job / "verdict.json").write_text(json.dumps(verdict, indent=2),
                                               encoding="utf-8")
         case_logs = [job_dir / f"{kind}_{category}.log" for category in
@@ -1229,6 +1272,9 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
     new_rows: list[str] = []
     known_rows: list[str] = []
     pass_rows: list[str] = []
+    rerun_rows: list[str] = []
+    offline_rows: list[str] = []
+    seen_jobs: set[Path] = set()
     for (os_name, _, category), (_, row, job_dir) in best.items():
         rows.append(row)
         for name, table in ((NEW_FAILURES_CSV, new_rows),
@@ -1237,6 +1283,13 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
             # A check artifact is one OS, so the OS is only a column once merged.
             table += [f"| {os_name} {line}" for line in read_lines(job_dir / name)
                      if line.strip("|").split(" | ")[0].strip() == category]
+        if job_dir not in seen_jobs:
+            seen_jobs.add(job_dir)
+            job = job_dir.name
+            rerun_rows += [f"| {os_name} | {job} {line}"
+                           for line in read_lines(job_dir / PATTERN_RERUNS_CSV)]
+            offline_rows += [f"| {os_name} | {job} {line}"
+                             for line in read_lines(job_dir / GPU_OFFLINE_CSV)]
 
     if not rows:
         warn("no UT check artifact to report on")
@@ -1260,6 +1313,11 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
     report += fold("New failures", new_rows, ["OS", *FAILURE_HEADER])
     report += fold("Known failures", known_rows, ["OS", *FAILURE_HEADER, "Issue"])
     report += fold("New passes", pass_rows, ["OS", *PASS_HEADER, "Issue"])
+    if offline_rows:
+        report += fold("⚠️ Offline GPUs", offline_rows, ["OS", "UT job", *GPU_OFFLINE_HEADER])
+    if rerun_rows:
+        report += fold("⚠️ Device-error pattern reruns", rerun_rows,
+                       ["OS", "UT job", *PATTERN_HEADER])
     out_dir.mkdir(parents=True, exist_ok=True)
     write_lines(out_dir / "ut_report.md", report)
     write_lines(out_dir / NEW_FAILURES_CSV, new_rows)

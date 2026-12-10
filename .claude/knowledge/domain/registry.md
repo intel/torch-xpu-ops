@@ -1,12 +1,13 @@
 # Domain Registry (shared knowledge base)
 
 Shared, separately-maintained knowledge base for the fix pipeline.
-Both `fix-root-cause` and `fix-implement` load this registry to
+Both Stage 3 (`issue-handler/references/root-cause.md`) and Stage 4
+(`issue-handler/references/implement.md`) load this registry to
 resolve which domain knowledge file(s) apply to a failure. It lives
 in its own folder (`.claude/knowledge/domain/`) rather than
 co-located under any one skill, because the same domain knowledge is
-consumed by more than one skill: `fix-root-cause` uses it to route
-`target_repo` / locate code, and `fix-implement` reuses the same
+consumed across stages and workflows: Stage 3 (`root-cause.md`) uses it to route
+`target_repo` / locate code, and Stage 4 (`implement.md`) reuses the same
 path conventions and fix recipes.
 
 This file is the single source of truth for:
@@ -87,7 +88,7 @@ reuses `module:`.
 
 ## Contracts
 
-**Consumers (`fix-root-cause`, `fix-implement`):**
+**Consumers (`issue-handler/references/root-cause.md`, `issue-handler/references/implement.md`):**
 - MUST read this registry before consuming or producing domain info.
 - MUST load the `reference_file` for **every** matching domain, not
   just one — see the loading contract above.
@@ -125,7 +126,8 @@ reuses `module:`.
    and a `related_domains` cell listing any domains whose knowledge a
    failure in `<name>` may also need (leave empty if none).
 3. Add `<name>` to the JSON list.
-4. Update `fix-root-cause` Step 1 and `fix-implement`'s domain-load
-   step to describe when `<name>` applies.
+4. Update `issue-handler/references/root-cause.md` Step 1 and
+   `issue-handler/references/implement.md`'s domain-load step to
+   describe when `<name>` applies.
 5. Optionally add `<name>` to `fix-skip-management`'s caller list if
    the domain interacts with skip decorators.

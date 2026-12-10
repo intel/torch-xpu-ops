@@ -1,10 +1,11 @@
 ---
 name: issue-handler
 description: >
-  Use when asked to fix a GitHub issue end-to-end, run the agent pipeline
-  on an issue, or process an `agent:active` / batch tracking issue.
-  Orchestrates the full pipeline: `issue-triage` → `fix-reproduce`
-  → `fix-root-cause` → `fix-implement` → `fix-verify` → report. Handles
+  Use when asked to fix or triage a GitHub issue end-to-end, run the agent
+  pipeline on an issue, or process an `agent:active` / batch tracking issue.
+  Orchestrates the full pipeline: triage → reproduce → root-cause → implement
+  → verify → report (loading stage references from
+  `references/{triage,reproduce,root-cause,implement,verify}.md`). Handles
   single-bug issues and batch-bug issues (a parent tracking multiple
   sub-bugs — skip-list or heterogeneous — fanned out one fix branch per
   sub-bug). On re-run, prioritizes new human feedback and skips work
@@ -14,10 +15,10 @@ description: >
 # Issue Handler — End-to-End Orchestrator
 
 This is the **high-level scenario skill** for handling a single GitHub
-issue. It does not do the detailed work itself; it sequences the leaf
-skills into one iterative pipeline and reports the result. Each stage's
-mechanics live in its own skill — read and follow that skill when you
-reach its stage.
+issue. It sequences the pipeline stage references
+(`references/{triage,reproduce,root-cause,implement,verify}.md`) into one
+iterative pipeline and reports the result. When you reach Stages 1–5, read
+and follow the corresponding stage reference file directly.
 
 Every agent-produced diff is a **proposal**. This skill commits the
 staged fix onto a dedicated local branch `agent/fix-issue-<N>` (single
@@ -29,7 +30,7 @@ number instead: `agent/fix-pytorch-issue-<M>[-<slug>]` (see
 [Branch naming](#branch-naming)). It never
 pushes, tags, or opens a PR — the invoking workflow reads each
 `fix_result*.json`, exports `base_sha..branch` as a patch, and a human
-applies it. The leaves themselves only stage (they never commit).
+applies it. Stage 4 itself only stages (it never commits).
 
 ## Contents
 
@@ -38,12 +39,12 @@ applies it. The leaves themselves only stage (they never commit).
 - [Execution modes](#execution-modes)
 - [Branch naming](#branch-naming)
 - Stage 0: [Re-run gate](#stage-0--re-run-gate-first-run-vs-re-run)
-- Stage 1: [Triage](#stage-1--triage-issue-triage)
-- Stage 2: [Reproduce](#stage-2--reproduce-fix-reproduce)
+- Stage 1: [Triage](#stage-1--triage)
+- Stage 2: [Reproduce](#stage-2--reproduce)
 - [Stage 1u: Batch-issue fan-out](#stage-1u--batch-issue-fan-out) (skip-list + heterogeneous)
-- Stage 3: [Root cause](#stage-3--root-cause-fix-root-cause)
-- Stage 4: [Implement](#stage-4--implement-fix-implement)
-- Stage 5: [Verify](#stage-5--verify-fix-verify)
+- Stage 3: [Root cause](#stage-3--root-cause)
+- Stage 4: [Implement](#stage-4--implement)
+- Stage 5: [Verify](#stage-5--verify)
 - Stage 6: [Report](#stage-6--report)
 - [Iterative loop bounds](#iterative-loop-bounds)
 - [Issue-body status contract](#issue-body-status-contract)
@@ -75,31 +76,43 @@ triage → [preflight: install nightly wheel once]
 skip-list vs heterogeneous differ only in how a `NOT_REPRODUCED`
 sub-item is labeled; the loop is identical.
 
-| Stage | Leaf skill | Purpose |
+| Stage | Reference | Purpose |
 |-------|-----------|---------|
-| 1. Triage | `issue-triage` | Text-only classification: single-bug / batch-bug (+ `batch_kind`) / nonbug, `scope`, `runtime_dependencies`, preliminary verdict |
-| 2. Reproduce | `fix-reproduce` | Verify the failure still reproduces against the nightly wheel (`stage=nightly`) |
-| 3. Root cause | `fix-root-cause` | Deep source analysis, `target_repo`, `domain`, `IMPLEMENTING`/`NEEDS_HUMAN` |
-| 4. Implement | `fix-implement` | Edit code, stage the diff (never commit) |
-| 5. Verify | `fix-verify` | Run the refined command against source build, PASSED/FAILED/CANNOT_VERIFY |
+| 1. Triage | [references/triage.md](references/triage.md) | Text-only classification: single-bug / batch-bug (+ `batch_kind`) / nonbug, `scope`, `runtime_dependencies`, preliminary verdict |
+| 2. Reproduce | [references/reproduce.md](references/reproduce.md) | Verify the failure still reproduces against the nightly wheel (`stage=nightly`) |
+| 3. Root cause | [references/root-cause.md](references/root-cause.md) | Deep source analysis, `target_repo`, `domain`, `IMPLEMENTING`/`NEEDS_HUMAN` |
+| 4. Implement | [references/implement.md](references/implement.md) | Edit code, stage the diff (never commit) |
+| 5. Verify | [references/verify.md](references/verify.md) | Run the refined command against source build, PASSED/FAILED/CANNOT_VERIFY |
 | 6. Report | this skill | Summarize outcome to the user (or into the issue in pipeline mode) |
+
+> **Reading stage references:** Relative paths inside `references/*.md`
+> resolve from `references/` (relative to the reference file, not this
+> skill's root directory). Inside an `issue-handler` pipeline run, treat
+> each stage reference's "return to orchestrator / emit to stdout" block
+> as the report block you append to `$SESSION_COMMENT_ID` (per
+> [references/execution-modes.md](references/execution-modes.md)) and pass
+> to the next stage — do **not** stop after Stage 1 (`references/triage.md`'s
+> stdout-only rule applies only when invoked standalone via
+> `@torchxpubot triage` or a triage-only request).
 
 ## Inputs
 
 - A GitHub issue on `intel/torch-xpu-ops` or `pytorch/pytorch` (URL,
   number, or raw body).
 - `PYTORCH_DIR` — path to a local pytorch checkout, resolved as
-  described in `fix-reproduce` Prepare. If absent, this skill lets
-  `fix-reproduce` / `fix-root-cause` clone it into
+  described in [references/reproduce.md](references/reproduce.md) Prepare. If absent, this skill lets
+  Stage 2 / Stage 3 (`reproduce.md` / `root-cause.md`) clone it into
   `$XPU_OPS_ROOT/agent_space_xpu/pytorch/`.
-- Mode (see below).
+- Mode (see below) and scope (full fix pipeline by default; if the user
+  asks only to triage an issue without reproducing or fixing it, run
+  Stage 1 (`references/triage.md`) only and stop).
 
 ## Execution modes
 
 The pipeline runs in one of two modes — **interactive (default)** or
 **pipeline** — which changes how every stage reports results and
 whether it writes to the GitHub issue. Decide the mode at the start
-and pass it to every leaf. See
+and apply it to every stage. See
 [references/execution-modes.md](references/execution-modes.md) for
 the full contract.
 
@@ -107,9 +120,9 @@ the full contract.
   conversationally; do not touch the issue body / labels / comments
   unless the user asks.
 - **Pipeline (explicit):** no human to interrupt — advance the
-  issue's `agent:status` marker, update stage labels, let leaf
-  skills leave their `<!-- agent:<name> -->` comments, and stop when
-  the pipeline settles on a terminal verdict.
+  issue's `agent:status` marker, update stage labels, append each
+  stage's `<!-- agent:<name> -->` block to the session comment, and
+  stop when the pipeline settles on a terminal verdict.
 
 ## Branch naming
 
@@ -182,9 +195,9 @@ new_human=$(gh issue view "$N" --repo "$OWNER/$REPO" --json comments \
 - `new_human > 0` → **human-feedback re-run**. Human feedback is the
   **highest priority signal.** Read every such comment verbatim and
   **prepend it to the failure description** you hand to Stage 3
-  (`fix-root-cause` takes a free-form failure description; a leading
+  (`references/root-cause.md` takes a free-form failure description; a leading
   "Maintainer feedback since last run: ..." block steers the
-  re-analysis without any new leaf input). Run the **full** pipeline
+  re-analysis without any new stage input). Run the **full** pipeline
   from Stage 1; do not take any of the skip fast-paths below. A human
   saying "still wrong" or "change X" overrides any cached verdict.
 - `new_human == 0` → **bare re-run**. Continue to Step 0.3.
@@ -207,13 +220,13 @@ cheap front of the pipeline and compare against last time:
      pipeline **from Stage 3 (root-cause)** with the new reproduce
      result. Do not reuse the cached root-cause.
    - **Reproduce identical** → nothing observable changed. Hand off to
-     Stage 3, which runs `fix-root-cause`'s own
+     Stage 3, which runs `references/root-cause.md`'s own
      `<!-- agent:root-cause -->` `analyzed_sha` fast-path: if
      `target_repo` HEAD sha equals the recorded `analyzed_sha`, that
-     leaf re-emits the prior verdict verbatim and this orchestrator
+     stage re-emits the prior verdict verbatim and this orchestrator
      **stops** (the earlier outcome — fix already staged, or
      `NEEDS_HUMAN` — still stands; there is nothing new to do). If the
-     sha moved, `fix-root-cause` re-analyzes and the pipeline continues
+     sha moved, Stage 3 re-analyzes and the pipeline continues
      from Stage 3 as usual.
 
 This never skips Stage 1/Stage 2 — they are cheap (text + nightly wheel)
@@ -221,21 +234,24 @@ and are the only way to notice the failure went away. It only avoids the
 expensive Stage 3-5 rebuild+fix when both the observable failure and the
 analyzed code are unchanged.
 
-## Stage 1 — Triage (`issue-triage`)
+## Stage 1 — Triage
 
-Call `issue-triage` on the issue body + comments. It emits
-`issue_type` (`single-bug` / `batch-bug` / `nonbug`), `batch_kind`
-(`skip-list` / `heterogeneous` / `null`), `reproduction_missing`
-(`yes` / `no`), `scope`, `runtime_dependencies`, and a preliminary
-`handling` (`agent-fixable` / `needs-human`).
+Read and follow [references/triage.md](references/triage.md) on the issue body +
+comments. It emits `issue_type` (`single-bug` / `batch-bug` / `nonbug`),
+`batch_kind` (`skip-list` / `heterogeneous` / `null`), `reproduction_missing`
+(`yes` / `no`), `scope`, `runtime_dependencies`, and a preliminary `handling`
+(`agent-fixable` / `needs-human`).
 
-Branch on `issue_type` (triage already made the batch-vs-nonbug call;
+If the caller asked **only to triage** the issue (not fix it), return the
+triage report and **stop here** — do not continue to Stage 2.
+
+Otherwise, branch on `issue_type` (triage already made the batch-vs-nonbug call;
 no re-detection here):
 
 - `nonbug` → stop the fix pipeline; skip to Stage 6 Report with
   `SKIPPED(reason=nonbug)`.
 - `single-bug` with `reproduction_missing=yes` → stop; Stage 6 Report
-  with `NEEDS_HUMAN(reason=reproduction_missing)`. `issue-triage`'s
+  with `NEEDS_HUMAN(reason=reproduction_missing)`. Stage 1 (`triage.md`)'s
   own comment already asks the reporter for a reproducer.
 - `single-bug` with `reproduction_missing=no` → continue to Stage 2.
 - `batch-bug` → **Stage 1u**, passing through `batch_kind` (the loop
@@ -243,12 +259,12 @@ no re-detection here):
 
 
 
-## Stage 2 — Reproduce (`fix-reproduce`)
+## Stage 2 — Reproduce
 
-Only for the single-bug path (`issue_type=single-bug`). Call
-`fix-reproduce` with:
+Only for the single-bug path (`issue_type=single-bug`). Read and follow
+[references/reproduce.md](references/reproduce.md) with:
 
-- `reproducer_command` — extracted by `issue-triage` from the issue
+- `reproducer_command` — extracted by Stage 1 (`triage.md`) from the issue
   body.
 - `stage=nightly` — reproduce against the nightly wheel.
 - `ci_repo` — inferred from repo (`torch-xpu-ops` for issues on
@@ -279,7 +295,7 @@ parent lists several sub-items; run the single-bug pipeline on each
 back on the parent. "Fix what you can" — a sub-item that can't be fixed
 is marked and the batch continues.
 
-Entered for `issue_type=batch-bug`. `issue-triage` already set
+Entered for `issue_type=batch-bug`. Stage 1 (`triage.md`) already set
 `batch_kind`; the two kinds share the entire loop and differ only in how
 a **`NOT_REPRODUCED`** sub-item is labeled (see step 2 below):
 
@@ -300,12 +316,12 @@ Parse the parent body into a list of sub-items. Each is either:
 
 - an inline sub-bug — a checklist line naming a test node id or
   reproducer (skip-list entries are always this form; normalize a bare
-  `Class::method` to a node id, `fix-reproduce`'s Prepare step resolves
+  `Class::method` to a node id, `references/reproduce.md`'s Prepare step resolves
   the file), or
 - a linked child reference `owner/repo#N` — fetch that issue and use
   its body as the sub-item's failure description. Only follow
   `intel/torch-xpu-ops` and `pytorch/pytorch` references; ignore any
-  other repo (untrusted, per `fix-root-cause`).
+  other repo (untrusted, per `references/root-cause.md`).
 
 A sub-item may also arrive as a plain node id from the caller (a nightly
 report, an email, a log excerpt): normalize `Class::method` to a node id,
@@ -342,8 +358,8 @@ headers, prose, and empty lines.
 
 When the list is long (skip-list issues routinely have dozens),
 front-load the one real wheel install so the per-entry
-`fix-reproduce(stage=nightly)` calls each find the env already current
-and return fast. `fix-reproduce` always issues `pip install --pre
+reproduce (`stage=nightly`) runs each find the env already current
+and return fast. `references/reproduce.md` always issues `pip install --pre
 --upgrade` (it refuses to trust a stale wheel); running it once here
 does the real work. There is no `skip_wheel_install` flag — this is
 purely an ordering optimization:
@@ -366,8 +382,8 @@ Do not guess which entries share a fix:
    test class or file, same error). Ordering only; it decides nothing.
 2. Fix the first entry.
 3. Re-run the other entries in that group against the staged fix. The
-   build is already done, so this costs one test run each. `fix-verify`
-   already produces a before/after table; extend it to the group.
+   build is already done, so this costs one test run each. Stage 5
+   (`references/verify.md`) already produces a before/after table; extend it to the group.
 4. Entries that now pass go in the fix's `covers` list and are not fixed
    again. Entries that still fail take their own turn from step 2.
 
@@ -384,7 +400,7 @@ checkouts per the shared
 For each sub-item:
 
 1. **Reset** both checkouts to the base SHAs (shared recipe).
-2. **Reproduce** (`fix-reproduce`). It detaches the pytorch tree to its
+2. **Reproduce** ([references/reproduce.md](references/reproduce.md)). It detaches the pytorch tree to its
    base (`origin/main` or the `ci_commit` fallback) and returns that
    `base` plus a `refined_command`.
 
@@ -412,7 +428,7 @@ For each sub-item:
    - `NO_REPRODUCER` → **INVALID_ENTRY** (renamed/removed test, or
      malformed). Record, continue.
    - `CANNOT_VERIFY` → **UNVERIFIED** (environmental). Record, continue.
-3. **Root-cause, then branch.** Run **Stage 3** (`fix-root-cause`)
+3. **Root-cause, then branch.** Run **Stage 3** ([references/root-cause.md](references/root-cause.md))
    first — it returns `target_repo`, which decides *which* checkout the
    fix (and thus the branch) lives in:
    - `target_repo=pytorch` → `target_repo_dir = PYTORCH_DIR`, base is
@@ -420,7 +436,7 @@ For each sub-item:
    - `target_repo=torch-xpu-ops` →
      `target_repo_dir = PYTORCH_DIR/third_party/torch-xpu-ops`, base is
      `xpu_ops_base` (the submodule's pinned commit from the shared
-     recipe). `fix-implement` / `fix-verify` handle the `xpu.txt` pin
+     recipe). Stages 4–5 (`implement.md` / `verify.md`) handle the `xpu.txt` pin
      rewrite internally; the orchestrator only creates the branch.
 
    Create the isolated fix branch on `target_repo_dir` off its base so
@@ -433,20 +449,20 @@ For each sub-item:
    ```
 
    Then run **Stage 4 → 5** (same contract and 3-attempt bound as the
-   single-bug path). `fix-implement` expects exactly this: a fresh
+   single-bug path). Stage 4 (`implement.md`) expects exactly this: a fresh
    branch the orchestrator just created, clean worktree.
-4. **On any leaf `NEEDS_HUMAN` / `CANNOT_VERIFY` / `FAILED`** (or
+4. **On any stage `NEEDS_HUMAN` / `CANNOT_VERIFY` / `FAILED`** (or
    attempts exhausted): mark **this sub-item** blocked with the reason,
    record it, and **continue to the next sub-item** — never abort the
    whole batch on one hard sub-item.
-5. **On `fix-verify` PASSED**: do NOT push or open a PR. **Update** the
+5. **On Stage 5 (`verify.md`) PASSED**: do NOT push or open a PR. **Update** the
    sub-item's `fix_result-${slug}.json` in place (written at
    `verdict=PENDING_VERIFY` when the branch was committed) to
    `verdict=PASSED` with `fix_repo_dir`, `branch`, `base_sha` (the
    sub-item's base from step 3), `changed_files`,
    so the workflow can export `base_sha..branch` per sub-item. As in the
    single-bug path, commit the branch and write the `PENDING_VERIFY`
-   record as soon as `fix-implement` returns `READY`, not only on PASSED,
+   record as soon as Stage 4 (`implement.md`) returns `READY`, not only on PASSED,
    so a crash mid-sub-item leaves a recoverable record instead of an
    orphan branch.
 
@@ -458,7 +474,7 @@ change that needs its own verify + PR; folding it into this sweep would
 mix "the skip is obsolete" with "and here's the removal diff" and
 obscure the batch outcome. Instead, surface every `STALE_SKIP` in the
 report as an explicit follow-up (candidate for a human, or a separately
-invoked `fix-implement` run to remove the decorator). The report is the
+invoked Stage 4 (`implement.md`) run to remove the decorator). The report is the
 hand-off; nothing is auto-removed.
 
 ### Fan-out report
@@ -572,7 +588,7 @@ mkdir -p "$agent_space"
   plus `needs_build`, `refined_command`, `notes`. Suffixed by slug so each
   sub-item can be exported / re-verified independently.
 
-**A fix spanning both repos** (`fix-root-cause` returned a
+**A fix spanning both repos** (Stage 3 (`root-cause.md`) returned a
 `companion_repo`) is two units:
 
 - one branch per repo, named after the issue as usual,
@@ -587,18 +603,18 @@ patch series per unit from `base_sha..branch` (the branches are not
 pushed); `batch_summary.json` enriches it (target_repo, summary line).
 A unit that reports a verified fix but yields no patch fails the step.
 
-## Stage 3 — Root cause (`fix-root-cause`)
+## Stage 3 — Root cause
 
-Called on the single-bug path, and once per sub-item from Stage 1u.
-Call `fix-root-cause` with the failure description and the
-`refined_command` from Stage 2.
+Run on the single-bug path, and once per sub-item from Stage 1u.
+Read and follow [references/root-cause.md](references/root-cause.md) with
+the failure description and the `refined_command` from Stage 2.
 
 Branch on its `verdict`:
 
 - `IMPLEMENTING(reason=ok)` → record `target_repo`, `domain`,
   `analyzed_sha`, `root_cause`, `fix_strategy`, then create the fix
   branch before Stage 4 — `target_repo` is what decides which checkout
-  it lives in, and `fix-implement` expects a fresh branch with a clean
+  it lives in, and Stage 4 (`implement.md`) expects a fresh branch with a clean
   worktree (`$base` is Stage 2's reproduce base; the batch path already
   did this in its own step 3, with its own branch name):
 
@@ -607,17 +623,18 @@ Branch on its `verdict`:
   branch="agent/fix-issue-${N}"
   git -C "$target_repo_dir" checkout -B "$branch" "$base"
   ```
-- `NEEDS_HUMAN` → Stage 6 Report, carrying the leaf's one-line
+- `NEEDS_HUMAN` → Stage 6 Report, carrying the stage's one-line
   `reason_detail` as the justification — that is what a maintainer
   reads. Every reason lands on the same terminal status
   (`NEEDS_HUMAN` / `agent:needs-human`), so do not shop for a code:
   the two worth branching on are `no_registered_domain` (do not retry,
   see Retry policy) and `invalid_reproduction` (re-run Stage 2 first).
 
-## Stage 4 — Implement (`fix-implement`)
+## Stage 4 — Implement
 
-Call `fix-implement` with `triage_result`, `PYTORCH_DIR`,
-`target_repo_dir` (derived from `target_repo`), and `allow_skip`:
+Read and follow [references/implement.md](references/implement.md) with
+`triage_result`, `PYTORCH_DIR`, `target_repo_dir` (derived from `target_repo`),
+and `allow_skip`:
 
 `allow_skip` follows the issue:
 
@@ -625,7 +642,7 @@ Call `fix-implement` with `triage_result`, `PYTORCH_DIR`,
   mirrors a DISABLED test from pytorch/pytorch. `allow_skip=true`. Fix
   it in place where you can, in pytorch or here. Skip only when the fix
   needs a dependency, information you do not have, or feature-sized
-  work; `fix-implement` then files a tracking issue for the real fix.
+  work; Stage 4 (`implement.md`) then files a tracking issue for the real fix.
 - **Everything else** — `allow_skip=false`. Never add a skip decorator.
 
 If the caller states the flag, the caller wins.
@@ -653,21 +670,21 @@ Branch on the verdict:
   verification never finishes — without it, a crash after this point
   loses the work outright.
 
-  **With a `companion_repo`**, do this twice, `target_repo` first: call
-  `fix-implement` again with `target_repo_dir` set to the companion
+  **With a `companion_repo`**, do this twice, `target_repo` first: run
+  Stage 4 (`implement.md`) again with `target_repo_dir` set to the companion
   checkout, branch off that repo's HEAD, commit, and write its record per
   "Machine-readable outputs".
-- `NEEDS_HUMAN` → Stage 6 Report, carrying the leaf's `reason_detail`
+- `NEEDS_HUMAN` → Stage 6 Report, carrying the stage's `reason_detail`
   as the justification. The label is `agent:needs-human` whatever the
   `reason` (`skip_outside_target_repo` / `skip_guard_rejected` /
   `no_fix_possible` / etc.).
 
-## Stage 5 — Verify (`fix-verify`)
+## Stage 5 — Verify
 
-Call `fix-verify` with `refined_command` (from Stage 2),
-`target_repo_dir`, and `changed_files` (from Stage 4). `fix-verify`
-unconditionally produces the FAIL->PASS before/after table and runs
-`spin fixlint` on a passing result — no flags to pass.
+Read and follow [references/verify.md](references/verify.md) with
+`refined_command` (from Stage 2), `target_repo_dir`, and `changed_files`
+(from Stage 4). Stage 5 unconditionally produces the FAIL->PASS before/after
+table and runs `spin fixlint` on a passing result — no flags to pass.
 
 A two-repo fix is verified **once, as a pair** — one tree, one build.
 Both records take that verdict.
@@ -678,7 +695,7 @@ Branch on the verdict:
   `fix_result.json` already exist from Stage 4; **update** the record
   in place — set `verdict=PASSED` and add `needs_build`, the
   before/after result, and any final `notes` — then go to Stage 6 with
-  `IMPLEMENTING(fix_verified)`. `fix-verify` leaves its `spin fixlint`
+  `IMPLEMENTING(fix_verified)`. Stage 5 (`verify.md`) leaves its `spin fixlint`
   fixes staged: amend them into the Stage 4 commit
   (`git commit --amend --no-edit`) so they reach the exported patch —
   never a second commit. The workflow exports `base_sha..branch` as the
@@ -730,7 +747,7 @@ skill.**
 ### `batch-fanout` and `summary` block templates
 
 Both are this skill's own blocks, so write them collapsed as shown —
-there is no `##` heading to strip, unlike the leaf blocks this skill
+there is no `##` heading to strip, unlike the stage blocks this skill
 wraps.
 
 Batch runs only:
@@ -817,20 +834,20 @@ The pipeline is not strictly linear. Loop when a later stage
 invalidates an earlier assumption:
 
 - Stage 5 `FAILED` → return to Stage 4 (refine the fix).
-- Stage 4's Step 3.5 skip-guard rejects → the leaf itself re-runs
+- Stage 4's Step 3.5 skip-guard rejects → Stage 4 itself re-runs
   once; a second rejection returns `NEEDS_HUMAN` and the
   orchestrator does not retry.
 
 Bound: **maximum 3 fix attempts** (Stage 4 → Stage 5 → Stage 4 …).
 This matches the legacy pipeline's `max_agent_attempts`. When you
 stop without success, report `NEEDS_HUMAN(reason=attempts_exhausted)`
-with the last `fix-verify` failure output in `reason_detail`.
+with the last Stage 5 (`verify.md`) failure output in `reason_detail`.
 
 Do **not** loop on:
 
 - `CANNOT_VERIFY` at any stage (environment problem, not fix
   problem).
-- `NEEDS_HUMAN` from any leaf (contract: the leaf already decided
+- `NEEDS_HUMAN` from any stage (contract: the stage already decided
   it needs a human).
 - Stage 3 `no_registered_domain` (domain registry is a fixed set,
   looping won't unstick it).
@@ -852,6 +869,6 @@ VERIFYING → DONE
 with terminal alternates `NEEDS_HUMAN` and `SKIPPED`. Stage-by-stage
 mapping to labels is in
 [references/execution-modes.md](references/execution-modes.md); each
-leaf skill owns its own `<!-- agent:<name> -->` comment/log slot,
+stage owns its own `<!-- agent:<name> -->` comment/log slot,
 this orchestrator owns the overall `agent:status` marker + the
 Action Items checklist.

@@ -13,8 +13,9 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/AdaptivePooling.h>
 
 #include <ATen/native/xpu/sycl/AdaptiveMaxPooling3dKernels.h>
