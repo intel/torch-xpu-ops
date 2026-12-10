@@ -10,7 +10,7 @@
 
 #pragma once
 
-#include <ATen/ATen.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/transformers/sdp_utils_cpp.h>
 
 namespace sycltla {

@@ -11,6 +11,16 @@
 #include <sycltla/mha_bwd.h>
 #include <sycltla/mha_common.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/constant_pad_nd.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#include <ATen/ops/reshape.h>
+#include <ATen/ops/sum.h>
+#endif
+
 namespace cute {
 
 // Declared but not defined here -- explicit specializations are provided by
