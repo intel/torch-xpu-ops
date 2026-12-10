@@ -13,6 +13,8 @@
 #include <ATen/OpMathType.h>
 #include <c10/util/complex.h>
 
+// Below is a WA for the sycl_ext_oneapi_complex not properly included into SYCL headers set
+// TODO: drop the WA once https://github.com/intel/llvm/issues/23978 will be fixed
 #ifndef SYCL_EXT_ONEAPI_COMPLEX
 #define SYCL_EXT_ONEAPI_COMPLEX
 #endif
