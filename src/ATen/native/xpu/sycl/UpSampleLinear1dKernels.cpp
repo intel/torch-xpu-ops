@@ -108,7 +108,7 @@ void upsample_linear1d_kernel(
         sycl_kernel_submit<kfn>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             num_kernels,
             rwidth,
@@ -204,7 +204,7 @@ void upsample_linear1d_backward_kernel(
         sycl_kernel_submit<kfn>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             num_kernels,
             rwidth,

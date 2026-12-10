@@ -444,8 +444,7 @@ static inline bool try_launch_layout_conflict_binary_kernel(
       return false;
     }
     constexpr auto kernel = &layout_binary_tiled_kernel<scalar_t, func_t>;
-    const auto stream = c10::xpu::getCurrentXPUStream();
-    const auto device = stream.device_index();
+    const auto device = c10::xpu::current_device();
     const BinaryLayoutTile t = make_binary_layout_tile(iter, d);
     // Fall back when fewer than half of the smallest work-group would have
     // a chunk.
@@ -471,7 +470,7 @@ static inline bool try_launch_layout_conflict_binary_kernel(
     sycl_kernel_submit<kernel>(
         groups,
         sycl::range<3>(1, 1, group_size),
-        stream.queue(),
+        c10::xpu::getCurrentXPUStream(),
         slm_bytes,
         d,
         t,

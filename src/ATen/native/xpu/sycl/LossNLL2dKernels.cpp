@@ -177,7 +177,7 @@ void nll_loss2d_forward_kernel(
           sycl_kernel_submit<kfn>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               count,
               input.packed_accessor64<scalar_t, 4>(),
@@ -244,7 +244,7 @@ void nll_loss2d_forward_kernel(
               sycl_kernel_submit<kfn>(
                   total_blocks * work_group_size,
                   work_group_size,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   2 * sizeof(accscalar_t) * work_group_size,
                   output.mutable_data_ptr<scalar_t>(),
                   total_weight.mutable_data_ptr<scalar_t>(),
@@ -263,7 +263,7 @@ void nll_loss2d_forward_kernel(
                 sycl_kernel_submit<kfn>(
                     1,
                     1,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     output.mutable_data_ptr<scalar_t>(),
                     total_weight.const_data_ptr<scalar_t>());
@@ -407,7 +407,7 @@ void nll_loss2d_backward_kernel(
           sycl_kernel_submit<kfn>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               count,
               target.packed_accessor64<int64_t, 3>(),
@@ -451,7 +451,7 @@ void nll_loss2d_backward_kernel(
                 sycl_kernel_submit<kfn>(
                     total_blocks * max_work_group_size,
                     max_work_group_size,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     grad_input.mutable_data_ptr<scalar_t>(),
                     grad_output.const_data_ptr<scalar_t>(),

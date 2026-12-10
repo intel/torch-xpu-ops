@@ -23,12 +23,13 @@
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/native/xpu/sycl/ResizeKernel.h>
 #include <ATen/native/xpu/sycl/WelfordNorm.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/from_blob.h>
+#include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/BatchNormKernels.h>
 
@@ -595,7 +596,6 @@ void batch_norm_stats_template(
       packed_accessor_or_dummy<accscalar_t, 1, RestrictPtrTraits, index_t>(
           out_invstd, "out_invstd");
 
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(input.size(1), input.size(0) * input.size(2));
 
   if (simd == SIMD32) {
@@ -617,7 +617,7 @@ void batch_norm_stats_template(
     sycl_kernel_submit<kernelFunc>(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
+        getCurrentXPUStream(),
         SIMD32 * sizeof(int) + SIMD32 * 4 * sizeof(accscalar_t),
         functor,
         input,
@@ -644,7 +644,7 @@ void batch_norm_stats_template(
     sycl_kernel_submit<kernelFunc>(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
+        getCurrentXPUStream(),
         SIMD16 * sizeof(int) + SIMD16 * 4 * sizeof(accscalar_t),
         functor,
         input,
@@ -923,7 +923,7 @@ void batch_norm_stats_channels_last_template(
     if (use_row_outer) {
       kfn.set_semaphores(semaphores_ptr);
       sycl_kernel_submit(
-          kfn.global_range(), kfn.local_range(), getCurrentSYCLQueue(), kfn);
+          kfn.global_range(), kfn.local_range(), getCurrentXPUStream(), kfn);
       return;
     }
   }
@@ -956,7 +956,7 @@ void batch_norm_stats_channels_last_template(
       sycl_kernel_submit<kptr, 2>(
           cfg.global_range(),
           cfg.local_range(),
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           cfg.scratch_size(),
           input_ptr,
           out_mean_ptr,
@@ -1004,7 +1004,7 @@ void batch_norm_stats_channels_last_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         (sizeof(accscalar_t) * 2 + sizeof(int)) * wg_size + sizeof(bool),
         functor,
         input_ptr,
@@ -1246,7 +1246,6 @@ void batch_norm_elemt_template(
   auto invstd =
       packed_accessor_or_dummy<stat_accscalar_t, 1, RestrictPtrTraits, index_t>(
           invstd_, "invstd");
-  auto& queue = getCurrentSYCLQueue();
 
   // NOTE: We use transform_input_kernel in training mode, which ignores
   // epsilon
@@ -1286,7 +1285,7 @@ void batch_norm_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -1308,7 +1307,7 @@ void batch_norm_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -1474,7 +1473,6 @@ static void launch_batch_norm_transform_channels_last_1d(
     int64_t reduction_size,
     int64_t stride,
     bool fuse_relu) {
-  auto& queue = getCurrentSYCLQueue();
   constexpr auto kfn = batch_norm_transform_input_channels_last_1d_kernel<
       scalar_t,
       accscalar_t,
@@ -1496,7 +1494,7 @@ static void launch_batch_norm_transform_channels_last_1d(
   sycl_kernel_submit<kfn>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       slm_sz,
       input,
       z,
@@ -1905,7 +1903,6 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
 
   auto batch_size = input_reshaped.size(0);
   auto feature_size = input_reshaped.size(2);
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
@@ -1929,7 +1926,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         sizeof(Float2<input_scalar_t, stat_accscalar_t>) * (wg_size / simd),
         input,
         grad_output,
@@ -1959,7 +1956,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         sizeof(Float2<input_scalar_t, stat_accscalar_t>) * (wg_size / simd),
         input,
         grad_output,
@@ -2290,7 +2287,6 @@ batch_norm_backward_reduce_channels_last_template(
     staging_data = at::empty({(long)(2 * stride * nwg_y)}, mean.options());
     semaphores = at::zeros({(long)nwg_x}, input.options().dtype(at::kInt));
   }
-  auto& queue = getCurrentSYCLQueue();
 
   if (weight.defined() && input.scalar_type() != weight.scalar_type()) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -2318,7 +2314,7 @@ batch_norm_backward_reduce_channels_last_template(
               sycl_kernel_submit<kfn>(
                   global_range,
                   local_range,
-                  queue,
+                  getCurrentXPUStream(),
                   sizeof(accscalar_t) * 2 * wg_size * VEC_SIZE + sizeof(bool),
                   input.const_data_ptr<scalar_t>(),
                   grad_output.const_data_ptr<scalar_t>(),
@@ -2346,7 +2342,7 @@ batch_norm_backward_reduce_channels_last_template(
           sycl_kernel_submit<kfn>(
               global_range,
               local_range,
-              queue,
+              getCurrentXPUStream(),
               sizeof(accscalar_t) * 2 * wg_size + sizeof(bool),
               input.const_data_ptr<scalar_t>(),
               grad_output.const_data_ptr<scalar_t>(),
@@ -2396,7 +2392,7 @@ batch_norm_backward_reduce_channels_last_template(
               sycl_kernel_submit<kfn>(
                   global_range,
                   local_range,
-                  queue,
+                  getCurrentXPUStream(),
                   sizeof(accscalar_t) * 2 * wg_size * VEC_SIZE + sizeof(bool),
                   input.const_data_ptr<scalar_t>(),
                   grad_output.const_data_ptr<scalar_t>(),
@@ -2426,7 +2422,7 @@ batch_norm_backward_reduce_channels_last_template(
           sycl_kernel_submit<kfn>(
               global_range,
               local_range,
-              queue,
+              getCurrentXPUStream(),
               sizeof(accscalar_t) * 2 * wg_size + sizeof(bool),
               input.const_data_ptr<scalar_t>(),
               grad_output.const_data_ptr<scalar_t>(),
@@ -2788,7 +2784,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -2827,7 +2822,7 @@ Tensor batch_norm_backward_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         grad_output,
@@ -2850,7 +2845,7 @@ Tensor batch_norm_backward_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         grad_output,
@@ -2911,8 +2906,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
-
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -2949,7 +2942,7 @@ Tensor batch_norm_backward_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         grad_output,
@@ -2972,7 +2965,7 @@ Tensor batch_norm_backward_elemt_template(
     sycl_kernel_submit<kfn>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         grad_output,
@@ -3203,7 +3196,6 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
     int64_t stride,
     const int* numel = nullptr,
     int64_t world_size = 0) {
-  auto& queue = getCurrentSYCLQueue();
   constexpr auto kptr = batch_norm_backward_elemt_channels_last_1d_kernel<
       scalar_t,
       accscalar_t,
@@ -3227,7 +3219,7 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
   sycl_kernel_submit<kptr, 1>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       slm_sz,
       grad_output,
       input,
@@ -4446,7 +4438,6 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
-  auto& queue = getCurrentSYCLQueue();
 
 #define LAUNCH_KERNEL_WITH_SIMD(SIMD_W)                           \
   {                                                               \
@@ -4465,7 +4456,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
     sycl_kernel_submit<kfn>(                                      \
         global_range,                                             \
         local_range,                                              \
-        queue,                                                    \
+        getCurrentXPUStream(),                                    \
         wg_size * sizeof(Float2<input_scalar_t, accscalar_t>),    \
         input,                                                    \
         grad_output,                                              \
@@ -4499,7 +4490,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
     sycl_kernel_submit<kfn>(                                      \
         global_range,                                             \
         local_range,                                              \
-        queue,                                                    \
+        getCurrentXPUStream(),                                    \
         wg_size * sizeof(Float2<input_scalar_t, accscalar_t>),    \
         input,                                                    \
         grad_output,                                              \
@@ -4976,7 +4967,7 @@ std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel_template(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       mean,
       invstd,
