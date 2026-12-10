@@ -1,13 +1,3 @@
----
-name: asm-source-mapping
-description: >
-  Map Intel GPU ISA instruction addresses to precise SYCL/DPC++ source
-  file:line numbers. Primary method reads the DWARF .debug_line section from
-  the GPU zebin ELF. Fallback uses structural pattern recognition by opcode
-  mix. Use when mapping ASM to source code, finding which source line a GPU
-  instruction comes from, or doing DWARF line table analysis on GPU binaries.
----
-
 # ASM → SYCL Source Mapping
 
 Given one or more GPU instruction addresses (IPs) and an ASM directory, resolve
@@ -19,10 +9,12 @@ construct label.
 Debug line info flows: `C++ source → LLVM IR !dbg → SPIR-V OpLine → IGC vISA
 DebugLoc → zebin .debug_line` (byte offset → file:line). The zebin's
 `.debug_line` section maps GPU ISA offsets to source, and is the primary data
-source for this skill. Requires `-g` at compile time (`-gline-tables-only` is
-**not supported** for `spir64_gen` AOT targets and is silently ignored by the
-compiler now and may fix it in the future version). oneDNN ngen has no `.debug_line` — pattern recognition is the only
-option.
+source for this reference. Requires `-g` at compile time. `-gline-tables-only`
+is **not supported** for SYCL device code (JIT `spir64` and AOT `spir64_gen`
+alike): the compiler ignores it (`-Woption-ignored`, "only supported for host
+compilation"), so it yields neither `.debug_line` nor IGC line comments. A
+future compiler version may change this. oneDNN ngen has no `.debug_line` —
+pattern recognition is the only option.
 
 ## When to use
 
@@ -51,8 +43,7 @@ attribution. Only add an optional construct label as enrichment.**
 ## Method 1 — Zebin `.debug_line` (primary)
 
 The zebin ELF (e.g. `dumped_zebin_module_0.elf`) must contain a `.debug_line`
-section (present when
-compiled with `-g` or `-gline-tables-only`).
+section (present only when compiled with `-g`, see Background).
 
 1. **Locate the zebin ELF.**
 
@@ -102,6 +93,7 @@ inline source comments. Two formats exist depending on IGC version:
 
 ```asm
 // Format A (newer IGC, requires -g):
+// File: /path/to/shift_reduce.cpp
 // Line 8:  int val = buf[it.get_global_id(0)];
 (W) send.ugm (32|M0) r16 r14 ...
 // Line 9:  val += sycl::shift_group_left(...);
@@ -112,7 +104,9 @@ inline source comments. Two formats exist depending on IGC version:
 ```
 
 Scan for `// Line <N>:` or `// <file>:<line>` patterns. For each IP,
-walk backward to the nearest preceding annotated line.
+walk backward to the nearest preceding annotated line. In Format A the file
+comes from the nearest preceding `// File: <path>` comment; inlined code
+switches files, so track file and line together.
 
 ## Method 3 — Pattern Recognition (fallback only)
 
@@ -188,14 +182,15 @@ $ readelf --debug-dump=decodedline dumped_zebin_module_0.elf
 
 ```asm
 # From IGC_ShaderDumpEnable=1 dump (compiled with -g):
+// File: /path/to/shift_reduce.cpp
 // Line 8:  int val = buf[it.get_global_id(0)];
 (W)     send.ugm (32|M0)  r16  r14  ...
 // Line 9:  val += sycl::shift_group_left(...);
 (W)     mov (16|M0)  r20.0<1>:d  r16.0<1;1,0>:d
 
-# IP is at the mov instruction → walk backward → "// Line 9"
+# IP is at the mov instruction → walk backward → "// Line 9" and "// File:"
 # Result:
-#   sycl_line=9  method=debug-line
+#   sycl_file=shift_reduce.cpp  sycl_line=9  method=debug-line
 ```
 
 ### Example 3 — No debug info, oneDNN ngen (Method 3 fallback)
