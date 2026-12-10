@@ -73,7 +73,7 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 ### Build And Packaging (Blocking)
 
 - [ ] **No new `src/comm/` includes in installed headers** — `src/comm/` is not installed, so a `*.h` in a directory passed to `install_xpu_headers` (`src/ATen/CMakeLists.txt`) must not gain a `comm/...` include, directly or via another non-installed header. Flag only includes the PR adds, including in new headers and headers moved into an installed directory; includes already present before the PR are not flagged.
-- [ ] **No unguarded ATen umbrella headers (`<ATen/ATen.h>`, `<ATen/Functions.h>`, `<ATen/NativeFunctions.h>`)** — do not include `<ATen/ATen.h>` (which pulls in both `Functions.h` and `NativeFunctions.h`), `<ATen/Functions.h>`, or `<ATen/NativeFunctions.h>` unconditionally; replace `<ATen/ATen.h>` with narrower headers (e.g., `<ATen/core/Tensor.h>`) and wrap `<ATen/Functions.h>` / `<ATen/NativeFunctions.h>` in `#ifndef AT_PER_OPERATOR_HEADERS` with only the needed per-operator `<ATen/ops/...>` headers in the `#else` branch. Flag only includes added or modified by the PR (including in new files); pre-existing includes are not flagged.
+- [ ] **No unguarded ATen umbrella headers (`<ATen/ATen.h>`, `<ATen/Functions.h>`, `<ATen/NativeFunctions.h>`)** — do not include `<ATen/ATen.h>` (which pulls in both `Functions.h` and `NativeFunctions.h`), `<ATen/Functions.h>`, or `<ATen/NativeFunctions.h>` unconditionally; replace `<ATen/ATen.h>` with narrower headers (e.g., `<ATen/core/Tensor.h>`) and wrap `<ATen/Functions.h>` / `<ATen/NativeFunctions.h>` in `#ifndef AT_PER_OPERATOR_HEADERS` with only the needed per-operator `<ATen/ops/...>` headers in the `#else` branch.
 
 ## Correctness And Semantics
 
