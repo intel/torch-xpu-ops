@@ -96,6 +96,23 @@ struct TileCfg256x256 {
   static constexpr bool kSkipIdleSg = true;
 };
 
+// Forward variant of TileCfg256x256 for a K-contiguous B ('R', the nn.Linear
+// [E, N, K] weight layout): 4x8 sub-groups, each owning 64x32 of the
+// accumulator. Same tile, threads, grid and knobs as TileCfg256x256. Found by
+// the standalone tuning loop (run standalone-20261209): +3.5% (geomean) on the
+// w13 forward GEMM of DeepSeek-V3 16B / 671B expert shapes on PVC, the other
+// GEMMs unchanged. The N-contiguous ('C', grad_input) case keeps 8x4.
+struct TileCfg256x256RowB {
+  using WGTile = Shape<_256, _256, _32>;
+  using SGLayout = Layout<Shape<_4, _8, _1>, Stride<_8, _1, _0>>;
+  static constexpr int kTileM = 256;
+  static constexpr int kTileN = 256;
+  static constexpr int kTileK = 32;
+  static constexpr int kPrefetchDist = 3;
+  static constexpr int kBarrierEvery = 2;
+  static constexpr bool kSkipIdleSg = true;
+};
+
 // grad_weight (K-grouped) variant of the 256x256 tile: K step 16. Each
 // expert contributes only a short contraction (~190 rows at TP4/EP4), so a
 // finer K step keeps more loads in flight through the short mainloop. Same
@@ -743,7 +760,11 @@ void run_m_grouped(sycl::queue& queue, const Params& p) {
       ? p.num_workgroups
       : default_num_workgroups(queue.get_device(), tile);
   if (tile == kTile256x256) {
-    run_m_grouped_cfg<TileCfg256x256, dt, LayoutB>(queue, p, num_wgs);
+    if constexpr (LayoutB == 'R') {
+      run_m_grouped_cfg<TileCfg256x256RowB, dt, LayoutB>(queue, p, num_wgs);
+    } else {
+      run_m_grouped_cfg<TileCfg256x256, dt, LayoutB>(queue, p, num_wgs);
+    }
   } else if (tile == kTile128x128) {
     run_m_grouped_cfg<TileCfg128x128, dt, LayoutB>(queue, p, num_wgs);
   } else if (tile == kTile128x256) {
