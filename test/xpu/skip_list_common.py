@@ -56,32 +56,6 @@ skip_dict = {
         # CPU-only qnnpack backend, not applicable to XPU
         "test_qsoftmax_qnnpack_xpu",
     ),
-    "quantization/core/test_quantized_tensor_xpu.py": (
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_qtensor_cuda_xpu",
-        "test_qtensor_masked_fill_cuda_xpu",
-        "test_qtensor_index_put_cuda_xpu",
-        "test_qtensor_index_select_cuda_xpu",
-        "test_per_channel_qtensor_creation_cuda_xpu",
-        "test_per_channel_to_device_xpu",
-        "test_per_tensor_to_device_xpu",
-    ),
-    "quantization/core/test_workflow_module_xpu.py": None,
-    "quantization/core/test_workflow_ops_xpu.py": (
-        # AssertionError:
-        # Not equal to tolerance rtol=1e-06, atol=1e-06
-        "test_forward_per_channel_xpu",
-        # AssertionError:
-        # Not equal to tolerance rtol=1e-06, atol=1e-06
-        "test_forward_per_tensor_xpu",
-        # deprecated fake quantization stack, https://github.com/intel/torch-xpu-ops/issues/2434
-        # https://docs.pytorch.org/docs/2.12/quantization.html
-        # https://dev-discuss.pytorch.org/t/torch-ao-quantization-migration-plan/2810
-        # https://dev-discuss.pytorch.org/t/clarification-of-pytorch-quantization-flow-support-in-pytorch-and-torchao/2809
-        "test_fq_module_per_tensor_xpu",
-        # AssertionError: False is not true : Expected kernel forward function to have results match the reference forward function
-        "test_learnable_forward_per_channel_cpu_xpu",
-    ),
     "test_autograd_xpu.py": (
         # CUDA-specific bogus autograd registration tests, not applicable to XPU
         # As noted in pytorch/pytorch#180969, this test is not applicable to XPU.
