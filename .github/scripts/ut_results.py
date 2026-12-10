@@ -1251,14 +1251,17 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
                 runner: str = "") -> int:
     """`check` for suites whose known failures are a baseline file, not GitHub issues.
 
-    One category per junit file (its stem). A `flaky` baseline case is known
-    when it fails and no news when it passes. Writes `out_dir/<ut_job>/` as
-    `check_run` does, so `summary` renders it.
+    One category per junit file (its stem). Baseline lines are
+    `class::test [flaky] [link]`. A `flaky` baseline case is known when it fails
+    and no news when it passes. Writes `out_dir/<ut_job>/` as `check_run` does,
+    so `summary` renders it.
     """
     known: dict[str, bool] = {}
+    links: dict[str, str] = {}
     for line in read_lines(known_file) if known_file else []:
-        case, _, flag = line.partition(" ")
-        known[case] = flag.strip() == "flaky"
+        case, *flags = line.split()
+        known[case] = "flaky" in flags
+        links[case] = next((f for f in flags if f.startswith("http")), "-")
 
     report = Report(ut_job, category_of=lambda ut, _job: ut)
     for path in inputs:
@@ -1278,11 +1281,14 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         failures = [c for c in cases if c.status not in ("passed", "skipped")]
         new = [c for c in failures if f"{c.classname}::{c.name}" not in known]
         was_known = [c for c in failures if f"{c.classname}::{c.name}" in known]
-        passes = [c for c in cases if c.status == "passed"
+        # Like check-transformers.py: a non-flaky known case that is skipped also counts as a new pass
+        passes = [c for c in cases if c.status in ("passed", "skipped")
                   and known.get(f"{c.classname}::{c.name}") is False]
         new_rows += [md_row(row) for row in report.failure_rows(new)]
-        known_rows += [f"{md_row(row)} - |" for row in report.failure_rows(was_known)]
-        pass_rows += [md_row([category, c.classname, c.name, "-"]) for c in passes]
+        known_rows += [f"{md_row(row)} {links[f'{c.classname}::{c.name}']} |"
+                       for c, row in zip(was_known, report.failure_rows(was_known))]
+        pass_rows += [md_row([category, c.classname, c.name, links[f"{c.classname}::{c.name}"]])
+                      for c in passes]
         ok = not new and any(c.status == "passed" for c in cases)
         failed = failed or not ok
         verdict["categories"].append({
