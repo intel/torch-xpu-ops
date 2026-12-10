@@ -166,8 +166,8 @@ jobs:
           fi
       - name: Sanity check installed packages
         run: |
-          # accelerate v1.6.0 supports pytest <= 8.0.0.
-          uv pip install "pytest>=7.2.0,<=8.0.0" pytest-timeout pytest-xdist
+          # pytest 8.0.0 + xdist cannot send pytest-subtests' PosixPath kwargs (test_config_compatibility DumpError)
+          uv pip install -U pytest pytest-timeout pytest-xdist
           # These checks are to exit earlier if for any reason torch
           # packages were reinstalled back to CUDA versions (not expected).
           uv pip show torch | grep Version | grep xpu
@@ -185,8 +185,12 @@ jobs:
           #   to not root caused environment configuration issue
           # * tests/test_big_modeling.py::test_dispatch_model_tied_weights_memory_with_nested_offload_cpu fails
           #   with OOM. That's a new test added by https://github.com/huggingface/accelerate/pull/3445
+          # * tests/test_cli.py::ModelEstimatorTester::test_invalid_model_name_transformers expects no Hub
+          #   config for muellerzr/dummy, but the Hub API now returns `config: {}` instead of null
           pattern="not test_profiler and not test_gated and not test_dispatch_model_tied_weights_memory_with_nested_offload_cpu"
-          cmd=(python -m pytest --junitxml=reports/accelerate.xml -k "$pattern" tests/)
+          pattern+=" and not test_invalid_model_name_transformers"
+          # loadfile: test_load_states_* resume from checkpoints that earlier tests of the same class wrote
+          cmd=(python -m pytest --dist loadfile --junitxml=reports/accelerate.xml -k "$pattern" tests/)
           {
             echo "### Running"
             echo "\`\`\`"

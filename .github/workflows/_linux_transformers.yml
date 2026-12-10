@@ -446,6 +446,7 @@ jobs:
           cat $first_md >> $GITHUB_STEP_SUMMARY
           # we expect environments to be identical except for the ZE_AFFINITY_MASK line
           find transformers/logs -name "environment-*.md" | xargs sed -i '/ZE_AFFINITY_MASK/d'
+          # Shards may land on runners with different kernels; show the differences without failing
           for f in $(find transformers/logs -name "environment-*.md"); do
-             diff $f $first_md
+             diff $f $first_md || true
           done
