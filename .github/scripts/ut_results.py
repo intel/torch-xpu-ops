@@ -1089,7 +1089,7 @@ def enrich_failures(job_dir: Path, items: list[tuple[str, str]],
 # 1MB and a bad night has thousands of rows. The artifact keeps all of them.
 REPORT_FAILURE_LIMIT = 100
 SUMMARY_TABLE_HEADER = ["OS", "Category", "Total cases", "Known failures",
-                       "New failures", "New passes", "Result"]
+                        "New failures", "New passes", "Result"]
 PASS_HEADER = ["Category", "Class name", "Test name"]
 
 # What a check publishes per UT job; the report reads the same names.
@@ -1346,7 +1346,7 @@ def render_report(checks_dir: Path, out_dir: Path, title: str = "UT Report") -> 
                             (NEW_PASSES_CSV, pass_rows)):
             # A check artifact is one OS, so the OS is only a column once merged.
             table += [f"| {os_name} {line}" for line in read_lines(job_dir / name)
-                     if line.strip("|").split(" | ")[0].strip() == category]
+                      if line.strip("|").split(" | ")[0].strip() == category]
         if job_dir not in seen_jobs:
             seen_jobs.add(job_dir)
             job = job_dir.name
