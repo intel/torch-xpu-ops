@@ -19,10 +19,10 @@ on:
         default: ''
         description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.yaml
       runner:
-        required: true
+        required: false
         type: string
-        default: 'pvc'
-        description: Runner label
+        default: ''
+        description: Runner label. Empty uses runner_ut of .github/ci-config/defaults.yaml
       driver:
         required: false
         type: string
@@ -62,17 +62,11 @@ env:
   accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0'}}
   datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0'}}
   transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
+  # No libav*-dev: they conflict with Intel libva2 in container images, and PyAV wheels bundle FFmpeg.
   PACKAGES: |
     espeak-ng
     git-lfs
     pkg-config
-    libavcodec-dev
-    libavdevice-dev
-    libavfilter-dev
-    libavformat-dev
-    libavutil-dev
-    libswresample-dev
-    libswscale-dev
     pciutils
   TORCH_INDEX: '--pre --index-url https://download.pytorch.org/whl/nightly/xpu'
 
@@ -81,41 +75,78 @@ defaults:
     shell: bash {0}
 
 jobs:
-  prepare:
-    runs-on: ${{ inputs.runner != '' && inputs.runner || 'pvc' }}
+  config:
     if: >-
-      github.event.pull_request.draft == false
-      && !contains(github.event.pull_request.labels.*.name, 'disable_all')
-      && !contains(github.event.pull_request.labels.*.name, 'disable_transformers')
+      github.repository_owner == 'intel'
+      && (github.event_name != 'pull_request'
+          || (!github.event.pull_request.draft
+              && !contains(github.event.pull_request.labels.*.name, 'disable_all')
+              && !contains(github.event.pull_request.labels.*.name, 'disable_transformers')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.runner.outputs.ut }}
+      image: ${{ steps.runner.outputs.ut_image }}
+    steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      - name: Select runner and image
+        id: runner
+        uses: ./.github/actions/ci-config
+        with:
+          runner: ${{ inputs.runner }}
+
+  prepare:
+    needs: config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       torch: ${{ steps.getver.outputs.torch }}
       torchvision: ${{ steps.getver.outputs.torchvision }}
       torchaudio: ${{ steps.getver.outputs.torchaudio }}
-      triton: ${{ steps.getver.outputs.triton }}
+      triton_spec: ${{ steps.getver.outputs.triton_spec }}
     steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      - name: Setup python
+        uses: ./.github/actions/setup-python
+        with:
+          python: ${{ inputs.python }}
       - id: getver
+        env:
+          NIGHTLY_WHL: ${{ inputs.nightly_whl }}
         run: |
-          # We can't just `pip index version...` and get the last available
-          # version as pytorch packages may have tricky dependencies. Instead
-          # we dry run install packages and get versions which would be installed.
-          # See: https://github.com/pytorch/pytorch/issues/154687
-          pip install --dry-run --ignore-installed $TORCH_INDEX \
-            torch torchvision torchaudio pytorch-triton-xpu >_log.txt
-
-          torch=$(cat _log.txt | grep "Would install" | sed -E "s/.*torch-([^ ]*).*/\1/")
-          torchvision=$(cat _log.txt | grep "Would install" | sed -E "s/.*torchvision-([^ ]*).*/\1/")
-          torchaudio=$(cat _log.txt | grep "Would install" | sed -E "s/.*torchaudio-([^ ]*).*/\1/")
-          triton=$(cat _log.txt | grep "Would install" | sed -E "s/.*pytorch-triton-xpu-([^ ]*).*/\1/")
-          echo "torch=$torch" | tee -a "$GITHUB_OUTPUT"
-          echo "torchvision=$torchvision" | tee -a "$GITHUB_OUTPUT"
-          echo "torchaudio=$torchaudio" | tee -a "$GITHUB_OUTPUT"
-          echo "triton=$triton" | tee -a "$GITHUB_OUTPUT"
+          set -eo pipefail
+          torch_spec="torch${NIGHTLY_WHL:+==${NIGHTLY_WHL}}"
+          # shellcheck disable=SC2086
+          uv pip install --dry-run --reinstall ${TORCH_INDEX} \
+            "${torch_spec}" torchvision torchaudio >_log.txt 2>&1
+          for pkg in torch torchvision torchaudio; do
+            version=$(sed -nE "s/^ \+ ${pkg}==([^ ]+)$/\1/p" _log.txt | head -n 1)
+            [ -n "${version}" ] || { cat _log.txt; exit 1; }
+            echo "${pkg}=${version}" | tee -a "$GITHUB_OUTPUT"
+          done
+          triton_spec=""
+          for tpkg in triton-xpu pytorch-triton-xpu; do
+            tver=$(sed -nE "s/^ \+ ${tpkg}==([^ ]+)$/\1/p" _log.txt | head -n 1)
+            if [ -n "${tver}" ]; then
+              triton_spec="${tpkg}==${tver}"
+              break
+            fi
+          done
+          [ -n "${triton_spec}" ] || { cat _log.txt; exit 1; }
+          echo "triton_spec=${triton_spec}" | tee -a "$GITHUB_OUTPUT"
 
   tests:
-    needs: prepare
-    runs-on: ${{ inputs.runner != '' && inputs.runner || 'pvc' }}
+    needs: [config, prepare]
+    runs-on: ${{ needs.config.outputs.runner }}
+    timeout-minutes: 240
     container:
-      image: ${{ contains(inputs.runner || 'pvc', 'pvc') && 'intelgpu/ubuntu-24.04-lts2:2523.40' || 'intelgpu/ubuntu-26.04-rolling:26.14' }}
+      image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/mem --device=/dev/dri
@@ -175,6 +206,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: torch-xpu-ops
+      - name: Setup gcc
+        uses: ./torch-xpu-ops/.github/actions/ci-config
+        with:
+          python: ${{ inputs.python }}
+          setup_gcc: 'true'
       - name: Detect devices
         run: ${{ github.workspace }}/torch-xpu-ops/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
       - name: Checkout Transformers
@@ -194,21 +230,26 @@ jobs:
             du -sh ${{ env.HF_HOME }}
           fi
       - name: Prepare OS environment
+        timeout-minutes: 10
         run: |
-          # as jobs might run in parallel on the same system, apt-get might
-          # step into the lock hold by other job
+          # OMIX runs as root without sudo.
+          SUDO=""
+          [ "$(id -u)" -eq 0 ] || SUDO="sudo"
           start_time=$SECONDS
-          while ! sudo apt-get update; do
-            sleep 1;
-            if (( $SECONDS - start_time > 60 )); then false; fi
+          while ! ${SUDO} apt-get update; do
+            sleep 1
+            if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
-          while ! sudo apt-get install -y $PACKAGES; do
-            sleep 1;
-            if (( $SECONDS - start_time > 60 )); then false; fi
+          start_time=$SECONDS
+          # shellcheck disable=SC2086
+          while ! ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}; do
+            sleep 1
+            if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
+          start_time=$SECONDS
           while ! git lfs install; do
-            sleep 1;
-            if (( $SECONDS - start_time > 60 )); then false; fi
+            sleep 1
+            if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
       - name: Setup python
         uses: ./torch-xpu-ops/.github/actions/setup-python
@@ -221,7 +262,7 @@ jobs:
             torch==${{ needs.prepare.outputs.torch }} \
             torchvision==${{ needs.prepare.outputs.torchvision }} \
             torchaudio==${{ needs.prepare.outputs.torchaudio }} \
-            pytorch-triton-xpu==${{needs.prepare.outputs.triton }}
+            "${{ needs.prepare.outputs.triton_spec }}"
       - name: Prepare Transformers
         run: |
           pwd
@@ -240,11 +281,13 @@ jobs:
           echo "pip installed packages:"
           uv pip list | tee "$LOGS_DIR/pip_list-$TEST_CASE.txt"
           echo "lspci gpu devices:"
-          lspci -d ::0380 | tee "$LOGS_DIR/lspci_0380-$TEST_CASE.txt"
+          { lspci -d ::0300 || true; lspci -d ::0380 || true; } | tee "$LOGS_DIR/lspci_0380-$TEST_CASE.txt"
           echo "GPU render nodes:"
-          cat /sys/class/drm/render*/device/device | tee "$LOGS_DIR/device_IDs-$TEST_CASE.txt"
+          (cat /sys/class/drm/render*/device/device 2>/dev/null || true) | tee "$LOGS_DIR/device_IDs-$TEST_CASE.txt"
           echo "xpu-smi output:"
-          xpu-smi discovery -y --json --dump -1
+          if command -v xpu-smi >/dev/null 2>&1; then
+            xpu-smi discovery --json --dump -1 2>/dev/null || xpu-smi discovery -y --json --dump -1 || true
+          fi
       - name: Sanity check installed packages
         run: |
           # Use latest pytest
@@ -277,7 +320,10 @@ jobs:
             du -sh ${{ env.HF_HOME }}
             rm -rf ${{ env.HF_HOME }}
           fi
-          chown 1000:1000 /__w /github ./ -R
+          # Runner user's uid differs per node; /__e is its read-only externals mount.
+          if [ -e /__e ]; then
+            chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          fi
       - name: Upload reports
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7

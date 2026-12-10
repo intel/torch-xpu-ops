@@ -10,12 +10,10 @@
 
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
-#include <ATen/Functions.h>
 #include <ATen/TensorUtils.h>
 #include <ATen/core/Reduction.h>
 #include <ATen/core/Tensor.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>
@@ -307,7 +305,7 @@ void nll_loss_forward_kernel(
                     nll_loss_forward_no_reduce_kernel<scalar_t, index_t>>(
                     xpuKernelLoopGroupRange(batch_size, 1024) * 1024,
                     1024,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     batch_size,
                     input.packed_accessor64<scalar_t, 2>(),
@@ -351,7 +349,7 @@ void nll_loss_forward_kernel(
                     nll_loss_forward_reduce1d_kernel<scalar_t, index_t>>(
                     1,
                     1,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     output.mutable_data_ptr<scalar_t>(),
                     total_weight.mutable_data_ptr<scalar_t>(),
@@ -385,7 +383,7 @@ void nll_loss_forward_kernel(
                     accscalar_t>>(
                     sycl::range<1>(nthreads),
                     sycl::range<1>(nthreads),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     slm_sz,
                     output.mutable_data_ptr<scalar_t>(),
                     total_weight.mutable_data_ptr<scalar_t>(),
@@ -443,7 +441,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_no_reduce_kernel<scalar_t, index_t>>(
                     xpuKernelLoopGroupRange(batch_size, 1024) * 1024,
                     1024,
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     batch_size,
                     target.const_data_ptr<index_t>(),
@@ -473,7 +471,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_reduce1d_kernel<scalar_t, index_t>>(
                     sycl::range<1>(1),
                     sycl::range<1>(1),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     grad_input.mutable_data_ptr<scalar_t>(),
                     grad_output.const_data_ptr<scalar_t>(),
@@ -501,7 +499,7 @@ void nll_loss_backward_kernel(
                     nll_loss_backward_reduce2d_kernel<scalar_t, index_t>>(
                     nll_loss_threads(input.size(0)),
                     nll_loss_threads(input.size(0)),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     grad_input.mutable_data_ptr<scalar_t>(),
                     grad_output.const_data_ptr<scalar_t>(),
