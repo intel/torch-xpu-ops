@@ -14,8 +14,7 @@
 #include <ATen/ceil_div.h>
 #include <ATen/native/nested/xpu/sycl/NestedTensorBinaryOpsKernels.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -106,7 +105,7 @@ void op_dense_vectorized_kernel(
     sycl_kernel_submit<kernel>(                                    \
         total_groups * GROUP_DIM,                                  \
         GROUP_DIM,                                                 \
-        at::xpu::getCurrentSYCLQueue(),                            \
+        at::xpu::getCurrentXPUStream(),                            \
         0,                                                         \
         reinterpret_cast<const VEC_T*>(input),                     \
         reinterpret_cast<const VEC_T*>(dense),                     \

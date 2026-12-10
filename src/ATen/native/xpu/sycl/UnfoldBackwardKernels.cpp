@@ -17,7 +17,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/UnfoldBackward.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
@@ -71,12 +70,11 @@ static void _launch_unfold_backward_kernel(int total_n_elems, func_t f) {
   int64_t global_range =
       xpuKernelLoopGroupRange(total_work_items, work_group_size) *
       work_group_size;
-  auto& queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<kfn>(
       sycl::range<1>(global_range),
       sycl::range<1>(work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       total_work_items,
       total_n_elems,
@@ -391,7 +389,6 @@ bool try_unfold_backward_fast_path(
   const auto div_step =
       at::detail::IntDivider<uint32_t>(static_cast<uint32_t>(step));
 
-  auto& queue = getCurrentSYCLQueue();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::kHalf, at::kBFloat16, dtype, "unfold_backward_xpu_vectorized", [&] {
         constexpr auto kfn = unfold_backward_vectorized_kernel_impl<scalar_t>;
@@ -408,7 +405,7 @@ bool try_unfold_backward_fast_path(
         sycl_kernel_submit<kfn>(
             global_range,
             work_group_size,
-            queue,
+            getCurrentXPUStream(),
             0,
             grad_in.const_data_ptr<scalar_t>(),
             grad_out.mutable_data_ptr<scalar_t>(),

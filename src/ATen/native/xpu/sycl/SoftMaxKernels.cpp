@@ -11,20 +11,19 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
+#include <ATen/ceil_div.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/_softmax_backward_data.h>
 #include <ATen/ops/empty_like_native.h>
 #include <ATen/ops/softmax.h>
 
 #include <ATen/native/xpu/sycl/SoftMaxKernels.h>
-
-using namespace xpu::sycl;
 
 namespace at {
 namespace native {
@@ -184,9 +183,9 @@ static inline int get_wgroup_size(
 // this method help to divide the computation resource for spatial_softmax
 template <int vec_size, class KernelClass>
 static inline void get_wgroup_size_spatial(
-    int bs,
-    int dim_size,
-    int inner_size,
+    int64_t bs,
+    int64_t dim_size,
+    int64_t inner_size,
     int& GroupSize,
     int& GroupRow) {
   int maxWGSize = at::xpu::getKernelMaxWorkGroupSize<KernelClass>();
@@ -194,8 +193,8 @@ static inline void get_wgroup_size_spatial(
 
   // set the GroupSize smaller to ensure larger group number
   // smaller GroupSize is friendly to the tail case
-  GroupSize = int((inner_size + vec_size - 1) / vec_size);
-  GroupSize = std::min(GroupSize, SIMD32);
+  int64_t group_size = at::ceil_div<int64_t>(inner_size, vec_size);
+  GroupSize = static_cast<int>(std::min<int64_t>(group_size, SIMD32));
   auto local_group_num = (inner_size + GroupSize - 1) / GroupSize;
 
   // enlarge the GroupRow to occupy all the computation resource
@@ -206,7 +205,7 @@ static inline void get_wgroup_size_spatial(
     if (GroupRow * SIMD32 == maxWGSize)
       break;
   }
-  GroupRow = std::min(GroupRow, int(dim_size));
+  GroupRow = static_cast<int>(std::min<int64_t>(GroupRow, dim_size));
 }
 
 template <
@@ -439,7 +438,6 @@ bool dispatch_softmax_forward_kernel(
     const bool* mask_data = nullptr,
     calc_t input_calc = nullptr) {
   using vec_t = at::native::memory::aligned_vector<inscalar_t, vec_size>;
-  auto& queue = getCurrentSYCLQueue();
 
   accscalar_t neginf = -std::numeric_limits<accscalar_t>::infinity();
   accscalar_t nan = std::numeric_limits<accscalar_t>::quiet_NaN();
@@ -493,7 +491,7 @@ bool dispatch_softmax_forward_kernel(
         local_size,
         neginf,
         nan);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     DummyFunctor dummy;
     using KernelClass = DispatchSoftmaxForwardKernelFunctor<
@@ -543,7 +541,7 @@ bool dispatch_softmax_forward_kernel(
         local_size,
         neginf,
         nan);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
   return true;
 }
@@ -728,8 +726,7 @@ void softmax_forward_kernel(
 
   auto kfn = KernelClass(in_data, out_data, dim_size, outer_size, local_size);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -760,7 +757,8 @@ struct SpatialSoftmaxForwardKernelFunctor
     for (int j = 0; j < vec_size; ++j) {
       max_value[j] = accscalar_t(value[j]);
     }
-    for (int i = local_row_id + block_row_; i < dim_size_; i += block_row_) {
+    for (IndexType i = local_row_id + block_row_; i < dim_size_;
+         i += block_row_) {
       offset = i * inner_size_ + global_col * vec_size;
       value =
           *(reinterpret_cast<const vec_t*>(in_data_ + group_offset + offset));
@@ -791,7 +789,8 @@ struct SpatialSoftmaxForwardKernelFunctor
     for (int j = 0; j < vec_size; ++j) {
       sum_value[j] = sycl::exp(value[j] - max_value[j]);
     }
-    for (int i = local_row_id + block_row_; i < dim_size_; i += block_row_) {
+    for (IndexType i = local_row_id + block_row_; i < dim_size_;
+         i += block_row_) {
       offset = i * inner_size_ + global_col * vec_size;
       value =
           *(reinterpret_cast<const vec_t*>(in_data_ + group_offset + offset));
@@ -826,7 +825,7 @@ struct SpatialSoftmaxForwardKernelFunctor
 
     // update result
     if (global_col * vec_size < inner_size_) {
-      for (int i = local_row_id; i < dim_size_; i += block_row_) {
+      for (IndexType i = local_row_id; i < dim_size_; i += block_row_) {
         auto offset = i * inner_size_ + global_col * vec_size;
         vec_t in_val =
             *(reinterpret_cast<const vec_t*>(in_data_ + group_offset + offset));
@@ -874,12 +873,12 @@ struct SpatialSoftmaxForwardKernelFunctor
   SpatialSoftmaxForwardKernelFunctor(
       const inscalar_t* in_data,
       outscalar_t* out_data,
-      int dim_size,
-      int inner_size,
-      int outer_size,
+      IndexType dim_size,
+      IndexType inner_size,
+      IndexType outer_size,
       int local_size,
       int block_row,
-      int group_num)
+      int64_t group_num)
       : in_data_(in_data),
         out_data_(out_data),
         dim_size_(dim_size),
@@ -892,12 +891,12 @@ struct SpatialSoftmaxForwardKernelFunctor
  private:
   const inscalar_t* in_data_;
   outscalar_t* out_data_;
-  int dim_size_;
-  int inner_size_;
-  int outer_size_;
+  IndexType dim_size_;
+  IndexType inner_size_;
+  IndexType outer_size_;
   int local_size_;
   int block_row_;
-  int group_num_;
+  int64_t group_num_;
   sycl_local_acc_t<accscalar_t, 3> local_data_;
 }; // namespace impl
 
@@ -913,9 +912,9 @@ template <
 void spatial_softmax_forward(
     const inscalar_t* in_data,
     outscalar_t* out_data,
-    int dim_size,
-    int inner_size,
-    int outer_size) {
+    int64_t dim_size,
+    int64_t inner_size,
+    int64_t outer_size) {
   using vec_t = at::native::memory::aligned_vector<inscalar_t, vec_size>;
   using KernelClass = SpatialSoftmaxForwardKernelFunctor<
       vec_size,
@@ -931,8 +930,7 @@ void spatial_softmax_forward(
   int local_size, block_row;
   get_wgroup_size_spatial<vec_size, KernelClass>(
       outer_size, dim_size, inner_size, local_size, block_row);
-  int group_num =
-      (inner_size + local_size * vec_size - 1) / (local_size * vec_size);
+  int64_t group_num = at::ceil_div<int64_t>(inner_size, local_size * vec_size);
   sycl::range<3> global_range{
       (size_t)outer_size, (size_t)block_row, (size_t)(group_num * local_size)};
   sycl::range<3> local_range{(size_t)1, (size_t)block_row, (size_t)local_size};
@@ -955,8 +953,7 @@ void spatial_softmax_forward(
       local_size,
       block_row,
       group_num);
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1132,7 +1129,6 @@ bool dispatch_softmax_backward_kernel(
     const bool* mask_data = nullptr,
     calc_t input_calc = nullptr) {
   using vec_t = at::native::memory::aligned_vector<outscalar_t, vec_size>;
-  auto& queue = getCurrentSYCLQueue();
   constexpr int NUM = INNER_LOOP / vec_size * (SIMD32 / SIMD);
 
   int sub_group_num, global_size_row, local_size_row, range, local_size;
@@ -1182,7 +1178,7 @@ bool dispatch_softmax_backward_kernel(
     int64_t local_range{local_size_row * local_size};
     int64_t global_range{global_size_row * local_size_row * local_size};
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   } else {
     DummyFunctor dummy;
     using KernelClass = DispatchSoftmaxBackwardKernelFunctor<
@@ -1230,7 +1226,7 @@ bool dispatch_softmax_backward_kernel(
     int64_t local_range{local_size_row * local_size};
     int64_t global_range{global_size_row * local_size_row * local_size};
 
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+    sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
   }
 
   return true;
@@ -1390,8 +1386,7 @@ void softmax_backward_kernel(
   auto kfn = KernelClass(
       gradInput, output, gradOutput, dim_size, outer_size, local_size);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1399,17 +1394,18 @@ template <
     typename inscalar_t,
     typename outscalar_t,
     typename accscalar_t,
+    typename IndexType,
     bool LogSoftMax,
     typename vec_t,
     bool is_same_dtype>
 struct SpatialSoftmaxBackwardKernelFunctor
     : public __SYCL_KER_CONFIG_CONVENTION__ {
   void operator()(sycl::nd_item<3> item) const {
-    auto global_col = item.get_global_id(2);
-    auto local_row_id = item.get_local_id(1);
-    auto local_col_id = item.get_local_id(2);
+    IndexType global_col = item.get_global_id(2);
+    IndexType local_row_id = item.get_local_id(1);
+    IndexType local_col_id = item.get_local_id(2);
 
-    auto group_offset = item.get_global_id(0) * dim_size_ * inner_size_;
+    IndexType group_offset = item.get_global_id(0) * dim_size_ * inner_size_;
     auto gradin_ptr = gradInput_ + group_offset;
     auto out_ptr = output_ + group_offset;
     auto gradout_ptr = gradOutput_ + group_offset;
@@ -1420,7 +1416,7 @@ struct SpatialSoftmaxBackwardKernelFunctor
     for (int j = 0; j < vec_size; ++j)
       sum_value[j] = accscalar_t(0);
 
-    for (int i = local_row_id; i < dim_size_; i += block_row_) {
+    for (IndexType i = local_row_id; i < dim_size_; i += block_row_) {
       auto offset = i * inner_size_ + global_col * vec_size;
       vec_t gradout_val =
           *(reinterpret_cast<const vec_t*>(gradout_ptr + offset));
@@ -1450,7 +1446,7 @@ struct SpatialSoftmaxBackwardKernelFunctor
 
     // update result
     if (global_col * vec_size < inner_size_) {
-      for (int i = local_row_id; i < dim_size_; i += block_row_) {
+      for (IndexType i = local_row_id; i < dim_size_; i += block_row_) {
         auto offset = i * inner_size_ + global_col * vec_size;
         vec_t out_val = *(reinterpret_cast<const vec_t*>(out_ptr + offset));
         vec_t gradout_val =
@@ -1493,9 +1489,9 @@ struct SpatialSoftmaxBackwardKernelFunctor
       inscalar_t* gradInput,
       const outscalar_t* output,
       const outscalar_t* gradOutput,
-      int dim_size,
-      int inner_size,
-      int outer_size,
+      IndexType dim_size,
+      IndexType inner_size,
+      IndexType outer_size,
       int local_size,
       int block_row)
       : gradInput_(gradInput),
@@ -1511,9 +1507,9 @@ struct SpatialSoftmaxBackwardKernelFunctor
   inscalar_t* gradInput_;
   const outscalar_t* output_;
   const outscalar_t* gradOutput_;
-  int dim_size_;
-  int inner_size_;
-  int outer_size_;
+  IndexType dim_size_;
+  IndexType inner_size_;
+  IndexType outer_size_;
   int local_size_;
   int block_row_;
   sycl_local_acc_t<accscalar_t, 3> local_data_;
@@ -1524,21 +1520,23 @@ template <
     typename inscalar_t,
     typename outscalar_t,
     typename accscalar_t,
+    typename IndexType,
     bool LogSoftMax,
     bool is_same_dtype>
 void spatial_softmax_backward_kernel(
     inscalar_t* gradInput,
     const outscalar_t* output,
     const outscalar_t* gradOutput,
-    int dim_size,
-    int inner_size,
-    int outer_size) {
+    int64_t dim_size,
+    int64_t inner_size,
+    int64_t outer_size) {
   using vec_t = at::native::memory::aligned_vector<outscalar_t, vec_size>;
   using KernelClass = SpatialSoftmaxBackwardKernelFunctor<
       vec_size,
       inscalar_t,
       outscalar_t,
       accscalar_t,
+      IndexType,
       LogSoftMax,
       vec_t,
       is_same_dtype>;
@@ -1546,8 +1544,7 @@ void spatial_softmax_backward_kernel(
   int local_size, block_row;
   get_wgroup_size_spatial<vec_size, KernelClass>(
       outer_size, dim_size, inner_size, local_size, block_row);
-  int group_num =
-      (inner_size + local_size * vec_size - 1) / (local_size * vec_size);
+  int64_t group_num = at::ceil_div<int64_t>(inner_size, local_size * vec_size);
   sycl::range<3> global_range{
       (size_t)outer_size, (size_t)block_row, (size_t)(group_num * local_size)};
   sycl::range<3> local_range{(size_t)1, (size_t)block_row, (size_t)local_size};
@@ -1557,6 +1554,7 @@ void spatial_softmax_backward_kernel(
       inscalar_t,
       outscalar_t,
       accscalar_t,
+      IndexType,
       LogSoftMax,
       vec_t,
       is_same_dtype>(
@@ -1569,8 +1567,7 @@ void spatial_softmax_backward_kernel(
       local_size,
       block_row);
 
-  auto& queue = getCurrentSYCLQueue();
-  sycl_kernel_submit(global_range, local_range, queue, kfn);
+  sycl_kernel_submit(global_range, local_range, getCurrentXPUStream(), kfn);
 }
 
 template <
@@ -1589,7 +1586,10 @@ void spatial_softmax_forward(
   auto outer_size = input.numel() / (inner_size * dim_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
+  // Size the config by the wider dtype so half_to_float reduces in the same
+  // order as the float path and gives bitwise-identical results.
+  constexpr int max_vec_size =
+      float4_size / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr int INNER_LOOP = max_vec_size * 2;
 
   // decide vec_size: max_vec_size or 1
@@ -1766,7 +1766,10 @@ void spatial_softmax_backward(
   auto outer_size = output.numel() / (dim_size * inner_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
+  // Size the config by the wider dtype so half_to_float reduces in the same
+  // order as the float path and gives bitwise-identical results.
+  constexpr int max_vec_size =
+      float4_size / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr int INNER_LOOP = max_vec_size;
 
   // decide vec_size: max_vec_size or 1
@@ -1832,6 +1835,7 @@ void spatial_softmax_backward(
       inscalar_t,                                          \
       outscalar_t,                                         \
       accscalar_t,                                         \
+      IndexType,                                           \
       LogSoftMax,                                          \
       is_same_dtype>(                                      \
       gradInput.mutable_data_ptr<inscalar_t>(),            \
