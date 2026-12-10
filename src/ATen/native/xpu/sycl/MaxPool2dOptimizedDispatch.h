@@ -12,8 +12,8 @@
 
 #include <ATen/native/xpu/sycl/MaxPool2dOrdinaryKernels.h>
 
-#ifdef XPU_MAX_POOL2D_HAS_BLOCK_KERNELS
-#include <ATen/native/xpu/sycltla/MaxPool2dBlockKernels.h>
+#ifdef __linux__
+#include <ATen/native/xpu/sycl/MaxPool2dBlockKernels.h>
 #endif
 
 namespace at::native::xpu::max_pool_optimized {
@@ -90,7 +90,7 @@ inline bool forward(
     return false;
   if (!can_launch(128, 16))
     return false;
-#ifdef XPU_MAX_POOL2D_HAS_BLOCK_KERNELS
+#ifdef __linux__
   if (try_block_forward(x, v, idx, K, S, P))
     return true;
 #endif
@@ -154,7 +154,7 @@ inline bool backward(
   if (reinterpret_cast<uintptr_t>(v.data_ptr()) % 4 ||
       reinterpret_cast<uintptr_t>(out.data_ptr()) % 4)
     return false;
-#ifdef XPU_MAX_POOL2D_HAS_BLOCK_KERNELS
+#ifdef __linux__
   if (H * W < 65535 && try_block_backward(x, v, idx, out, K, S, P))
     return true;
 #endif

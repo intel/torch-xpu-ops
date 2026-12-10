@@ -8,29 +8,145 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#pragma once
+
 #include <ATen/native/xpu/sycl/MaxPool2dForwardTile.h>
-#include <ATen/native/xpu/sycltla/MaxPool2dBlockKernels.h>
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
 #include <sycl/ext/oneapi/weak_object.hpp>
 #include <algorithm>
 #include <optional>
 
-#define CUTLASS_SYCL_BUILTIN_ENABLE
-// Keep dependency-header diagnostics separate from kernel diagnostics.
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-local-typedef"
-#endif
-#include <cute/tensor.hpp>
-
-#include <cute/atom/copy_traits_xe_2d.hpp>
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
-
 namespace at::native::xpu::max_pool_optimized {
+
+#ifdef __SYCL_DEVICE_ONLY__
+using BlockCoord = int __attribute__((ext_vector_type(2)));
+using BlockU16x4 = uint16_t __attribute__((ext_vector_type(4)));
+using BlockU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+using BlockU32x8 = uint32_t __attribute__((ext_vector_type(8)));
+extern "C" SYCL_EXTERNAL BlockU32x4
+__builtin_IB_subgroup_block_read_flat_u32_m4k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord);
+extern "C" SYCL_EXTERNAL BlockU32x8
+__builtin_IB_subgroup_block_read_flat_u32_m8k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord);
+extern "C" SYCL_EXTERNAL BlockU32x8
+__builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord);
+extern "C" SYCL_EXTERNAL void __builtin_IB_subgroup_block_write_flat_u32_m4k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord,
+    BlockU32x4);
+extern "C" SYCL_EXTERNAL void __builtin_IB_subgroup_block_write_flat_u16_m4k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord,
+    BlockU16x4);
+extern "C" SYCL_EXTERNAL void __builtin_IB_subgroup_block_write_flat_u32_m8k16v1(
+    intptr_t,
+    int,
+    int,
+    int,
+    BlockCoord,
+    BlockU32x8);
+#endif
+
+template <int Rows, bool Transpose = false>
+static inline auto load_block(
+    const void* base,
+    int bytes,
+    int height,
+    int pitch,
+    int column,
+    int row) {
+  using Result = memory::aligned_vector<uint32_t, Rows>;
+#ifdef __SYCL_DEVICE_ONLY__
+  const auto address = reinterpret_cast<intptr_t>(base);
+  const BlockCoord coord{column, row};
+  if constexpr (Transpose) {
+    static_assert(Rows == 8);
+    return sycl::bit_cast<Result>(
+        __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
+            address, bytes - 1, height - 1, pitch - 1, coord));
+  } else if constexpr (Rows == 4) {
+    return sycl::bit_cast<Result>(
+        __builtin_IB_subgroup_block_read_flat_u32_m4k16v1(
+            address, bytes - 1, height - 1, pitch - 1, coord));
+  } else {
+    static_assert(Rows == 8);
+    return sycl::bit_cast<Result>(
+        __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(
+            address, bytes - 1, height - 1, pitch - 1, coord));
+  }
+#else
+  return Result{};
+#endif
+}
+
+static inline auto load_indices(
+    const uint64_t* base,
+    int channels,
+    int pixels,
+    int pixel,
+    int channel,
+    int parity) {
+  return load_block<8, true>(
+      base,
+      pixels * 16,
+      channels / 2,
+      pixels * 16,
+      (pixel + parity * pixels) * 2,
+      channel / 2);
+}
+
+template <int Rows>
+static inline void store_gradient(
+    uint32_t* base,
+    int channels,
+    int rows,
+    int pair,
+    int row,
+    memory::aligned_vector<uint32_t, Rows> values) {
+#ifdef __SYCL_DEVICE_ONLY__
+  const auto address = reinterpret_cast<intptr_t>(base);
+  const BlockCoord coord{pair, row};
+  if constexpr (Rows == 4) {
+    __builtin_IB_subgroup_block_write_flat_u32_m4k16v1(
+        address,
+        channels * 2 - 1,
+        rows - 1,
+        channels * 4 - 1,
+        coord,
+        sycl::bit_cast<BlockU32x4>(values));
+  } else {
+    static_assert(Rows == 8);
+    __builtin_IB_subgroup_block_write_flat_u32_m8k16v1(
+        address,
+        channels * 2 - 1,
+        rows - 1,
+        channels * 4 - 1,
+        coord,
+        sycl::bit_cast<BlockU32x8>(values));
+  }
+#endif
+}
 
 static constexpr bool block_surface(
     int64_t bytes,
@@ -95,17 +211,8 @@ struct BlockRowLoad {
       int channel,
       int column,
       memory::aligned_vector<uint32_t, Columns>& raw) {
-    using Copy = std::conditional_t<
-        Columns == 4,
-        cute::XE_2D_U32x4x16_LD_N,
-        cute::XE_2D_U32x8x16_LD_N>;
-    Copy::copy(
-        row,
-        channels * 2,
-        width,
-        channels * 2,
-        cute::intel::coord_t{channel / 2, column},
-        raw.val);
+    raw = load_block<Columns>(
+        row, channels * 2, width, channels * 2, channel / 2, column);
   }
 };
 
@@ -121,7 +228,7 @@ static bool launch_block_forward(
   return true;
 }
 
-bool try_block_forward(
+inline bool try_block_forward(
     const Tensor& x,
     const Tensor& v,
     const Tensor& idx,
@@ -158,26 +265,14 @@ struct BackwardNonoverlap {
     uint32_t indices[4][2];
 #pragma unroll
     for (int parity = 0; parity < 2; ++parity) {
-      memory::aligned_vector<uint32_t, 8> raw;
-      cute::XE_2D_U32x16x8_LD_T::copy(
-          idx + int64_t(n) * C * HW,
-          HW * 16,
-          C / 2,
-          HW * 16,
-          cute::intel::coord_t{(pbase + parity * HW) * 2, cb / 2},
-          raw.val);
+      auto raw =
+          load_indices(idx + int64_t(n) * C * HW, C, HW, pbase, cb, parity);
 #pragma unroll
       for (int j = 0; j < 4; ++j)
         indices[j][parity] = raw[2 * j + 1] == 0 ? raw[2 * j] : UINT_MAX;
     }
-    memory::aligned_vector<uint32_t, 4> values;
-    cute::XE_2D_U32x4x16_LD_N::copy(
-        go + int64_t(n) * HW * (CS / 2),
-        C * 2,
-        HW,
-        CS * 2,
-        cute::intel::coord_t{cb / 2, pbase},
-        values.val);
+    auto values = load_block<4>(
+        go + int64_t(n) * HW * (CS / 2), C * 2, HW, CS * 2, cb / 2, pbase);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       auto v = sycl::bit_cast<memory::aligned_vector<scalar_t, 2>>(values[j]);
@@ -198,13 +293,13 @@ struct BackwardNonoverlap {
               (indices[j][1] == target ? 0xffff0000u : 0u);
           packed[j] = values[j] & mask;
         }
-        cute::XE_2D_U32x4x16_ST_N::copy(
+        store_gradient(
             gi + ((n * H + ph * 2 + h) * W + w) * (C / 2),
-            C * 2,
+            C,
             OW,
-            C * 4,
-            cute::intel::coord_t{cb / 2, px},
-            packed.val);
+            cb / 2,
+            px,
+            packed);
       }
     }
   }
@@ -251,32 +346,15 @@ struct BackwardTile {
   const uint64_t* idx;
   const uint32_t* go;
   uint32_t* gi;
-  int H, W, OH, OW, C, CS, CT, XT;
+  int H, W, OH, OW, C, CS, CT;
   at::detail::IntDivider<uint32_t> dc;
   void operator()(sycl::nd_item<3> it) const {
-    const int id =
-        it.get_group(2) * 8 + it.get_sub_group().get_group_linear_id();
-    if (id >= CT * XT)
-      return;
+    const int id = it.get_group(2);
     const int q = WholeRow ? 0 : dc.div(id);
     const int cb = (id - q * CT) * 32, px = q * tiles;
     const int n = it.get_group(0), yb = it.get_group(1);
     const int HW = OH * OW;
     constexpr int D = K == 3 && P == 0 ? -1 : 0;
-    using IndexCopy = cute::XE_LOAD_2D_TRANSPOSE<32, 16, 8>;
-    auto index_source = cute::make_tensor(
-        cute::make_gmem_ptr(
-            reinterpret_cast<const uint32_t*>(idx + int64_t(n) * C * HW)),
-        cute::make_layout(
-            cute::make_shape(HW * 4, C / 2),
-            cute::make_stride(cute::_1{}, HW * 4)));
-    cute::Copy_Traits<
-        IndexCopy,
-        cute::_0,
-        cute::_1,
-        uint32_t,
-        cute::Stride<cute::_0, cute::_0>>
-        index_copy(index_source);
     // Explicit initialization avoids copying zero arrays from constant memory.
     float overlap[tiles][2];
     scalar_t partial[4][tiles][2];
@@ -307,27 +385,25 @@ struct BackwardTile {
         for (int block = 0; block < 2; ++block) {
 #pragma unroll
           for (int parity = 0; parity < 2; ++parity) {
-            memory::aligned_vector<uint32_t, 8> raw;
-            index_copy.template update_payload<32>(cute::make_coord(
-                (pbase + block * 4 + parity * HW) * 2, cb / 2));
-            IndexCopy::copy(index_copy.payload, raw.val);
+            auto raw = load_indices(
+                idx + int64_t(n) * C * HW,
+                C,
+                HW,
+                pbase + block * 4,
+                cb,
+                parity);
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-              indices[halo + block * 4 + j][parity] =
-                  (!WholeRow || block * 4 + j < OW) && raw[j * 2 + 1] == 0 &&
-                      raw[j * 2] < 65535
+            for (int j = 0; j < 4; ++j) {
+              const int column = pw + halo + block * 4 + j;
+              indices[halo + block * 4 + j][parity] = column >= 0 &&
+                      column < OW && raw[j * 2 + 1] == 0 && raw[j * 2] < 65535
                   ? uint16_t(raw[j * 2])
                   : uint16_t(65535);
+            }
           }
         }
-        memory::aligned_vector<uint32_t, 8> loaded_values;
-        cute::XE_2D_U32x8x16_LD_N::copy(
-            go + int64_t(n) * HW * (CS / 2),
-            C * 2,
-            HW,
-            CS * 2,
-            cute::intel::coord_t{cb / 2, pbase},
-            loaded_values.val);
+        auto loaded_values = load_block<8>(
+            go + int64_t(n) * HW * (CS / 2), C * 2, HW, CS * 2, cb / 2, pbase);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
           values[j + halo] = loaded_values[j];
@@ -348,11 +424,7 @@ struct BackwardTile {
 #pragma unroll
                   for (int c = 0; c < 2; ++c) {
                     const scalar_t add =
-                        (WholeRow ||
-                         (pw + pp + ww >= 0 && pw + pp + ww < OW)) &&
-                            indices[pp + ww][c] == target
-                        ? v[c]
-                        : scalar_t(0);
+                        indices[pp + ww][c] == target ? v[c] : scalar_t(0);
                     if (K == 3 && h * 2 + w == (P == 1 ? 3 : 0))
                       overlap[pp][c] += float(add);
                     else
@@ -370,42 +442,31 @@ struct BackwardTile {
       if (yb * 2 + h < H) {
 #pragma unroll
         for (int w = 0; w < 2; ++w) {
-          memory::aligned_vector<uint32_t, 8> packed;
-          packed[7] = 0;
+          auto* base = gi + ((n * H + yb * 2 + h) * W + w) * (C / 2);
+          memory::aligned_vector<uint32_t, 8> packed{};
 #pragma unroll
-          for (int pp = 0; pp < (tiles < 8 ? tiles : 8); ++pp) {
+          for (int pp = 0; pp < tiles; ++pp) {
             memory::aligned_vector<scalar_t, 2> v;
 #pragma unroll
             for (int c = 0; c < 2; ++c)
               v[c] = K == 3 && h * 2 + w == (P == 1 ? 3 : 0)
                   ? scalar_t(overlap[pp][c])
                   : partial[h * 2 + w][pp][c];
-            packed[pp] = sycl::bit_cast<uint32_t>(v);
-          }
-          cute::XE_2D_U32x8x16_ST_N::copy(
-              gi + ((n * H + yb * 2 + h) * W + w) * (C / 2),
-              C * 2,
-              sycl::min((W + 1 - w) / 2, px + tiles),
-              C * 4,
-              cute::intel::coord_t{cb / 2, px},
-              packed.val);
-          if constexpr (WholeRow) {
-            if (columns * 2 + w < W) {
-              memory::aligned_vector<scalar_t, 2> v;
-#pragma unroll
-              for (int c = 0; c < 2; ++c)
-                v[c] = h == 0 && w == 0 ? scalar_t(overlap[columns][c])
-                                        : partial[h * 2 + w][columns][c];
-              uint32_t tail = sycl::bit_cast<uint32_t>(v);
-              cute::XE_2D_U32x1x16_ST_N::copy(
-                  gi + ((n * H + yb * 2 + h) * W + w) * (C / 2),
-                  C * 2,
-                  (W + 1 - w) / 2,
-                  C * 4,
-                  cute::intel::coord_t{cb / 2, columns},
-                  &tail);
+            if (pp < columns) {
+              packed[pp] = sycl::bit_cast<uint32_t>(v);
+            } else if (2 * (px + pp) + w < W) {
+              const int channel_pair =
+                  cb / 2 + it.get_sub_group().get_local_linear_id();
+              base[(px + pp) * C + channel_pair] = sycl::bit_cast<uint32_t>(v);
             }
           }
+          store_gradient(
+              base,
+              C,
+              sycl::min((W + 1 - w) / 2, px + tiles),
+              cb / 2,
+              px,
+              packed);
         }
       }
     }
@@ -421,12 +482,12 @@ bool backward_tile_impl(
             XT = WholeRow ? 1 : (x.size(3) + 13) / 14, YT = (x.size(2) + 1) / 2;
   using Kernel = BackwardTile<scalar_t, K, P, WholeRow>;
   auto& queue = at::xpu::getCurrentSYCLQueue();
-  if (!has_block_image<Kernel, 128>(queue))
+  if (!has_block_image<Kernel, 16>(queue))
     return false;
   queue.parallel_for<Kernel>(
       sycl::nd_range<3>(
-          sycl::range<3>(x.size(0), YT, ((int64_t(CT) * XT + 7) / 8) * 128),
-          sycl::range<3>(1, 1, 128)),
+          sycl::range<3>(x.size(0), YT, int64_t(CT) * XT * 16),
+          sycl::range<3>(1, 1, 16)),
       BackwardTile<scalar_t, K, P, WholeRow>{
           reinterpret_cast<const uint64_t*>(idx.data_ptr()),
           reinterpret_cast<const uint32_t*>(v.data_ptr()),
@@ -438,7 +499,6 @@ bool backward_tile_impl(
           C,
           int(v.stride(3)),
           CT,
-          XT,
           at::detail::IntDivider<uint32_t>(CT)});
   return true;
 }
@@ -484,31 +544,26 @@ struct CompactIndex {
     memory::aligned_vector<uint8_t, 2> codes[4];
 #pragma unroll
     for (int parity = 0; parity < 2; ++parity) {
-      memory::aligned_vector<uint32_t, 8> raw;
-      cute::XE_2D_U32x16x8_LD_T::copy(
-          src + int64_t(n) * C * HW,
-          HW * 16,
-          C / 2,
-          HW * 16,
-          cute::intel::coord_t{(p0 + parity * HW) * 2, cb / 2},
-          raw.val);
+      auto raw = load_indices(src + int64_t(n) * C * HW, C, HW, p0, cb, parity);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const auto index = uint64_t(raw[j * 2 + 1]) << 32 | raw[j * 2];
         codes[j][parity] = encode(index, p0 + j);
       }
     }
-    memory::aligned_vector<uint16_t, 4> packed;
+#ifdef __SYCL_DEVICE_ONLY__
+    BlockU16x4 packed;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       packed[j] = sycl::bit_cast<uint16_t>(codes[j]);
-    cute::XE_2D_U16x4x16_ST_N::copy(
-        dst + n * HW * (CP / 2),
-        CP,
-        HW,
-        CP,
-        cute::intel::coord_t{cb / 2, p0},
-        packed.val);
+    __builtin_IB_subgroup_block_write_flat_u16_m4k16v1(
+        reinterpret_cast<intptr_t>(dst + n * HW * (CP / 2)),
+        CP - 1,
+        HW - 1,
+        CP - 1,
+        BlockCoord{cb / 2, p0},
+        packed);
+#endif
   }
 };
 template <typename scalar_t>
@@ -650,7 +705,7 @@ static bool launch_block_backward(
   return backward_tile_impl<scalar_t, 3, 1>(x, v, idx, out);
 }
 
-bool try_block_backward(
+inline bool try_block_backward(
     const Tensor& x,
     const Tensor& v,
     const Tensor& idx,
