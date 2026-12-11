@@ -17,9 +17,10 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
+#include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/utils/ParamUtils.h>

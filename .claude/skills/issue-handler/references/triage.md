@@ -1,31 +1,23 @@
----
-name: issue-triage
-description: >
-  Shallow, text-only triage of a GitHub issue on pytorch or torch-xpu-ops.
-  Classifies the issue and returns a report (markdown table + JSON) for
-  the caller to act on. Read-only; the skill itself does not comment on
-  or label the issue.
----
-
 # Issue Triage — Shallow Classification & Handling Decision
 
-Text-only triage. Reads the issue title, body, and labels. Does NOT read
-source code, does NOT run tests, does NOT open PRs, does NOT modify the
-issue in any way (no comments, no labels, no body edits).
+Stage 1 reference for `issue-handler` (also invoked directly by
+`@torchxpubot triage`). Text-only triage. Reads the issue title, body, and
+labels. Does NOT read source code, does NOT run tests, does NOT open PRs,
+does NOT modify the issue in any way (no comments, no labels, no body edits).
 
 Produces a single **report** returned to the caller, containing:
 
 1. A markdown table with the classification fields.
 2. A JSON summary with the same fields as structured data.
 
-The caller (a bot job, an orchestrator skill, or a human) decides what to
-do with the report: post it as a comment, apply labels, feed it into a
-larger pipeline, or just read it.
+The caller (a bot job, the `issue-handler` orchestrator, or a human) decides
+what to do with the report: post it as a comment, apply labels, feed it into
+a larger pipeline, or just read it.
 
 `Handling` (agent-fixable vs needs-human) is derived from the other
 signals — see "Step 5" below. Deep root-cause analysis and any override
-of this decision happens later in a downstream skill (out of scope for
-this skill).
+of this decision happens later in Stage 3 (root-cause) (out of scope
+for this stage).
 
 ## Inputs
 
@@ -36,7 +28,7 @@ this skill).
   gh issue view "$N" --repo "$OWNER/$REPO" --json title,body,labels
   ```
 
-- Read-only. This skill never writes to the repository — no comments,
+- Read-only. This stage never writes to the repository — no comments,
   no labels, no file edits. The only side effects are the `gh issue
   view` read above and printing the report to stdout.
 
@@ -57,7 +49,7 @@ gh auth status 2>&1 | grep -q "Logged in to github.com" \
   || abort "gh not authenticated; run: gh auth login"
 ```
 
-No write scope is required — this skill only reads.
+No write scope is required — this stage only reads.
 
 ## Step 1: Classify issue_type
 
@@ -118,8 +110,8 @@ Based on issue text alone (no source reading):
 - **`both`** — issue text names changes needed in BOTH repos (e.g.
   pytorch API addition + XPU implementation of that API).
 - **`unclear`** — issue text does not specify. This is the common case
-  for most bug reports; a downstream deep-triage skill will decide
-  after reading source.
+  for most bug reports; Stage 3 (root-cause) will decide after reading
+  source.
 
 ## Step 4: Detect `runtime_dependencies`
 
@@ -159,8 +151,8 @@ Evaluate in order; first match wins:
    (reason: names the missing resource).
 5. Otherwise → **agent-fixable**.
 
-`scope=both` and `scope=unclear` do NOT force needs-human — a
-downstream deep-triage skill decides the final target repo.
+`scope=both` and `scope=unclear` do NOT force needs-human — Stage 3
+(root-cause) decides the final target repo.
 
 ## Step 6: Return the report
 
@@ -187,7 +179,7 @@ caller would paste as a comment:
 
 **Reason:** <one-line, only when handling=needs-human>
 
-*Automated by issue-triage.*
+*Automated by issue-handler (triage).*
 ```
 
 Each `Value` cell above lists the allowed choices; emit exactly one of
@@ -196,7 +188,7 @@ breaks the rendered table.
 
 Include the `<!-- agent:triage -->` marker on the first line so a
 downstream caller can locate its own previous comment (if any) and
-update it in place. The marker is part of the report; the skill does
+update it in place. The marker is part of the report; this stage does
 not consume it.
 
 Omit the `**Reason:**` line entirely when `handling == agent-fixable`.
@@ -241,7 +233,7 @@ Field notes:
 - `reason` is required non-empty when `handling == needs-human`, empty
   string when `handling == agent-fixable`.
 - `suggested_labels` lists the labels a caller might apply to the
-  issue. Advisory only — the skill does not apply them. Populate per
+  issue. Advisory only — this stage does not apply them. Populate per
   the rules below.
 - Do NOT invent values not derived from the issue text.
 
@@ -260,9 +252,10 @@ Scope and dependency values live in the JSON structure, not as labels.
 
 - **Never modify the issue.** No comments, no labels, no body edits.
   The caller applies changes based on the report.
-- **Never read source or run tests.** This skill's contract is
-  text-only shallow triage. Deep source-reading analysis belongs to a
-  separate downstream skill.
+- **Never read source or run tests.** This stage's contract is
+  text-only shallow triage. Deep source-reading analysis belongs to
+  Stage 3 (root-cause).
 - **Emit exactly one markdown block and one JSON block to stdout,** in
-  that order. Nothing else. No prose intro, no closing summary. The
-  caller parses stdout; extra text corrupts the parse.
+  that order. Nothing else. No prose intro, no closing summary (when run
+  standalone via `@torchxpubot triage`, the workflow parses stdout
+  directly; extra text corrupts the parse).

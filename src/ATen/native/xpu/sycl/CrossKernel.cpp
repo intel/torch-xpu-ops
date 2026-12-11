@@ -8,8 +8,9 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/WrapDimMinimal.h>
