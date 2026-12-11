@@ -13,6 +13,14 @@ image:
   image_bmg: intel/omix:0.5.0-devel-ubuntu26.04
   image_pvc: intelgpu/ubuntu-24.04-lts2:2523.40
 
+container:
+  # docker options of the Linux GPU test containers: Intel GPUs through CDI, host IPC for
+  # DataLoader workers / pinned memory / oneCCL IPC handles, ptrace for debuggers, and the
+  # runner's GPU partition (ZE_AFFINITY_MASK, NUM_GPUS) passed through
+  container_options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS
+  # the same, plus write access to host device sysfs for jobs that pin the GPU frequency (freq-fixed.sh)
+  container_options_sysfs: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS --security-opt apparmor=unconfined -v /sys/devices:/sys/devices:rw
+
 ut:
   # op UT total per platform
   op_ut_linux: 325448

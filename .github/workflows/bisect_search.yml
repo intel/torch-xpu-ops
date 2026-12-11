@@ -47,17 +47,32 @@ env:
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
 
 jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.ci-config.outputs.ut_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options_sysfs }}
+    steps:
+      - name: Checkout CI config
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+      - name: Resolve CI config
+        id: ci-config
+        uses: ./.github/actions/ci-config
+        with:
+          runner: ${{ inputs.runner }}
+
   bisect-search:
     name: bisect-search
+    needs: config
     runs-on: ${{ inputs.runner }}
     container:
-      image: ${{ contains(inputs.runner, 'pvc') && 'intelgpu/ubuntu-24.04-lts2:2523.40' || 'intel/omix:0.5.0-devel-ubuntu26.04' }}
+      image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
-              --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add=SYS_PTRACE
-              -v /sys/devices:/sys/devices:rw
-              -e ZE_AFFINITY_MASK -e NUM_GPUS
+      options: ${{ needs.config.outputs.container_options }}
       env:
         SEARCH_COMMITS: ${{ inputs.search_commits }}
         SEARCH_CHECK: ${{ inputs.search_check }}
@@ -216,7 +231,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh unlock
-          bash ${{ github.workspace }}/gs-scripts/.github/scripts/restore-workspace-owner.sh
+          bash ${{ github.workspace }}/gs-scripts/.github/scripts/container-user.sh restore
       - name: Upload Logs
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
