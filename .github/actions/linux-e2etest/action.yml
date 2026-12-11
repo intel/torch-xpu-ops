@@ -21,7 +21,7 @@ inputs:
   test_scope:
     required: false
     default: 'full'
-    description: "Test scope: 'p0', 'p1', 'p2', or 'full' (runs p0, p1, p2 one by one). Comma-separated values allowed."
+    description: "Test scope: 'p0', 'p1', 'p2', 'full', '<component>', or 'acceptance/<component>' (onednn, sycltla, triton-xpu, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix). Comma-separated values allowed."
 
 runs:
   using: composite
@@ -35,36 +35,25 @@ runs:
       shell: bash -xe {0}
       run: |
         set -o pipefail
-        cd ./pytorch
+        rm -rf ./pytorch/torch && mkdir -p ./pytorch/inductor_log
 
-        # Stage the merged benchmark runner inside the pytorch checkout so it
-        # can see benchmarks/dynamo and run from the expected working tree.
-        rsync -avz --delete ${GITHUB_WORKSPACE}/.github/scripts/run_benchmarks/ ./run_e2e/
-        # Same GPU health check as the UT pytest plugin.
-        cp ${GITHUB_WORKSPACE}/.github/scripts/pytest_custom_config/src/pytest_xpu_worker_restart/gpu_health.py ./run_e2e/
-        rsync -avz ${GITHUB_WORKSPACE}/.ci/benchmarks/ ./benchmarks/dynamo/
-
-        task_files=""
-        for tier in $(echo "${{ inputs.test_scope }}" | tr ',' ' '); do
-          case "${tier}" in
-            p0|p1|p2) task_files="${task_files:+$task_files,}./benchmarks/dynamo/${tier}/config.yaml" ;;
-            full) task_files="${task_files:+$task_files,}./benchmarks/dynamo/p0/config.yaml,./benchmarks/dynamo/p1/config.yaml,./benchmarks/dynamo/p2/config.yaml" ;;
-            *) echo "ERROR: unknown test_scope '${tier}'" >&2; exit 1 ;;
-          esac
-        done
-        model_list_args=(--task-file "${task_files}")
+        model_args=()
         if [ -n "${MODEL_ONLY_NAME:-}" ]; then
-          model_list_args+=(--model-only "${MODEL_ONLY_NAME}")
+          model_args+=(--model-only "${MODEL_ONLY_NAME}")
         fi
 
-        rm -rf torch && mkdir -p inductor_log
-        python -m run_e2e \
+        python "${GITHUB_WORKSPACE}/.ci/benchmarks/run_scope.py" \
+            --test-scope "${{ inputs.test_scope }}" \
+            --target e2e \
+            --pytorch-root "${GITHUB_WORKSPACE}/pytorch" \
+            --output-dir "${GITHUB_WORKSPACE}/pytorch/inductor_log" \
+            --e2e-output-dir "${GITHUB_WORKSPACE}/pytorch/inductor_log" \
             --suite "${{ inputs.suite }}" \
             --dtype "${{ inputs.dt }}" \
             --mode "${{ inputs.mode }}" \
             --scenario "${{ inputs.scenario }}" \
-            "${model_list_args[@]}" \
-            2>&1 | tee inductor_log/run_e2e.log || true
-        if [ -f inductor_log/xpu_events.md ]; then
-          cat inductor_log/xpu_events.md >> "${GITHUB_STEP_SUMMARY}"
+            "${model_args[@]}" \
+            2>&1 | tee ./pytorch/inductor_log/run_e2e.log || true
+        if [ -f ./pytorch/inductor_log/xpu_events.md ]; then
+          cat ./pytorch/inductor_log/xpu_events.md >> "${GITHUB_STEP_SUMMARY}"
         fi
