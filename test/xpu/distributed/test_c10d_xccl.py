@@ -25,6 +25,7 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from enum import auto, Enum
+from itertools import chain
 from unittest import mock
 
 import torch
@@ -34,6 +35,7 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as _functional_collectives
 import torch.distributed._symmetric_memory as symm_mem
 import torch.testing._internal.common_utils as common
+from torch._C._distributed_c10d import OpType
 from torch.profiler import profile, ProfilerActivity
 from torch.profiler._trace_validator import validate_trace
 from torch.testing._internal.common_distributed import (
@@ -2726,6 +2728,318 @@ class XpuProfilerDistributedTest(MultiProcessTestCase):
             self.assertLessEqual(ar[0]["ts"] + ar[0]["dur"], marker[0]["ts"])
         finally:
             dist.destroy_process_group()
+
+
+class WorkHookTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 2
+
+    @property
+    def device(self):
+        return f"xpu:{self.rank}"
+
+    def setUp(self):
+        super().setUp()
+        # Every XCCL backend, including subgroups, reads this in its constructor.
+        os.environ["TORCH_XCCL_ENABLE_TIMING"] = "1"
+        self._spawn_processes()
+
+    def tearDown(self):
+        super().tearDown()
+        del os.environ["TORCH_XCCL_ENABLE_TIMING"]
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _get_process_group(self, **env):
+        env = {"TORCH_FR_BUFFER_SIZE": "0", **env}
+        torch.xpu.set_device(self.rank)
+        store = c10d.FileStore(self.file_name, self.world_size)
+        with mock.patch.dict(os.environ, env):
+            c10d.init_process_group(
+                "xccl", store=store, rank=self.rank, world_size=self.world_size
+            )
+        return c10d.distributed_c10d._get_default_group()
+
+    def _check_broadcast_hooks(self, pg):
+        infos = []
+        pg._register_on_completion_hook(infos.append)
+        tensor = torch.ones([2, 3], device=self.device) * self.rank
+        pg.broadcast([tensor]).wait()
+        pg.broadcast([tensor]).wait()
+        pg._wait_for_pending_works()
+        self.assertEqual(len(infos), 2)
+        self.assertEqual([i.seq for i in infos], [1, 2])
+        self.assertTrue(all(i.active_duration.total_seconds() > 0 for i in infos))
+        c10d.destroy_process_group(pg)
+        self.assertEqual(tensor, torch.zeros([2, 3], device=self.device))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_broadcast(self):
+        self._check_broadcast_hooks(self._get_process_group())
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_flight_recorder_on(self):
+        self._check_broadcast_hooks(self._get_process_group(TORCH_FR_BUFFER_SIZE="100"))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_mixed_ops(self):
+        pg = self._get_process_group()
+        infos = []
+        pg._register_on_completion_hook(infos.append)
+        tensor = torch.ones([2, 3], device=self.device)
+        tensor_list = [torch.empty_like(tensor) for _ in range(self.world_size)]
+        pg.allreduce(tensor)
+        pg.allgather(tensor_list, tensor)
+        pg.allreduce(tensor)
+        c10d.destroy_process_group(pg)
+
+        self.assertEqual(len(infos), 3)
+        self.assertTrue(all(i.active_duration.total_seconds() > 0 for i in infos))
+        self.assertEqual(
+            tensor,
+            torch.ones([2, 3], device=self.device) * self.world_size * self.world_size,
+        )
+        self.assertEqual(
+            tensor_list,
+            [
+                torch.ones([2, 3], device=self.device) * self.world_size
+                for _ in range(self.world_size)
+            ],
+        )
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_with_ddp(self):
+        pg = self._get_process_group()
+        num_hook_fired: dict[OpType, int] = {}
+        durations: dict[OpType, list[float]] = {}
+
+        def hook(work_info):
+            op_type = work_info.op_type
+            num_hook_fired[op_type] = num_hook_fired.get(op_type, 0) + 1
+            durations.setdefault(op_type, []).append(
+                work_info.active_duration.total_seconds()
+            )
+
+        pg._register_on_completion_hook(hook)
+
+        nlayers = 10
+        net = torch.nn.Sequential(
+            *[torch.nn.Linear(1000, 1000, bias=False) for _ in range(nlayers)]
+        ).to(self.device)
+        ddp = torch.nn.parallel.DistributedDataParallel(
+            net, device_ids=[self.rank], process_group=pg, bucket_cap_mb=1
+        )
+        pg._wait_for_pending_works()
+
+        # DDP broadcasts parameters from rank 0 in its constructor, which is
+        # an implementation detail
+        self.assertTrue(num_hook_fired[OpType.BROADCAST] > 0)
+        ctor_allreduce = num_hook_fired.get(OpType.ALLREDUCE, 0)
+
+        x = torch.zeros(2, 1000, device=self.device)
+        ddp(x).sum().backward()
+        c10d.destroy_process_group(pg)
+
+        self.assertTrue(num_hook_fired[OpType.ALLREDUCE] - ctor_allreduce > 0)
+        self.assertTrue(all(d > 0 for d in chain(*durations.values())))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_all_gather_object(self):
+        pg = self._get_process_group()
+        num_hook_fired: dict[OpType, int] = {}
+        durations: dict[OpType, list[float]] = {}
+
+        def hook(work_info):
+            op_type = work_info.op_type
+            num_hook_fired[op_type] = num_hook_fired.get(op_type, 0) + 1
+            durations.setdefault(op_type, []).append(
+                work_info.active_duration.total_seconds()
+            )
+
+        pg._register_on_completion_hook(hook)
+
+        obj = {"rank": self.rank, "world_size": self.world_size}
+        obj_list = [None for _ in range(self.world_size)]
+        c10d.all_gather_object(obj_list, obj, group=pg)
+        for r, o in enumerate(obj_list):
+            self.assertEqual(o, {"rank": r, "world_size": self.world_size})
+
+        c10d.destroy_process_group(pg)
+
+        self.assertEqual(list(num_hook_fired), [OpType._ALLGATHER_BASE])
+        # one all_gather_single for sizes and one for values
+        self.assertEqual(num_hook_fired[OpType._ALLGATHER_BASE], 2)
+        self.assertTrue(all(d > 0 for d in durations[OpType._ALLGATHER_BASE]))
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_seq(self):
+        pg = self._get_process_group()
+        seqs = []
+        pg._register_on_completion_hook(lambda info: seqs.append(info.seq))
+        tensor = torch.ones([2, 3], device=self.device) * self.rank
+        for _ in range(3):
+            pg.broadcast([tensor]).wait()
+        c10d.destroy_process_group(pg)
+
+        self.assertEqual(seqs, [1, 2, 3])
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_fires_on_next_collective(self):
+        pg = self._get_process_group()
+        seqs = []
+        pg._register_on_completion_hook(lambda info: seqs.append(info.seq))
+        tensor = torch.ones([2, 3], device=self.device)
+        pg.allreduce(tensor).wait()
+        torch.xpu.synchronize()
+        pg.allreduce(tensor).wait()
+
+        self.assertIn(1, seqs)
+
+        pg._wait_for_pending_works()
+        self.assertEqual(seqs, [1, 2])
+        c10d.destroy_process_group(pg)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_raising(self):
+        pg = self._get_process_group()
+        calls = 0
+
+        def hook(work_info):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("hook failure")
+
+        pg._register_on_completion_hook(hook)
+        tensor = torch.ones([2, 3], device=self.device)
+        for i in range(3):
+            pg.allreduce(tensor).wait()
+            self.assertEqual(
+                tensor,
+                torch.ones([2, 3], device=self.device) * self.world_size ** (i + 1),
+            )
+        pg._wait_for_pending_works()
+        self.assertEqual(calls, 3)
+        c10d.destroy_process_group(pg)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_second_registration_raises(self):
+        pg = self._get_process_group()
+        pg._register_on_completion_hook(lambda info: None)
+        with self.assertRaises(dist.DistBackendError):
+            pg._register_on_completion_hook(lambda info: None)
+        c10d.destroy_process_group(pg)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_requires_timing(self):
+        pg = self._get_process_group(TORCH_XCCL_ENABLE_TIMING="0")
+        with self.assertRaises(ValueError):
+            pg._register_on_completion_hook(lambda info: None)
+        c10d.destroy_process_group(pg)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_send_recv(self):
+        pg = self._get_process_group()
+        infos = []
+        pg._register_on_completion_hook(infos.append)
+        tensor = torch.ones([2, 3], device=self.device) * self.rank
+        peer = 1 - self.rank
+        if self.rank == 0:
+            c10d.send(tensor, peer)
+            c10d.recv(tensor, peer)
+            expected = [OpType.SEND, OpType.RECV]
+        else:
+            c10d.recv(tensor, peer)
+            c10d.send(tensor, peer)
+            expected = [OpType.RECV, OpType.SEND]
+        c10d.destroy_process_group(pg)
+
+        self.assertEqual([i.op_type for i in infos], expected)
+        self.assertEqual([i.seq for i in infos], [1, 2])
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_batch_isend_irecv(self):
+        pg = self._get_process_group()
+        infos = []
+        pg._register_on_completion_hook(infos.append)
+        peer = 1 - self.rank
+        send_tensor = torch.ones([2, 3], device=self.device) * self.rank
+        recv_tensor = torch.empty_like(send_tensor)
+        ops = [
+            c10d.P2POp(c10d.isend, send_tensor, peer),
+            c10d.P2POp(c10d.irecv, recv_tensor, peer),
+        ]
+        for work in c10d.batch_isend_irecv(ops):
+            work.wait()
+        c10d.destroy_process_group(pg)
+
+        self.assertEqual([i.op_type for i in infos], [OpType.COALESCED])
+        self.assertEqual(recv_tensor, torch.ones_like(recv_tensor) * peer)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_subgroup_destroy(self):
+        self._get_process_group()
+        subgroup = c10d.new_group(list(range(self.world_size)))
+        infos = []
+        subgroup._register_on_completion_hook(infos.append)
+        tensor = torch.ones([2, 3], device=self.device)
+        num_collectives = 4
+        works = [
+            c10d.all_reduce(tensor, group=subgroup, async_op=True)
+            for _ in range(num_collectives)
+        ]
+        for work in works:
+            work.wait()
+        c10d.destroy_process_group()
+        self.assertEqual(len(infos), num_collectives)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_on_completion_hook_concurrent_drain(self):
+        pg = self._get_process_group()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hook(info):
+            entered.set()
+            release.wait()
+
+        pg._register_on_completion_hook(hook)
+        tensor = torch.ones([2, 3], device=self.device)
+
+        def issue_and_drain():
+            pg.allreduce(tensor).wait()
+            pg._wait_for_pending_works()
+
+        first = threading.Thread(target=issue_and_drain)
+        second = threading.Thread(target=pg._wait_for_pending_works)
+        first.start()
+        try:
+            self.assertTrue(entered.wait(timeout=60))
+            second.start()
+            second.join(timeout=1)
+            self.assertTrue(second.is_alive())
+        finally:
+            release.set()
+            first.join()
+        second.join()
+        c10d.destroy_process_group(pg)
 
 
 if __name__ == "__main__":

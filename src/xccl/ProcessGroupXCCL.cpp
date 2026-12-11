@@ -14,12 +14,15 @@
 
 #ifdef USE_C10D_XCCL
 
+#include <c10/util/ScopeExit.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
 #include <torch/csrc/distributed/c10d/ParamCommsUtils.hpp>
 #include <xccl/NanCheck_XPU.hpp>
 #include <xccl/ProcessGroupXCCL.hpp>
 
+#include <condition_variable>
 #include <deque>
+#include <map>
 
 namespace c10d {
 
@@ -167,10 +170,19 @@ struct PendingWorks {
     std::shared_ptr<at::xpu::XPUEvent> timingStart;
   };
 
-  void sweep() {
-    std::lock_guard<std::mutex> lock(mutex);
-    sweepLocked(/*inDump*/ false);
-  }
+  struct HookEntry {
+    uint64_t order;
+    OpType opType;
+    uint64_t seq;
+    std::chrono::time_point<std::chrono::steady_clock> timeStarted;
+    std::shared_ptr<at::xpu::XPUEvent> start;
+    std::shared_ptr<at::xpu::XPUEvent> end;
+  };
+
+  // Pops the completed prefix of every stream's hook entries, in enqueue order.
+  // The caller runs the hooks after releasing mutex, as they may take the GIL.
+  // A non-empty result stays in hookBatchesInFlight until its hooks return.
+  std::vector<std::shared_ptr<WorkInfo>> takeCompletedHooksLocked();
 
   // Streams are in order, so retiring the completed prefix of every stream
   // retires all completed entries, and a stuck stream holds back only its own.
@@ -180,6 +192,10 @@ struct PendingWorks {
   // End event of the last work on each stream, traced or not.
   std::unordered_map<c10::Stream, std::shared_ptr<at::xpu::XPUEvent>> lastEnd;
   std::unordered_map<c10::Stream, std::deque<FrEntry>> frEntries;
+  std::unordered_map<c10::Stream, std::deque<HookEntry>> hookEntries;
+  uint64_t nextHookOrder = 0;
+  size_t hookBatchesInFlight = 0;
+  std::condition_variable hookBatchesDone;
   uint64_t nextOrder = 0;
   // Status only moves forward in enqueue order, which also orders works whose
   // seq comes from different counters (collective vs p2p).
@@ -316,6 +332,42 @@ void PendingWorks::sweepLocked(bool inDump) {
       entries.pop_front();
     }
   }
+}
+
+std::vector<std::shared_ptr<WorkInfo>> PendingWorks::
+    takeCompletedHooksLocked() {
+  std::map<uint64_t, std::shared_ptr<WorkInfo>> byOrder;
+  for (auto& [stream, entries] : hookEntries) {
+    while (!entries.empty()) {
+      const auto& entry = entries.front();
+      try {
+        if (!entry.end->query()) {
+          break;
+        }
+        byOrder.emplace(
+            entry.order,
+            std::make_shared<WorkInfo>(
+                entry.opType,
+                entry.seq,
+                entry.timeStarted,
+                std::chrono::steady_clock::now(),
+                std::chrono::duration<float, std::milli>(
+                    entry.start->elapsed_time(*entry.end))));
+      } catch (const std::exception& e) {
+        LOG(ERROR) << "Dropping onCompletion hook entry for seq " << entry.seq
+                   << ": " << e.what();
+      }
+      entries.pop_front();
+    }
+  }
+  std::vector<std::shared_ptr<WorkInfo>> completed;
+  for (auto& [order, info] : byOrder) {
+    completed.push_back(std::move(info));
+  }
+  if (!completed.empty()) {
+    ++hookBatchesInFlight;
+  }
+  return completed;
 }
 
 std::string dump_xccl_trace(
@@ -595,6 +647,7 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
   {
     std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
     pendingWorks_->frEntries.clear();
+    pendingWorks_->hookEntries.clear();
     pendingWorks_->lastEnd.clear();
     if (state.readers > 0) {
       pendingWorks_->destroyed = true;
@@ -654,23 +707,79 @@ void ProcessGroupXCCL::setEnqueuedPgStatus(
 void ProcessGroupXCCL::enqueuePendingWork(
     const c10::intrusive_ptr<WorkXCCL>& work,
     const at::xpu::XPUStream& stream) {
-  std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
-  pendingWorks_->lastEnd[stream.unwrap()] = work->xcclEndEvent_;
-  // Untraced works (FR is off) have no flight recorder entry to retire.
-  if (!work->trace_id_ || !work->trace_reset_epoch_) {
+  std::vector<std::shared_ptr<WorkInfo>> completedHooks;
+  {
+    std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+    pendingWorks_->lastEnd[stream.unwrap()] = work->xcclEndEvent_;
+    if (onCompletionHook_ && work->xcclStartEvent_) {
+      pendingWorks_->hookEntries[stream.unwrap()].push_back(
+          {++pendingWorks_->nextHookOrder,
+           work->opType_,
+           work->getSequencenumber(),
+           work->workStartTime_,
+           work->xcclStartEvent_,
+           work->xcclEndEvent_});
+      completedHooks = pendingWorks_->takeCompletedHooksLocked();
+    }
+    // Untraced works (FR is off) have no flight recorder entry to retire.
+    if (work->trace_id_ && work->trace_reset_epoch_) {
+      pendingWorks_->frEntries[stream.unwrap()].push_back(
+          {++pendingWorks_->nextOrder,
+           *work->trace_id_,
+           *work->trace_reset_epoch_,
+           static_cast<int64_t>(work->getSequencenumber()),
+           opTypeToString(work->opType_),
+           work->numelIn_,
+           work->numelOut_,
+           work->xcclEndEvent_,
+           work->xcclStartEvent_});
+      pendingWorks_->sweepLocked(/*inDump*/ false);
+    }
+  }
+  runCompletionHooks(completedHooks);
+}
+
+void ProcessGroupXCCL::runCompletionHooks(
+    const std::vector<std::shared_ptr<WorkInfo>>& infos) {
+  if (infos.empty()) {
     return;
   }
-  pendingWorks_->frEntries[stream.unwrap()].push_back(
-      {++pendingWorks_->nextOrder,
-       *work->trace_id_,
-       *work->trace_reset_epoch_,
-       static_cast<int64_t>(work->getSequencenumber()),
-       opTypeToString(work->opType_),
-       work->numelIn_,
-       work->numelOut_,
-       work->xcclEndEvent_,
-       work->xcclStartEvent_});
-  pendingWorks_->sweepLocked(/*inDump*/ false);
+  auto batchDone = c10::make_scope_exit([this] {
+    {
+      std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+      --pendingWorks_->hookBatchesInFlight;
+    }
+    pendingWorks_->hookBatchesDone.notify_all();
+  });
+  for (const auto& info : infos) {
+    try {
+      onCompletionHook_(info);
+    } catch (const std::exception& e) {
+      // Hooks run inside the caller's next collective, which has already been
+      // enqueued, so a failing hook is logged instead of propagating.
+      LOG(ERROR) << logPrefix() << "onCompletion hook failed for "
+                 << opTypeToString(info->opType) << " seq " << info->seq << ": "
+                 << e.what();
+    }
+  }
+}
+
+void ProcessGroupXCCL::registerOnCompletionHook(
+    std::function<void(std::shared_ptr<WorkInfo>)>&& hook) {
+  TORCH_WARN_ONCE(
+      "ProcessGroupXCCL OnCompletion hook is deprecated in favor of "
+      "Flight Recorder.");
+  std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      onCompletionHook_ == nullptr,
+      "ProcessGroupXCCL OnCompletion hook already registered");
+  TORCH_CHECK_WITH(
+      ValueError,
+      enableTiming_.load(),
+      "ProcessGroupXCCL OnCompletion hook requires recording start and end "
+      "events which require setting TORCH_XCCL_ENABLE_TIMING environment variable.");
+  onCompletionHook_ = std::move(hook);
 }
 
 void ProcessGroupXCCL::waitForPendingWorks() {
@@ -691,7 +800,23 @@ void ProcessGroupXCCL::waitForPendingWorks() {
   for (const auto& end : lastEnds) {
     end->synchronize();
   }
-  pendingWorks_->sweep();
+  std::vector<std::shared_ptr<WorkInfo>> completedHooks;
+  {
+    std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+    pendingWorks_->sweepLocked(/*inDump*/ false);
+    completedHooks = pendingWorks_->takeCompletedHooksLocked();
+  }
+  runCompletionHooks(completedHooks);
+  // Other threads may still be running hooks they took before this sweep.
+  std::unique_lock<std::mutex> lock(pendingWorks_->mutex);
+  pendingWorks_->hookBatchesDone.wait(
+      lock, [this] { return pendingWorks_->hookBatchesInFlight == 0; });
+}
+
+void ProcessGroupXCCL::shutdown() {
+  if (hasHooks()) {
+    waitForPendingWorks();
+  }
 }
 
 void ProcessGroupXCCL::attachRecordFunctionEndCallback(
@@ -1045,15 +1170,15 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::endCoalescing(OpType optype) {
     work->future_->markCompleted(at::IValue(std::vector<at::Tensor>{}));
   }
 
+  coalescing_state_ = 0;
+  coalescedComm_ = nullptr;
+  coalescedTensors_.clear();
+
   // Skip PG status update during graph capture
   if (capture_status == c10::xpu::CaptureStatus::Executing) {
     setEnqueuedPgStatus(work);
     enqueuePendingWork(work, stream);
   }
-
-  coalescing_state_ = 0;
-  coalescedComm_ = nullptr;
-  coalescedTensors_.clear();
 
   return coalescedAsync_ ? work : nullptr;
 }
