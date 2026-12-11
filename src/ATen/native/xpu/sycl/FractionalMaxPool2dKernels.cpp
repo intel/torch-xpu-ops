@@ -13,10 +13,11 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
-#include <ATen/NativeFunctions.h>
+#include <ATen/Context.h>
+#include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/FractionalMaxPooling.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
@@ -171,7 +172,7 @@ void fractional_max_pool2d_kernel(
             fractional_max_pool2d_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             devOutput,
             devIndices,
@@ -276,7 +277,7 @@ void fractional_max_pool2d_backward_kernel(
             fractional_max_pool2d_backward_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             devGradInput,
             devGradOutput,

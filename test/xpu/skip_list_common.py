@@ -83,17 +83,13 @@ skip_dict = {
         "test_learnable_forward_per_channel_cpu_xpu",
     ),
     "test_autograd_xpu.py": (
-        # skipped due to #2536, torch._C._scatter or torch._C._gather
-        "test_profiler_emit_nvtx_xpu",
-        "test_checkpointing_without_reentrant_dataparallel",
-        "test_dataparallel_saved_tensors_hooks",
         # CUDA-specific bogus autograd registration tests, not applicable to XPU
         # As noted in pytorch/pytorch#180969, this test is not applicable to XPU.
         "test_view_copy_xpu",
         "test_autograd_multiple_dispatch_registrations_xpu",
         "test_foward_mode_AD_xpu",
     ),
-    "test_binary_ufuncs_xpu.py": ("_jiterator_",),
+    "test_binary_ufuncs_xpu.py": None,
     "test_cuda_nvml_based_avail_xpu.py": None,
     "test_cuda_primary_ctx_xpu.py": None,
     "test_cuda_sanitizer_xpu.py": None,
@@ -122,8 +118,8 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
+    "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_fx_xpu.py": None,
     "test_linalg_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
@@ -164,9 +160,9 @@ skip_dict = {
     ),
     "test_nestedtensor_xpu.py": None,
     "test_nn_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/2531
-        # cuDNN CTC test uses CUDA-only backend/device assumptions.
-        "test_ctc_loss_cudnn_tensor_cuda_xpu",
+        # https://github.com/intel/torch-xpu-ops/issues/6393
+        # Device-side assert can hang the GPU instead of aborting the subprocess.
+        "test_cross_entropy_loss_2d_out_of_bounds_class_index",
     ),
     "test_numba_integration_xpu.py": None,
     "test_ops_xpu.py": (
@@ -269,7 +265,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/3326
         "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
     ),
-    "test_unary_ufuncs_xpu.py": None,
     "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
@@ -405,6 +400,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_flop_counter.py": None,
     f"{PYTORCH_TEST_DIR}/test_foreach.py": None,
     f"{PYTORCH_TEST_DIR}/test_functional_autograd_benchmark.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx.py": None,
     f"{PYTORCH_TEST_DIR}/test_gpu_trace.py": None,
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
@@ -437,6 +433,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
+    f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }

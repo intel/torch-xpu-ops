@@ -123,7 +123,7 @@ A single line of code can have deep cross-cutting implications: a missing device
 2. **Investigate, don't guess** — When uncertain whether a checklist item applies, spawn a sub-agent to read the relevant code. A reviewer who guesses wrong provides negative value.
 3. **Review the design, not just the implementation** — A PR can have perfectly correct implementation of a bad design. Question side-channel communication, on/off private flags, and demand concrete interface documentation for new contracts between components.
 4. **Focus on what CI cannot check** — Don't comment on formatting, linting, type errors, or CI failures. Focus on design quality, interface correctness, thread safety, BC implications, test adequacy, and pattern adherence.
-5. **Separate blocking from non-blocking** — A point is blocking when the PR should not land until it is fixed: a correctness or security bug, a backward-compatibility break, a design problem that needs another look once addressed, an unaddressed maintainer comment, a performance regression on a hot path, a missing test (see Recommendation), or anything this skill marks as a **blocking category** (Intel GPU terminology, subgroup reduction anti-pattern). Everything else worth mentioning (naming, small refactors, consistency with nearby code, wording of comments and docs) is non-blocking: write "non-blocking" in it. Do not stretch a point to make it blocking.
+5. **Separate blocking from non-blocking** — A point is blocking when the PR should not land until it is fixed: a correctness or security bug, a backward-compatibility break, a design problem that needs another look once addressed, an unaddressed maintainer comment, a performance regression on a hot path, a missing test (see Recommendation), or any section or item marked **(Blocking)** in [review-checklist.md](references/review-checklist.md) or an applicable `REVIEW.md`. Everything else worth mentioning (naming, small refactors, consistency with nearby code, wording of comments and docs) is non-blocking: write "non-blocking" in it. Do not stretch a point to make it blocking.
 6. **Be specific and actionable** — Reference file paths and line numbers. Name the function/class/file the author should use.
 7. **Match the immediate context** — Read how similar features are already implemented in the same file. A pattern mismatch within a file is always worth raising; it is blocking only when principle 5 says so.
 8. **Assume competence** — The author knows PyTorch; explain only non-obvious context.
@@ -275,9 +275,9 @@ If there are zero issues in a level, omit that section.
 When reviewing, consult these for context:
 - `src/ATen/native/xpu/` — XPU operator implementations
 - `src/ATen/native/xpu/sycl/` — SYCL kernel implementations
-- `src/ATen/native/xpu/XPUFallback.template` — Fallback logic
+- `src/ATen/native/xpu/XPUFallback.cpp` — Fallback logic
 - `test/xpu/` — XPU-specific tests
-- `test/test_ops_xpu.py` — OpInfo-based XPU operator tests
+- `test/xpu/test_ops_xpu.py` — OpInfo-based XPU operator tests
 
 If a calling workflow explicitly requires a skill marker, append this exact literal final line:
 Custom skills applied: pr-review.

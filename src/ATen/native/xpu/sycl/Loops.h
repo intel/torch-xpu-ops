@@ -19,6 +19,7 @@
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 
+#include <ATen/native/xpu/sycl/BinaryLayoutKernel.h>
 #include <ATen/native/xpu/sycl/ElementwiseInvoke.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
@@ -348,7 +349,7 @@ static void launch_legacy_group_range_kernel(int64_t N, const func_t& f) {
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <typename func_t>
@@ -365,7 +366,7 @@ static void launch_legacy_global_range_kernel(int64_t N, const func_t& f) {
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz);
   int64_t hw_max_num_wg = at::xpu::getDeviceMaxWorkItems() / wg_sz;
   num_wg = num_wg > hw_max_num_wg ? hw_max_num_wg : num_wg;
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <
@@ -391,7 +392,7 @@ static inline void launch_unrolled_kernel(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 constexpr int max_scalar_size_(std::tuple<>) {
@@ -462,7 +463,7 @@ static inline void launch_vectorized_kernel(
               decltype(group_size)::value>(N, f, data, input_calc); \
           int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);  \
           sycl_kernel_submit(                                       \
-              wg_sz* num_wg, wg_sz, getCurrentSYCLQueue(), ker);    \
+              wg_sz* num_wg, wg_sz, getCurrentXPUStream(), ker);    \
         };                                                          \
         if (N % (wg_sz * vec_size) == 0) {                          \
           launch(std::true_type{});                                 \
@@ -502,7 +503,7 @@ static inline void launch_vectorized_kernel(
       using ker_t = decltype(ker);
 
       int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
       break;
     }
     default:
@@ -535,7 +536,7 @@ static inline void launch_unrolled_kernel_for_multi_outputs(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, ker_t::item_work_size * wg_sz);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <typename func_t, typename data_t>
@@ -637,7 +638,7 @@ static inline void launch_strided_unary(
   using kernel_name =
       StridedElementwiseKernel<vec_size, true, func_t, in_calc_t>;
   const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
-  getCurrentSYCLQueue().submit([&](sycl::handler& handler) {
+  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
     handler.parallel_for<kernel_name>(
         range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
           const int64_t index = int64_t(item.get_group(0)) * work_group_size +
@@ -755,6 +756,11 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       if (!latency_case &&
           try_launch_strided_unary(
               iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
+        return;
+      }
+    }
+    if constexpr (traits::arity == 2) {
+      if (!latency_case && try_launch_layout_conflict_binary_kernel(iter, f)) {
         return;
       }
     }
