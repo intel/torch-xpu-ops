@@ -225,6 +225,16 @@ runs:
           exit "${rc}"
         fi
 
+    - name: Install distributed rendezvous server
+      if: ${{ inputs.ut_name == 'upstream_distributed' }}
+      shell: bash -e {0}
+      run: |
+        if command -v etcd >/dev/null; then exit 0; fi
+        elevate=()
+        if (( EUID != 0 )); then elevate=(sudo -n -E); fi
+        "${elevate[@]}" apt-get update
+        "${elevate[@]}" apt-get install -y --no-install-recommends etcd-server
+
     - name: upstream_ut
       shell: ci-as-user timeout 172800 bash -e -o pipefail {0}
       if: ${{ contains(inputs.ut_name, 'upstream_') }}
@@ -237,7 +247,6 @@ runs:
         esac
         # Distributed needs an etcd rendezvous and the XCCL topology
         if [[ "${category}" == 'distributed' ]]; then
-          sudo -E apt-get update && sudo -E apt-get install -y --no-install-recommends etcd-server
           uv pip install python-etcd
           xpu-smi topology -m
         fi

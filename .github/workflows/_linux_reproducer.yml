@@ -114,7 +114,13 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
+          owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
+            owner=$candidate
+            [[ $owner == 0:* ]] || break
+          done
+          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
       - name: Write summary
         if: ${{ steps.reproducer-files.outcome != 'failure' && steps.reproducer-cmd.outcome != 'failure' }}
         run: echo "✅ Reproducer test passed. All reproducer tests executed successfully." >> $GITHUB_STEP_SUMMARY
