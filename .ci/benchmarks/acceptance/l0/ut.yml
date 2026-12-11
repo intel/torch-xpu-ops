@@ -1,0 +1,41 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Level Zero (L0) acceptance UT scope: libze_loader & runtime APIs, immediate/regular command lists, SYCL/XPU Command Graphs capture & replay, zeVirtualMem/zePhysicalMem expandable MemPool, multi-stream/event sync, DLPack zero-copy, GPU trace hooks, and Sysman device queries.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope l0
+groups:
+  l0-runtime:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_xpu.py:
+        skip:
+          - "TestXpu::test_lazy_init"
+          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
+          - "TestXpu::test_wrong_xpu_fork"
+          - "TestXpu::test_xpu_pluggable_allocator"
+      test/test_dlpack.py:
+        select:
+          - "TestTorchDlPackDeviceXPU"
+      test/test_gpu_trace.py:
+        select:
+          - "TestGpuTraceDeviceXPU"
+      test/inductor/test_user_streams.py:
+        select:
+          - "TestUserStreamCompile"
+          - "TestAOTIUserStreams"
+    xpu_ops:
+      test/xpu/dynamo/test_cudagraphs_xpu.py: {}
+      test/xpu/dynamo/test_streams_xpu.py: {}
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}
+      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}
+      test/xpu/test_utils_xpu.py:
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/regressions/test_pin_memory.py: {}
+      test/regressions/test_record_stream.py: {}
+      test/regressions/test_copy.py: {}
+      test/regressions/test_zero_xpu.py: {}

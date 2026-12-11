@@ -224,6 +224,49 @@ runs:
           exit "${rc}"
         fi
 
+    - name: scoped_ut
+      shell: timeout 72000 bash -xe -o pipefail {0}
+      if: ${{ startsWith(inputs.ut_name, 'acceptance_') || startsWith(inputs.ut_name, 'scope_') }}
+      env:
+        PYTORCH_TEST_WITH_SLOW: 1
+        PYTORCH_ROOT_DIR: ${{ github.workspace }}/pytorch
+      run: |
+        ut_name="${{ inputs.ut_name }}"
+        ut_groups=""
+        if [[ "${ut_name}" == acceptance_* ]]; then
+          scope="acceptance/${ut_name#acceptance_}"
+        else
+          spec="${ut_name#scope_}"
+          scope="${spec%%:*}"
+          [[ "${spec}" == *:* ]] && ut_groups="${spec#*:}"
+        fi
+        if [[ "${ut_name}" == *oneccl* || "${ut_name}" == *omix* || "${ut_groups}" == *distributed* ]]; then
+          if ! pgrep -x etcd >/dev/null 2>&1; then
+            sudo -E apt-get update && sudo -E apt-get install -y --no-install-recommends etcd-server || true
+            uv pip install python-etcd || true
+            command -v etcd >/dev/null 2>&1 && (nohup etcd --data-dir /tmp/etcd-ut >/tmp/etcd-ut.log 2>&1 & sleep 1) || true
+          fi
+        fi
+        safe_name="${ut_name//:/_}"
+        rc=0
+        group_args=()
+        [ -n "${ut_groups}" ] && group_args+=(--ut-groups "${ut_groups}")
+        python "${GITHUB_WORKSPACE}/torch-xpu-ops/.ci/benchmarks/run_scope.py" \
+          --test-scope "${scope}" \
+          --target ut \
+          --pytorch-root "${GITHUB_WORKSPACE}/pytorch" \
+          --output-dir "${UT_LOG_DIR}" \
+          --ut-output-dir "${UT_JUNIT_DIR}" \
+          --xml-prefix "${safe_name}_with_" \
+          --reproduce-log "${UT_LOG_DIR}/reproduce_${safe_name}.log" \
+          "${group_args[@]}" \
+          2> "${UT_LOG_DIR}/${safe_name}_with_skip_test_error.log" \
+          | tee "${UT_LOG_DIR}/${safe_name}_with_skip_test.log" || rc=$?
+        if [ "${rc}" -gt 1 ]; then
+          echo "Scoped UT runner error (exit ${rc}), see ${UT_LOG_DIR}/${safe_name}_with_skip_test_error.log"
+          exit "${rc}"
+        fi
+
     - name: upstream_ut
       shell: timeout 172800 bash -e -o pipefail {0}
       if: ${{ contains(inputs.ut_name, 'upstream_') }}

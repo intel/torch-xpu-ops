@@ -1,0 +1,108 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: driver (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 130
+# Run with: python .ci/benchmarks/run_scope.py --test-scope driver --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 65 (36 inference, 29 training).
+models:
+  torchbench:
+    inference:  # 21 models
+    - Background_Matting
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - demucs
+    - dlrm
+    - drq
+    - llama
+    - maml_omniglot
+    - microbench_unbacked_tolist_sum
+    - moondream
+    - nanogpt
+    - pyhpc_turbulent_kinetic_energy
+    - pytorch_unet
+    - resnet50
+    - sam
+    - soft_actor_critic
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+    - tts_angular
+    - yolov3
+    training:  # 17 models
+    - Background_Matting
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - demucs
+    - dlrm
+    - drq
+    - maml_omniglot
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - soft_actor_critic
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+    - tts_angular
+    - yolov3
+  timm_models:
+    inference:  # 6 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - vit_base_patch14_dinov2.lvd142m
+    training:  # 6 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - vit_base_patch14_dinov2.lvd142m
+  huggingface:
+    inference:  # 9 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GoogleFnet
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel
+    training:  # 6 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GoogleFnet
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel

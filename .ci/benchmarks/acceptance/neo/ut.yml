@@ -1,0 +1,39 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# NEO (Compute Runtime UMD) acceptance UT scope: command-queue/command-list batching & recycling, BCS/CCS copy-engine & host-pointer alignment, USM virtual-mem residency & page-fault handling, event/timestamp synchronization, and kernel dispatch.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope neo
+groups:
+  neo-umd:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_xpu.py:
+        skip:
+          - "TestXpu::test_lazy_init"
+          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
+          - "TestXpu::test_wrong_xpu_fork"
+          - "TestXpu::test_xpu_pluggable_allocator"
+      test/inductor/test_memory_planning.py: {}
+      test/inductor/test_move_constructors_to_gpu.py: {}
+    xpu_ops:
+      test/xpu/test_tensor_creation_ops_xpu.py:
+        select:
+          - "TestTensorCreationXPU"
+          - "TestLikeTensorCreationXPU"
+          - "TestAsArrayXPU"
+      test/xpu/test_utils_xpu.py:
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/xpu/dynamo/test_streams_xpu.py: {}
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}
+      test/regressions/test_pin_memory.py: {}
+      test/regressions/test_record_stream.py: {}
+      test/regressions/test_copy.py: {}
+      test/regressions/test_copy_downcast_fp8.py: {}
+      test/regressions/test_transpose_alignment.py: {}
+      test/regressions/test_zero_xpu.py: {}
+      test/regressions/test_sleep.py: {}

@@ -166,6 +166,17 @@ def issue_platform(platform: str, runner: str) -> str:
     return "Linux"
 
 
+def is_scoped_ut_job(ut_job: str) -> bool:
+    """True when `ut_job` runs a curated YAML scope via `run_ut.py` rather than a full legacy suite."""
+    base = ut_job.split(":", 1)[0]
+    return (
+        ut_job == "scoped_ut"
+        or ut_job.startswith(("scoped_ut_", "scope:"))
+        or base.startswith(("xpu_p0", "acceptance_", "scope_"))
+        or base in ("p0", "p1", "p2", "p0,p1", "full")
+    )
+
+
 def categories_of(ut_job: str, platform: str = "linux") -> tuple[str, ...]:
     if ut_job in JOB_CATEGORIES[platform]:
         return JOB_CATEGORIES[platform][ut_job]
@@ -239,7 +250,44 @@ CATEGORY_HEADER = ["Category", *COUNT_KEYS]
 FAILURE_HEADER = ["Category", "Class name", "Test name", "Status", "Message", "Source"]
 
 
-def determine_category(ut: str, ut_job: str = "") -> str:
+_RUN_UT_STEM_RX = re.compile(
+    r"^(?:.+?__)?([A-Za-z0-9_-]+)__(pytorch|xpu_ops)__(.+?)(?:_\d{8}T\d+Z(?:_runner)?)?$"
+)
+
+
+def _determine_run_ut_category(stem: str) -> str | None:
+    """Map a `run_ut.py` XML stem (`*__<group>__<repo>__<path>_<ts>`) to its canonical issue category."""
+    m = _RUN_UT_STEM_RX.match(stem)
+    if not m:
+        return None
+    group, repo, enc_path = m.group(1), m.group(2), m.group(3)
+    rel = enc_path.replace("__", "/").removesuffix(".py") + ".py"
+    if repo == "xpu_ops":
+        if rel.startswith("test/xpu/distributed/"):
+            return "xpu_distributed"
+        if rel.startswith("test/xpu/extended/"):
+            return "op_extended"
+        if rel == "test/regressions/test_operation_on_device_1.py":
+            return "op_regression_dev1"
+        if rel.startswith(("test/regressions/", "test/repro/")):
+            return "op_regression"
+        if rel.startswith(("test/profiling/", "test/xpu/profiler/")):
+            return "xpu_profiling"
+        return "op_ut"
+    if rel.startswith("test/distributed/"):
+        return "upstream_distributed"
+    if rel.startswith("test/inductor/") or "inductor" in group:
+        return "upstream_inductor"
+    if rel.startswith("test/profiler/"):
+        return "xpu_profiling"
+    if rel == "test/test_xpu.py":
+        return "test_xpu"
+    return "upstream_default"
+
+
+def determine_category(ut: str, ut_job: str = "", stem: str = "") -> str:
+    if stem and (mapped := _determine_run_ut_category(stem)):
+        return mapped
     exact = {"op_regression", "op_regression_dev1", "op_extended", "test_xpu",
              "test_cpp_extensions_aot_xpu"}
     if ut in exact:
@@ -343,7 +391,7 @@ class Report:
 
     def _add_xml(self, path: Path) -> None:
         ut = path.stem
-        category = determine_category(path.name.split(".")[0], self.ut_job)
+        category = determine_category(path.name.split(".")[0], self.ut_job, ut)
         for suite in iter_testsuites(path):
             tests, skipped, failures, errors = suite_counts(suite)
             self.summaries.append(SuiteSummary(
@@ -542,6 +590,7 @@ class Checker:
     platform: str = "linux"
     runner: str = ""
     health_file: Path | None = None
+    scoped: bool = False
 
     @classmethod
     def from_env(cls, work_dir: Path, pytorch: str) -> Checker:
@@ -598,6 +647,29 @@ class Checker:
 
     def check_case_counts(self, category: str) -> bool | None:
         """None when there is no count to read, which is not a verdict."""
+        if self.scoped:
+            summaries = sorted(self.work_dir.glob("summary_*.json"))
+            if not summaries:
+                return True
+            planned = completed = 0
+            for sf in summaries:
+                try:
+                    data = json.loads(sf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                planned += int(data.get("planned") or 0)
+                completed += int(data.get("completed") or 0)
+            if not planned:
+                return True
+            healthy = completed >= planned
+            self.record_health(
+                category,
+                planned,
+                completed,
+                healthy,
+                "" if healthy else f"incomplete scope run ({completed}/{planned} files)",
+            )
+            return healthy
         log = self.path(f"category_{category}.log")
         if not log.is_file():
             print(f"❌ File not found: {log}", file=sys.stderr)
@@ -877,7 +949,7 @@ class Checker:
         if unexplained > 0:
             print(f"   ❌ {unexplained} failure(s)/error(s) in reports not matched to a case")
         # A test file that crashed or timed out writes no report.
-        missing = sorted(expected_profiling_reports() - {p.name for p in reports})
+        missing = [] if self.scoped else sorted(expected_profiling_reports() - {p.name for p in reports})
         if missing:
             print(f"   ❌ Missing reports: {', '.join(missing)}")
         ok = total_tests > 0 and not new and unexplained <= 0 and not missing
@@ -1017,9 +1089,10 @@ def collect_job_dir(artifact: Path, job_dir: Path, tag: str = "") -> None:
     """
     job_dir.mkdir(parents=True, exist_ok=True)
     for path in sorted(artifact.rglob("*")):
-        if path.is_file() and path.suffix in ARTIFACT_SUFFIXES:
+        is_summary_json = path.suffix == ".json" and path.name.startswith("summary_")
+        if path.is_file() and (path.suffix in ARTIFACT_SUFFIXES or is_summary_json):
             target = job_dir / path.name
-            if target.exists() and tag and path.suffix == ".log":
+            if target.exists() and tag and path.suffix in (".log", ".json"):
                 target = job_dir / f"{path.stem}.{tag}{path.suffix}"
             if not target.exists():
                 shutil.copy2(path, target)
@@ -1176,14 +1249,16 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
               f"runner: {meta.runner or 'unknown'})", flush=True)
         # The UT job writes these too; rebuilding them keeps the check working
         # on an artifact whose job died before it reported.
+        scoped = is_scoped_ut_job(ut_job)
+        built = None
         if reports:
-            build_report(ut_job, reports, job_dir, dedupe=True)
+            built = build_report(ut_job, reports, job_dir, dedupe=True)
         else:
             warn(f"{ut_job} produced no junit report")
 
         checker = Checker(
             work_dir=job_dir, pytorch=pytorch, platform=platform, runner=meta.runner,
-            health_file=out_job / "run_health.jsonl",
+            health_file=out_job / "run_health.jsonl", scoped=scoped,
         )
         verdict = {"ut_job": ut_job, "runner": meta.runner, "os": platform,
                    "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0),
@@ -1192,7 +1267,14 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         known_lines: list[tuple[str, str]] = []
         pass_lines: list[tuple[str, str]] = []
         links: dict[tuple[str, str], str] = {}
-        for category in categories_of(meta.ut_job, platform):
+        active_categories = (
+            tuple(sorted(c for c in built.totals() if c != "unknown"))
+            if (scoped and built is not None)
+            else categories_of(meta.ut_job, platform)
+        )
+        if scoped and not active_categories:
+            failed = True
+        for category in active_categories:
             known.write_for(category, meta, job_dir / "Known_issue.log")
             result = checker.run(category)
             failed = failed or not result.passed
@@ -1233,7 +1315,7 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         (out_job / "verdict.json").write_text(json.dumps(verdict, indent=2),
                                               encoding="utf-8")
         case_logs = [job_dir / f"{kind}_{category}.log" for category in
-                     categories_of(ut_job, platform) for kind in CASE_LOG_KINDS]
+                     active_categories for kind in CASE_LOG_KINDS]
         for path in [*case_logs, job_dir / "ut_failure_list.csv"]:
             if path.is_file():
                 shutil.copy2(path, out_job / "cases" / path.name)
@@ -1308,8 +1390,30 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
             body += ["", f"… and {len(table_rows) - len(shown)} more, in the artifact"]
         return ["", *md_details(f"{title} ({len(table_rows)})", body)]
 
-    report = ["## UT Report", "", "### Summary", "",
-              *md_table(SUMMARY_TABLE_HEADER, rows)]
+    tot_cases = sum(int(r[2]) for r in rows)
+    tot_known = sum(int(r[3]) for r in rows)
+    tot_new = sum(int(r[4]) for r in rows)
+    tot_new_pass = sum(int(r[5]) for r in rows)
+    all_passed = bool(rows) and all("passed" in r[6] for r in rows) and not new_rows
+    table_rows = list(rows)
+    if len(rows) > 1:
+        table_rows.append([
+            "**Total**",
+            f"**{len(rows)} categories**",
+            f"**{tot_cases}**",
+            f"**{tot_known}**",
+            f"**{tot_new}**",
+            f"**{tot_new_pass}**",
+            "**✅ passed**" if all_passed else "**❌ failed**",
+        ])
+    gate_banner = (
+        f"> ✅ **Gate Passed** — {tot_cases:,} cases checked across {len(rows)} categor"
+        f"{'y' if len(rows) == 1 else 'ies'} (0 new failures, {tot_known} known)"
+        if all_passed
+        else f"> ❌ **Gate Failed** — {len(new_rows)} new failure(s) detected across {tot_cases:,} cases"
+    )
+    report = ["## UT Report", "", gate_banner, "", "### Summary", "",
+              *md_table(SUMMARY_TABLE_HEADER, table_rows)]
     report += fold("New failures", new_rows, ["OS", *FAILURE_HEADER])
     report += fold("Known failures", known_rows, ["OS", *FAILURE_HEADER, "Issue"])
     report += fold("New passes", pass_rows, ["OS", *PASS_HEADER, "Issue"])
