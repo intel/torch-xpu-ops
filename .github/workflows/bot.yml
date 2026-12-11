@@ -2050,26 +2050,14 @@ jobs:
         if: ${{ always() }}
         run: rm -rf "$AGENT_SPACE"
 
-      # Hand back root-owned files so the next job on this shared runner isn't
-      # denied access to its bind mounts. `chown -R /__w` crosses mount
-      # boundaries (no --one-file-system), so it already covers the _actions /
-      # _tool / _temp bind mounts -- no need to list them. No `|| true`: a chown
-      # that cannot hand everything back is exactly the state that breaks the
-      # next run's "Prepare workflow directory", so let it surface. Matches the
-      # form used by the repo's other container jobs (e.g. _linux_ut.yml).
+      # Hand files back to the runner user so the next job on this shared runner isn't
+      # denied its bind mounts. No `|| true`: a partial hand-back breaks the next run's
+      # "Prepare workflow directory", so let it surface.
       - name: Cleanup workspace
         if: ${{ always() }}
         shell: bash
         run: |
-          owner=''
-          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
-            candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
-            owner=$candidate
-            [[ $owner == 0:* ]] || break
-          done
-          : "${owner:?Cannot determine runner owner}"
-          find /__w /github ./ -path /github/home/.cache -prune -o \
-            \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "$owner" {} +
+          bash ${{ github.workspace }}/.github/scripts/restore-workspace-owner.sh
 
   label:
     needs: parse-command

@@ -200,4 +200,4 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
+          bash ${{ github.workspace }}/.github/scripts/restore-workspace-owner.sh
