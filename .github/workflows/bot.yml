@@ -2059,7 +2059,7 @@ jobs:
       # form used by the repo's other container jobs (e.g. _linux_ut.yml).
       - name: Cleanup workspace
         if: ${{ always() }}
-        run: chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
+        run: chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
 
   label:
     needs: parse-command

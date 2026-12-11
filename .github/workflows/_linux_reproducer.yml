@@ -114,7 +114,7 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
       - name: Write summary
         if: ${{ steps.reproducer-files.outcome != 'failure' && steps.reproducer-cmd.outcome != 'failure' }}
         run: echo "✅ Reproducer test passed. All reproducer tests executed successfully." >> $GITHUB_STEP_SUMMARY
