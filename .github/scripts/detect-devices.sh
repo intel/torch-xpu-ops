@@ -78,6 +78,9 @@ setup_container_user() {
   local ci_gid
   local ci_user
   local wanted_name
+  local node
+  local dev_gid
+  local dev_group
   local shared_dir
 
   mkdir -p "${bin_dir}"
@@ -154,6 +157,25 @@ EOF
     fi
   fi
   ci_user="$(id -nu "${ci_uid}")"
+
+  # GPU nodes keep the host's group IDs (render, video): use the same GIDs in the container.
+  for node in /dev/dri/renderD* /dev/dri/card*; do
+    [ -e "${node}" ] || continue
+    dev_gid="$(stat -c '%g' "${node}")"
+    if (( dev_gid == 0 )); then continue; fi
+    dev_group="$(getent group "${dev_gid}" || true)"
+    dev_group="${dev_group%%:*}"
+    if [ -z "${dev_group}" ]; then
+      dev_group=video
+      if [[ "${node}" == */renderD* ]]; then dev_group=render; fi
+      if getent group "${dev_group}" >/dev/null 2>&1; then
+        groupmod -g "${dev_gid}" "${dev_group}"
+      else
+        groupadd -g "${dev_gid}" "${dev_group}"
+      fi
+    fi
+    usermod -aG "${dev_group}" "${ci_user}"
+  done
 
   mkdir -p /etc/sudoers.d
   printf 'ALL ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ci-nopasswd
