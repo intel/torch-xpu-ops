@@ -52,6 +52,11 @@ on:
         type: string
         default: ''
         description: 'Optional tag (e.g. target/baseline) appended to the artifact name'
+      test_scope:
+        required: false
+        type: string
+        default: ''
+        description: "Optional E2E scope override (e.g. 'p0', 'p1', 'p2', 'p0,p1', 'full', or 'acceptance/<component>')"
 
 permissions: read-all
 
@@ -141,7 +146,7 @@ jobs:
                   sed -E 's/,(bfloat16|float16|amp_bf16|amp_fp16)//g;s/(bfloat16|float16|amp_bf16|amp_fp16),//g')"
           echo "e2e_dtypes=${e2e_dtypes}" >> ${GITHUB_OUTPUT}
           echo "pt2e_dtypes=${pt2e_dtypes}" >> ${GITHUB_OUTPUT}
-      - name: OnDemand Test (filtered from full)
+      - name: OnDemand Test (${{ inputs.test_scope || 'full' }})
         if: ${{ contains(inputs.test_type, 'ondemand') && (contains(inputs.suite, 'huggingface') || contains(inputs.suite, 'timm_models') || contains(inputs.suite, 'torchbench')) }}
         uses: ./.github/actions/linux-e2etest
         with:
@@ -149,7 +154,7 @@ jobs:
           dt: ${{ steps.dtypes.outputs.e2e_dtypes }}
           mode: ${{ inputs.mode }}
           scenario: ${{ inputs.scenario }}
-          test_scope: full
+          test_scope: ${{ inputs.test_scope || 'full' }}
       - name: OnDemand PT2E Test (pt2e)
         if: ${{ contains(inputs.test_type, 'ondemand') && contains(inputs.suite, 'pt2e') }}
         uses: ./.github/actions/pt2e
@@ -158,13 +163,13 @@ jobs:
           scenario: ${{ inputs.scenario }}
 
       # Acceptance test launch
-      - name: Acceptance Test (p0, ${{ inputs.suite }})
+      - name: Acceptance Test (${{ inputs.test_scope || 'p0' }}, ${{ inputs.suite }})
         if: ${{ contains(inputs.test_type, 'acceptance') }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
           scenario: ${{ inputs.scenario }}
-          test_scope: p0
+          test_scope: ${{ inputs.test_scope || 'p0' }}
 
       - name: Get archieve files
         if: ${{ ! cancelled() }}
