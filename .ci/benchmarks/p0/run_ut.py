@@ -46,16 +46,86 @@ class Task:
     group: str
     repo: str
     path: str
+    target: str
     cwd: Path
     command: list[str]
     log: Path
     junit: Path
+    env: dict[str, str] | None = None
+    allow_empty: bool = False
+
+
+ACCEPTANCE_COMPONENTS = (
+    "onednn",
+    "sycltla",
+    "triton-xpu",
+    "neo",
+    "igc",
+    "l0",
+    "driver",
+    "compiler",
+    "onemkl",
+    "oneccl",
+    "pti",
+    "omix",
+)
+SCOPE_ALIASES = {
+    "triton": "triton-xpu",
+    "sycl-tla": "sycltla",
+    "level-zero": "l0",
+}
+LEGACY_GROUP_ALIASES = {
+    "inductor": "upstream_inductor",
+    "non-inductor": "op_ut",
+    "profiling": "basic",
+    "xpu_profiling": "basic",
+    "xpu_distributed": "distributed",
+}
 
 
 def require_mapping(value, label):
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a mapping")
     return value
+
+
+def require_env_mapping(value, label):
+    mapping = require_mapping(value, label)
+    env = {}
+    for key, val in mapping.items():
+        if not isinstance(key, str) or not key or any(c in key for c in "=\r\n\0"):
+            raise ValueError(f"Invalid env key in {label}: {key!r}")
+        if not isinstance(val, (str, int, bool)):
+            raise ValueError(f"Invalid env value for {key!r} in {label}: {val!r}")
+        env[key] = str(val)
+    return env
+
+
+def resolve_scope_configs(scope_spec: str, benchmarks_dir: Path) -> list[tuple[str, Path]]:
+    """Resolve `--test-scope` tokens (`p0`, `p0,p1`, `full`, `<comp>`, `acceptance/<comp>`) to `(label, ut.yml)`."""
+    configs: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for raw in scope_spec.replace(",", " ").split():
+        tokens = ("p0", "p1", "p2") if raw == "full" else (raw,)
+        for tok in tokens:
+            is_acc = tok.startswith(("acceptance/", "acceptance_"))
+            clean = tok.removeprefix("acceptance/").removeprefix("acceptance_")
+            clean = SCOPE_ALIASES.get(clean, clean)
+            if not is_acc and clean in ("p0", "p1", "p2"):
+                label, cfg_path = clean, benchmarks_dir / clean / "ut.yml"
+            elif clean in ACCEPTANCE_COMPONENTS or (benchmarks_dir / "acceptance" / clean).is_dir():
+                label, cfg_path = clean, benchmarks_dir / "acceptance" / clean / "ut.yml"
+            else:
+                valid = ", ".join(("p0", "p1", "p2", "full", *ACCEPTANCE_COMPONENTS))
+                raise ValueError(f"Unknown test scope {tok!r}; expected one of: {valid}")
+            if not cfg_path.is_file():
+                raise FileNotFoundError(f"UT scope file not found for {tok!r}: {cfg_path}")
+            if label not in seen:
+                seen.add(label)
+                configs.append((label, cfg_path))
+    if not configs:
+        raise ValueError("--test-scope requires at least one scope name")
+    return configs
 
 
 def pytest_command():
@@ -73,19 +143,34 @@ def pytest_command():
     return [str(script)]
 
 
-def build_plan(config, selected, roots, output, prefix, run_id):
+def resolve_selected_groups(selected, groups):
+    if not selected:
+        return list(groups)
+    resolved = []
+    for name in selected:
+        target = name if name in groups else LEGACY_GROUP_ALIASES.get(name, name)
+        if target not in resolved:
+            resolved.append(target)
+    if any(group not in groups for group in resolved):
+        raise ValueError(f"Select distinct groups from: {', '.join(map(str, groups))}")
+    return resolved
+
+
+def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
     require_mapping(config, "Config")
     if set(config) != {"groups"}:
         raise ValueError("Config must contain only groups")
     groups = require_mapping(config["groups"], "groups")
-    selected = selected or list(groups)
-    if len(set(selected)) != len(selected) or any(group not in groups for group in selected):
-        raise ValueError(f"Select distinct groups from: {', '.join(map(str, groups))}")
+    selected = resolve_selected_groups(selected, groups)
     tasks = []
     for group, repos in groups.items():
         if not isinstance(group, str) or not group or not all(c.isalnum() or c in "-_" for c in group):
             raise ValueError(f"Invalid group name: {group!r}")
-        for repo, files in require_mapping(repos, group).items():
+        group_map = require_mapping(repos, group)
+        group_env = require_env_mapping(group_map["env"], f"{group}.env") if "env" in group_map else {}
+        for repo, files in group_map.items():
+            if repo == "env":
+                continue
             if repo not in roots:
                 raise ValueError(f"Unknown repository: {repo!r}")
             root = roots[repo]
@@ -98,33 +183,80 @@ def build_plan(config, selected, roots, output, prefix, run_id):
                     or any(c in path for c in "\r\n\0:")
                 ):
                     raise ValueError(f"Invalid test path: {path!r}")
+                posix_path = Path(path).as_posix()
+                if Path(posix_path).parts[:1] != ("test",) or len(Path(posix_path).parts) < 2:
+                    raise ValueError(f"Test path must be under test/: {path!r}")
+                cwd = root / "test"
+                target = Path(posix_path).relative_to("test").as_posix()
                 require_mapping(options, path)
-                if set(options) - {"skip"}:
-                    raise ValueError(f"Unknown options for {path}: {set(options)}")
+                unknown = set(options) - {"skip", "select", "filter", "exclude", "env", "allow_empty"}
+                if unknown:
+                    raise ValueError(f"Unknown options for {path}: {unknown}")
                 cases = options.get("skip", [])
                 if not isinstance(cases, list) or any(
                     not isinstance(case, str) or not case.strip() or any(c in case for c in "\r\n\0") for case in cases
                 ):
                     raise ValueError(f"Invalid skip cases for {path}")
+                nodes = options.get("select", [])
+                if (
+                    not isinstance(nodes, list)
+                    or len(set(nodes)) != len(nodes)
+                    or any(
+                        not isinstance(node, str) or not node.strip() or any(c in node for c in "\r\n\0")
+                        for node in nodes
+                    )
+                ):
+                    raise ValueError(f"Invalid select nodes for {path}")
+                keyword = options.get("filter")
+                if keyword is not None and (
+                    not isinstance(keyword, str) or not keyword.strip() or any(c in keyword for c in "\r\n\0")
+                ):
+                    raise ValueError(f"Invalid filter expression for {path}")
+                excludes = options.get("exclude", [])
+                if not isinstance(excludes, list) or any(
+                    not isinstance(pat, str) or not pat.strip() or any(c in pat for c in "\r\n\0") for pat in excludes
+                ):
+                    raise ValueError(f"Invalid exclude patterns for {path}")
+                file_env = require_env_mapping(options["env"], f"{path}.env") if "env" in options else {}
+                allow_empty = options.get("allow_empty", False)
+                if not isinstance(allow_empty, bool):
+                    raise ValueError(f"Invalid allow_empty for {path}: {allow_empty!r}")
                 if group not in selected:
                     continue
-                if not (root / path).is_file():
+                if not (cwd / target).is_file():
                     # Reported per file at run time so the other files still run.
-                    print(f"WARNING: test file does not exist: {root / path}", file=sys.stderr, flush=True)
-                name = f"{prefix}{group}__{repo}__{path.replace('/', '__')}_{run_id}"
+                    print(f"WARNING: test file does not exist: {cwd / target}", file=sys.stderr, flush=True)
+                tag = f"{scope_tag}__" if scope_tag else ""
+                name = f"{prefix}{tag}{group}__{repo}__{posix_path.replace('/', '__')}_{run_id}"
                 junit = output / f"{name}.xml"
-                command = pytest_command() + [path, f"--rootdir={root}", f"--junit-xml={junit}"] + [
-                    f"--deselect={path}::{case}" for case in cases
-                ]
+                targets = [f"{target}::{node}" for node in nodes] if nodes else [target]
+                command = pytest_command() + targets + [f"--rootdir={root}", f"--junit-xml={junit}"]
+                k_parts = []
+                if keyword is not None:
+                    k_parts.append(f"({keyword})" if excludes else keyword)
+                if excludes:
+                    k_parts.extend(f"not {pat}" for pat in excludes)
+                if k_parts:
+                    command += ["-k", " and ".join(k_parts)]
+                command += [f"--deselect={posix_path}::{case}" for case in cases]
+                merged_env = {**group_env, **file_env}
+                if "distributed" in group or "distributed/" in posix_path:
+                    pipelining = str((roots["pytorch"] / "test/distributed/pipelining").resolve())
+                    merged_env.setdefault("__DISTRIBUTED_PIPELINING__", pipelining)
+                if repo == "xpu_ops" and "dynamo/" in posix_path:
+                    merged_env.setdefault("__PYTORCH_DYNAMO_TEST__", str((roots["pytorch"] / "test/dynamo").resolve()))
                 tasks.append(
                     Task(
                         group,
                         repo,
-                        path,
-                        root,
+                        posix_path,
+                        target,
+                        cwd,
                         command,
                         output / f"{name}.log",
                         junit,
+                        merged_env or None,
+                        allow_empty,
                     )
                 )
     # Respect CLI group order, and YAML declaration order within each group.
@@ -143,9 +275,9 @@ def run_task(task, file_timeout=None):
         flush=True,
     )
     with task.log.open("w", encoding="utf-8") as log:
-        if not (task.cwd / task.path).is_file():
+        if not (task.cwd / task.target).is_file():
             result["status"] = "missing"
-            log.write(f"ERROR: test file does not exist: {task.cwd / task.path}\n")
+            log.write(f"ERROR: test file does not exist: {task.cwd / task.target}\n")
         else:
             run_process(task, log, result, file_timeout)
     try:
@@ -156,15 +288,24 @@ def run_task(task, file_timeout=None):
         }
         result["failed_cases"] = failed_cases(tree, task.path)
         ran = result["counts"]["tests"] - result["counts"]["skipped"]
-        if result["status"] == "passed" and (ran <= 0 or result["counts"]["failures"] or result["counts"]["errors"]):
+        if result["status"] == "passed" and result["returncode"] == 5 and task.allow_empty:
+            pass
+        elif result["status"] == "passed" and (
+            (ran <= 0 and not task.allow_empty) or result["counts"]["failures"] or result["counts"]["errors"]
+        ):
             result["status"] = "failed"
     except (OSError, ET.ParseError, ValueError) as error:
-        result["error"] = f"JUnit report unavailable or invalid: {error}"
-        if result["status"] == "passed":
-            result["status"] = "failed"
+        if task.allow_empty and result["returncode"] == 5:
+            result["counts"] = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+            result["failed_cases"] = []
+        else:
+            result["error"] = f"JUnit report unavailable or invalid: {error}"
+            if result["status"] == "passed":
+                result["status"] = "failed"
     result["seconds"] = round(time.monotonic() - started, 3)
     # Exit codes other than 0/1 (crash, timeout, internal error) may leave later cases unrun.
-    if result["status"] != "passed" and (not result.get("failed_cases") or result["returncode"] not in (0, 1)):
+    ok_codes = (0, 1, 5) if task.allow_empty else (0, 1)
+    if result["status"] != "passed" and (not result.get("failed_cases") or result["returncode"] not in ok_codes):
         write_file_error(task, result)
     print(
         f"{result['status'].upper()} ({result['seconds']}s, exit={result['returncode']})",
@@ -175,13 +316,22 @@ def run_task(task, file_timeout=None):
 
 def run_process(task, log, result, file_timeout):
     # No `with Popen`: its exit waits forever on a child stuck in the GPU driver.
+    proc_env = {**os.environ, "PYTHONUNBUFFERED": "1", **(task.env or {})}
+    pipelining = proc_env.pop("__DISTRIBUTED_PIPELINING__", None)
+    if pipelining:
+        proc_env["PYTHONPATH"] = os.pathsep.join(p for p in (proc_env.get("PYTHONPATH"), pipelining) if p)
+        if venv := proc_env.get("VENV_ROOT"):
+            proc_env["PATH"] = f"{venv}/bin/libfabric{os.pathsep}{proc_env.get('PATH', '')}"
+    dynamo_test = proc_env.pop("__PYTORCH_DYNAMO_TEST__", None)
+    if dynamo_test:
+        proc_env["PYTHONPATH"] = os.pathsep.join(p for p in (proc_env.get("PYTHONPATH"), dynamo_test) if p)
     try:
         process = subprocess.Popen(
             task.command,
             cwd=task.cwd,
             stdout=log,
             stderr=subprocess.STDOUT,
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            env=proc_env,
             start_new_session=True,
         )
     except OSError as error:
@@ -190,7 +340,8 @@ def run_process(task, log, result, file_timeout):
         return
     try:
         result["returncode"] = process.wait(timeout=file_timeout)
-        result["status"] = "passed" if process.returncode == 0 else "failed"
+        ok_exit = process.returncode == 0 or (task.allow_empty and process.returncode == 5)
+        result["status"] = "passed" if ok_exit else "failed"
     except subprocess.TimeoutExpired:
         result["returncode"] = kill_group(process, log)
         result["status"] = "timeout"
@@ -278,7 +429,10 @@ def write_reproduce(path, tasks, results):
     parses. Node IDs are relative to each repository root, so every root is
     listed and each failed case gets a ready-to-run command in its own root.
     """
-    roots = {t.repo: t.cwd for t in tasks}
+    roots = {t.repo: t.cwd.parent for t in tasks}
+    if not roots:
+        path.write_text("No tests scheduled.\n", encoding="utf-8")
+        return
     env = " ".join(f"{k}={shlex.quote(os.environ[k])}" for k in ("PYTORCH_TEST_WITH_SLOW",) if k in os.environ)
     prefix = f"{env} " if env else ""
     lines = [
@@ -291,10 +445,10 @@ def write_reproduce(path, tasks, results):
     if failed:
         lines.append("Failed cases:")
         lines += [
-            f"cd {display_root(r['cwd'])} && {prefix}pytest -sv {shlex.quote(node)}"
+            f"cd {display_root(Path(r['cwd']).parent)} && {prefix}pytest -sv {shlex.quote(node)}"
             for r, node in failed
         ]
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_summary(path, results, total):
@@ -304,35 +458,96 @@ def write_summary(path, results, total):
             indent=2,
             default=str,
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
-    rows = [
-        "| Group | Repo | File | Status | Exit | Seconds |",
-        "|---|---|---|---|---:|---:|",
+    tot_ran = tot_pass = tot_fail = tot_err = tot_skip = 0
+    tot_sec = 0.0
+    by_group = {}
+    for r in results:
+        c = r.get("counts") or {}
+        tests = int(c.get("tests", 0))
+        fail = int(c.get("failures", 0))
+        err = int(c.get("errors", 0))
+        skip = int(c.get("skipped", 0))
+        ran = max(0, tests - skip)
+        passed = max(0, ran - fail - err)
+        tot_ran += ran
+        tot_pass += passed
+        tot_fail += fail
+        tot_err += err
+        tot_skip += skip
+        tot_sec += float(r.get("seconds") or 0.0)
+        g = by_group.setdefault(
+            r["group"],
+            {"files": 0, "ok_files": 0, "ran": 0, "pass": 0, "fail": 0, "err": 0, "skip": 0, "sec": 0.0},
+        )
+        g["files"] += 1
+        g["ok_files"] += int(r["status"] == "passed")
+        g["ran"] += ran
+        g["pass"] += passed
+        g["fail"] += fail
+        g["err"] += err
+        g["skip"] += skip
+        g["sec"] += float(r.get("seconds") or 0.0)
+
+    ok_files = sum(1 for r in results if r["status"] == "passed")
+    rate = (100.0 * tot_pass / tot_ran) if tot_ran else 0.0
+    lines = [
+        f"## UT Summary ({len(results)}/{total} files completed)",
+        "",
+        f"- **Files:** {ok_files}/{total} passed · **Cases:** {tot_pass}/{tot_ran} passed ({rate:.2f}%), "
+        f"{tot_fail} failures, {tot_err} errors, {tot_skip} skipped · **Time:** {tot_sec:.1f}s",
+        "",
+    ]
+    if by_group:
+        lines += [
+            "| Group | Files (Pass/Run) | Ran | Passed | Failures | Errors | Skipped | Seconds |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for grp, gd in by_group.items():
+            lines.append(
+                f"| `{grp}` | {gd['ok_files']}/{gd['files']} | {gd['ran']} | {gd['pass']} | "
+                f"{gd['fail']} | {gd['err']} | {gd['skip']} | {gd['sec']:.1f} |"
+            )
+        lines.append("")
+    lines += [
+        "| Group | Repo | File | Status | Ran | Fail | Err | Exit | Seconds |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for result in results:
-        rows.append(
+        c = result.get("counts") or {}
+        ran = max(0, int(c.get("tests", 0)) - int(c.get("skipped", 0)))
+        lines.append(
             "| "
             + " | ".join(
-                str(result[key])
-                for key in (
-                    "group",
-                    "repo",
-                    "path",
-                    "status",
-                    "returncode",
-                    "seconds",
-                )
+                [
+                    str(result["group"]),
+                    str(result["repo"]),
+                    str(result["path"]),
+                    str(result["status"]),
+                    str(ran),
+                    str(c.get("failures", 0)),
+                    str(c.get("errors", 0)),
+                    str(result["returncode"]),
+                    str(result["seconds"]),
+                ]
             )
             + " |"
         )
-    path.with_suffix(".md").write_text("\n".join(rows) + "\n")
+    path.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", help="Groups to run; default: all groups in YAML order")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("ut.yml"))
+    parser.add_argument(
+        "--test-scope",
+        "--tier",
+        dest="test_scope",
+        help="Named test scope(s): p0, p1, p2, p0,p1, full, <component>, or acceptance/<component>",
+    )
     parser.add_argument("--pytorch-root", type=Path, default=os.environ.get("PYTORCH_ROOT_DIR"))
     parser.add_argument(
         "--xpu-ops-root",
@@ -374,10 +589,46 @@ def main():
     }
     output = args.output_dir.resolve()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    benchmarks_dir = Path(__file__).resolve().parent.parent
     try:
-        config_text = args.config.read_text(encoding="utf-8")
-        config = yaml.load(config_text, Loader=ConfigLoader)
-        tasks = build_plan(config, args.groups, roots, output, args.xml_prefix, run_id)
+        if args.test_scope:
+            scope_configs = resolve_scope_configs(args.test_scope, benchmarks_dir)
+            known_groups = set()
+            for _, p in scope_configs:
+                known_groups.update((yaml.load(p.read_text(encoding="utf-8"), Loader=ConfigLoader) or {}).get("groups", {}))
+            if {lbl for lbl, _ in scope_configs} <= {"p0", "p1", "p2"}:
+                for p in (benchmarks_dir / t / "ut.yml" for t in ("p0", "p1", "p2")):
+                    if p.is_file():
+                        known_groups.update(
+                            (yaml.load(p.read_text(encoding="utf-8"), Loader=ConfigLoader) or {}).get("groups", {})
+                        )
+            for g in args.groups:
+                target = g if g in known_groups else LEGACY_GROUP_ALIASES.get(g, g)
+                if target not in known_groups:
+                    raise ValueError(f"Select distinct groups from: {', '.join(sorted(known_groups))}")
+            multi = len(scope_configs) > 1
+            tasks = []
+            config_texts = {}
+            for label, cfg_path in scope_configs:
+                text = cfg_path.read_text(encoding="utf-8")
+                config_texts[label] = text
+                cfg = yaml.load(text, Loader=ConfigLoader)
+                if args.groups:
+                    avail = set(cfg.get("groups", {}))
+                    active = [g for g in args.groups if g in avail or LEGACY_GROUP_ALIASES.get(g) in avail]
+                    if not active:
+                        continue
+                    sub_groups = active
+                else:
+                    sub_groups = args.groups
+                tasks.extend(
+                    build_plan(cfg, sub_groups, roots, output, args.xml_prefix, run_id, scope_tag=label if multi else "")
+                )
+            config_text = config_texts
+        else:
+            config_text = args.config.read_text(encoding="utf-8")
+            config = yaml.load(config_text, Loader=ConfigLoader)
+            tasks = build_plan(config, args.groups, roots, output, args.xml_prefix, run_id)
     except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
         parser.error(str(error))
     if args.dry_run:
