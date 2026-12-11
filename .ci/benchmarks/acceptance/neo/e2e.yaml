@@ -1,0 +1,90 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: neo (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 94
+# Run with: python .ci/benchmarks/run_scope.py --test-scope neo --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 47 (26 inference, 21 training).
+models:
+  torchbench:
+    inference:  # 14 models
+    - Background_Matting
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - dlrm
+    - drq
+    - llama
+    - microbench_unbacked_tolist_sum
+    - moondream
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - soft_actor_critic
+    - Super_SloMo
+    - yolov3
+    training:  # 12 models
+    - Background_Matting
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - dlrm
+    - drq
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - soft_actor_critic
+    - Super_SloMo
+    - yolov3
+  timm_models:
+    inference:  # 5 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    training:  # 5 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+  huggingface:
+    inference:  # 7 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    training:  # 4 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - T5ForConditionalGeneration

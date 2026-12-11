@@ -63,6 +63,11 @@ def main():
         default=os.environ.get("ONEDNN_COMMIT", ""),
         help="Optional oneDNN override: commit, or repo@commit",
     )
+    parser.add_argument(
+        "--sycltla-commit",
+        default=os.environ.get("SYCLTLA_COMMIT", ""),
+        help="Optional SYCLTLA override: commit, or repo@commit",
+    )
     args = parser.parse_args()
 
     workspace = Path(args.workspace).resolve()
@@ -139,6 +144,46 @@ def main():
         )
         content = re.sub(r"GIT_TAG\s+\S+", f"GIT_TAG {ref}", content)
         find_mkldnn.write_text(content)
+    # Optional SYCLTLA override (mirrors oneDNN override on SYCLTLA.cmake)
+    sycltla = args.sycltla_commit
+    if sycltla and sycltla.lower() != "pinned":
+        sycltla_cmake = pytorch_dir / "third_party" / "torch-xpu-ops" / "cmake" / "SYCLTLA.cmake"
+        content = sycltla_cmake.read_text()
+        if "@" in sycltla:
+            repo_url, ref = sycltla.rsplit("@", 1)
+        else:
+            repo_url = re.search(r"GIT_REPOSITORY\s+(\S+)", content).group(1)
+            ref = sycltla
+
+        sycltla_dir = workspace / "sycl-tla"
+        if sycltla_dir.exists():
+            shutil.rmtree(sycltla_dir, onerror=force_remove_readonly)
+        git("clone", repo_url, str(sycltla_dir))
+        fetched = subprocess.run(
+            ["git", "-C", str(sycltla_dir), "fetch", "--no-tags", "origin", ref],
+            check=False,
+        )
+        if fetched.returncode != 0:
+            git(
+                "-C", str(sycltla_dir), "fetch", "--no-tags", "origin",
+                "+refs/pull/*/head:refs/pull/*/head",
+                "+refs/pull/*/merge:refs/pull/*/merge",
+            )
+        git("-C", str(sycltla_dir), "checkout", "-B", "acceptance", ref)
+        git("-C", str(sycltla_dir), "show", "-s")
+
+        content = re.sub(
+            r"GIT_REPOSITORY\s+\S+",
+            f"GIT_REPOSITORY {sycltla_dir.as_posix()}",
+            content,
+        )
+        content = re.sub(r"GIT_TAG\s+\S+", f"GIT_TAG        {ref}", content)
+        sycltla_cmake.write_text(content)
+        print(f"SYCLTLA override: {sycltla}")
+        for line in content.splitlines():
+            if "GIT_REPOSITORY" in line or "GIT_TAG" in line:
+                print(f"  {line.strip()}")
+
         print(f"oneDNN override: {onednn}")
         for line in content.splitlines():
             if "GIT_REPOSITORY" in line or "GIT_TAG" in line:
