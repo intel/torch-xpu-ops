@@ -1,0 +1,50 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# IGC (Intel Graphics Compiler) acceptance UT scope: SPIR-V to vISA/Xe2 codegen, 128/256-GRF register allocation & divergent SIMD16/32 branches, SWSB hazard scheduling, DPAS matmul & FlexDecoding Triton/SYCL JIT kernels, Zebinary require_assert_buffer, and ocloc AOT binary loading.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope igc
+groups:
+  igc-codegen:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_xpu_basic.py: {}
+      test/inductor/test_cudacodecache.py: {}
+      test/inductor/test_device_assert.py:
+        select:
+          - "TestTorchDeviceAssertTriggerAcceleratorXPU"
+      test/inductor/test_static_triton_launcher.py:
+        select:
+          - "TestStaticTritonCompileResultXPU"
+          - "TestFastLauncherXPU"
+      test/inductor/test_async_compile.py: {}
+      test/inductor/test_triton_kernels.py: {}
+      test/inductor/test_native_matmul.py:
+        filter: "TestNativeMatmulChoices or shape0 or shape5 or TestTritonDotReduction"
+      test/inductor/test_torchinductor.py:
+        select:
+          - "TritonCodeGenTests"
+          - "SweepInputsGPUTest"
+          - "PinMemoryTestsXPU"
+        skip:
+          - "TritonCodeGenTests::test_indirect_device_assert"
+      test/inductor/test_flex_decoding.py:
+        select:
+          - "TestFlexDecodingXPU"
+        filter: "test_built_in_score_mods or test_GQA_score_mod0 or test_gqa_block_m_fits_sparse_q_block"
+      test/inductor/test_max_autotune.py:
+        select:
+          - "TestPrologueFusion"
+      test/inductor/test_kernel_benchmark.py: {}
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "not float64 and not complex64 and not complex128"
+        skip:
+          - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
+    xpu_ops:
+      test/regressions/test_assert_async.py: {}
+      test/regressions/test_bessel.py: {}
+      test/regressions/test_maximum_minimum_signed_zero.py: {}
