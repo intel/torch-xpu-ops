@@ -26,15 +26,14 @@ runs:
       with:
         python: ${{ inputs.python }}
         setup_gcc: 'true'
+    - name: Set up test user
+      shell: bash -e {0}
+      run: bash "${{ github.action_path }}/../../scripts/container-user.sh" setup
     - name: Check runner
       shell: bash -xe {0}
       run: |
         hostname && id
         cat /etc/os-release
-        # Container only: the workspace is handed between root and the runner UID.
-        if [ -f /.dockerenv ] && [ "$(id -u)" -eq 0 ] && command -v git >/dev/null 2>&1; then
-          git config --system --add safe.directory '*' || true
-        fi
         gcc -v && g++ -v
         uname -a
         dpkg -l |grep -E 'libigc-dev|libze-dev|level-zero-dev|intel-opencl-icd' || true

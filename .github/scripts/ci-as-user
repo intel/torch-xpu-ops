@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run a command as the test user prepared by container-user.sh setup; outside a container,
+# or when not root, run it unchanged. Used as a step shell: `shell: ci-as-user bash -xe {0}`.
+set -euo pipefail
+
+readonly USER_ENV="${CI_USER_ENV:-/etc/ci-runner-user.env}"
+
+if [ ! -f /.dockerenv ] || [ "$(id -u)" -ne 0 ]; then
+  exec "$@"
+fi
+[ -r "${USER_ENV}" ] || { echo "ci-as-user: run container-user.sh setup first" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "${USER_ENV}"
+if (( CI_UID == 0 )); then
+  exec "$@"
+fi
+
+# Steps that still run as root (checkout, package installs) leave root-owned files behind.
+for dir in "${GITHUB_WORKSPACE:-}" /__w/_temp /__w/_tool "${CI_HOME}" "${VENV_ROOT:-}"; do
+  if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then continue; fi
+  find "${dir}" -xdev -path "${CI_SHARED_CACHE}" -prune -o -user 0 \
+    -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
+done
+
+exec setpriv --no-new-privs --reuid="${CI_UID}" --regid="${CI_GID}" --init-groups \
+  env USER="${CI_USER}" LOGNAME="${CI_USER}" HOME="${CI_HOME}" "$@"

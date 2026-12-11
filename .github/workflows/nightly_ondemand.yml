@@ -89,6 +89,8 @@ jobs:
       image_accuracy: ${{ steps.ci-config.outputs.accuracy_image }}
       runner_performance: ${{ steps.ci-config.outputs.performance }}
       image_performance: ${{ steps.ci-config.outputs.performance_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
+      container_options_sysfs: ${{ steps.ci-config.outputs.container_options_sysfs }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -203,6 +205,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
@@ -222,6 +225,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs[format('runner_{0}', matrix.scenario)] }}
       image: ${{ needs.config.outputs[format('image_{0}', matrix.scenario)] }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       test_type: ${{ needs.config.outputs.test_type }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
@@ -246,6 +250,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_performance }}
       image: ${{ needs.config.outputs.image_performance }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}

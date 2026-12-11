@@ -11,6 +11,10 @@ on:
         required: true
         type: string
         description: Test container image, the `<type>_image` output of .github/actions/ci-config
+      container_options:
+        required: true
+        type: string
+        description: Test container docker options, the `container_options[_sysfs]` output of .github/actions/ci-config
       pytorch:
         type: string
         default: 'main'
@@ -45,10 +49,7 @@ jobs:
       image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
-              --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add=SYS_PTRACE
-              -v /sys/devices:/sys/devices:rw
-              -e ZE_AFFINITY_MASK -e NUM_GPUS
+      options: ${{ inputs.container_options }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -81,7 +82,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          bash ${{ github.workspace }}/.github/scripts/restore-workspace-owner.sh
+          bash ${{ github.workspace }}/.github/scripts/container-user.sh restore
       - name: Upload Inductor XPU OP benchmark Log
         if: always()
         uses: actions/upload-artifact@v7
