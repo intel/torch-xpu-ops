@@ -177,10 +177,6 @@ EOF
     usermod -aG "${dev_group}" "${ci_user}"
   done
 
-  mkdir -p /etc/sudoers.d
-  printf 'ALL ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ci-nopasswd
-  chmod 0440 /etc/sudoers.d/ci-nopasswd
-
   mkdir -p /github/home
   chown "${ci_uid}:${ci_gid}" /github /github/home 2>/dev/null || true
   for shared_dir in /github/home/.cache /opt/_dataset; do
@@ -214,7 +210,7 @@ for dir in "${GITHUB_WORKSPACE:-}" /__w/_temp /__w/_tool /github/home "${VENV_RO
   fi
 done
 
-exec setpriv --reuid="${CI_UID}" --regid="${CI_GID}" --init-groups \
+exec setpriv --no-new-privs --reuid="${CI_UID}" --regid="${CI_GID}" --init-groups \
   env USER="${CI_USER}" LOGNAME="${CI_USER}" HOME="${HOME:-/github/home}" "$@"
 EOF
 

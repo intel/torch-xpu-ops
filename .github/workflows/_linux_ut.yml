@@ -46,10 +46,14 @@ env:
 
 jobs:
   test-in-container:
-    timeout-minutes: 2880
+    strategy:
+      fail-fast: false
+      matrix:
+        ut: ${{ fromJSON(inputs.ut == 'xpu_p0' && '["xpu_p0","xpu_p0_distributed"]' || format('[{0}]', toJSON(inputs.ut))) }}
+    timeout-minutes: ${{ contains(matrix.ut, 'distributed') && 600 || 2880 }}
     env:
       TORCH_SERIALIZATION_DEBUG: '1'
-    if: ${{ ! contains(inputs.ut, 'distributed') }}
+      PYTEST_ADDOPTS: ${{ contains(matrix.ut, 'distributed') && '-v --timeout 1800 --timeout_method=thread -n 1 --max-worker-restart 1000000' || '' }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -72,7 +76,7 @@ jobs:
       - name: Run XPU UT Test
         uses: ./.github/actions/linux-uttest
         with:
-          ut_name: ${{ inputs.ut }}
+          ut_name: ${{ matrix.ut }}
       - name: Record UT job metadata
         if: ${{ ! cancelled() }}
         run: |
@@ -80,7 +84,7 @@ jobs:
           # The check job reads this to know which known-failure labels and
           # which platform name apply to the artifact.
           {
-            echo "UT_NAME=${{ inputs.ut }}"
+            echo "UT_NAME=${{ matrix.ut }}"
             echo "UT_RUNNER=${{ inputs.runner }}"
             echo "UT_CATEGORY=${{ inputs.category }}"
           } > "${{ github.workspace }}/ut_log/ut_meta.env"
@@ -88,56 +92,23 @@ jobs:
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: UT-Data-linux-${{ inputs.ut }}${{ inputs.category != '' && format('-{0}', inputs.category) || '' }}-${{ github.run_attempt }}
+          name: UT-Data-linux-${{ matrix.ut }}${{ inputs.category != '' && format('-{0}', inputs.category) || '' }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/ut_log
           if-no-files-found: ignore
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
-
-  test-in-baremetal:
-    timeout-minutes: 600
-    if: ${{ contains(inputs.ut, 'distributed') || inputs.ut == 'xpu_p0' }}
-    runs-on: ${{ inputs.runner }}
-    env:
-      PYTEST_ADDOPTS: -v --timeout 1800 --timeout_method=thread -n 1 --max-worker-restart 1000000
-      # xpu_p0 is split: the distributed group runs here (baremetal), the rest in the container job.
-      UT_LABEL: ${{ inputs.ut == 'xpu_p0' && 'xpu_p0_distributed' || inputs.ut }}
-    steps:
-      - name: Checkout torch-xpu-ops
-        uses: actions/checkout@v7
-      - name: Prepare test env
-        uses: ./.github/actions/linux-testenv
-        with:
-          pytorch: ${{ inputs.pytorch }}
-          torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-          python: ${{ inputs.python }}
-          category: ${{ inputs.category }}
-      - name: Run XPU UT Test
-        uses: ./.github/actions/linux-uttest
-        with:
-          ut_name: ${{ env.UT_LABEL }}
-      - name: Record UT job metadata
-        if: ${{ ! cancelled() }}
-        run: |
-          mkdir -p "${{ github.workspace }}/ut_log"
-          {
-            echo "UT_NAME=${{ env.UT_LABEL }}"
-            echo "UT_RUNNER=${{ inputs.runner }}"
-            echo "UT_CATEGORY=${{ inputs.category }}"
-          } > "${{ github.workspace }}/ut_log/ut_meta.env"
-      - name: Upload UT data
-        if: ${{ ! cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: UT-Data-linux-${{ env.UT_LABEL }}${{ inputs.category != '' && format('-{0}', inputs.category) || '' }}-${{ github.run_attempt }}
-          path: ${{ github.workspace }}/ut_log
-          if-no-files-found: ignore
+          owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
+            owner=$candidate
+            [[ $owner == 0:* ]] || break
+          done
+          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
 
   check:
-    needs: [test-in-container, test-in-baremetal]
-    if: ${{ ! cancelled() && ! (endsWith(needs.test-in-container.result, 'ed') && endsWith(needs.test-in-baremetal.result, 'ed')) }}
+    needs: test-in-container
+    if: ${{ ! cancelled() && needs.test-in-container.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

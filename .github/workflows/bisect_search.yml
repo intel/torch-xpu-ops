@@ -214,7 +214,13 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh unlock
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
+          owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
+            owner=$candidate
+            [[ $owner == 0:* ]] || break
+          done
+          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
       - name: Upload Logs
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
