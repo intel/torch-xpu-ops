@@ -1,0 +1,77 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: pti (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 68
+# Run with: python .ci/benchmarks/run_scope.py --test-scope pti --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 34 (19 inference, 15 training).
+models:
+  torchbench:
+    inference:  # 9 models
+    - BERT_pytorch
+    - dlrm
+    - llama
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - speech_transformer
+    - torch_multimodal_clip
+    training:  # 8 models
+    - BERT_pytorch
+    - dlrm
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - speech_transformer
+    - torch_multimodal_clip
+  timm_models:
+    inference:  # 4 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    training:  # 4 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+  huggingface:
+    inference:  # 6 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    training:  # 3 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - T5ForConditionalGeneration
