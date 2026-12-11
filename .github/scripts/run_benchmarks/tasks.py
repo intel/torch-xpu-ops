@@ -112,9 +112,64 @@ def get_emulate_precision_casts(suite: str) -> frozenset[str]:
     return frozenset(str(m) for m in models)
 
 
+_SCOPE_ALIASES = {
+    "triton": "triton-xpu",
+    "sycl-tla": "sycltla",
+    "level-zero": "l0",
+}
+_ACCEPTANCE_SCOPES = (
+    "onednn",
+    "sycltla",
+    "triton-xpu",
+    "neo",
+    "igc",
+    "l0",
+    "driver",
+    "compiler",
+    "onemkl",
+    "oneccl",
+    "pti",
+    "omix",
+)
+
+
+def resolve_e2e_scope_files(scope_spec: str, dynamo_dir: Path | None = None) -> list[str]:
+    """Resolve `--test-scope` tokens (`p0`, `p0,p1`, `full`, `<comp>`, `acceptance/<comp>`) to `e2e.yaml` paths."""
+    base = dynamo_dir or Path("benchmarks/dynamo")
+    files: list[str] = []
+    seen: set[Path] = set()
+    for raw in scope_spec.replace(",", " ").split():
+        tokens = ("p0", "p1", "p2") if raw == "full" else (raw,)
+        for tok in tokens:
+            is_acc = tok.startswith(("acceptance/", "acceptance_"))
+            clean = _SCOPE_ALIASES.get(
+                tok.removeprefix("acceptance/").removeprefix("acceptance_"),
+                tok.removeprefix("acceptance/").removeprefix("acceptance_"),
+            )
+            if not is_acc and clean in ("p0", "p1", "p2"):
+                sdir = base / clean
+            elif clean in _ACCEPTANCE_SCOPES or (base / "acceptance" / clean).is_dir():
+                sdir = base / "acceptance" / clean
+            else:
+                valid = ", ".join(("p0", "p1", "p2", "full", *_ACCEPTANCE_SCOPES))
+                raise ValueError(f"Unknown --test-scope '{tok}'; expected one of: {valid}")
+            e2e_path = sdir / "e2e.yaml"
+            if not e2e_path.is_file() and (sdir / "config.yaml").is_file():
+                e2e_path = sdir / "config.yaml"
+            if not e2e_path.is_file():
+                raise FileNotFoundError(f"Scope file not found for '{tok}': {sdir / 'e2e.yaml'}")
+            resolved = e2e_path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(str(e2e_path))
+    if not files:
+        raise ValueError("--test-scope requires at least one scope")
+    return files
+
+
 @cache
 def get_model_list(suite: str, mode: str, model_only: str | None, scenario: str | None = None) -> list[str]:
-    """Retrieve model names from a tier config.yaml, CSV file, string list, or default text file.
+    """Retrieve model names from a scope e2e.yaml, CSV file, string list, or default text file.
 
     Cached: callers must treat the returned list as read-only.
     """
@@ -329,7 +384,7 @@ def load_tasks_from_scope(
     modes: set[str] | None = None,
     scenarios: set[str] | None = None,
 ) -> list[TestTask]:
-    """Build tasks from a tier config.yaml; combinations not claimed by any group come from the top level."""
+    """Build tasks from a scope e2e.yaml; combinations not claimed by any group come from the top level."""
     import yaml
 
     tier_dir = Path(path).resolve().parent
