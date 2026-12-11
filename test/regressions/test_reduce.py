@@ -8,10 +8,13 @@
 
 # Owner(s): ["module: intel"]
 
+import math
+
 import torch
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    largeTensorTest,
 )
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
@@ -97,6 +100,131 @@ class TestMinMaxReduce(TestCase):
 
 instantiate_device_type_tests(
     TestMinMaxReduce, globals(), only_for="xpu", allow_xpu=True
+)
+
+
+class TestTransposeReduce(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @parametrize(
+        "reduction,keepdim,promote",
+        [(2, False, False), (3, True, True), (16, False, False), (17, False, False)],
+    )
+    def test_sum_transposed_tiles(self, device, dtype, reduction, keepdim, promote):
+        # Both tile axes have tails. The input separates the two batch axes.
+        physical = (4, 65, reduction, 8, 37)
+        storage = torch.randint(
+            -32,
+            33,
+            (math.prod(physical) + 1,),
+            generator=torch.Generator().manual_seed(0),
+        ).to(dtype)
+        cpu = storage[1:].view(physical).permute(3, 0, 4, 1, 2)
+        x = storage.to(device)[1:].view(physical).permute(3, 0, 4, 1, 2)
+        out_dtype = torch.float32 if promote else dtype
+        expected = cpu.float().sum(-1, keepdim=keepdim).to(out_dtype)
+
+        sentinel = 123
+        out_storage = torch.full(
+            (*cpu.shape[:3], cpu.size(3) + 1), sentinel, dtype=out_dtype, device=device
+        )
+        out = out_storage[..., 1:]
+        if keepdim:
+            out = out.unsqueeze(-1)
+        torch.sum(x, -1, keepdim=keepdim, dtype=out_dtype, out=out)
+
+        self.assertEqual(out.cpu(), expected)
+        self.assertEqual(
+            out_storage[..., 0].cpu(),
+            torch.full(cpu.shape[:3], sentinel, dtype=out_dtype),
+        )
+
+    @largeTensorTest("9GB")
+    def test_sum_transposed_tiles_64bit_indexing(self, device):
+        batches, rows, cols = 32, 32, 64
+        plane = batches * rows * cols
+        wide_stride = 1 << 32
+        options = {"device": device, "dtype": torch.float16}
+        storage = torch.empty(wide_stride + 2 * plane, **options)
+        x = storage.as_strided(
+            (2, 2, batches, cols, rows), (wide_stride, plane, rows * cols, 1, cols)
+        )
+        x[0].fill_(1)
+        x[1].fill_(2)
+
+        # Exercise the same wide stride as a reduction offset and a batch offset.
+        self.assertEqual(x.sum(0), torch.full(x.shape[1:], 3, **options))
+        out = x.sum(1)
+        self.assertEqual(out[0], torch.full(x.shape[2:], 2, **options))
+        self.assertEqual(out[1], torch.full(x.shape[2:], 4, **options))
+
+    @largeTensorTest("3GB")
+    def test_sum_transposed_tiles_split_reduction(self, device):
+        reduction, batches, rows, cols = 17, 64, 32, 64
+        plane = batches * rows * cols
+        stride = 1 << 26
+        options = {"device": device, "dtype": torch.float16}
+        storage = torch.empty((reduction - 1) * stride + plane, **options)
+        x = storage.as_strided(
+            (reduction, batches, cols, rows), (stride, rows * cols, 1, cols)
+        )
+        x.fill_(1)
+
+        # The wide stride splits the reduction into two tile-sized partials.
+        self.assertEqual(x.sum(0), torch.full(x.shape[1:], reduction, **options))
+
+    @parametrize(
+        "op",
+        ("amax", "amin", "argmax", "argmin", "mean", "nansum", "prod", "vector_norm"),
+    )
+    def test_transposed_reduce_ops(self, device, op):
+        storage = torch.randint(
+            -2, 3, (64, 4, 32, 64), generator=torch.Generator().manual_seed(0)
+        ).float()
+        if op in ("amax", "amin", "argmax", "argmin", "nansum"):
+            storage[:, 0, :, ::3] = torch.nan
+            storage[:, 2, :, 1::3] = torch.nan
+        cpu = storage.transpose(-1, -2)
+        fn = torch.linalg.vector_norm if op == "vector_norm" else getattr(torch, op)
+        self.assertEqual(fn(cpu.to(device), dim=1).cpu(), fn(cpu, dim=1))
+
+    @parametrize("op", ("any", "all", "sum"))
+    def test_transposed_reduce_bool(self, device, op):
+        gen = torch.Generator().manual_seed(0)
+        fn = getattr(torch, op)
+        for raw in (
+            torch.randint(0, 2, (64, 4, 32, 64), generator=gen, dtype=torch.bool),
+            torch.randint(0, 3, (64, 4, 32, 64), generator=gen, dtype=torch.uint8).view(
+                torch.bool
+            ),
+        ):
+            cpu = raw.transpose(-1, -2)
+            self.assertEqual(fn(cpu.to(device), dim=1).cpu(), fn(cpu, dim=1))
+
+    def test_transposed_vector_norm_complex64(self, device):
+        components = torch.randint(
+            -3, 4, (64, 2, 32, 64, 2), generator=torch.Generator().manual_seed(0)
+        ).float()
+        cpu = torch.view_as_complex(components).transpose(-1, -2)
+        actual = torch.linalg.vector_norm(cpu.to(device), dim=1)
+        self.assertEqual(actual.cpu(), torch.linalg.vector_norm(cpu, dim=1))
+
+    @dtypes(torch.float64, torch.int64, torch.complex64)
+    def test_transposed_sum_non_float_acc(self, device, dtype):
+        gen = torch.Generator().manual_seed(0)
+        if dtype.is_complex:
+            components = torch.randint(-3, 4, (64, 2, 32, 64, 2), generator=gen).float()
+            cpu = torch.view_as_complex(components).transpose(-1, -2)
+        else:
+            cpu = (
+                torch.randint(-3, 4, (64, 2, 32, 64), generator=gen)
+                .to(dtype)
+                .transpose(-1, -2)
+            )
+        self.assertEqual(cpu.to(device).sum(dim=1).cpu(), cpu.sum(dim=1))
+
+
+instantiate_device_type_tests(
+    TestTransposeReduce, globals(), only_for="xpu", allow_xpu=True
 )
 
 
