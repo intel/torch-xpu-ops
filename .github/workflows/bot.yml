@@ -1592,8 +1592,8 @@ jobs:
       # need: python3 (Export step) and perl (redact step). Those two run after
       # the agent exits, so the agent never installs them; if the image lacks
       # them the job would otherwise run the full fix, then fail at redact/export
-      # with the fix already made but never published. The oneAPI path is the
-      # one /xpu-build-pytorch sources.
+      # with the fix already made but never published. Checks the image's
+      # /opt/intel/oneapi install (discovered by /tool-xpu-env).
       - name: Verify container prerequisites
         run: |
           vars=/opt/intel/oneapi/compiler/latest/env/vars.sh
@@ -2331,13 +2331,12 @@ jobs:
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_TRIAGE || env.AWS_BEDROCK_MODEL }} --max-turns 20 --allowedTools Bash,Read,Glob,Grep"
           prompt: |
-            Use the /issue-triage skill to triage issue
+            Read and follow `.claude/skills/issue-handler/references/triage.md` to triage issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
-            The skill returns a report (a markdown block plus a JSON
-            block) to stdout. Do NOT post any comment yourself, do NOT
-            apply labels, do NOT modify the issue in any way — the
-            workflow that invoked you will consume your stdout and
-            handle those side effects.
+            Return a report (a markdown block plus a JSON block) to stdout.
+            Do NOT post any comment yourself, do NOT apply labels, do NOT
+            modify the issue in any way — the workflow that invoked you will
+            consume your stdout and handle those side effects.
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}

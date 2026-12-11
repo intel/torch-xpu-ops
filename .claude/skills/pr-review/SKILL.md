@@ -275,9 +275,9 @@ If there are zero issues in a level, omit that section.
 When reviewing, consult these for context:
 - `src/ATen/native/xpu/` — XPU operator implementations
 - `src/ATen/native/xpu/sycl/` — SYCL kernel implementations
-- `src/ATen/native/xpu/XPUFallback.template` — Fallback logic
+- `src/ATen/native/xpu/XPUFallback.cpp` — Fallback logic
 - `test/xpu/` — XPU-specific tests
-- `test/test_ops_xpu.py` — OpInfo-based XPU operator tests
+- `test/xpu/test_ops_xpu.py` — OpInfo-based XPU operator tests
 
 If a calling workflow explicitly requires a skill marker, append this exact literal final line:
 Custom skills applied: pr-review.

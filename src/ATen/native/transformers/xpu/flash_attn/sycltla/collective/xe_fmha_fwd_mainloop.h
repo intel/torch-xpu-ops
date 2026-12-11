@@ -157,6 +157,9 @@ struct FMHAFwdMainloop<
     uint16_t p_dropout_in_uint16_t;
     // Storing dropout mask for debug accuracy.
     float* p_ptr;
+    // Row stride of p_ptr, set per tile by the kernel: seq_len_kv for dense,
+    // max_seqlen_k for varlen ([B, Hq, max_q, max_k]).
+    int p_row_stride = 0;
   };
 
   // Kernel-facing parameters
@@ -406,7 +409,7 @@ struct FMHAFwdMainloop<
           auto row_idx = get<0>(cS_thread(i));
           auto col_idx = get<1>(cS_thread(i));
           if (row_idx < seq_len_qo && col_idx < seq_len_kv) {
-            int idx = row_idx * seq_len_kv + col_idx;
+            int idx = row_idx * params.p_row_stride + col_idx;
             p_ptr[idx] = rP_drop(i);
           }
         }

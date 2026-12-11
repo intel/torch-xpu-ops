@@ -8,12 +8,20 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/mkl/BlasImpl.h>
 #include <ATen/native/xpu/mkl/TorchToMklType.h>
 #include <comm/SYCLContext.h>
 #include <oneapi/mkl/blas.hpp>
 #include <torch/library.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/broadcast_to.h>
+#include <ATen/ops/empty.h>
+#endif
 
 namespace at::native::xpu {
 
