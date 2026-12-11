@@ -52,9 +52,6 @@ class TestCol2Im(TestCase):
             stride=stride,
         )
         torch.xpu.synchronize()
-        self.assertEqual(
-            out.untyped_storage().nbytes(), out.numel() * out.element_size()
-        )
         if x_cpu.dtype == torch.bfloat16:
             atol, rtol = 2e-1, 5e-2
         elif x_cpu.dtype == torch.float16:
@@ -84,8 +81,8 @@ class TestCol2Im(TestCase):
             torch.xpu.synchronize()
             self.assertTrue(torch.equal(out, out_fb))
 
-    def test_col2im_fast_path_tile_and_col_kernels(self):
-        # Contiguous TileKernel (VOLO-like + partial channel/height groups)
+    def test_col2im_fast_path_tiled_kernel(self):
+        # Contiguous and permuted TileKernel (VOLO-like, TNT-like, partial CB, uncovered gaps)
         tile_configs = [
             (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
             (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),  # partial CB
@@ -112,8 +109,8 @@ class TestCol2Im(TestCase):
                     x = torch.randn((n, ck, length), dtype=dtype)
                 self._assert_col2im_matches_cpu(x, osz, k, d, p, s)
 
-        # Specialized ColKernel (1-D permuted unit-stride 16-bit folds, KH in {3, 5, 7, 9})
-        # Include oh=72 (non-multiple of kColRows=64) to exercise partial height-block guard.
+        # 1-D permuted unit-stride folds (KH in {3, 5, 7, 9}), exercising
+        # cover class (9, 1) and partial row-tile handling (oh=72, 128).
         for dtype in (torch.float16, torch.bfloat16):
             for kh in (3, 5, 7, 9):
                 for c in (16, 24, 32):

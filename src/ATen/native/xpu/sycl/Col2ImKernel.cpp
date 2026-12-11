@@ -29,7 +29,6 @@
 
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <map>
 #include <numeric>
 #include <vector>
@@ -361,57 +360,6 @@ inline void build_axis_offset_tables(
               (static_cast<uint32_t>(col_h) - col_h_base) *
                   params.slm_oh_stride)
         : static_cast<int>(kInvalidOffset);
-  }
-}
-
-// 1-D permuted unit-stride fold parameters (kKernelH in {3, 5, 7, 9}).
-// Each work-group folds 16 channels x kCol1DRows output rows; every 8 SLM rows
-// carry a 16-byte skew to avoid SLM bank conflicts.
-constexpr int kCol1DRows = 64;
-constexpr int kCol1DChannelsPerWG = 16;
-constexpr int kCol1DWGSize = 2 * kCol1DRows;
-
-struct Col2Im1DPermutedParams {
-  const Vec16B* in_ptr;
-  char* out_ptr;
-  int channels;
-  int out_height;
-  int col_height;
-  int pad_h;
-  int num_blocks;
-  int global_row_vecs;
-  int num_channel_tiles;
-  int num_row_tiles;
-};
-
-template <typename T, int kKernelH, int kParity>
-inline void gather_1d_paired(
-    memory::aligned_vector<T, 8>& out_vec,
-    const uint32_t* slm_u32,
-    uint32_t base_u32) {
-  constexpr int kRowVecs = 2 * kKernelH;
-  constexpr int kRowU32 = (kRowVecs * 8) / 2;
-  constexpr int kSkewU32 = 4; // 16-byte skew every 8 rows
-#pragma unroll
-  for (int r = 0; r < kKernelH + 7; ++r) {
-    const int kh_lo = sycl::max(0, kKernelH - 1 - r);
-    const int kh_hi = sycl::min(kKernelH - 1, kKernelH + 6 - r);
-    const int word_lo = (kh_lo + kParity) >> 1;
-    const int word_hi = (kh_hi + kParity) >> 1;
-    uint32_t words[(kKernelH + 3) / 2];
-#pragma unroll
-    for (int q = word_lo; q <= word_hi; ++q) {
-      words[q - word_lo] =
-          slm_u32[base_u32 + r * kRowU32 + (r >> 3) * kSkewU32 + q];
-    }
-#pragma unroll
-    for (int kh = kh_hi; kh >= kh_lo; --kh) {
-      const int q = (kh + kParity) >> 1;
-      const int half_idx = (kh + kParity) & 1;
-      out_vec[r - (kKernelH - 1) + kh] +=
-          T(static_cast<uint16_t>(words[q - word_lo] >> (16 * half_idx)),
-            T::from_bits());
-    }
   }
 }
 
@@ -874,164 +822,7 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
   }
 }
 
-// Specialized 1-D permuted 16-bit unit-stride fold (kKernelH in {3, 5, 7, 9}).
-// Subgroup size 16 maps each subgroup to 2 adjacent channels (even/odd parity
-// across lanes 0..7 and 8..15), where each lane computes 8 consecutive output
-// rows via paired 32-bit SLM reads; staging adds +1 vector skew per 8 rows
-// (kSkewVecs) to avoid SLM bank conflicts across adjacent rows.
-template <typename T, int kKernelH>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
-void col2im_1d_permuted_kernel_impl(
-    col2im_detail::Col2Im1DPermutedParams params) {
-  constexpr int kChPerWG = col2im_detail::kCol1DChannelsPerWG;
-  constexpr int kRowsPerWG = col2im_detail::kCol1DRows;
-  constexpr int kWGSize = col2im_detail::kCol1DWGSize;
-  constexpr int kRowVecs = 2 * kKernelH;
-  constexpr int kTileRows = kRowsPerWG + kKernelH - 1;
-  constexpr int kNumLoadVecs = kTileRows * kRowVecs;
-  constexpr int kLoadUnroll = (kNumLoadVecs + kWGSize - 1) / kWGSize;
-  constexpr int kRowElems = kRowVecs * 8;
-  constexpr int kSkewVecs = 1;
-  constexpr int kSkewElems = kSkewVecs * 8;
-  using OutVec = memory::aligned_vector<T, 8>;
-
-  auto item = syclext::this_work_item::get_nd_item<1>();
-  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
-  const uint32_t group_id = static_cast<uint32_t>(item.get_group(0));
-  const uint32_t ch_tile_idx = group_id % params.num_channel_tiles;
-  const uint32_t rem_group = group_id / params.num_channel_tiles;
-  const uint32_t row_tile_idx = rem_group % params.num_row_tiles;
-  const uint32_t batch_idx = rem_group / params.num_row_tiles;
-
-  const uint32_t ch_start = ch_tile_idx * kChPerWG;
-  const uint32_t valid_ch = sycl::min<uint32_t>(
-      kChPerWG, static_cast<uint32_t>(params.channels) - ch_start);
-  const uint32_t row_start = row_tile_idx * kRowsPerWG;
-  const uint32_t valid_rows = sycl::min<uint32_t>(
-      kRowsPerWG, static_cast<uint32_t>(params.out_height) - row_start);
-  const uint32_t valid_row_vecs = (valid_ch * kKernelH * 2u + 15u) >> 4;
-  const int in_row_base =
-      static_cast<int>(row_start) + params.pad_h - (kKernelH - 1);
-
-  auto* slm_raw = static_cast<col2im_detail::Vec16B*>(
-      syclexp::get_work_group_scratch_memory());
-  auto* slm_tile = sycl::address_space_cast<
-                       sycl::access::address_space::local_space,
-                       sycl::access::decorated::no>(slm_raw)
-                       .get();
-
-  col2im_detail::Vec16B loaded[kLoadUnroll];
-#pragma unroll
-  for (int u = 0; u < kLoadUnroll; ++u) {
-    const uint32_t i = local_id + u * kWGSize;
-    loaded[u][0] = 0u;
-    loaded[u][1] = 0u;
-    loaded[u][2] = 0u;
-    loaded[u][3] = 0u;
-    if (i < static_cast<uint32_t>(kNumLoadVecs)) {
-      const uint32_t ri = i / kRowVecs;
-      const uint32_t col = i - ri * kRowVecs;
-      const int in_row = in_row_base + static_cast<int>(ri);
-      if (static_cast<uint32_t>(in_row) <
-              static_cast<uint32_t>(params.col_height) &&
-          col < valid_row_vecs) {
-        loaded[u] = params.in_ptr
-                        [(batch_idx * params.num_blocks +
-                          static_cast<uint32_t>(in_row)) *
-                             params.global_row_vecs +
-                         ch_tile_idx * kRowVecs + col];
-      }
-    }
-  }
-#pragma unroll
-  for (int u = 0; u < kLoadUnroll; ++u) {
-    const uint32_t i = local_id + u * kWGSize;
-    if (i < static_cast<uint32_t>(kNumLoadVecs)) {
-      const uint32_t ri = i / kRowVecs;
-      const uint32_t col = i - ri * kRowVecs;
-      slm_tile[ri * kRowVecs + (ri >> 3) * kSkewVecs + col] = loaded[u];
-    }
-  }
-  sycl::group_barrier(item.get_group());
-
-  // Map each 16-item subgroup to 2 channels of the same parity x 8 chunks of
-  // 8 consecutive output rows, so paired 32-bit SLM gathers are uniform within
-  // each subgroup.
-  const auto sg = item.get_sub_group();
-  const uint32_t sg_id = sg.get_group_id()[0];
-  const uint32_t sg_lid = sg.get_local_id()[0];
-  const uint32_t parity = sg_id & 1u;
-  const uint32_t ch_local = (((sg_id >> 1) << 1) | (sg_lid >> 3)) * 2u + parity;
-  const uint32_t row_chunk = sg_lid & 7u;
-
-  const auto* slm_u32 = reinterpret_cast<const uint32_t*>(slm_tile);
-  const uint32_t base_u32 = (row_chunk * (8 * kRowElems + kSkewElems) +
-                             ch_local * kKernelH - parity) >>
-      1;
-  OutVec out_vec;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    out_vec[j] = static_cast<T>(0);
-  }
-  if (parity) {
-    col2im_detail::gather_1d_paired<T, kKernelH, 1>(out_vec, slm_u32, base_u32);
-  } else {
-    col2im_detail::gather_1d_paired<T, kKernelH, 0>(out_vec, slm_u32, base_u32);
-  }
-  if (ch_local < valid_ch && row_chunk * 8u < valid_rows) {
-    const uint32_t out_vec_idx =
-        (batch_idx * params.channels + ch_start + ch_local) *
-            (static_cast<uint32_t>(params.out_height) >> 3) +
-        (row_start >> 3) + row_chunk;
-    reinterpret_cast<OutVec*>(params.out_ptr)[out_vec_idx] = out_vec;
-  }
-}
-
 namespace {
-
-template <typename T, int kKernelH>
-bool launch_col2im_1d_permuted(
-    const col2im_detail::Col2Im1DPermutedParams& params,
-    int64_t num_tasks) {
-  constexpr auto kfn = col2im_1d_permuted_kernel_impl<T, kKernelH>;
-  constexpr int kWGSize = col2im_detail::kCol1DWGSize;
-  constexpr int kRowVecs = 2 * kKernelH;
-  constexpr int kTileRows = col2im_detail::kCol1DRows + kKernelH - 1;
-  constexpr int kSlmTileVecs =
-      (kTileRows - 1) * kRowVecs + ((kTileRows - 1) >> 3) + kRowVecs;
-  constexpr int kSlmBytes = kSlmTileVecs * sizeof(col2im_detail::Vec16B);
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>()) <
-      kWGSize) {
-    return false;
-  }
-  sycl_kernel_submit<kfn>(
-      num_tasks * kWGSize,
-      kWGSize,
-      at::xpu::getCurrentXPUStream(),
-      kSlmBytes,
-      params);
-  return true;
-}
-
-template <typename T>
-bool dispatch_col2im_1d_permuted(
-    int kernel_h,
-    const col2im_detail::Col2Im1DPermutedParams& params,
-    int64_t num_tasks) {
-  switch (kernel_h) {
-    case 3:
-      return launch_col2im_1d_permuted<T, 3>(params, num_tasks);
-    case 5:
-      return launch_col2im_1d_permuted<T, 5>(params, num_tasks);
-    case 7:
-      return launch_col2im_1d_permuted<T, 7>(params, num_tasks);
-    case 9:
-      return launch_col2im_1d_permuted<T, 9>(params, num_tasks);
-    default:
-      return false;
-  }
-}
 
 template <typename T, int kMaxCoverH, int kMaxCoverW>
 bool launch_col2im_tiled(
@@ -1180,43 +971,6 @@ bool try_col2im_fast_path(
 
   const int64_t dev_slm_bytes =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
-
-  // Specialized path for 1-D permuted 16-bit unit-stride folds.
-  if (is_permuted && elem_bytes == 2 && kernel_w == 1 && stride_w == 1 &&
-      pad_w == 0 && out_width == 1 && stride_h == 1 && col_width == 1 &&
-      out_height % 8 == 0 &&
-      (kernel_h == 3 || kernel_h == 5 || kernel_h == 7 || kernel_h == 9)) {
-    col2im_detail::Col2Im1DPermutedParams cp{};
-    cp.in_ptr = static_cast<const col2im_detail::Vec16B*>(in3.const_data_ptr());
-    cp.out_ptr = static_cast<char*>(output.data_ptr());
-    cp.channels = static_cast<int>(channels);
-    cp.out_height = static_cast<int>(out_height);
-    cp.col_height = static_cast<int>(col_height);
-    cp.pad_h = static_cast<int>(pad_h);
-    cp.num_blocks = static_cast<int>(num_blocks);
-    cp.global_row_vecs = static_cast<int>(col_channels * elem_bytes / 16);
-    cp.num_channel_tiles = static_cast<int>(
-        ceil_div(channels, col2im_detail::kCol1DChannelsPerWG));
-    cp.num_row_tiles =
-        static_cast<int>(ceil_div(out_height, col2im_detail::kCol1DRows));
-
-    const int64_t tile_rows = col2im_detail::kCol1DRows + kernel_h - 1;
-    const int64_t row_vecs = 2 * kernel_h;
-    const int64_t col_slm_bytes =
-        ((tile_rows - 1) * row_vecs + ((tile_rows - 1) >> 3) + row_vecs) *
-        static_cast<int64_t>(sizeof(col2im_detail::Vec16B));
-    const int64_t num_tasks =
-        batch_size * cp.num_channel_tiles * cp.num_row_tiles;
-    if (num_tasks >= (int64_t(1) << 31) || col_slm_bytes > dev_slm_bytes) {
-      return false;
-    }
-    if (dtype == at::kHalf) {
-      return dispatch_col2im_1d_permuted<c10::Half>(
-          static_cast<int>(kernel_h), cp, num_tasks);
-    }
-    return dispatch_col2im_1d_permuted<c10::BFloat16>(
-        static_cast<int>(kernel_h), cp, num_tasks);
-  }
 
   const int max_cover_h_req = static_cast<int>((kernel_h - 1) / stride_h + 1);
   const int max_cover_w_req = static_cast<int>((kernel_w - 1) / stride_w + 1);
