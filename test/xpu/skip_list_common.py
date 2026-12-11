@@ -29,8 +29,6 @@ skip_dict = {
     "dynamo/test_export_xpu.py": None,
     "dynamo/test_logging_xpu.py": None,
     "dynamo/test_regional_inductor_xpu.py": None,
-    "dynamo/test_streams_xpu.py": None,
-    "dynamo/test_wrap_inductor_compiled_regions_xpu.py": None,
     "export/test_export_opinfo_xpu.py": None,
     "profiler/test_cpp_thread_xpu.py": None,
     "profiler/test_profiler_use_cases.py": None,
@@ -279,6 +277,8 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/dynamo/test_package.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_recompiles.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_repros.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_streams.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_wrap_inductor_compiled_regions.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_converter.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_cpp_serdes.py": (
         # Order-dependent, not XPU-specific: https://github.com/intel/torch-xpu-ops/issues/5816
