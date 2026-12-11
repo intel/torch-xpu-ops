@@ -3,15 +3,16 @@ name: OnDemand Acceptance Comparison
 # Self-contained orchestration workflow that runs two pipelines (target vs
 # baseline) in the same workflow run, then compares their results.
 #
-# Test scope is fixed to the acceptance comparison scope:
-#   * UT  : xpu_p0 (inductor/non-inductor/profiling in container, distributed in baremetal)
-#   * E2E : huggingface, timm_models, torchbench
-#           (training amp_fp16 + inference bfloat16, accuracy + performance)
+# Test scope is selected per component from .ci/benchmarks/acceptance/<component>/:
+#   * UT  : acceptance_<component> (.ci/benchmarks/acceptance/<component>/ut.yml)
+#   * E2E : acceptance/<component> (.ci/benchmarks/acceptance/<component>/e2e.yaml:
+#           huggingface, timm_models, torchbench; training amp_fp16 + inference bfloat16;
+#           accuracy + performance)
 #
 # Flexibility is on the *component* under test: select one component
-# (`triton`, `onednn`) via `test_component`, then set `target_version` /
-# `baseline_version` for that component. Other components use their base
-# inputs or upstream-pinned defaults.
+# (`onednn`, `sycltla`, `triton-xpu`/`triton`, `neo`, `igc`, `l0`, `driver`,
+# `compiler`, `onemkl`, `oneccl`, `pti`, `omix`) via `test_component`,
+# then set `target_version` / `baseline_version` for that component.
 
 on:
   workflow_dispatch:
@@ -42,9 +43,9 @@ on:
       # ----- Component under test -----
       test_component:
         type: choice
-        options: [onednn, triton]
+        options: [onednn, sycltla, triton-xpu, triton, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix]
         default: onednn
-        description: 'Which component varies between target and baseline.'
+        description: 'Which XPU component varies between target and baseline (onednn, sycltla, triton-xpu, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix).'
       target_version:
         type: string
         required: true
@@ -90,6 +91,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       python: ${{ steps.pick.outputs.python }}
+      component_scope: ${{ steps.pick.outputs.component_scope }}
       runner: ${{ steps.config.outputs.ut }}
       image: ${{ steps.config.outputs.ut_image }}
     steps:
@@ -109,6 +111,7 @@ jobs:
         env:
           REQUESTED: ${{ inputs.python }}
           DEFAULT: ${{ steps.config.outputs.python }}
+          COMPONENT: ${{ inputs.test_component }}
         run: |
           default="${DEFAULT}"
           python="${REQUESTED:-$default}"
@@ -123,6 +126,11 @@ jobs:
             echo "::warning::python '${python}' does not satisfy !=3.14.1,>=3.11; using default ${default}"
             echo "python=${default}" >> "$GITHUB_OUTPUT"
           fi
+          scope="${COMPONENT}"
+          [ "${scope}" = "triton" ] && scope="triton-xpu"
+          [ "${scope}" = "sycl-tla" ] && scope="sycltla"
+          [ "${scope}" = "level-zero" ] && scope="l0"
+          echo "component_scope=${scope}" >> "$GITHUB_OUTPUT"
 
   # ==================================================================
   # TARGET pipeline
@@ -136,8 +144,9 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ inputs.test_component == 'triton' && inputs.target_version || '' }}
+      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.target_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.target_version || '' }}
+      sycltla: ${{ (inputs.test_component == 'sycltla' || inputs.test_component == 'sycl-tla') && inputs.target_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: target
 
@@ -158,7 +167,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || 'xpu_p0'}}
+      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || format('acceptance_{0}', needs.config.outputs.component_scope) }}
       category: target
 
   target-e2e:
@@ -176,6 +185,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
       scenario: accuracy,performance
+      test_scope: ${{ inputs.test_pattern == 'test_pt_smoke' && 'p0' || format('acceptance/{0}', needs.config.outputs.component_scope) }}
       category: target
       model: ${{ inputs.test_pattern == 'test_pt_smoke' && 'BertForMaskedLM' || ''}}
 
@@ -191,8 +201,9 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ inputs.test_component == 'triton' && inputs.baseline_version || '' }}
+      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.baseline_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.baseline_version || '' }}
+      sycltla: ${{ (inputs.test_component == 'sycltla' || inputs.test_component == 'sycl-tla') && inputs.baseline_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: baseline
 
@@ -213,7 +224,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || 'xpu_p0'}}
+      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || format('acceptance_{0}', needs.config.outputs.component_scope) }}
       category: baseline
 
   baseline-e2e:
@@ -231,6 +242,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
       scenario: accuracy,performance
+      test_scope: ${{ inputs.test_pattern == 'test_pt_smoke' && 'p0' || format('acceptance/{0}', needs.config.outputs.component_scope) }}
       category: baseline
       model: ${{ inputs.test_pattern == 'test_pt_smoke' && 'BertForMaskedLM' || ''}}
 
@@ -257,7 +269,7 @@ jobs:
         run: |
           {
             echo "## Acceptance comparison"
-            echo ""
+            echo ""acceptance_${{ needs.config.outputs.component_scope }}\`, E2E=\`acceptance/${{ needs.config.outputs.component_scope }}\` across 
             echo "| | Value |"
             echo "| --- | --- |"
             echo "| **Component under test** | ${{ inputs.test_component }} |"
