@@ -201,7 +201,7 @@ void checkfornan_impl_xpu(
   sycl_kernel_submit<check_for_nan_kernel<T>>(
       global_range,
       local_range,
-      stream.queue(),
+      stream,
       0,
       tensor.data_ptr<T>(),
       static_cast<size_t>(tensor.numel()));

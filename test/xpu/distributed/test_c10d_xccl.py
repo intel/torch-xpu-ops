@@ -352,6 +352,8 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
     def test_nan_assert(self, type):
         # Expecting a device-side error when NaN is detected
         os.environ["TORCH_XCCL_NAN_CHECK"] = "1"
+        # Backends without a native checker (e.g. XCCL2) rely on the c10d NanCheckHook
+        os.environ["TORCH_DIST_NAN_CHECK"] = "1"
         pg = self._create_process_group_xccl()
         device = self.rank_to_GPU[self.rank][0]
         # Cover different buffer sizes
@@ -398,6 +400,7 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
 
         # reset env
         os.environ["TORCH_XCCL_NAN_CHECK"] = "0"
+        os.environ["TORCH_DIST_NAN_CHECK"] = "0"
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
@@ -416,6 +419,7 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
         # tensors, instead of raising
         # "NotImplementedError: 'checkForNaN_XPU' not implemented for 'Byte'".
         os.environ["TORCH_XCCL_NAN_CHECK"] = "1"
+        os.environ["TORCH_DIST_NAN_CHECK"] = "1"
         device = torch.device(f"xpu:{self.rank:d}")
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -439,12 +443,14 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
         c10d.destroy_process_group()
         # reset env
         os.environ["TORCH_XCCL_NAN_CHECK"] = "0"
+        os.environ["TORCH_DIST_NAN_CHECK"] = "0"
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
     def test_nan_check_empty_tensor(self):
         # Regression test: NaN checker should not crash on empty tensors.
         os.environ["TORCH_XCCL_NAN_CHECK"] = "1"
+        os.environ["TORCH_DIST_NAN_CHECK"] = "1"
         device = torch.device(f"xpu:{self.rank:d}")
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -456,6 +462,72 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
         c10d.destroy_process_group()
         # reset env
         os.environ["TORCH_XCCL_NAN_CHECK"] = "0"
+        os.environ["TORCH_DIST_NAN_CHECK"] = "0"
+
+    def _assert_oneccl_error_in_capture(self, fn, calls):
+        # Collectives that oneCCL cannot record into a SYCL graph make a oneCCL
+        # call fail on demand. The failure must raise DistBackendError instead
+        # of leaving the output unwritten. Ending the capture may fail too, so
+        # search the exception chain.
+        try:
+            with torch.xpu.graph(torch.xpu.XPUGraph()):
+                fn()
+        except Exception as e:
+            err = e
+        else:
+            c10d.destroy_process_group()
+            self.skipTest("oneCCL recorded the op; this test needs a new trigger")
+        errors = []
+        while err is not None:
+            errors.append(err)
+            err = err.__context__
+        self.assertTrue(
+            any(
+                isinstance(e, c10d.DistBackendError)
+                and any(call in str(e) for call in calls)
+                for e in errors
+            ),
+            f"no DistBackendError from {calls} in {errors}",
+        )
+        c10d.destroy_process_group()
+
+    # oneCCL's sched algorithms reject SYCL graph recording.
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @mock.patch.dict(os.environ, {"CCL_ENABLE_SYCL_KERNELS": "0"})
+    def test_oneccl_error_raises(self):
+        device = torch.device(f"xpu:{self.rank:d}")
+        torch.xpu.set_device(device)
+        self._create_process_group_xccl()
+        c10d.barrier()  # create the communicator outside the capture
+        x = torch.ones(1024, device=device)
+        out = torch.zeros(2 * 1024, device=device)
+        self._assert_oneccl_error_in_capture(
+            lambda: c10d.all_gather_into_tensor(out, x), ["onecclAllGather"]
+        )
+
+    # P2P capture fails in oneCCL: rejected in onecclSend/onecclRecv on PVC, at
+    # onecclGroupEnd elsewhere (SYCL native recording forbids its host tasks).
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_oneccl_group_error_raises(self):
+        device = torch.device(f"xpu:{self.rank:d}")
+        torch.xpu.set_device(device)
+        self._create_process_group_xccl()
+        c10d.barrier()  # create the communicator outside the capture
+        peer = 1 - self.rank
+        ops = [
+            c10d.P2POp(c10d.isend, torch.ones(1024, device=device), peer),
+            c10d.P2POp(c10d.irecv, torch.zeros(1024, device=device), peer),
+        ]
+
+        def batch_p2p():
+            for work in c10d.batch_isend_irecv(ops):
+                work.wait()
+
+        self._assert_oneccl_error_in_capture(
+            batch_p2p, ["onecclGroupEnd", "onecclSend", "onecclRecv"]
+        )
 
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
@@ -549,6 +621,250 @@ class ProcessGroupXCCLTest(MultiProcessTestCase):
             # the profiler drops both keys.
             for key in ("Seq", "Comms Id"):
                 self.assertIn(key, covering[0]["args"], f"{launch['name']}: {key}")
+
+
+class ProcessGroupXCCLSplitTest(MultiProcessTestCase):
+    # `supports_splitting=True` changes PyTorch's default initialization paths
+    # for every XCCL process group, not just the pipelining use case:
+    #  - init_process_group/new_group with a device_id eagerly connects the
+    #    local device's communicator (eager_connect_single_device);
+    #  - DeviceMesh builds its dimension groups through a single
+    #    split_group() call whenever the default group carries a bound
+    #    device_id, instead of the new_group() loop.
+    # These tests verify both switched paths and the unchanged fallback.
+
+    @property
+    def world_size(self):
+        return 4
+
+    def setUp(self):
+        super().setUp()
+        self._spawn_processes()
+
+    def tearDown(self):
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _create_process_group_xccl(
+        self, timeout=timedelta(seconds=600), device_id=None
+    ):
+        if device_id is not None:
+            torch.xpu.set_device(device_id)
+        store = c10d.FileStore(self.file_name, self.world_size)
+        c10d.init_process_group(
+            "xccl",
+            world_size=self.world_size,
+            rank=self.rank,
+            store=store,
+            timeout=timeout,
+            device_id=device_id,
+        )
+        return c10d.distributed_c10d._get_default_group()
+
+    def _xpu_device(self):
+        return torch.device(f"xpu:{self.rank}")
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_eager_connect_with_device_id_allreduce(self):
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        self.assertIsNotNone(pg.bound_device_id)
+        t = torch.ones(16, device="xpu")
+        dist.all_reduce(t)
+        self.assertEqual(t, torch.full((16,), float(self.world_size), device="xpu"))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_eager_connect_destroy_without_collective(self):
+        # The eagerly created communicator must not leave a half-initialized
+        # state behind: destroying the group without running any collective
+        # has to exit cleanly.
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_new_group_with_device_id(self):
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        sub = c10d.new_group([0, 1], device_id=self._xpu_device())
+        if self.rank in (0, 1):
+            t = torch.ones(8, device="xpu")
+            dist.all_reduce(t, group=sub)
+            self.assertEqual(t, torch.full((8,), 2.0, device="xpu"))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_device_mesh_split_full_mesh(self):
+        from torch.distributed.device_mesh import DeviceMesh
+
+        # Default group created with device_id -> the mesh's dimension group
+        # is built through split_group() on the splitting backend.
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        mesh = DeviceMesh("xpu", torch.arange(self.world_size))
+        t = torch.ones(8, device="xpu")
+        dist.all_reduce(t, group=mesh.get_group())
+        self.assertEqual(t, torch.full((8,), float(self.world_size), device="xpu"))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_device_mesh_split_reversed_2d(self):
+        from torch.distributed.device_mesh import DeviceMesh
+
+        # A non-contiguous 2-D mesh over all 4 ranks splits every dimension
+        # group from the default group; each rank sits in exactly one group
+        # per dimension and both must be usable for collectives.
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        mesh = DeviceMesh("xpu", torch.tensor([[3, 1], [2, 0]]))
+        for mesh_dim in range(2):
+            t = torch.ones(8, device="xpu")
+            dist.all_reduce(t, group=mesh.get_group(mesh_dim))
+            self.assertEqual(t, torch.full((8,), 2.0, device="xpu"))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_group_position_ordered_ranks(self):
+        # split_group()'s `split_ranks` entries are position-ordered: the
+        # position of a rank inside an inner list is its rank in the child
+        # group. ProcessGroupXCCL::split() must honor that ordering (unlike
+        # onecclCommSplit, which orders by parent rank) or c10d and oneCCL
+        # disagree about who is who and collectives mismatch or hang.
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        position_order = [3, 1, 2, 0]
+        sub = dist.split_group(pg, split_ranks=[position_order])
+        self.assertEqual(sub.size(), self.world_size)
+        self.assertEqual(sub.rank(), position_order.index(self.rank))
+        t = torch.full((8,), float(self.rank + 1), device="xpu")
+        dist.all_reduce(t, group=sub)
+        self.assertEqual(
+            t,
+            torch.full((8,), float(sum(range(1, self.world_size + 1))), device="xpu"),
+        )
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_device_mesh_fallback_no_device_id(self):
+        from torch.distributed.device_mesh import DeviceMesh
+
+        # Without a bound device_id the mesh keeps using the new_group()
+        # loop; that path must be unaffected by supports_splitting=True.
+        self._create_process_group_xccl()
+        mesh = DeviceMesh("xpu", torch.arange(self.world_size))
+        t = torch.ones(8, device="xpu")
+        dist.all_reduce(t, group=mesh.get_group())
+        self.assertEqual(t, torch.full((8,), float(self.world_size), device="xpu"))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_group_data_order(self):
+        # all_reduce cannot see rank order; all_gather and broadcast can.
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        position_order = [3, 1, 2, 0]
+        sub = dist.split_group(pg, split_ranks=[position_order])
+        out = [torch.empty(1, device="xpu") for _ in range(self.world_size)]
+        dist.all_gather(
+            out, torch.full((1,), float(self.rank), device="xpu"), group=sub
+        )
+        self.assertEqual(torch.cat(out).tolist(), [float(r) for r in position_order])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=sub)
+        self.assertEqual(t, torch.full_like(t, float(position_order[0])))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_group_non_member(self):
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        sub = dist.split_group(pg, split_ranks=[[0, 1]])
+        if self.rank in (0, 1):
+            t = torch.ones(1, device="xpu")
+            dist.all_reduce(t, group=sub)
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        else:
+            self.assertEqual(sub, c10d.GroupMember.NON_GROUP_MEMBER)
+        # The parent still works after being split.
+        t = torch.ones(1, device="xpu")
+        dist.all_reduce(t)
+        self.assertEqual(t, torch.full_like(t, float(self.world_size)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_child_before_first_collective(self):
+        # A child of an eagerly connected parent connects eagerly, so it can be
+        # split again before running any collective of its own.
+        pg = self._create_process_group_xccl(device_id=self._xpu_device())
+        child = dist.split_group(pg, split_ranks=[[0, 1], [2, 3]])
+        self.assertTrue(child._get_backend(self._xpu_device())._is_initialized())
+        grandchild = dist.split_group(child, split_ranks=[[1, 0]])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=grandchild)
+        self.assertEqual(t, torch.full_like(t, float(self.rank | 1)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_split_child_of_parent_initialized_by_collective(self):
+        # Without device_id the parent is initialized by its first collective;
+        # its child still connects eagerly and can be split right away.
+        torch.xpu.set_device(self._xpu_device())
+        pg = self._create_process_group_xccl()
+        t = torch.ones(1, device="xpu")
+        dist.all_reduce(t)
+        child = dist.split_group(pg, split_ranks=[[0, 1], [2, 3]])
+        self.assertTrue(child._get_backend(self._xpu_device())._is_initialized())
+        grandchild = dist.split_group(child, split_ranks=[[1, 0]])
+        t = torch.full((1,), float(self.rank), device="xpu")
+        dist.broadcast(t, group_src=0, group=grandchild)
+        self.assertEqual(t, torch.full_like(t, float(self.rank | 1)))
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_backend_split_with_lazy_parent(self):
+        # Without device_id neither the parent nor the child connects eagerly.
+        torch.xpu.set_device(self._xpu_device())
+        pg = self._create_process_group_xccl()
+        backend = pg._get_backend(self._xpu_device())
+        self.assertFalse(backend._is_initialized())
+        child = backend.split(
+            c10d.distributed_c10d._get_default_store(),
+            [0, 1],
+            c10d.ProcessGroupXCCL.Options(),
+        )
+        self.assertFalse(backend._is_initialized())
+        if self.rank in (0, 1):
+            self.assertFalse(child._is_initialized())
+            t = torch.ones(1, device="xpu")
+            child.allreduce([t]).wait()
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        else:
+            self.assertIsNone(child)
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(4)
+    def test_device_mesh_unflatten(self):
+        from torch.distributed.device_mesh import init_device_mesh
+
+        self._create_process_group_xccl(device_id=self._xpu_device())
+        world_mesh = init_device_mesh(
+            "xpu", (self.world_size,), mesh_dim_names=("world",)
+        )
+        mesh = world_mesh._unflatten(0, (2, 2), ("dp", "tp"))
+        for dim in ("dp", "tp"):
+            t = torch.ones(1, device="xpu")
+            dist.all_reduce(t, group=mesh.get_group(dim))
+            self.assertEqual(t, torch.full_like(t, 2.0))
+        dist.destroy_process_group()
 
 
 class CommTest(MultiProcessTestCase):
@@ -1057,9 +1373,6 @@ class XCCLTraceTestBase(MultiProcessTestCase):
     def _trace_name(self, rank):
         return self._trace_basename() + str(rank)
 
-    def started_or_scheduled(self, timing_enabled=False):
-        return "started" if timing_enabled else "scheduled"
-
 
 class XCCLTraceTest(XCCLTraceTestBase):
     def _verify_trace(self, t, include_collectives, is_json, timing_enabled=False):
@@ -1077,7 +1390,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
         pg_status = t["pg_status"]
         self.assertEqual(len(pg_status), 1)
         self.assertEqual(str(pg_status["0"]["last_enqueued_collective"]), "2")
-        # self.assertEqual(str(pg_status["0"]["last_completed_collective"]), "2")
+        self.assertEqual(str(pg_status["0"]["last_completed_collective"]), "2")
         self.assertEqual(
             str(pg_status["0"]["last_started_collective"]),
             "2" if timing_enabled else "-1",
@@ -1091,14 +1404,14 @@ class XCCLTraceTest(XCCLTraceTestBase):
             self.assertEqual(last["thread_id"], str(threading.current_thread().ident))
             self.assertEqual(last["thread_name"], "fr_test_thread")
             self.assertEqual(last["process_group"], ("0", "default_pg"))
-            # self.assertEqual(last["state"], "completed") # Watchdog will fix marking works completed
+            self.assertEqual(last["state"], "completed")
             s = last["time_discovered_started_ns"]
-            # f = last["time_discovered_completed_ns"]
+            f = last["time_discovered_completed_ns"]
             self.assertEqual(last["record_id"], 1)
-            # self.assertIsNotNone(f)
+            self.assertIsNotNone(f)
             if timing_enabled:
                 self.assertIsNotNone(s)
-                # self.assertTrue(s <= f)
+                self.assertTrue(s <= f)
             # we don't collect stack traces in JSON at the moment
             if not is_json:
                 self.assertIn("test_c10d_xccl.py", str(last["frames"]))
@@ -1154,7 +1467,8 @@ class XCCLTraceTest(XCCLTraceTestBase):
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
     @parametrize("include_collectives", [True, False])
-    def test_short_pickle(self, include_collectives, timing_enabled=False):
+    @parametrize("timing_enabled", [True, False])
+    def test_short_pickle(self, include_collectives, timing_enabled):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         pg = self._create_process_group_xccl()
@@ -1246,7 +1560,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
         first = t[0]
         last = t[-1]
         self.assertEqual(last["profiling_name"], "xccl:all_reduce")
-        # self.assertEqual(last["state"], "completed") # Watchdog will fix marking works completed
+        self.assertEqual(last["state"], "completed")
         self.assertIn("test_c10d_xccl.py", str(last["frames"]))
         self.assertEqual(last["input_sizes"], ((3, 4),))
         self.assertEqual(last["input_dtypes"], ["Float"])
@@ -1287,7 +1601,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
             [(2, 3), (5, 5), (1,)],
         ],
     )
-    @parametrize("timing_enabled", [False])
+    @parametrize("timing_enabled", [True, False])
     def test_batched_send_recv(self, op_sizes_per_coalesce, timing_enabled):
         """
         'WorkEnqueue' was skipped for isendirecv, leading to segfault on dump_entries when update_state tried to use
@@ -1368,7 +1682,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
             )
             self.assertEqual(t["entries"][coalesced_op]["p2p_seq_id"], expected_seq)
             expected_seq += 1
-            # self.assertEqual(t["entries"][coalesced_op]["state"], "completed")
+            self.assertEqual(t["entries"][coalesced_op]["state"], "completed")
             self.assertEqual(t["entries"][coalesced_op]["input_sizes"], [])
             self.assertEqual(t["entries"][coalesced_op]["output_sizes"], [])
             if timing_enabled:
@@ -1387,7 +1701,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
             [(2, 3), (5, 5), (1,)],
         ],
     )
-    @parametrize("timing_enabled", [False])
+    @parametrize("timing_enabled", [True, False])
     def test_individual_send_recv(self, op_sizes, timing_enabled):
         """
         'WorkEnqueue' was skipped for isendirecv, leading to segfault on dump_entries when update_state tried to use
@@ -1431,7 +1745,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
             expected_op_id += 1
             self.assertEqual(t["entries"][seq]["input_sizes"], [input_sizes])
             self.assertEqual(t["entries"][seq]["output_sizes"], [input_sizes])
-            # self.assertEqual(t["entries"][seq]["state"], "completed") # Watchdog will fix marking works completed
+            self.assertEqual(t["entries"][seq]["state"], "completed")
 
             if timing_enabled:
                 duration = t["entries"][seq]["duration_ms"]
@@ -1475,7 +1789,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
                 t["entries"][i]["output_sizes"],
                 [[i + 1, 2]],
             )
-            # self.assertEqual(t["entries"][i]["state"], "scheduled") # Watchdog will fix marking works completed
+            self.assertEqual(t["entries"][i]["state"], "scheduled")
             # No event is recorded for individual ops
             self.assertTrue("time_discovered_completed_ns" in t["entries"][i])
         # TODO: (frost-intel) Add coalesced op recording for FR
@@ -1483,7 +1797,7 @@ class XCCLTraceTest(XCCLTraceTestBase):
     # TODO(whc) test out other ops (And combinations of ops, if that's valid?)
     @requires_xccl()
     @skip_if_lt_x_gpu(2)
-    @parametrize("timing_enabled", [False])
+    @parametrize("timing_enabled", [True, False])
     def test_coalescing_manager_collective(self, timing_enabled):
         """
         The coalescing manager api works by accumulating operations in python via a contextmanager, and then making
@@ -1537,12 +1851,310 @@ class XCCLTraceTest(XCCLTraceTestBase):
                 ],
             ],
         )
-        # self.assertEqual(t["entries"][0]["state"], "completed") # Watchdog will fix marking works completed
+        self.assertEqual(t["entries"][0]["state"], "completed")
         if timing_enabled:
             duration = t["entries"][0]["duration_ms"]
             self.assertTrue(0.001 < duration < 10000, duration)
         else:
             self.assertTrue("duration_ms" not in t["entries"][0])
+
+    def _dump(self, only_active=False):
+        return pickle.loads(
+            torch._C._distributed_c10d._dump_xccl_trace(onlyActive=only_active)
+        )
+
+    def _warmed_up_pg(self):
+        # Lazy communicator setup would otherwise block rank 0 before a peer
+        # deliberately holds back from a collective.
+        pg = self._create_process_group_xccl()
+        a = torch.full((3, 4), float(self.rank), device=self.local_device)
+        pg.allreduce(a).wait()
+        pg._wait_for_pending_works()
+        return pg, a, dist.distributed_c10d._get_default_store()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("timing_enabled", [True, False])
+    def test_trace_retires_only_after_completion(self, timing_enabled):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, store = self._warmed_up_pg()
+        if timing_enabled:
+            pg._enable_collectives_timing()
+        if self.rank == 0:
+            # The Work is dropped at once; rank 1 joins only after the dump.
+            pg.allreduce(a)
+            try:
+                t = self._dump()
+                self.assertFalse(t["entries"][-1]["retired"])
+                self.assertEqual(t["entries"][-1]["state"], "scheduled")
+                self.assertEqual(t["pg_status"]["0"]["last_completed_collective"], 1)
+            finally:
+                store.set("join", "1")
+        else:
+            store.wait(["join"])
+            pg.allreduce(a)
+        pg._wait_for_pending_works()
+        t = self._dump()
+        last = t["entries"][-1]
+        self.assertTrue(last["retired"])
+        self.assertEqual(last["state"], "completed")
+        self.assertIsNotNone(last["time_discovered_completed_ns"])
+        status = t["pg_status"]["0"]
+        self.assertEqual(status["last_completed_collective"], 2)
+        self.assertEqual(status["last_started_collective"], 2 if timing_enabled else -1)
+        if timing_enabled:
+            # Spans rank 0 waiting for rank 1, so only the lower bound is fixed.
+            self.assertGreater(last["duration_ms"], 0.001)
+        self.assertEqual(self._dump(only_active=True).get("entries", []), [])
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("is_json", [True, False])
+    def test_trace_overlapping_dumps(self, is_json):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, store = self._warmed_up_pg()
+        if self.rank == 0:
+            from torch._inductor.codecache import PyCodeCache
+
+            entered = threading.Event()
+            release = threading.Event()
+            traces = []
+
+            def hold_dump(*args):
+                entered.set()
+                if not release.wait(30):
+                    raise TimeoutError("Timed out waiting to release the dump")
+
+            work = pg.allreduce(a)
+            reader = threading.Thread(target=lambda: traces.append(self._dump()))
+            with mock.patch.object(PyCodeCache, "stack_frames_for_code", hold_dump):
+                try:
+                    reader.start()
+                    self.assertTrue(entered.wait(30))
+                    store.set("join", "1")
+                    deadline = time.monotonic() + 30
+                    while not work.is_completed():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    # Must not retire what the status published for the held
+                    # dump doesn't reflect.
+                    pg._wait_for_pending_works()
+                    if is_json:
+                        t = json.loads(
+                            torch._C._distributed_c10d._dump_xccl_trace_json()
+                        )
+                    else:
+                        t = pickle.loads(
+                            torch._C._distributed_c10d._dump_xccl_trace(
+                                includeStackTraces=False
+                            )
+                        )
+                    self.assertEqual(t["entries"][-1]["state"], "scheduled")
+                    self.assertEqual(
+                        int(t["pg_status"]["0"]["last_completed_collective"]), 1
+                    )
+                finally:
+                    store.set("join", "1")
+                    release.set()
+                    reader.join(30)
+            self.assertFalse(reader.is_alive())
+            self.assertEqual(len(traces), 1)
+            t = self._dump()
+            self.assertEqual(t["entries"][-1]["state"], "completed")
+            self.assertEqual(t["pg_status"]["0"]["last_completed_collective"], 2)
+        else:
+            store.wait(["join"])
+            pg.allreduce(a)
+            pg._wait_for_pending_works()
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_trace_while_all_works_retired(self):
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "10"
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg = self._create_process_group_xccl()
+        device = self.local_device
+        # send more works than the buffer size to overwrite the previous entry
+        for _ in range(12):
+            a = [torch.ones(3, 4, device=device)]
+            pg.broadcast(a).wait()
+        torch.xpu.synchronize(device=device)
+
+        # wait for all works to be retired
+        pg._wait_for_pending_works()
+        t = pickle.loads(torch._C._distributed_c10d._dump_xccl_trace())
+        t = t["entries"]
+        self.assertEqual(len(t), 10)
+        last = t[-1]
+        self.assertEqual(last["retired"], True)
+        self.assertEqual(last["state"], "completed")
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    # timing_enabled=True hangs on rank 1 in e.synchronize() below, even with FR
+    # off: with collectives timing on, the wait for e (on the current stream)
+    # does not return until the allreduce rank 0 never joins (on the XCCL comm
+    # stream) completes.
+    @parametrize("timing_enabled", [False])
+    @parametrize("only_active", [True, False])
+    def test_trace_while_active(self, timing_enabled, only_active):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            for c in self.children_pipes:
+                self.assertEqual(c.recv(), "next")
+            for c in self.children_pipes:
+                c.send("next")
+            return
+
+        pg = self._create_process_group_xccl()
+        if timing_enabled:
+            pg._enable_collectives_timing()
+        device = self.local_device
+        with torch.xpu.device(device):
+            a = torch.full((3, 4), float(self.rank), device=device)
+
+            pg.allreduce(a).wait()
+            e = torch.xpu.Event()
+            e.record()
+            if self.rank != 0:
+                pg.allreduce(a).wait()
+            e.synchronize()
+            t = pickle.loads(
+                torch._C._distributed_c10d._dump_xccl_trace(onlyActive=only_active)
+            )
+            t = t["entries"]
+            if only_active:
+                if self.rank == 0:
+                    self.assertEqual(len(t), 0)
+                else:
+                    self.assertEqual(len(t), 1)
+            if not only_active:
+                if self.rank == 0:
+                    self.assertEqual(t[-1]["profiling_name"], "xccl:all_reduce")
+                    self.assertEqual(t[-1]["collective_seq_id"], 1)
+                    self.assertEqual(t[-1]["state"], "completed")
+                else:
+                    self.assertEqual(t[-1]["profiling_name"], "xccl:all_reduce")
+                    self.assertEqual(t[-1]["collective_seq_id"], 2)
+                    self.assertEqual(t[-1]["state"], "scheduled")
+
+            self.parent.send("next")
+            self.assertEqual("next", self.parent.recv())
+            if self.rank == 0:
+                pg.allreduce(a).wait()
+            torch.xpu.synchronize(device=device)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_trace_completion_survives_ring_eviction(self):
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "1"
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, store = self._warmed_up_pg()
+        if self.rank == 0:
+            pg.allreduce(a)
+            # Overwrites the only ring slot while the first is in flight.
+            pg.allreduce(a)
+            store.set("join_first", "1")
+            try:
+                deadline = time.monotonic() + 60
+                while self._dump()["pg_status"]["0"]["last_completed_collective"] < 2:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                t = self._dump()
+                self.assertEqual(t["pg_status"]["0"]["last_completed_collective"], 2)
+                self.assertFalse(t["entries"][-1]["retired"])
+            finally:
+                store.set("join_second", "1")
+        else:
+            store.wait(["join_first"])
+            pg.allreduce(a)
+            store.wait(["join_second"])
+            pg.allreduce(a)
+        pg._wait_for_pending_works()
+        self.assertEqual(self._dump()["pg_status"]["0"]["last_completed_collective"], 3)
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_trace_reset_with_pending_work(self):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, store = self._warmed_up_pg()
+        if self.rank == 0:
+            pg.allreduce(a)
+            torch._C._distributed_c10d._reset_fr_recording_xccl()
+            store.set("join", "1")
+        else:
+            store.wait(["join"])
+            pg.allreduce(a)
+        for _ in range(2):
+            pg.allreduce(a)
+        pg._wait_for_pending_works()
+        t = self._dump()
+        for entry in t["entries"][-2:]:
+            self.assertTrue(entry["retired"])
+            self.assertEqual(entry["state"], "completed")
+        self.assertEqual(t["pg_status"]["0"]["last_completed_collective"], 4)
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_wait_for_pending_works_ignores_later_work(self):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, _ = self._warmed_up_pg()
+        with torch.xpu.device(self.local_device):
+            # A blocking collective runs on, and registers, the caller's stream.
+            dist.all_reduce(a)
+            x = torch.randn(8192, 8192, device=self.local_device)
+            for _ in range(60):
+                x = x @ x
+            after = torch.xpu.Event()
+            after.record()
+            pg._wait_for_pending_works()
+            self.assertFalse(after.query())
+            torch.xpu.synchronize()
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_trace_status_survives_group_destruction(self):
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, _ = self._warmed_up_pg()
+        other = c10d.new_group([0, 1])
+        other_id = str(other._get_backend(self.local_device).uid)
+        b = torch.ones(3, 4, device=self.local_device)
+        dist.all_reduce(b, group=other)
+        other._wait_for_pending_works()
+        dist.destroy_process_group(other)
+        del other
+        status = self._dump()["pg_status"][other_id]
+        self.assertEqual(status["last_enqueued_collective"], 1)
+        self.assertEqual(status["last_completed_collective"], 1)
+        dist.destroy_process_group()
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    def test_wait_for_pending_works_without_flight_recorder(self):
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "0"
+        if self.rank == self.MAIN_PROCESS_RANK:
+            return
+        pg, a, _ = self._warmed_up_pg()
+        if self.rank == 0:
+            work = pg.allreduce(a)
+            pg._wait_for_pending_works()
+            self.assertTrue(work.is_completed())
+        else:
+            time.sleep(2)
+            pg.allreduce(a)
+            pg._wait_for_pending_works()
+        dist.destroy_process_group()
 
 
 # ------------------------------------------------------------------
