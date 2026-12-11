@@ -1516,7 +1516,7 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
               --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
-              -e ZE_AFFINITY_MASK
+              -e ZE_AFFINITY_MASK -e NUM_GPUS
     env:
       ISSUE_NUMBER: ${{ needs.parse-command.outputs.issue_number }}
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
@@ -2067,7 +2067,9 @@ jobs:
             owner=$candidate
             [[ $owner == 0:* ]] || break
           done
-          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
+          : "${owner:?Cannot determine runner owner}"
+          find /__w /github ./ -path /github/home/.cache -prune -o \
+            \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "$owner" {} +
 
   label:
     needs: parse-command

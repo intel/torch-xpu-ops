@@ -225,7 +225,7 @@ jobs:
         --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
         --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
         --cap-add=NET_ADMIN
-        -e ZE_AFFINITY_MASK
+        -e ZE_AFFINITY_MASK -e NUM_GPUS
     steps:
       - name: Checkout deterministic runner
         uses: actions/checkout@v4
@@ -318,7 +318,13 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          runner_owner="$(stat --format='%u:%g' /__e)"
+          runner_owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat --format='%u:%g' "$mount" 2>/dev/null) || continue
+            runner_owner=$candidate
+            [[ $runner_owner == 0:* ]] || break
+          done
+          : "${runner_owner:?Cannot determine runner owner}"
           for target in \
             "$GITHUB_WORKSPACE" \
             /__w/_actions \

@@ -31,6 +31,7 @@ runs:
       run: |
         hostname && id
         cat /etc/os-release
+        command -v git >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ] && git config --system --add safe.directory '*' || true
         gcc -v && g++ -v
         uname -a
         dpkg -l |grep -E 'libigc-dev|libze-dev|level-zero-dev|intel-opencl-icd' || true

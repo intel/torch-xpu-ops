@@ -33,8 +33,14 @@ RUN wget -qO /tmp/Miniforge3.sh https://github.com/conda-forge/miniforge/release
 
 ENV PATH=/opt/conda/bin:$PATH
 
-# Create necessary directories with proper permissions for the non-root CI user (host runner UID/GID at run time)
-RUN mkdir -p /workspace /github/home && chmod 777 -R /opt /workspace /github
+# Create sudoers.d directory and add nopasswd rule
+RUN echo "ALL ALL=(ALL:ALL) NOPASSWD: ALL" |tee /etc/sudoers.d/nopasswd && \
+    chmod 0440 /etc/sudoers.d/nopasswd
+# Verify sudoers syntax (important for safety)
+RUN sudo visudo -c
+
+# Create necessary directories with proper permissions
+RUN mkdir -p /workspace && chmod 777 -R /opt /workspace
 # Set working directory
 WORKDIR /workspace
 
