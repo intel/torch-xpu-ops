@@ -15,11 +15,11 @@ if (( CI_UID == 0 )); then
   exec "$@"
 fi
 
-# Steps that still run as root (checkout, package installs) leave root-owned files behind.
+# Steps that still run as root (checkout, package installs) leave root-owned files behind,
+# including in the shared cache mounted under CI_HOME.
 for dir in "${GITHUB_WORKSPACE:-}" /__w/_temp /__w/_tool "${CI_HOME}" "${VENV_ROOT:-}"; do
   if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then continue; fi
-  find "${dir}" -xdev -path "${CI_SHARED_CACHE}" -prune -o -user 0 \
-    -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
+  find "${dir}" -user 0 -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
 done
 
 exec setpriv --no-new-privs --reuid="${CI_UID}" --regid="${CI_GID}" --init-groups \

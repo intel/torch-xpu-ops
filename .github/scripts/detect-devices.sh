@@ -139,6 +139,17 @@ detect_device_info() {
   DETECTED_DEVICE_NAMES="${joined_names}"
 }
 
+# Tiles per card from the lspci name, e.g. "Ponte Vecchio XT (2 Tile)"; 1 when not stated.
+detect_tiles_per_card() {
+  local device_rows="$1"
+
+  if [[ "${device_rows}" =~ \(([0-9]+)[[:space:]]Tile\) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '1'
+  fi
+}
+
 detect_available_gpu_ids() {
   local total_count="$1"
   local gpu_ids=()
@@ -175,11 +186,12 @@ count_csv_items() {
 compute_gpu_cpu_ranges() {
   local gpu_list="$1"
   local cpus_per_gpu="$2"
-  python3 - "${gpu_list}" "${cpus_per_gpu}" <<'PY' 2>/dev/null || true
+  python3 - "${gpu_list}" "${cpus_per_gpu}" "${TILES_PER_CARD:-1}" <<'PY' 2>/dev/null || true
 import glob, os, subprocess, sys
 
 gpu_ids = [int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()]
 cpus_per_gpu = max(1, int(sys.argv[2]))
+tiles_per_card = max(1, int(sys.argv[3]))
 if not gpu_ids:
     raise SystemExit(0)
 
@@ -217,14 +229,7 @@ for r in glob.glob("/sys/class/drm/renderD*"):
     render_records.append((bdf, numa))
 
 render_nodes = [numa for _, numa in sorted(render_records)]
-total_slots = max(gpu_ids) + 1
-if not numa_cpus or not render_nodes:
-    raise SystemExit(1)
-if total_slots <= len(render_nodes):
-    tiles_per_card = 1
-elif total_slots % len(render_nodes) == 0:
-    tiles_per_card = total_slots // len(render_nodes)
-else:
+if not numa_cpus or not render_nodes or max(gpu_ids) >= len(render_nodes) * tiles_per_card:
     raise SystemExit(1)
 if any(render_nodes[g // tiles_per_card] not in numa_cpus for g in gpu_ids):
     raise SystemExit(1)
@@ -411,6 +416,7 @@ main() {
   cpu_count="$(detect_cpu_count)"
   device_rows="$(get_device_rows)"
   detect_device_info "${device_rows}"
+  TILES_PER_CARD="$(detect_tiles_per_card "${device_rows}")"
   total_xpu_count="${DETECTED_GPU_COUNT}"
   device_names="${DETECTED_DEVICE_NAMES}"
   ze_affinity_mask="$(detect_available_gpu_ids "${total_xpu_count}")"

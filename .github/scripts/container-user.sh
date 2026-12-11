@@ -6,10 +6,12 @@
 #   setup    Create the test user with the host runner UID:GID, give the container's render/video
 #            groups the host GPU node GIDs, trust every git checkout, and put ci-as-user on PATH.
 #            Idempotent. Prints "<user> (<uid>:<gid>)".
-#   restore  Hand files under /__w and /github back to the host runner user (job cleanup).
+#   restore  Hand /__w, /github and the shared dataset back to the host runner user (job cleanup).
 #
-# The host runner user owns the runner's bind mounts (/__e, /__w, $GITHUB_WORKSPACE). Outside a
-# container, or when not root, setup only installs ci-as-user, which then runs commands unchanged.
+# The host runner user owns the runner's bind mounts (/__e, /__w, $GITHUB_WORKSPACE) and, from
+# setup on, the shared host cache and dataset mounts, so root and test-user steps can both write
+# them. Outside a container, or when not root, setup only installs ci-as-user, which then runs
+# commands unchanged.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +19,7 @@ readonly SCRIPT_DIR
 readonly USER_ENV="${CI_USER_ENV:-/etc/ci-runner-user.env}"
 readonly HOME_DIR=/github/home
 readonly SHARED_CACHE=/github/home/.cache
+readonly SHARED_DATASET=/opt/_dataset
 
 log() {
   printf '[container-user] %s\n' "$*" >&2
@@ -88,16 +91,25 @@ join_gpu_groups() {
   done
 }
 
+# chown everything under the given paths that is not owned by $1 (uid:gid); symlinks are not followed.
+hand_over() {
+  local owner="$1" path targets=()
+  shift
+  for path in "$@"; do
+    [ -e "${path}" ] && targets+=("${path}")
+  done
+  (( ${#targets[@]} > 0 )) || return 0
+  find "${targets[@]}" \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) \
+    -exec chown -h "${owner}" {} +
+}
+
 prepare_dirs() {
-  local uid="$1" gid="$2" dir
+  local uid="$1" gid="$2"
   mkdir -p "${HOME_DIR}"
   chown "${uid}:${gid}" /github "${HOME_DIR}"
-  for dir in "${SHARED_CACHE}" /opt/_dataset; do
-    [ -d "${dir}" ] || continue
-    # Shared host mounts may be read-only.
-    chmod a+rwX "${dir}" 2>/dev/null || true
-    find "${dir}" -maxdepth 2 -type d -exec chmod a+rwX {} + 2>/dev/null || true
-  done
+  # Earlier root jobs leave root-owned entries in the shared mounts.
+  hand_over "${uid}:${gid}" "${SHARED_CACHE}" "${SHARED_DATASET}" \
+    || log "warning: could not hand ${SHARED_CACHE} / ${SHARED_DATASET} to ${uid}:${gid}"
 }
 
 cmd_setup() {
@@ -121,23 +133,17 @@ cmd_setup() {
       prepare_dirs "${uid}" "${gid}"
     fi
     # Single source of truth for ci-as-user.
-    printf 'CI_UID=%s\nCI_GID=%s\nCI_USER=%s\nCI_HOME=%s\nCI_SHARED_CACHE=%s\n' \
-      "${uid}" "${gid}" "${user}" "${HOME_DIR}" "${SHARED_CACHE}" > "${USER_ENV}"
+    printf 'CI_UID=%s\nCI_GID=%s\nCI_USER=%s\nCI_HOME=%s\n' \
+      "${uid}" "${gid}" "${user}" "${HOME_DIR}" > "${USER_ENV}"
     chmod 0644 "${USER_ENV}"
   fi
   printf '%s (%s:%s)\n' "${user}" "${uid}" "${gid}"
 }
 
 cmd_restore() {
-  local owner dir targets=()
   in_container_as_root || return 0
-  owner="$(runner_owner)"
-  for dir in /__w /github; do
-    [ -d "${dir}" ] && targets+=("${dir}")
-  done
-  (( ${#targets[@]} > 0 )) || return 0
-  find "${targets[@]}" -path "${SHARED_CACHE}" -prune -o \
-    \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "${owner}" {} +
+  # /github includes the shared cache.
+  hand_over "$(runner_owner)" /__w /github "${SHARED_DATASET}"
 }
 
 main() {
