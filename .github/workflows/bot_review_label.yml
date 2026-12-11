@@ -59,9 +59,11 @@ jobs:
             if (labels.includes('ready for review')) {
               await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(() => {});
             }
-            await github.rest.issues.createComment({
-              owner, repo, issue_number,
-              body: `@torchxpubot review\n\n_Automated review (\`${context.payload.action}\` by @${context.payload.sender.login})._`
+            // Dispatch bot.yml instead of commenting `@torchxpubot review`,
+            // so each push does not add a trigger comment to the PR.
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id: 'bot.yml', ref: context.payload.repository.default_branch,
+              inputs: { pr_number: String(issue_number), reason: `\`${context.payload.action}\` by @${context.payload.sender.login}` }
             });
 
   # Opted out of automated review (with or without `in progress`): skip straight
