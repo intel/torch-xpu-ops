@@ -52,6 +52,9 @@ class TestCol2Im(TestCase):
             stride=stride,
         )
         torch.xpu.synchronize()
+        self.assertEqual(
+            out.untyped_storage().nbytes(), out.numel() * out.element_size()
+        )
         if x_cpu.dtype == torch.bfloat16:
             atol, rtol = 2e-1, 5e-2
         elif x_cpu.dtype == torch.float16:
