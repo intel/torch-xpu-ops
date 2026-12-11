@@ -380,28 +380,33 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
     for (int64_t local_index = local_id; local_index < indices_size_;
          local_index += wgroup_size_) {
       int64_t offset = 0;
-      for (size_t i = 0; i < num_indices_; i++) {
-        // handle int32 index tensor according to the indice_size_bytes.
-        // we didn't use template parametor to avoid too many kernels' creation
-        // with numbers of input datatypes.
-        if (indice_size_bytes_ == 4) {
-          int32_t index =
-              *(int32_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
-          XPU_KERNEL_ASSERT_WORKAROUND(
-              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
-          if (index < 0) {
-            index += sizes_[i];
+#pragma unroll
+      for (size_t i = 0; i < XPU_MAX_TENSORINFO_DIMS; i++) {
+        if (i < num_indices_) {
+          // handle int32 index tensor according to the indice_size_bytes.
+          // we didn't use template parametor to avoid too many kernels'
+          // creation with numbers of input datatypes.
+          if (indice_size_bytes_ == 4) {
+            int32_t index =
+                *(int32_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
+            XPU_KERNEL_ASSERT_WORKAROUND(
+                index >= -sizes_[i] && index < sizes_[i],
+                "index out of bounds");
+            if (index < 0) {
+              index += sizes_[i];
+            }
+            offset += index * strides_[i];
+          } else {
+            int64_t index =
+                *(int64_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
+            XPU_KERNEL_ASSERT_WORKAROUND(
+                index >= -sizes_[i] && index < sizes_[i],
+                "index out of bounds");
+            if (index < 0) {
+              index += sizes_[i];
+            }
+            offset += index * strides_[i];
           }
-          offset += index * strides_[i];
-        } else {
-          int64_t index =
-              *(int64_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
-          XPU_KERNEL_ASSERT_WORKAROUND(
-              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
-          if (index < 0) {
-            index += sizes_[i];
-          }
-          offset += index * strides_[i];
         }
       }
       local_offset_[local_index] = offset;
@@ -426,9 +431,12 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       auto out_offset = linear_id * element_size_bytes_;
       auto src_linear_id = linear_id / indices_size_;
       int64_t in_offset = 0;
-      for (int i = num_non_indices_ - 1; i > 0; --i) {
-        in_offset += (src_linear_id % src_sizes_[i]) * src_strides_[i];
-        src_linear_id /= src_sizes_[i];
+#pragma unroll
+      for (size_t i = XPU_MAX_TENSORINFO_DIMS - 1; i > 0; --i) {
+        if (i < num_non_indices_) {
+          in_offset += (src_linear_id % src_sizes_[i]) * src_strides_[i];
+          src_linear_id /= src_sizes_[i];
+        }
       }
       in_offset += src_linear_id * src_strides0_;
 
@@ -607,27 +615,29 @@ struct IndexKernelFunctor {
     auto out_ptr = out_data_ + offsets[0];
     auto in_ptr = in_data_ + offsets[1];
     int64_t offset = 0;
-    // #pragma unroll
-    for (size_t i = 0; i < num_indices_; i++) {
-      // handle int32 index tensor according to the indice_size_bytes.
-      // we didn't use template parametor to avoid too many kernels' creation
-      // with numbers of input datatypes.
-      if (indice_size_bytes_ == 4) {
-        int32_t index = *(int32_t*)(index_ptrs_[i] + offsets[2]);
-        XPU_KERNEL_ASSERT_WORKAROUND(
-            index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
-        if (index < 0) {
-          index += sizes_[i];
+#pragma unroll
+    for (size_t i = 0; i < XPU_MAX_TENSORINFO_DIMS; i++) {
+      if (i < num_indices_) {
+        // handle int32 index tensor according to the indice_size_bytes.
+        // we didn't use template parametor to avoid too many kernels' creation
+        // with numbers of input datatypes.
+        if (indice_size_bytes_ == 4) {
+          int32_t index = *(int32_t*)(index_ptrs_[i] + offsets[2]);
+          XPU_KERNEL_ASSERT_WORKAROUND(
+              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
+          if (index < 0) {
+            index += sizes_[i];
+          }
+          offset += index * strides_[i];
+        } else {
+          int64_t index = *(int64_t*)(index_ptrs_[i] + offsets[2]);
+          XPU_KERNEL_ASSERT_WORKAROUND(
+              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
+          if (index < 0) {
+            index += sizes_[i];
+          }
+          offset += index * strides_[i];
         }
-        offset += index * strides_[i];
-      } else {
-        int64_t index = *(int64_t*)(index_ptrs_[i] + offsets[2]);
-        XPU_KERNEL_ASSERT_WORKAROUND(
-            index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
-        if (index < 0) {
-          index += sizes_[i];
-        }
-        offset += index * strides_[i];
       }
     }
     f_(out_ptr, in_ptr, offset);
