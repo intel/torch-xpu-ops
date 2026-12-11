@@ -1,0 +1,72 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: oneccl (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 58
+# Run with: python .ci/benchmarks/run_scope.py --test-scope oneccl --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 29 (16 inference, 13 training).
+models:
+  torchbench:
+    inference:  # 7 models
+    - BERT_pytorch
+    - dlrm
+    - llama
+    - nanogpt
+    - resnet50
+    - speech_transformer
+    - torch_multimodal_clip
+    training:  # 6 models
+    - BERT_pytorch
+    - dlrm
+    - nanogpt
+    - resnet50
+    - speech_transformer
+    - torch_multimodal_clip
+  timm_models:
+    inference:  # 3 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - swin_base_patch4_window7_224
+    training:  # 3 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - swin_base_patch4_window7_224
+  huggingface:
+    inference:  # 6 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - meta-llama/Llama-3.2-1B
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    training:  # 4 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - T5ForConditionalGeneration
