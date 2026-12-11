@@ -114,15 +114,7 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          owner=''
-          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
-            candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
-            owner=$candidate
-            [[ $owner == 0:* ]] || break
-          done
-          : "${owner:?Cannot determine runner owner}"
-          find /__w /github ./ -path /github/home/.cache -prune -o \
-            \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "$owner" {} +
+          bash ${{ github.workspace }}/.github/scripts/restore-workspace-owner.sh
       - name: Write summary
         if: ${{ steps.reproducer-files.outcome != 'failure' && steps.reproducer-cmd.outcome != 'failure' }}
         run: echo "✅ Reproducer test passed. All reproducer tests executed successfully." >> $GITHUB_STEP_SUMMARY

@@ -179,7 +179,9 @@ EOF
 
   mkdir -p /github/home
   chown "${ci_uid}:${ci_gid}" /github /github/home 2>/dev/null || true
-  command -v git >/dev/null 2>&1 && git config --system --add safe.directory '*' 2>/dev/null || true
+  if command -v git >/dev/null 2>&1; then
+    git config --system --add safe.directory '*' 2>/dev/null || true
+  fi
   for shared_dir in /github/home/.cache /opt/_dataset; do
     if [ -d "${shared_dir}" ]; then
       chmod a+rwX "${shared_dir}" 2>/dev/null || true
