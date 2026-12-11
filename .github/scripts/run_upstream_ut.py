@@ -141,9 +141,36 @@ def get_issue_files(args, category):
         f"excluded {len(done) - len(files)} Not Applicable)",
         file=sys.stderr,
     )
+    return split_category(files, category)
+
+
+def split_category(files, category):
     if category == "distributed":
-        return distributed
+        return [f for f in files if f.startswith(DISTRIBUTED_PREFIX)]
     return [f for f in files if not f.startswith(DISTRIBUTED_PREFIX)]
+
+
+def get_list_files(args, category):
+    """*.py paths from --files-from, one per line, relative to pytorch/ or pytorch/test/."""
+    lines = (line.strip() for line in args.files_from.read_text().splitlines())
+    files = [
+        line if line.startswith("test/") else f"test/{line}"
+        for line in lines
+        if line and not line.startswith("#") and line.endswith(".py")
+    ]
+    files = split_category(list(dict.fromkeys(files)), category)
+    missing = [f for f in files if not (args.pytorch_dir / f).is_file()]
+    for f in missing:
+        print(f"[WARN] skip missing test file: {f}", file=sys.stderr)
+    return [f for f in files if f not in missing]
+
+
+def select_files(args, category):
+    if args.files:
+        return args.files
+    if args.files_from:
+        return get_list_files(args, category)
+    return get_issue_files(args, category)
 
 
 @dataclass(frozen=True)
@@ -634,7 +661,7 @@ DISTRIBUTED_TIMEOUT = 1800
 
 
 def distributed_files(args):
-    return args.files or get_issue_files(args, "distributed")
+    return select_files(args, "distributed")
 
 
 # Keep 4-GPU group selection synchronized with test/xpu/run_distributed.py.
@@ -702,7 +729,7 @@ def distributed_jobs(args, env, files):
 
 
 def default_files(args):
-    return args.files or get_issue_files(args, "default")
+    return select_files(args, "default")
 
 
 def default_jobs(args, env, files):
@@ -755,6 +782,11 @@ def parse_args(argv=None):
         "--files",
         nargs="+",
         help="test files instead of the default/issue list",
+    )
+    parser.add_argument(
+        "--files-from",
+        type=Path,
+        help="default/distributed: file listing test files (one per line) instead of the issue list",
     )
     parser.add_argument(
         "--job-timeout",
