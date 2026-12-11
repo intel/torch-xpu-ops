@@ -192,21 +192,29 @@ def _norm_ut_file(path):
     return _canon_xpu_file(p.split("/")) or p
 
 
+_RUN_UT_XML_RX = re.compile(
+    r"^(?:.+?__)?(pytorch|xpu_ops)__(.+?)(?:_\d{8}T\d+Z(?:_runner)?)?$"
+)
+
+
 def _ut_file_class(tc, xml_file):
     """Determine a canonical (test_file, test_class) for a JUnit <testcase> so the
     same case matches across runs even when run from a different root directory
     (which otherwise makes the file path and classname differ):
+      0. `run_ut.py` XML stem (`*__(pytorch|xpu_ops)__<path>_<timestamp>`) -> exact repo-relative path;
       1. `file` attribute present -> use it (root-normalised);
       2. classname under `third_party.torch-xpu-ops.` -> derive the file path;
       3. upstream-style dotted classname (e.g. `test.dynamo.test_functions.Foo`,
          emitted when the same case runs from a different root) -> map to the xpu
          mirror file `test/xpu/dynamo/test_functions_xpu.py`;
       4. otherwise fall back to the xml file name.
-    The test class is always reduced to its short (last) component; test files are
-    canonicalised to their `test/xpu/.../<name>_xpu.py` mirror form.
+    The test class is always reduced to its short (last) component.
     """
     cls = tc.get("classname", "")
     klass = cls.rsplit(".", 1)[-1] if "." in cls else cls
+    m = _RUN_UT_XML_RX.match(xml_file)
+    if m:
+        return m.group(2).replace("__", "/").removesuffix(".py") + ".py", klass
     file_attr = (tc.get("file") or "").strip()
     if file_attr:
         return _norm_ut_file(file_attr), klass
@@ -2255,25 +2263,34 @@ def main():
         fh.write(html_out)
     print(f"HTML  -> {html_path}")
 
-    print("\n=== Summary (regression / improvement / new / removed / total) ===")
-    for s in sections:
+    def _sec_metrics(s):
         c = s["counts"]
-        print(f"  {s['title']:<18} reg={c.get('regression', 0):<4} "
-              f"imp={c.get('improvement', 0):<4} new={c.get('new', 0):<4} "
-              f"rem={c.get('removed', 0):<4} total={sum(c.values())}")
+        if s["id"] == "perf":
+            reg = c.get("new_fail", 0) + c.get("drop", 0)
+            imp = c.get("new_pass", 0) + c.get("improve", 0)
+            key_metric = f"Ind {_gm(perf_ind_gm)}x / Eag {_gm(perf_eag_gm)}x ({_pct(perf_target_sum['Passrate'])})"
+            return reg, imp, 0, 0, sum(c.values()), key_metric
+        if s["id"] == "acc":
+            key_metric = f"{_pct(acc_target_sum['Passrate'])} ({acc_target_sum['Passed']}/{acc_target_sum['Total']})"
+            return c.get("regression", 0), c.get("improvement", 0), c.get("new", 0), c.get("removed", 0), sum(c.values()), key_metric
+        key_metric = f"{_pct(ut_target_sum['Passrate'])} ({ut_target_sum['Passed']}/{ut_target_sum['Total']})"
+        return c.get("regression", 0), c.get("improvement", 0), c.get("new", 0), c.get("removed", 0), sum(c.values()), key_metric
+
+    print("\n=== Summary (regression / improvement / new / removed / total / metric) ===")
+    for s in sections:
+        reg, imp, nw, rm, tot, km = _sec_metrics(s)
+        print(f"  {s['title']:<18} reg={reg:<4} imp={imp:<4} new={nw:<4} rem={rm:<4} total={tot:<6} ({km})")
 
     gh_sum = os.environ.get("GITHUB_STEP_SUMMARY")
     if gh_sum:
         lines = ["## Acceptance report", "",
                  f"**Component:** `{COMPONENT}` &nbsp;&nbsp; **Target:** `{TARGET_VERSION}` &nbsp;&nbsp; **Baseline:** `{BASE_VERSION}`", "",
-                 "| Section | Regression | Improvement | New | Removed | Total |",
-                 "| --- | --- | --- | --- | --- | --- |"]
+                 "| Section | Key Metric (Target) | Regression / Drop | Improvement | New | Removed | Total |",
+                 "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
         for s in sections:
-            c = s["counts"]
-            lines.append(f"| {s['title']} | {c.get('regression', 0)} | "
-                         f"{c.get('improvement', 0)} | {c.get('new', 0)} | "
-                         f"{c.get('removed', 0)} | {sum(c.values())} |")
-        lines += ["", f"Full report: `{os.path.basename(html_path)}` in artifacts."]
+            reg, imp, nw, rm, tot, km = _sec_metrics(s)
+            lines.append(f"| {s['title']} | {km} | {reg} | {imp} | {nw} | {rm} | {tot} |")
+        lines += ["", f"Full interactive report: `{os.path.basename(html_path)}` in workflow artifacts."]
         if gate_reasons:
             lines += ["", "### ❌ Acceptance gate FAILED"] + [f"- {r}" for r in gate_reasons]
         else:

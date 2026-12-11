@@ -26,7 +26,7 @@ on:
       ut:
         required: true
         type: string
-        description: UT scope. one of `op_regression,op_extended,op_ut,skipped_ut,torch_xpu,op_regression_dev1,xpu_distributed,upstream_distributed,upstream_inductor,upstream_default`
+        description: UT scope. Legacy categories (`op_regression,op_extended,op_ut,skipped_ut,torch_xpu,op_regression_dev1,xpu_distributed,xpu_p0,upstream_distributed,upstream_inductor,upstream_default`), component scopes (`acceptance_<component>`), or tier scopes (`scope_<tier>[:<group>]`)
       category:
         type: string
         default: ''
