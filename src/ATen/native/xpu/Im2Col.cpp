@@ -16,7 +16,7 @@
 #include <ATen/ops/im2col_native.h>
 
 #include <ATen/native/xpu/sycl/Im2ColKernel.h>
-#include <ATen/ops/empty_like.h>
+#include <ATen/ops/empty.h>
 
 namespace at::native {
 Tensor& im2col_out_xpu(
@@ -45,7 +45,7 @@ Tensor im2col_xpu(
   std::optional<Device> common_device = std::nullopt;
   c10::impl::check_and_update_common_device(
       common_device, self, "xpu::im2col", "self");
-  Tensor output = at::empty_like(self);
+  Tensor output = at::empty({0}, self.options());
   at::native::xpu::im2col_kernel(
       output, self, kernel_size, dilation, padding, stride);
   return output;

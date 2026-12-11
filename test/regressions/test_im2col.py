@@ -35,9 +35,9 @@ class TestIm2Col(TestCase):
         self.assertEqual(out.cpu(), ref)
 
     def test_im2col_fast_path_layouts_and_dtypes(self):
-        # Channels-last (CVEC & non-CVEC), contiguous plane loader, and generic strided loader
+        # Channels-last, contiguous plane loader, and generic strided loader
         configs = [
-            ((4, 24, 56, 56), "cl", (4, 4), (1, 1), (0, 0), (4, 4)),  # TNT-style CVEC
+            ((4, 24, 56, 56), "cl", (4, 4), (1, 1), (0, 0), (4, 4)),  # TNT-style
             (
                 (4, 32, 28, 28),
                 "cl",
@@ -45,7 +45,7 @@ class TestIm2Col(TestCase):
                 (1, 1),
                 (1, 1),
                 (2, 2),
-            ),  # VOLO-style non-CVEC
+            ),  # VOLO-style
             (
                 (4, 32, 64, 1),
                 "contig",
@@ -146,7 +146,7 @@ class TestIm2Col(TestCase):
                 (2, 2),
                 (torch.float16, torch.bfloat16),
             ),
-            # WG=512 persistent multi-tile (TNT-like CVEC, 64 KB SLM budget)
+            # WG=512 persistent multi-tile (TNT-like, 64 KB SLM budget)
             (
                 (160, 24, 56, 56),
                 "cl",

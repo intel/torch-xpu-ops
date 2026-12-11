@@ -204,7 +204,7 @@ struct TileDesc {
 };
 
 // Scalar register buffer for 16-byte prefetched vectors to keep IGC from
-// spilling struct-of-array allocations in register-heavy channel-vector paths.
+// spilling struct-of-array allocations under register pressure.
 template <int kMaxLoads>
 struct PrefetchBuffer {
   uint32_t w0[kMaxLoads];
@@ -481,70 +481,13 @@ inline void gather_tile_to_output(
   }
 }
 
-// Register-transposed channel-vector gather when pixel-major SLM layout and
-// channel_out_elems % kVecElems == 0: each work-item loads kVecElems aligned
-// 16-byte vectors from SLM, transposes kVecElems x kVecElems in registers, and
-// emits kVecElems aligned 16-byte global stores.
-template <int kElemBytes>
-inline void gather_channel_vec_to_output(
-    typename RawBits<kElemBytes>::type* out_ptr,
-    const Im2ColTileParams& params,
-    const TileDesc& tile,
-    int local_id,
-    int wg_size,
-    const char* slm_data,
-    const uint16_t* slm_table) {
-  using ElemBits = typename RawBits<kElemBytes>::type;
-  constexpr int kVecElems = 16 / kElemBytes;
-  using ElemVec = memory::aligned_vector<ElemBits, kVecElems>;
-  using TableVec = memory::aligned_vector<uint16_t, kVecElems>;
-
-  const int ch_out_elems = params.channel_out_elems;
-  const int col_vecs = ch_out_elems / kVecElems;
-  const int total_blocks = (tile.valid_channels / kVecElems) * col_vecs;
-  ElemBits* tile_out = out_ptr +
-      (static_cast<int64_t>(tile.batch_idx) * params.channels +
-       tile.channel_start) *
-          ch_out_elems;
-
-  for (int blk = local_id; blk < total_blocks; blk += wg_size) {
-    const int ch_vec_idx = blk / col_vecs;
-    const int col_vec_idx = blk - ch_vec_idx * col_vecs;
-    const TableVec offsets =
-        *reinterpret_cast<const TableVec*>(slm_table + col_vec_idx * kVecElems);
-    const char* ch_slm = slm_data + ch_vec_idx * 16;
-
-    ElemVec loaded[kVecElems];
-#pragma unroll
-    for (int i = 0; i < kVecElems; ++i) {
-      loaded[i] = *reinterpret_cast<const ElemVec*>(ch_slm + offsets[i]);
-    }
-
-    ElemBits* blk_out = tile_out + (ch_vec_idx * kVecElems) * ch_out_elems +
-        col_vec_idx * kVecElems;
-#pragma unroll
-    for (int c = 0; c < kVecElems; ++c) {
-      ElemVec transposed;
-#pragma unroll
-      for (int i = 0; i < kVecElems; ++i) {
-        transposed[i] = loaded[i][c];
-      }
-      *reinterpret_cast<ElemVec*>(blk_out + c * ch_out_elems) = transposed;
-    }
-  }
-}
-
 inline int64_t round_up(int64_t val, int64_t align) {
   return (val + align - 1) / align * align;
 }
 
 } // namespace im2col_detail
 
-template <
-    int kElemBytes,
-    im2col_detail::LoaderKind kLoader,
-    int kMaxLoads,
-    bool kUseChannelVecGather>
+template <int kElemBytes, im2col_detail::LoaderKind kLoader, int kMaxLoads>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<16>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void im2col_tiled_kernel_impl(
@@ -597,13 +540,8 @@ void im2col_tiled_kernel_impl(
       }
     }
 
-    if constexpr (kUseChannelVecGather) {
-      im2col_detail::gather_channel_vec_to_output<kElemBytes>(
-          out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
-    } else {
-      im2col_detail::gather_tile_to_output<kElemBytes>(
-          out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
-    }
+    im2col_detail::gather_tile_to_output<kElemBytes>(
+        out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
 
     if (next_tile_idx >= params.total_tiles) {
       break;
@@ -615,11 +553,7 @@ void im2col_tiled_kernel_impl(
 
 namespace {
 
-template <
-    int kElemBytes,
-    im2col_detail::LoaderKind kLoader,
-    int kMaxLoads,
-    bool kUseChannelVecGather>
+template <int kElemBytes, im2col_detail::LoaderKind kLoader, int kMaxLoads>
 bool launch_im2col_tiled(
     const void* in_ptr,
     void* out_ptr,
@@ -628,11 +562,7 @@ bool launch_im2col_tiled(
     int64_t wg_size,
     int64_t slm_table_offset,
     int64_t slm_total_bytes) {
-  constexpr auto kfn = im2col_tiled_kernel_impl<
-      kElemBytes,
-      kLoader,
-      kMaxLoads,
-      kUseChannelVecGather>;
+  constexpr auto kfn = im2col_tiled_kernel_impl<kElemBytes, kLoader, kMaxLoads>;
   if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>()) <
       wg_size) {
     return false;
@@ -928,22 +858,11 @@ bool try_im2col_fast_path(
   const int64_t num_groups = std::min(total_tiles, max_resident_wgs);
   const void* in_ptr = input.const_data_ptr();
   void* out_ptr = out.data_ptr();
-  const bool use_cvec = is_pixel_major && (channel_out_elems % vec_elems == 0);
 
   auto dispatch_for_elem_bytes = [&](auto elem_tag) -> bool {
     constexpr int kE = decltype(elem_tag)::value;
     if (loader == LoaderKind::kChannelsLastVec) {
-      if (use_cvec) {
-        return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8, true>(
-            in_ptr,
-            out_ptr,
-            params,
-            num_groups,
-            wg_size,
-            slm_table_offset,
-            slm_total_bytes);
-      }
-      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8, false>(
+      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8>(
           in_ptr,
           out_ptr,
           params,
@@ -953,7 +872,7 @@ bool try_im2col_fast_path(
           slm_total_bytes);
     }
     if (loader == LoaderKind::kPlaneVec) {
-      return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 8, false>(
+      return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 8>(
           in_ptr,
           out_ptr,
           params,
@@ -962,7 +881,7 @@ bool try_im2col_fast_path(
           slm_table_offset,
           slm_total_bytes);
     }
-    return launch_im2col_tiled<kE, LoaderKind::kGenericStrided, 1, false>(
+    return launch_im2col_tiled<kE, LoaderKind::kGenericStrided, 1>(
         in_ptr,
         out_ptr,
         params,
