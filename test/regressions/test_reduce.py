@@ -12,6 +12,7 @@ import torch
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    onlyXPU,
 )
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
@@ -97,6 +98,81 @@ class TestMinMaxReduce(TestCase):
 
 instantiate_device_type_tests(
     TestMinMaxReduce, globals(), only_for="xpu", allow_xpu=True
+)
+
+
+class TestShortInnerReduce(TestCase):
+    @onlyXPU
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_permuted_short_inner_sum_and_ops(self, device, dtype):
+        # Permuted 5D [N, A, R, B, C] with physical layout [N, B, A, C, R]
+        # (e.g. RelPosAttn / HaloAttn backward) with >= 128 work-groups.
+        shapes = [
+            (64, 8, 8, 8, 8),
+            (128, 4, 12, 4, 12),
+            (32, 16, 16, 16, 16),
+            (16, 16, 32, 16, 16),
+        ]
+        for n, a, r, b, c in shapes:
+            storage = torch.randn(n, b, a, c, r, device=device, dtype=dtype)
+            x = storage.permute(0, 2, 4, 1, 3)
+            self.assertEqual(x.stride(2), 1)
+            for op in ("sum", "mean", "amax", "amin", "argmax", "argmin"):
+                actual = getattr(x, op)(dim=2, keepdim=True)
+                expected = getattr(x.cpu(), op)(dim=2, keepdim=True)
+                self.assertEqual(actual.cpu(), expected)
+
+    @onlyXPU
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_contiguous_short_inner_sum(self, device, dtype):
+        # Dense [M, K] short-inner reductions across SLM (R <= 32) and subgroup
+        # (32 < R <= 256) paths, including non-power-of-two reduction lengths.
+        for m, k in (
+            (16384, 7),
+            (16384, 12),
+            (16384, 49),
+            (16384, 128),
+            (8192, 196),
+            (8192, 256),
+        ):
+            x = torch.randn(m, k, device=device, dtype=dtype)
+            self.assertEqual(x.sum(dim=-1).cpu(), x.cpu().sum(dim=-1))
+            self.assertEqual(x.argmax(dim=-1).cpu(), x.cpu().argmax(dim=-1))
+
+    @onlyXPU
+    def test_short_inner_bool_and_edge_values(self, device):
+        # 16384 rows (128 work-groups on SLM path) to exercise c10::load bool
+        # normalization, argmax/argmin ties and NaNs on non-power-of-two R=12,
+        # complex128 wide-element route, int64/prod, and non-contiguous out=.
+        raw = torch.tensor(
+            [0, 2, 3, 0, 5, 0, 0, 7, 0, 0, 0, 9], device=device, dtype=torch.uint8
+        )
+        b = raw.repeat(16384, 1).view(torch.bool)
+        self.assertEqual(b.any(dim=-1).cpu(), b.cpu().any(dim=-1))
+        self.assertEqual(b.all(dim=-1).cpu(), b.cpu().all(dim=-1))
+        self.assertEqual(b.sum(dim=-1).cpu(), b.cpu().sum(dim=-1))
+
+        x = torch.arange(12, device=device, dtype=torch.float32).repeat(16384, 1)
+        x[:, 5] = 11.0  # tie with index 11 at non-zero index 5
+        x[1, 7] = float("nan")
+        x[2, :] = float("-inf")
+        self.assertEqual(x.argmax(dim=-1).cpu(), x.cpu().argmax(dim=-1))
+        self.assertEqual(x.argmin(dim=-1).cpu(), x.cpu().argmin(dim=-1))
+
+        # Wide element (sizeof > 8) with R <= 32 routes to subgroup kernel.
+        z = torch.randn(8192, 12, device=device, dtype=torch.complex128)
+        self.assertEqual(z.sum(dim=-1).cpu(), z.cpu().sum(dim=-1))
+
+        # Integer prod and non-contiguous out=.
+        iv = torch.randint(1, 4, (16384, 8), device=device, dtype=torch.int64)
+        self.assertEqual(iv.prod(dim=-1).cpu(), iv.cpu().prod(dim=-1))
+        out_buf = torch.empty((16384, 2), device=device, dtype=torch.int64)[:, 0]
+        torch.sum(iv, dim=-1, out=out_buf)
+        self.assertEqual(out_buf.cpu(), iv.cpu().sum(dim=-1))
+
+
+instantiate_device_type_tests(
+    TestShortInnerReduce, globals(), only_for="xpu", allow_xpu=True
 )
 
 
