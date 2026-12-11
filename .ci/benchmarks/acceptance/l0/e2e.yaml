@@ -1,0 +1,87 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: l0 (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 88
+# Run with: python .ci/benchmarks/run_scope.py --test-scope l0 --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 44 (24 inference, 20 training).
+models:
+  torchbench:
+    inference:  # 14 models
+    - Background_Matting
+    - BERT_pytorch
+    - dlrm
+    - drq
+    - llama
+    - maml_omniglot
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - soft_actor_critic
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+    training:  # 13 models
+    - Background_Matting
+    - BERT_pytorch
+    - dlrm
+    - drq
+    - maml_omniglot
+    - microbench_unbacked_tolist_sum
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - soft_actor_critic
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+  timm_models:
+    inference:  # 4 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    training:  # 4 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+  huggingface:
+    inference:  # 6 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    training:  # 3 models
+    - BartForCausalLM
+    - BertForMaskedLM
+    - T5ForConditionalGeneration
