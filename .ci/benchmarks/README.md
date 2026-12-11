@@ -1,6 +1,42 @@
-# Benchmark Test Scope
+# XPU Test Scopes (UT & E2E)
 
-This directory defines the models, backends, and precisions executed by the E2E benchmark on XPU. Scope is specified in YAML, with one file per priority tier (p0, p1, p2).
+This directory defines named **Unit Test (`ut.yml`)** and **E2E Benchmark (`e2e.yaml`)** scopes for Intel XPU CI and component acceptance qualification, together with the unified launcher (`run_scope.py`) and scope report generator (`scope_report.py`).
+
+## Scope Layout
+
+- **PyTorch XPU CI Priority Tiers (`p0/`, `p1/`, `p2/`)**:
+  - `p0`: Fast regression gate (`< 2.0h` per UT category and `< 2.0h` per E2E job on 8x Intel Arc Pro B60 GPUs), containing primary PyTorch XPU tests, HUD parity E2E models (`inference: bfloat16`, `training: amp_fp16`), and the full union of all 12 component acceptance scopes.
+  - `p1`: Nightly coverage (`< 12.0h` per UT category on 8x B60 GPUs), extending `p0` models across the remaining 4 precisions per mode and covering all remaining XPU and core GPU UT suites.
+  - `p2`: Weekly broad coverage (`full = p0 + p1 + p2`), covering legacy/extended E2E models across all 5 precisions and isolating generic/host/pure-CPU UT suites.
+- **Component Acceptance Scopes (`acceptance/<component>/`)**:
+  - Single-tier UT + E2E scopes (`<= 6.0h` on 1x Intel Arc Pro B60 GPU) for qualifying individual stack upgrades:
+    - Framework operator & compiler libraries: `onednn`, `sycltla`, `triton-xpu`
+    - Driver components & overall union: `neo`, `igc`, `l0`, and `driver` (`neo ∪ igc ∪ l0`)
+    - OMIX components & overall union: `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, and `omix` (`driver ∪ compiler ∪ onemkl ∪ oneccl ∪ pti`)
+  - See [acceptance/README.md](acceptance/README.md) and each scope's `README.md` for case inventories and budgets.
+
+## Unified Launch Script (`--test-scope`)
+
+Run any tier or component scope with [run_scope.py](run_scope.py):
+
+```bash
+# List all available scopes
+python .ci/benchmarks/run_scope.py --list-scopes
+
+# Run both UT and E2E for a scope (writes scope_summary.md and scope_report.html)
+python .ci/benchmarks/run_scope.py --test-scope p0 --pytorch-root /path/to/pytorch
+python .ci/benchmarks/run_scope.py --test-scope onednn --pytorch-root /path/to/pytorch
+
+# Run UT only (optionally filtered by UT category/group)
+python .ci/benchmarks/run_scope.py --test-scope p0 --target ut --ut-groups op_ut --pytorch-root /path/to/pytorch
+python .ci/benchmarks/run_scope.py --test-scope driver --target ut --pytorch-root /path/to/pytorch
+
+# Run E2E only (optionally filtered by suite, scenario, dtype, mode, or model)
+python .ci/benchmarks/run_scope.py --test-scope p0,p1 --target e2e --suite huggingface --scenario accuracy --pytorch-root /path/to/pytorch
+
+# Validate and inspect the resolved execution plan without running tests
+python .ci/benchmarks/run_scope.py --test-scope omix --dry-run --pytorch-root /path/to/pytorch
+```
 
 ## Purpose
 
@@ -48,13 +84,13 @@ $$
 
 where $\bar{t}_{\text{case}}$ is the mean time per case, including model load and compilation, and varies by suite and dtype.
 
-| Tier | Cases | Relative cost | Measured wall time |
+| Tier | Cases (configured / active) | Relative cost | Measured wall time (8x B60, sum of 6 jobs) |
 |---|---|---|---|
-| p0 | 388 | 1× (baseline) | to measure |
-| p1 | 1552 | 4× p0 | to measure |
-| p2 | 2230 | about 5.7× p0 | to measure |
+| p0 | 388 / 384 | 1× (baseline) | **54.7 min (0.91 h)** |
+| p1 | 1552 / 1536 | 2.85× p0 | **155.9 min (2.60 h)** |
+| p2 | 2230 / 1890 | ~4.1× p0 | ~225 min (~3.75 h, derived) |
 
-The E2E job is capped at 3600 minutes (`timeout-minutes` in `_linux_e2e.yml`). The cap applies to the whole job, so a tier must finish well within it. Fill the measured column from a p0 run first, then derive p1 and p2 from it.
+The E2E job is capped at 3600 minutes (`timeout-minutes` in `_linux_e2e.yml`). Every `p0` job finishes under 20 minutes and every `p1` job finishes under 38 minutes on an 8x Intel Arc Pro B60 test machine.
 
 ## Batch size
 
@@ -81,11 +117,12 @@ where $|\text{models}_{\text{mode}}|$ is the sum of model-list lengths across su
 3. Update the case table whenever backends, precisions, or model counts change.
 4. Before adding a model to a tier, confirm that the same suite and mode is not already listed in another tier, so that each tier remains distinct.
 
-## Runner selection
+## Scope selection & reporting
 
-The E2E workflow selects scope through the `test_scope` input:
+Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`:
 
-- `p0`, `p1`, `p2`: read `./benchmarks/dynamo/<tier>/config.yaml`.
-- `full`: the union of the p0, p1, and p2 selections. This directory has no root `config.yaml`.
+- `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E).
+- `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}`.
+- `full`: the union of `p0`, `p1`, and `p2` in order (`p0,p1,p2`).
 
-The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
+After execution, `scope_report.py` validates completion and generates `scope_summary.json`, `scope_summary.md`, and an interactive `scope_report.html`. In CI, `ut_results.py` maps scoped JUnit XMLs to canonical issue categories for known-failure filtering, and `.github/scripts/acceptance-report/gen_report.py` renders Target vs Baseline comparison gates.

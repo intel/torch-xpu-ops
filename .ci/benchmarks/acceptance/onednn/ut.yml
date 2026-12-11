@@ -1,0 +1,140 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# oneDNN acceptance UT scope: eager & Inductor Conv/Deconv/DeformConv/GEMM/GroupedMM, FP8 scaled_mm (block-wise/per-token), INT8/INT4 WoQ GEMM, LSTM, SDPA/vmap-SDPA, freezing, and mkldnn post-op fusions.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope onednn
+groups:
+  onednn-eager:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/xpu/test_conv.py: {}
+      test/xpu/test_gemm.py: {}
+      test/xpu/test_fusion.py: {}
+      test/xpu/test_lstm.py: {}
+      test/xpu/test_transformers.py: {}
+      test/test_transformers.py:
+        filter: "onednn"
+      test/test_scaled_matmul_cuda.py: {}
+      test/test_linalg.py:
+        select:
+          - "TestGroupedMMXPU"
+      test/functorch/test_vmap.py:
+        select:
+          - "TestVmapBatchedGradientDeviceXPU"
+        filter: "sdpa"
+      test/nn/test_convolution.py:
+        select:
+          - "TestConvolutionNNDeviceXPU"
+      test/nn/test_multihead_attention.py:
+        select:
+          - "TestMultiheadAttentionNNDeviceTypeXPU"
+    xpu_ops:
+      test/xpu/test_matmul_cuda_xpu.py: {}
+      test/xpu/extended/test_linalg_int_mm_xpu.py:
+        filter: "test__int4_mm or test_compile_int4_mm or test__int_mm_errors"
+      test/regressions/test_int4pack.py: {}
+      test/regressions/test_conv_transpose_complex32.py: {}
+      test/regressions/test_deform_conv.py: {}
+      test/xpu/test_ops_xpu.py:
+        select:
+          - "TestCommonXPU"
+          - "TestCompositeComplianceXPU"
+        filter: "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (conv or mm or matmul or linear or bilinear or tensordot or einsum or lstm or gru or rnn) and not float64 and not complex64 and not complex128 and not __refs_"
+        skip:
+          - "TestCommonXPU::test_out_ormqr_xpu_float32"
+          - "TestCommonXPU::test_noncontiguous_samples_histogramdd_xpu_float32"
+          - "TestCompositeComplianceXPU::test_view_replay_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_compare_cpu_topk_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv1d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv2d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv3d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose1d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose2d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose3d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_view_replay_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_torch_ops_aten__flash_attention_forward_xpu_float16"
+          - "TestCommonXPU::test_variant_consistency_eager_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_out_triangular_solve_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_warning_histogramdd_xpu"
+          - "TestCommonXPU::test_variant_consistency_eager_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_warning_torch_ops_aten__efficient_attention_forward_xpu"
+          - "TestCommonXPU::test_out_warning_torch_ops_aten__flash_attention_forward_xpu"
+          - "TestCommonXPU::test_python_ref__refs_true_divide_xpu_complex32"
+          - "TestCommonXPU::test_out_cholesky_inverse_xpu_float32"
+          - "TestCommonXPU::test_out_geqrf_xpu_float32"
+          - "TestCommonXPU::test_out_histogramdd_xpu_float32"
+          - "TestCompositeComplianceXPU::test_operator_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_dtypes_histogramdd_xpu"
+          - "TestCommonXPU::test_dtypes_torch_ops_aten__efficient_attention_forward_xpu"
+          - "TestCommonXPU::test_dtypes_torch_ops_aten__flash_attention_forward_xpu"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_grid_sample_xpu_float32"
+          - "TestCompositeComplianceXPU::test_forward_ad_nn_functional_grid_sample_xpu_float32"
+          - "TestCommonXPU::test_out_histc_xpu_float32"
+          - "TestCommonXPU::test_numpy_ref_linalg_tensorinv_xpu_float64"
+          - "TestCompositeComplianceXPU::test_backward_nn_functional_conv3d_xpu_float32"
+      test/xpu/test_nn_xpu.py:
+        select:
+          - "TestNNDeviceTypeXPU"
+        filter: "conv or linear or bilinear or lstm or gru or rnn or attention"
+        skip:
+          - "TestNNDeviceTypeXPU::test_ctc_loss_cudnn_tensor_cuda_xpu"
+          - "TestNNDeviceTypeXPU::test_ctc_loss_cudnn_xpu"
+  onednn-inductor:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_mkldnn_pattern_matcher.py:
+        select:
+          - "TestPatternMatcherGenericXPU"
+          - "TestDynamicPatternMatcherGenericXPU"
+      test/inductor/test_fp8.py:
+        filter: "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"
+      test/inductor/test_efficient_conv_bn_eval.py:
+        select:
+          - "EfficientConvBNEvalGpuTests"
+      test/inductor/test_inductor_freezing.py:
+        select:
+          - "FreezingGpuTests"
+      test/inductor/test_binary_folding.py:
+        select:
+          - "FreezingGpuTests"
+      test/inductor/test_group_batch_fusion.py: {}
+      test/inductor/test_select_algorithm.py: {}
+      test/inductor/test_pad_mm.py:
+        select:
+          - "PadMMTest"
+      test/inductor/test_decompose_mem_bound_mm.py:
+        select:
+          - "TestDecomposeMemMM"
+          - "TestDecomposeAddmmScalarsXPU"
+      test/inductor/test_max_autotune.py:
+        select:
+          - "TestMaxAutotune"
+          - "TestPrologueFusion"
+        filter: "addmm or bmm or mm or conv or linear or gemm or layout"
+      test/inductor/test_torchinductor.py:
+        select:
+          - "GPUTests"
+        filter: "(conv or mm or linear or baddbmm or bmm or mkldnn or freezing) and not conv2d_backward_parametrized"
+        skip:
+          - "GPUTests::test_topk_xpu"
+      test/inductor/test_torchinductor_opinfo.py:
+        select:
+          - "TestInductorOpInfoXPU"
+        filter: "(conv or mm or bmm or matmul or linear or bilinear or tensordot or einsum or lstm) and float16"
+        skip:
+          - "TestInductorOpInfoXPU::test_comprehensive_combinations_xpu_float16"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float32"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_interpolate_bicubic_xpu_float16"
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "conv or mm or linear or bmm or freezing or max_autotune"
+        skip:
+          - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
