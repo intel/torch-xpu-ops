@@ -147,6 +147,24 @@ struct CatArrInputTensorMetadata {
       tensorStride[stride_size];
 };
 
+// Stage CatArrInputTensorMetadata into SLM once per work-group so dynamic
+// indexing by item.get_group(0) does not materialize it in per-thread private
+// memory (PRIVATE_SURFACE).
+template <typename T, typename IndexType, int batch_size, int stride_size>
+inline const CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size>*
+stage_cat_metadata_to_slm(
+    const sycl::nd_item<2>& item,
+    const CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size>&
+        inputs) {
+  using Meta = CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size>;
+  auto* slm = static_cast<Meta*>(syclexp::get_work_group_scratch_memory());
+  if (item.get_local_id(1) == 0) {
+    *slm = inputs;
+  }
+  sycl::group_barrier(item.get_group());
+  return slm;
+}
+
 template <
     typename T,
     typename IndexType,
@@ -161,20 +179,21 @@ void cat_array_batched_copy_kernel_impl(
     const int concatDim,
     IndexType dimStride) {
   auto item = syclext::this_work_item::get_nd_item<2>();
+  const auto* slm = stage_cat_metadata_to_slm(item, inputs);
   IndexType tid =
       item.get_group(1) * item.get_local_range(1) + item.get_local_id(1);
-  IndexType nElements = inputs.nElements[item.get_group(0)];
+  IndexType nElements = slm->nElements[item.get_group(0)];
   TensorSizeStride<IndexType, CAT_ARRAY_MAX_INPUT_DIMS> ins = stride_size > 1
-      ? inputs.tensorStride[item.get_group(0)]
-      : inputs.tensorStride[0];
-  bool isContig = inputs.isContiguous[item.get_group(0)];
+      ? slm->tensorStride[item.get_group(0)]
+      : slm->tensorStride[0];
+  bool isContig = slm->isContiguous[item.get_group(0)];
 
   if (tid >= nElements)
     return;
 
-  const T* data = inputs.input[item.get_group(0)];
-  IndexType offset = inputs.offset[item.get_group(0)];
-  IndexType dimSize = inputs.dimSize[item.get_group(0)];
+  const T* data = slm->input[item.get_group(0)];
+  IndexType offset = slm->offset[item.get_group(0)];
+  IndexType dimSize = slm->dimSize[item.get_group(0)];
   IndexType dataOffset = offset * dimStride;
 
   IndexType stride = item.get_group_range(1) * item.get_local_range(1);
@@ -207,16 +226,17 @@ void cat_array_batched_copy_contig_kernel_impl(
     const int concatDim,
     IndexType dimStride) {
   auto item = syclext::this_work_item::get_nd_item<2>();
+  const auto* slm = stage_cat_metadata_to_slm(item, inputs);
   IndexType tid =
       item.get_group(1) * item.get_local_range(1) + item.get_local_id(1);
-  IndexType nElements = inputs.nElements[item.get_group(0)];
+  IndexType nElements = slm->nElements[item.get_group(0)];
 
   if (tid >= nElements)
     return;
 
-  const T* data = inputs.input[item.get_group(0)];
-  IndexType offset = inputs.offset[item.get_group(0)];
-  IndexType dimSize = inputs.dimSize[item.get_group(0)];
+  const T* data = slm->input[item.get_group(0)];
+  IndexType offset = slm->offset[item.get_group(0)];
+  IndexType dimSize = slm->dimSize[item.get_group(0)];
   IndexType dataOffset = offset * dimStride;
 
   IndexType stride = item.get_group_range(1) * item.get_local_range(1);
@@ -249,6 +269,7 @@ void cat_array_batched_copy_aligned_k_contig_kernel_impl(
     const int concatDim,
     IndexType dimStride) {
   auto item = syclext::this_work_item::get_nd_item<2>();
+  const auto* slm = stage_cat_metadata_to_slm(item, inputs);
   // Use 8-byte vector loads for 2-byte element types to reduce register
   // pressure. Fall back to 16-byte loads so kILP stays positive for supported
   // element types wider than the requested load width (for example,
@@ -263,14 +284,14 @@ void cat_array_batched_copy_aligned_k_contig_kernel_impl(
   IndexType inputStride =
       item.get_group_range(1) * item.get_local_range(1) * kILP;
 
-  IndexType nElements = inputs.nElements[item.get_group(0)];
+  IndexType nElements = slm->nElements[item.get_group(0)];
   if (inputOffset >= nElements) {
     return;
   }
 
-  const T* data = inputs.input[item.get_group(0)];
-  IndexType offset = inputs.offset[item.get_group(0)];
-  IndexType dimSize = inputs.dimSize[item.get_group(0)];
+  const T* data = slm->input[item.get_group(0)];
+  IndexType offset = slm->offset[item.get_group(0)];
+  IndexType dimSize = slm->dimSize[item.get_group(0)];
   IndexType dataOffset = offset * dimStride;
 
   IndexType v_elementOffset[kILP];
@@ -313,7 +334,7 @@ template <
     int batch_size,
     int stride_size,
     int aligned_vec_load_bytes>
-struct CatArrayBatchedCopy_vectorized {
+struct CatArrayBatchedCopy_vectorized : public __SYCL_KER_CONFIG_CONVENTION__ {
   void operator()(sycl::nd_item<2> item) const {
     static_assert(
         aligned_vec_load_bytes % sizeof(T) == 0,
@@ -321,22 +342,26 @@ struct CatArrayBatchedCopy_vectorized {
     constexpr int kILP = aligned_vec_load_bytes / sizeof(T);
     using LT = memory::aligned_vector<T, kILP>;
 
+    if (item.get_local_id(1) == 0) {
+      slm_inputs[0] = inputs;
+    }
+    sycl::group_barrier(item.get_group());
+    const auto& meta = slm_inputs[0];
+
     const IndexType group = item.get_group(0);
 
     // Exact: the host guarantees whole vectors per slice.
-    const IndexType nVectors = inputs.nElements[group] / kILP;
+    const IndexType nVectors = meta.nElements[group] / kILP;
 
     IndexType vectorIndex =
         item.get_group(1) * item.get_local_range(1) + item.get_local_id(1);
 
-    const IndexType inputSliceVectors =
-        inputs.dimSize[group] * dimStride / kILP;
+    const IndexType inputSliceVectors = meta.dimSize[group] * dimStride / kILP;
     const IndexType outputSliceVectors = outputDimSize * dimStride / kILP;
-    const IndexType outputOffsetVectors =
-        inputs.offset[group] * dimStride / kILP;
+    const IndexType outputOffsetVectors = meta.offset[group] * dimStride / kILP;
     const IndexType stride = item.get_group_range(1) * item.get_local_range(1);
 
-    const LT* in = reinterpret_cast<const LT*>(inputs.input[group]);
+    const LT* in = reinterpret_cast<const LT*>(meta.input[group]);
     LT* out = reinterpret_cast<LT*>(output);
 
     while (vectorIndex < nVectors) {
@@ -348,6 +373,12 @@ struct CatArrayBatchedCopy_vectorized {
     }
   }
 
+  void sycl_ker_config_convention(sycl::handler& cgh) {
+    slm_inputs = sycl_local_acc_t<
+        CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size>,
+        1>(1, cgh);
+  }
+
   CatArrayBatchedCopy_vectorized(
       T* output,
       CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size> inputs,
@@ -356,13 +387,18 @@ struct CatArrayBatchedCopy_vectorized {
       : output(output),
         inputs(inputs),
         outputDimSize(outputDimSize),
-        dimStride(dimStride) {}
+        dimStride(dimStride),
+        slm_inputs() {}
 
  private:
   T* output;
   CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size> inputs;
   IndexType outputDimSize;
   IndexType dimStride;
+  sycl_local_acc_t<
+      CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size>,
+      1>
+      slm_inputs;
 };
 
 template <typename scalar_t, int batch_size, int stride_size>
@@ -611,6 +647,8 @@ void parallel_cat(
           getCatRange(max_elements_per_tensor, batchCounter);
     }
 
+    constexpr size_t kCatMetaSlmBytes = sizeof(catMetaData);
+
 // Template Declarations for dim = 1, 2, 3, 4
 #define HANDLE_CASE(DIMS)                                                   \
   if (isContig && isAligned && isOutputAligned && sizeof(scalar_t) > 2 &&   \
@@ -625,7 +663,7 @@ void parallel_cat(
         catRange,                                                           \
         applyGroup,                                                         \
         getCurrentXPUStream(),                                              \
-        0,                                                                  \
+        kCatMetaSlmBytes,                                                   \
         data,                                                               \
         catMetaData,                                                        \
         outputParam,                                                        \
@@ -643,7 +681,7 @@ void parallel_cat(
         catRange,                                                           \
         applyGroup,                                                         \
         getCurrentXPUStream(),                                              \
-        0,                                                                  \
+        kCatMetaSlmBytes,                                                   \
         data,                                                               \
         catMetaData,                                                        \
         outputParam,                                                        \
@@ -659,7 +697,7 @@ void parallel_cat(
         catRange,                                                           \
         applyGroup,                                                         \
         getCurrentXPUStream(),                                              \
-        0,                                                                  \
+        kCatMetaSlmBytes,                                                   \
         data,                                                               \
         catMetaData,                                                        \
         outputParam,                                                        \
@@ -675,7 +713,7 @@ void parallel_cat(
         catRange,                                                           \
         applyGroup,                                                         \
         getCurrentXPUStream(),                                              \
-        0,                                                                  \
+        kCatMetaSlmBytes,                                                   \
         data,                                                               \
         catMetaData,                                                        \
         outputParam,                                                        \
