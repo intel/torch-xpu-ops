@@ -61,7 +61,7 @@ DISTRIBUTED_PREFIX = "test/distributed/"
 COMMON_ENV = {
     "PYTHONUNBUFFERED": "1",
     "PYTORCH_TEST_WITH_SLOW": "1",
-    "PYTORCH_TESTING_DEVICE_ONLY_FOR": "xpu",
+    # "PYTORCH_TESTING_DEVICE_ONLY_FOR": "xpu",
 }
 
 # Only rerun setup/transport failures caused by xdist worker crashes, never real
