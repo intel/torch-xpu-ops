@@ -1,0 +1,62 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# oneCCL (XCCL v2) acceptance UT scope: ProcessGroupXCCL collectives (allreduce/allgather/reduce_scatter/alltoall/broadcast), communicator split & coalescing, multi-stream event dependencies, XPU Graph IPC handle caching, XPUSymmetricMemory, and distributed FSDP1/FSDP2/DTensor/TP/Pipelining.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope oneccl
+groups:
+  oneccl-xccl:
+    env:
+      BACKEND: "xccl"
+      USE_CCL_V2: "1"
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+      PYTEST_ADDOPTS: "-v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
+    pytorch:
+      test/distributed/test_c10d_logger.py:
+        allow_empty: true
+      test/distributed/test_c10d_functional_native.py:
+        allow_empty: true
+      test/distributed/test_functional_api.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_comm.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_mixed_precision.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_frozen.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_comm.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_comm_hooks.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_exec_order.py:
+        allow_empty: true
+      test/distributed/pipelining/test_stage.py:
+        allow_empty: true
+      test/distributed/pipelining/test_schedule_multiproc.py:
+        allow_empty: true
+      test/distributed/pipelining/test_backward.py:
+        allow_empty: true
+      test/distributed/pipelining/test_microbatch.py:
+        allow_empty: true
+      test/distributed/tensor/parallel/test_tp_examples.py:
+        allow_empty: true
+      test/distributed/tensor/parallel/test_parallelize_api.py:
+        allow_empty: true
+      test/distributed/tensor/test_math_ops.py:
+        allow_empty: true
+      test/distributed/tensor/test_matrix_ops.py:
+        allow_empty: true
+      test/distributed/optim/test_zero_redundancy_optimizer.py:
+        allow_empty: true
+    xpu_ops:
+      test/xpu/distributed/test_c10d_ops_xccl.py:
+        allow_empty: true
+      test/xpu/distributed/test_c10d_xccl.py:
+        skip:
+          - "ProcessGroupXCCLTest::test_nan_assert_float64"
+          - "ProcessGroupXCCLTest::test_nan_assert_float16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e5m2"
+          - "ProcessGroupXCCLTest::test_nan_assert_float32"
+          - "ProcessGroupXCCLTest::test_nan_assert_bfloat16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e4m3fn"
+        allow_empty: true
