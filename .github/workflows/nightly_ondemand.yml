@@ -58,6 +58,10 @@ on:
         type: boolean
         default: false
         description: Analyse this run's UT failures. Evidence only - an on-demand run files no issues
+      wheel_run_id:
+        type: string
+        default: ''
+        description: Reuse the Torch-XPU-Wheel artifact of this run id and skip the Linux build
 
 permissions: read-all
 
@@ -169,9 +173,10 @@ jobs:
     name: linux-build
     needs: config
     if: >-
-      ${{ needs.config.outputs.run_ut == 'true'
+      ${{ inputs.wheel_run_id == ''
+      && (needs.config.outputs.run_ut == 'true'
       || needs.config.outputs.run_e2e == 'true'
-      || needs.config.outputs.run_microbench == 'true' }}
+      || needs.config.outputs.run_microbench == 'true') }}
     secrets: inherit
     strategy:
       fail-fast: false
@@ -188,7 +193,11 @@ jobs:
   linux-ut:
     name: linux-ut
     needs: [config, linux-build]
-    if: ${{ needs.config.outputs.run_ut == 'true' }}
+    if: >-
+      ${{ !cancelled()
+      && needs.config.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.linux-build.result)
+      && needs.config.outputs.run_ut == 'true' }}
     secrets: inherit
     permissions:
       actions: read
@@ -207,6 +216,7 @@ jobs:
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
       ut: ${{ matrix.ut_name }}
+      wheel_run_id: ${{ inputs.wheel_run_id }}
 
   linux-e2e:
     name: linux-e2e

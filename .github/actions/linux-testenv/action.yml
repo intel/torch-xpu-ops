@@ -17,6 +17,9 @@ inputs:
   category:
     default: ''
     description: 'Optional tag (e.g. target/baseline) used to select the matching wheel artifact'
+  wheel_run_id:
+    default: ''
+    description: Download the wheel artifact from this run id instead of the current run
 
 runs:
   using: composite
@@ -68,6 +71,8 @@ runs:
       uses: actions/download-artifact@v8
       with:
         pattern: ${{ inputs.category != '' && format('Torch-XPU-Wheel-*-{0}', inputs.category) || 'Torch-XPU-Wheel-*' }}
+        run-id: ${{ inputs.wheel_run_id || github.run_id }}
+        github-token: ${{ inputs.wheel_run_id != '' && github.token || '' }}
     - name: Prepare Stock Pytorch
       shell: bash -xe {0}
       run: |
@@ -90,7 +95,15 @@ runs:
         fi
         git clone ${PYTORCH_REPO} pytorch
         cd pytorch
-        git checkout ${TORCH_COMMIT_ID}
+        if [[ -n "${{ inputs.wheel_run_id }}" && "${{ inputs.pytorch }}" == *"@"* ]];then
+          # Reused wheel: test the latest source (its commit may be gone after a rebase)
+          # and overlay its python test utils on the installed torch
+          git checkout "$(echo ${{ inputs.pytorch }} |sed 's/.*@//')"
+          TORCH_DIR="$(cd .. && python -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
+          cp -r torch/testing/_internal/. "${TORCH_DIR}/testing/_internal/"
+        else
+          git checkout ${TORCH_COMMIT_ID}
+        fi
         # apply extra PRs for stock pytorch
         uv pip install requests
         python ../torch-xpu-ops/.github/scripts/apply_torch_pr.py

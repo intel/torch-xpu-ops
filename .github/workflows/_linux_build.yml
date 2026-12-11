@@ -152,10 +152,7 @@ jobs:
         run: |
           export USE_XCCL=1
           export IS_XPU_CI=1
-          # PR CI runs every GPU job on BMG; other runs keep the default AOT targets.
-          if [ "${{ github.event_name }}" == "pull_request" ];then
-            export TORCH_XPU_ARCH_LIST='bmg'
-          fi
+          export TORCH_XPU_ARCH_LIST='bmg'
           source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
           ${{ github.workspace }}/torch-xpu-ops/.github/scripts/build.sh \
             --WORKSPACE="${{ github.workspace }}" \
