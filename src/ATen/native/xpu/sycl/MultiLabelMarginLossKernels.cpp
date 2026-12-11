@@ -16,6 +16,13 @@
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <comm/SYCLContext.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/sum.h>
+#endif
+
 #include <ATen/native/xpu/sycl/MultiLabelMarginLossKernels.h>
 
 namespace at::native::xpu {

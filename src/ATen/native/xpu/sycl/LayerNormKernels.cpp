@@ -1629,13 +1629,9 @@ void layer_norm_backward_kernel_impl(
   auto norm_config_global_size =
       config_w.workgroup_num * config_w.block_row * config_w.workgroup_size;
   int thread_slots = at::xpu::getDeviceHWThreads();
-  // use two stage col reduction if norm config occupancy < 50%
-  // TODO: we can relax this restriction in future for better perf
+  // use two stage col reduction if dtype is float, bfloat16, or half
   bool use_two_stage_col_reduction =
-      (dY.dtype() == kFloat || dY.dtype() == kBFloat16 ||
-       dY.dtype() == kHalf) &&
-      norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize() * 2 <=
-          thread_slots;
+      (dY.dtype() == kFloat || dY.dtype() == kBFloat16 || dY.dtype() == kHalf);
   // The original dispatch condition was copied from cuda, which uses
   // M > 64 * 1024 && N / 32 < sm_count / 2 to parallelize in the M dimension
   // (32 is the SIMD size). On XPU it was

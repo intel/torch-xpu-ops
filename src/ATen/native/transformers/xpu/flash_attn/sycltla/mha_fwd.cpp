@@ -40,6 +40,15 @@
 #include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/constant_pad_nd.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#include <ATen/ops/full.h>
+#endif
+
 namespace cute {
 
 // Declared but not defined here -- explicit specializations are provided by
@@ -61,27 +70,6 @@ void run_mha_fwd(sycl::queue& queue, FLASH_FWD_params& params) {
 } // namespace cute
 
 namespace sycltla {
-
-static void check_device_architecture(sycl::queue& sycl_queue) {
-  auto device_architecture =
-      sycl_queue.get_device()
-          .get_info<
-              sycl::ext::oneapi::experimental::info::device::architecture>();
-  constexpr auto supported_architectures =
-      std::array<sycl::ext::oneapi::experimental::architecture, 4>{
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31};
-  if (std::find(
-          supported_architectures.begin(),
-          supported_architectures.end(),
-          device_architecture) == supported_architectures.end()) {
-    TORCH_CHECK(
-        false,
-        "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
-  }
-}
 
 std::tuple<
     at::Tensor,
