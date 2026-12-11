@@ -1,3 +1,7 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Run with: python .ci/benchmarks/run_scope.py --test-scope p2 --target e2e (disjoint from p0 and p1)
 # Priority p2 (weekly, legacy coverage). Cases = backends x scenario x (mode, dtype) x models.
 # Total cases: 2230
 # Each group sets mode and dtype (string or list); a group without mode runs in both modes.

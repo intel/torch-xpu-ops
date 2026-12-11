@@ -1,0 +1,761 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# PyTorch XPU UT Priority p2 (weekly broad coverage; completes full = p0 + p1 + p2).
+# Categories: torch-xpu-ops (op_ut, basic) + pytorch (upstream_distributed, upstream_inductor, upstream_default).
+# Remaining generic/host suites and isolated CPU test classes (strictly disjoint from p0 and p1).
+# Run with: python .ci/benchmarks/run_scope.py --test-scope p2 --target ut
+groups:
+  upstream_default:
+    pytorch:
+      test/test_unary_ufuncs.py:
+        select:
+          - "TestUnaryUfuncsCPU"
+          - "TestUnaryUfuncsCpuOnlyCPU"
+        allow_empty: true
+      test/test_modules.py:
+        allow_empty: true
+      test/test_dataloader.py: {}
+      test/fx/test_graph_pickler.py: {}
+      test/fx/test_z3_gradual_types.py: {}
+      test/test_overrides.py: {}
+      test/test_typing.py: {}
+      test/test_reductions.py:
+        select:
+          - "TestReductionsDeviceCPU"
+          - "TestReductionsOnCPU"
+        allow_empty: true
+      test/export/test_sparse.py: {}
+      test/test_multiprocessing_spawn.py: {}
+      test/quantization/fx/test_quantize_fx.py:
+        allow_empty: true
+      test/dynamo/test_lazy_constant.py: {}
+      test/distributions/test_transforms.py: {}
+      test/test_dispatch.py: {}
+      test/dynamo/test_precompile_context.py: {}
+      test/test_hub.py: {}
+      test/functorch/test_vmap_registrations.py: {}
+      test/test_throughput_benchmark.py: {}
+      test/dynamo/test_complex.py: {}
+      test/dynamo/test_comptime.py: {}
+      test/nn/test_pooling.py:
+        select:
+          - "TestAvgPoolDeviceCPU"
+          - "TestPoolingNNDeviceCPU"
+        allow_empty: true
+      test/export/test_unflatten_training_ir.py: {}
+      test/dynamo/test_install_free_tensors.py: {}
+      test/test_datapipe.py: {}
+      test/dynamo/test_inline_and_install.py: {}
+      test/fx/test_lazy_graph_module.py: {}
+      test/lazy/test_step_closures.py: {}
+      test/dynamo/test_exc.py: {}
+      test/dynamo/test_sequence_ops.py: {}
+      test/profiler/test_python_tracer.py: {}
+      test/quantization/core/test_quantized_module.py: {}
+      test/backends/xeon/test_launch.py: {}
+      test/dynamo/test_fwd_loss_bwd.py: {}
+      test/dynamo/test_iterators.py: {}
+      test/dynamo/test_nb_operators.py: {}
+      test/dynamo/test_nb_unary.py: {}
+      test/dynamo/test_resume.py: {}
+      test/dynamo/test_sets.py: {}
+      test/test_pytree.py: {}
+      test/test_utils_config_module.py: {}
+      test/test_indexing.py:
+        select:
+          - "NumpyTestsDeviceCPU"
+          - "TestIndexingDeviceCPU"
+        allow_empty: true
+      test/dynamo/test_comprehensions.py: {}
+      test/dynamo/test_contains_protocol.py: {}
+      test/dynamo/test_dynamic_spec.py: {}
+      test/dynamo/test_generator.py: {}
+      test/dynamo/test_graph_deduplication.py: {}
+      test/dynamo/test_len_protocol.py: {}
+      test/dynamo/test_nb_multiply.py: {}
+      test/dynamo/test_nested_graph_breaks.py: {}
+      test/functorch/test_codegen_backward_epilogue.py: {}
+      test/functorch/test_codegen_backward_prologue.py: {}
+      test/functorch/test_codegen_debug_assert.py: {}
+      test/functorch/test_codegen_mutation_epilogue.py: {}
+      test/functorch/test_codegen_output_alias.py: {}
+      test/quantization/eager/test_numeric_suite_eager.py:
+        allow_empty: true
+      test/quantization/eager/test_quantize_eager_ptq.py:
+        allow_empty: true
+      test/test_logging.py: {}
+      test/test_openmp.py: {}
+      test/nn/test_embedding.py:
+        select:
+          - "TestEmbeddingNNDeviceTypeCPU"
+        allow_empty: true
+      test/ao/sparsity/test_composability.py: {}
+      test/dynamo/test_base_hop.py: {}
+      test/dynamo/test_exceptions.py: {}
+      test/dynamo/test_flat_apply.py: {}
+      test/dynamo/test_global.py: {}
+      test/dynamo/test_guard_exclusion.py: {}
+      test/dynamo/test_id.py: {}
+      test/dynamo/test_mapping_ops.py: {}
+      test/dynamo/test_nb_and.py: {}
+      test/dynamo/test_nb_bool.py: {}
+      test/dynamo/test_nb_divmod.py: {}
+      test/dynamo/test_nb_float.py: {}
+      test/dynamo/test_nb_floordiv.py: {}
+      test/dynamo/test_nb_index.py: {}
+      test/dynamo/test_nb_power.py: {}
+      test/dynamo/test_nb_shift.py: {}
+      test/dynamo/test_nb_truediv.py: {}
+      test/dynamo/test_pgo.py: {}
+      test/dynamo/test_repr_protocol.py: {}
+      test/dynamo/test_str_protocol.py: {}
+      test/dynamo/test_subgraphs.py: {}
+      test/dynamo/test_tp_hash.py: {}
+      test/export/test_dynamic_spec_export.py: {}
+      test/functorch/test_codegen_dedup.py: {}
+      test/functorch/test_codegen_runtime_wrapper.py: {}
+      test/functorch/test_subclass_codegen.py: {}
+      test/optim/test_lrscheduler.py: {}
+      test/quantization/core/test_quantized_op.py:
+        select:
+          - "TestQNNPackOps"
+        allow_empty: true
+      test/quantization/fx/test_equalize_fx.py: {}
+      test/test_file_check.py: {}
+      test/test_mkl_verbose.py: {}
+      test/test_mkldnn_verbose.py: {}
+      test/test_package.py: {}
+      test/test_quantization.py:
+        select:
+          - "TestQNNPackOps"
+        allow_empty: true
+      test/test_weak.py: {}
+      test/typing/test_python_operators.py: {}
+      test/dynamo/test_recompiles.py: {}
+      test/nn/test_module_hooks.py: {}
+      test/ao/sparsity/test_activation_sparsifier.py: {}
+      test/dynamo/test_buffers_override.py: {}
+      test/dynamo/test_bytecode_debugger.py: {}
+      test/dynamo/test_bytecode_utils.py: {}
+      test/dynamo/test_call_protocol.py: {}
+      test/dynamo/test_check_type_id.py: {}
+      test/dynamo/test_config.py: {}
+      test/dynamo/test_contextvars.py: {}
+      test/dynamo/test_deque_reconstruct.py: {}
+      test/dynamo/test_dynamo_profiler.py: {}
+      test/dynamo/test_enum.py: {}
+      test/dynamo/test_exception_contract.py: {}
+      test/dynamo/test_export_mutations.py: {}
+      test/dynamo/test_frame_init.py: {}
+      test/dynamo/test_fx_passes_pre_grad.py: {}
+      test/dynamo/test_list.py: {}
+      test/dynamo/test_nb_remainder.py: {}
+      test/dynamo/test_nb_xor.py: {}
+      test/dynamo/test_nops.py: {}
+      test/dynamo/test_pre_dispatch.py: {}
+      test/dynamo/test_pycode.py: {}
+      test/dynamo/test_python_autograd.py: {}
+      test/dynamo/test_reorder_logs.py: {}
+      test/dynamo/test_skip_non_tensor.py: {}
+      test/dynamo/test_sources.py: {}
+      test/dynamo/test_tree_map.py: {}
+      test/dynamo/test_unittest.py: {}
+      test/dynamo/test_verify_correctness.py: {}
+      test/dynamo/test_view.py: {}
+      test/export/test_db.py: {}
+      test/export/test_pass_infra.py: {}
+      test/export/test_swap.py: {}
+      test/export/test_tools.py: {}
+      test/export/test_verifier.py: {}
+      test/functorch/test_logging.py: {}
+      test/fx/test_dce_pass.py: {}
+      test/fx/test_fx_split.py: {}
+      test/fx/test_fx_traceback.py: {}
+      test/fx/test_gradual_type.py: {}
+      test/fx/test_matcher_utils.py: {}
+      test/fx/test_source_matcher_utils.py: {}
+      test/package/test_package_script.py: {}
+      test/quantization/bc/test_backward_compatibility.py: {}
+      test/quantization/core/test_quantized_functional.py: {}
+      test/quantization/eager/test_fuse_eager.py:
+        allow_empty: true
+      test/quantization/eager/test_model_numerics.py: {}
+      test/quantization/eager/test_quantize_eager_qat.py:
+        allow_empty: true
+      test/quantization/fx/test_model_report_fx.py: {}
+      test/test_futures.py: {}
+      test/test_namedtuple_return_api.py: {}
+      test/test_subclass.py: {}
+      test/nn/test_load_state_dict.py: {}
+      test/nn/test_pruning.py: {}
+      test/custom_backend/test_custom_backend.py: {}
+      test/test_ci_sanity_check_fail.py: {}
+      test/test_autograd_fallback.py: {}
+      test/test_native_functions.py: {}
+      test/ao/sparsity/test_data_scheduler.py: {}
+      test/ao/sparsity/test_data_sparsifier.py: {}
+      test/ao/sparsity/test_kernels.py: {}
+      test/ao/sparsity/test_parametrization.py: {}
+      test/ao/sparsity/test_qlinear_packed_params.py: {}
+      test/ao/sparsity/test_scheduler.py: {}
+      test/ao/sparsity/test_sparsifier.py: {}
+      test/ao/sparsity/test_sparsity_utils.py: {}
+      test/ao/sparsity/test_structured_sparsifier.py: {}
+      test/autograd/test_complex.py: {}
+      test/autograd/test_node_lifecycle.py: {}
+      test/custom_operator/test_infer_schema_annotation.py: {}
+      test/distributions/test_utils.py: {}
+      test/dynamo/test_exitstack.py: {}
+      test/dynamo/test_metrics_context.py: {}
+      test/dynamo/test_polyfills.py: {}
+      test/dynamo/test_tp_slots.py: {}
+      test/export/test_dynamic_shapes.py: {}
+      test/export/test_functionalized_assertions.py: {}
+      test/export/test_lift_unlift.py: {}
+      test/export/test_schema.py: {}
+      test/export/test_tree_utils.py: {}
+      test/export/test_upgrader.py: {}
+      test/functorch/dim/test_getsetitem.py: {}
+      test/functorch/test_ac_knapsack.py: {}
+      test/functorch/test_ac_logging.py: {}
+      test/functorch/test_parsing.py: {}
+      test/functorch/test_rearrange.py: {}
+      test/fx/test_cse_pass.py: {}
+      test/fx/test_dynamism.py: {}
+      test/fx/test_fx_const_fold.py: {}
+      test/fx/test_fx_node_hook.py: {}
+      test/fx/test_fx_param_shape_control_flow.py: {}
+      test/fx/test_fx_split_node_finder.py: {}
+      test/fx/test_fx_xform_observer.py: {}
+      test/fx/test_net_min_base.py: {}
+      test/fx/test_opaque_infrastructure.py: {}
+      test/fx/test_partitioner_order.py: {}
+      test/fx/test_pass_infra.py: {}
+      test/fx/test_subgraph_rewriter.py: {}
+      test/higher_order_ops/test_debug_log.py: {}
+      test/lazy/test_debug_util.py: {}
+      test/lazy/test_extract_compiled_graph.py: {}
+      test/lazy/test_functionalization.py: {}
+      test/lazy/test_generator.py: {}
+      test/lazy/test_meta_kernel.py: {}
+      test/mobile/test_bytecode.py: {}
+      test/mobile/test_upgrader_codegen.py: {}
+      test/nn/attention/test_open_registry.py: {}
+      test/optim/test_optim.py: {}
+      test/optim/test_stateless.py: {}
+      test/optim/test_swa_utils.py: {}
+      test/package/test_dependency_api.py: {}
+      test/package/test_dependency_hooks.py: {}
+      test/package/test_digraph.py: {}
+      test/package/test_directory_reader.py: {}
+      test/package/test_glob_group.py: {}
+      test/package/test_importer.py: {}
+      test/package/test_load_bc_packages.py: {}
+      test/package/test_mangling.py: {}
+      test/package/test_misc.py: {}
+      test/package/test_package_fx.py: {}
+      test/package/test_repackage.py: {}
+      test/package/test_resources.py: {}
+      test/package/test_save_load.py: {}
+      test/profiler/test_record_function.py: {}
+      test/quantization/ao_migration/test_ao_migration.py: {}
+      test/quantization/ao_migration/test_quantization.py: {}
+      test/quantization/ao_migration/test_quantization_fx.py: {}
+      test/quantization/core/test_backend_config.py: {}
+      test/quantization/core/test_top_level_apis.py: {}
+      test/quantization/core/test_utils.py: {}
+      test/quantization/eager/test_bias_correction_eager.py: {}
+      test/quantization/eager/test_equalize_eager.py: {}
+      test/quantization/fx/test_subgraph_rewriter.py: {}
+      test/test_as_strided.py: {}
+      test/test_autoload.py: {}
+      test/test_determination.py:
+        allow_empty: true
+      test/test_dynamic_spec_make_fx.py: {}
+      test/test_function_schema.py: {}
+      test/test_functional_optim.py: {}
+      test/test_fx_graph_print.py: {}
+      test/test_fx_passes.py: {}
+      test/test_fx_reinplace_pass.py: {}
+      test/test_inspect_utils.py: {}
+      test/test_itt.py: {}
+      test/test_license.py: {}
+      test/test_module_tracker.py: {}
+      test/test_monitor.py: {}
+      test/test_per_overload_api.py: {}
+      test/test_privateuseone_python_backend.py: {}
+      test/test_pruning_op.py: {}
+      test/test_rename_privateuse1_to_existing_device.py: {}
+      test/test_set_default_mobile_cpu_allocator.py: {}
+      test/test_tsan.py: {}
+      test/test_type_info.py: {}
+      test/test_utils_filelock.py: {}
+      test/autograd/test_logging.py: {}
+      test/test_ao_sparsity.py:
+        select:
+          - "TestBaseStructuredSparsifierCPU"
+          - "TestFPGMPrunerCPU"
+        allow_empty: true
+      test/lazy/test_bindings.py: {}
+      test/test_autocast.py:
+        select:
+          - "TestAutocastCPU"
+        allow_empty: true
+      test/dynamo/test_model_output.py:
+        allow_empty: true
+      test/export/test_nativert.py:
+        allow_empty: true
+      test/test_ops_unbacked.py:
+        allow_empty: true
+      test/custom_operator/test_custom_ops.py:
+        allow_empty: true
+      test/test_bundled_images.py:
+        allow_empty: true
+      test/dynamo/test_nb_int.py:
+        allow_empty: true
+      test/nn/attention/test_fa3.py:
+        allow_empty: true
+      test/profiler/test_cupti_pm_sampling.py:
+        allow_empty: true
+      test/python_native/test_cutedsl_smoketest.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_adaround_eager.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_fake_quantize.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_linear.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_nonuniform_observer.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_quantized_tensor.py:
+        allow_empty: true
+      test/quantization/core/experimental/test_quantizer.py:
+        allow_empty: true
+      test/test_cpp_extensions_aot.py:
+        allow_empty: true
+      test/test_model_exports_to_core_aten.py:
+        allow_empty: true
+      test/test_torchfuzz_repros.py:
+        allow_empty: true
+      test/dynamo/test_base_output.py:
+        allow_empty: true
+      test/dynamo/test_einops.py:
+        allow_empty: true
+      test/dynamo/test_torchrec.py:
+        allow_empty: true
+      test/package/package_c/test_module.py:
+        allow_empty: true
+      test/package/test_analyze.py:
+        allow_empty: true
+      test/package/test_model.py:
+        allow_empty: true
+      test/profiler/test_cupti_python.py:
+        allow_empty: true
+      test/test_numba_integration.py:
+        allow_empty: true
+      test/test_type_hints.py:
+        allow_empty: true
+      test/test_xnnpack_integration.py:
+        allow_empty: true
+      test/fx/test_future.py:
+        allow_empty: true
+      test/package/package_a/test_all_leaf_modules_tracer.py:
+        allow_empty: true
+      test/package/package_a/test_module.py:
+        allow_empty: true
+      test/package/package_a/test_nn_module.py:
+        allow_empty: true
+  op_ut:
+    xpu_ops:
+      test/xpu/test_transformers_xpu.py:
+        select:
+          - "TestSDPACpuOnlyCPU"
+        exclude:
+          - "test_math_backend_high_precision_xpu"
+          - "test_fused_kernels_nested_broadcasting_kernel"
+          - "test_scaled_dot_product_attention_fused_kernels_packed_type_nested_is_contiguous_False_xpu"
+          - "test_fused_kernels_seq_len_1_inputs_fused_kernel1_xpu"
+          - "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel1_xpu"
+          - "test_fused_kernels_nested_broadcasting_query_dense_xpu"
+          - "test_fused_backwards_throws_determinism_warning_fused_kernel1_warn_only_True_xpu"
+          - "test_invalid_fused_inputs_dim_3_kernel2_xpu"
+          - "test_invalid_last_dim_stride_kernel2_xpu"
+          - "test_mask_invalid_last_dim_stride_kernel1_xpu"
+          - "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu"
+          - "test_nested_fails_on_padding_head_dim_xpu"
+          - "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu"
+          - "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu"
+          - "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu"
+          - "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_12_xpu"
+          - "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_256_xpu"
+          - "test_disable_fastpath_xpu"
+          - "test_fused_sdp_priority_order_use_compile_False_xpu"
+          - "test_fused_sdp_priority_order_use_compile_True_xpu"
+          - "test_cudnn_attention_seqlen1_dropout_heuristic_xpu"
+          - "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel0_xpu"
+          - "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_True_xpu"
+          - "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_False_xpu"
+          - "test_fused_kernels_seq_len_1_inputs_fused_kernel0_xpu"
+          - "test_mem_eff_attention_large_seq_len_uniform_attention_xpu"
+      test/xpu/test_sparse_xpu.py:
+        select:
+          - "TestSparseAnyCPU"
+          - "TestSparseCPU"
+          - "TestSparseMaskedReductionsCPU"
+          - "TestSparseUnaryUfuncsCPU"
+        exclude:
+          - "test_index_select_empty_and_non_contiguous_index_xpu_float64"
+          - "test_index_select_exhaustive_index_large_xpu_float64"
+          - "test_to_sparse_xpu_complex128"
+          - "test_to_sparse_xpu_float64"
+          - "test_binary_operation_mul_SparseBSC_xpu_complex128"
+          - "test_binary_operation_mul_SparseBSC_xpu_float64"
+          - "test_binary_operation_mul_SparseBSR_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSC_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSC_xpu_float64"
+          - "test_binary_operation_mul_SparseCSR_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSR_xpu_float64"
+      test/xpu/test_nn_xpu.py:
+        select:
+          - "TestNNDeviceTypeCPU"
+        exclude:
+          - "test_cross_entropy_loss_2d_out_of_bounds_class_index"
+      test/xpu/test_tensor_creation_ops_xpu.py:
+        select:
+          - "TestAsArrayCpuOnlyCPU"
+          - "TestBufferProtocolCPU"
+          - "TestFromBlobCPU"
+          - "TestRandomTensorCreationCpuOnlyCPU"
+      test/xpu/test_cuda_primary_ctx_xpu.py:
+        allow_empty: true
+      test/xpu/test_cuda_sanitizer_xpu.py:
+        allow_empty: true
+      test/xpu/test_distributions_xpu.py:
+        allow_empty: true
+      test/xpu/test_linalg_xpu.py:
+        exclude:
+          - "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu"
+          - "test__dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu"
+          - "test__dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu"
+          - "test__dyn_quant_matmul_4bit_m_1_k_64_n_4096_xpu"
+          - "test__dyn_quant_matmul_4bit_m_32_k_128_n_11008_xpu"
+          - "test__dyn_quant_matmul_4bit_m_32_k_128_n_4096_xpu"
+          - "test__dyn_quant_matmul_4bit_m_32_k_64_n_11008_xpu"
+          - "test__dyn_quant_matmul_4bit_m_32_k_64_n_4096_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_256_n_128_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_256_n_32_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_256_n_48_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_256_n_64_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_64_n_128_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_64_n_32_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_64_n_48_xpu"
+          - "test__dyn_quant_pack_4bit_weight_k_64_n_64_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_1_k_64_n_4096_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_32_k_128_n_11008_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_32_k_128_n_4096_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_32_k_64_n_11008_xpu"
+          - "test_compile_dyn_quant_matmul_4bit_m_32_k_64_n_4096_xpu"
+          - "_tunableop_"
+          - "_tuning_tunableop_"
+        allow_empty: true
+      test/xpu/test_scaled_matmul_cuda_xpu.py:
+        exclude:
+          - "test_scaled_addmm_mxfp8"
+          - "test_scaled_addmm_nvfp4"
+          - "test_scaled_addmm_fullgraph"
+          - "test_scaled_addmm_contraction_dim"
+          - "test_scaled_addmm_empty"
+          - "test_scaled_addmm_scalar_semantics"
+          - "test_scaled_addmm_inplace_tunableop"
+          - "test_scaled_addmm_cudagraph"
+          - "test_scaled_addmm_tensorwise"
+          - "test_scaled_addmm_validation"
+          - "test_scaled_addmm_wgrad_accumulation"
+        allow_empty: true
+  basic:
+    xpu_ops:
+      test/regressions/test_override_warning.py: {}
+      test/regressions/test_xpu_ops_header.py: {}
+  upstream_distributed:
+    pytorch:
+      test/distributed/test_c10d_functional_native.py:
+        select:
+          - "CompileTestCPU"
+        allow_empty: true
+      test/distributed/launcher/test_run.py:
+        allow_empty: true
+      test/distributed/pipelining/test_microbatch.py:
+        select:
+          - "MicrobatchTestsDevicesCPU"
+        allow_empty: true
+      test/distributed/checkpoint/test_async_process_executor.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/api_test.py:
+        allow_empty: true
+      test/distributed/argparse_util_test.py:
+        allow_empty: true
+      test/distributed/bin/test_script.py:
+        allow_empty: true
+      test/distributed/elastic/agent/server/test/api_test.py:
+        allow_empty: true
+      test/distributed/elastic/agent/server/test/local_elastic_agent_test.py:
+        allow_empty: true
+      test/distributed/elastic/agent/server/test/shutdown_timeout_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/bin/test_script.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/bin/zombie_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/errors/api_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/errors/error_handler_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/redirects_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/tail_log_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/api_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/dynamic_rendezvous_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/etcd_rendezvous_backend_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/etcd_rendezvous_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/etcd_server_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/out_of_tree_rendezvous_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/rendezvous_backend_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/static_rendezvous_test.py:
+        allow_empty: true
+      test/distributed/elastic/rendezvous/utils_test.py:
+        allow_empty: true
+      test/distributed/elastic/test_control_plane.py:
+        allow_empty: true
+      test/distributed/elastic/timer/file_based_local_timer_test.py:
+        allow_empty: true
+      test/distributed/elastic/utils/data/cycling_iterator_test.py:
+        allow_empty: true
+      test/distributed/launcher/api_test.py:
+        allow_empty: true
+      test/distributed/launcher/bin/test_script.py:
+        allow_empty: true
+      test/distributed/launcher/bin/test_script_init_method.py:
+        allow_empty: true
+      test/distributed/launcher/bin/test_script_is_torchelastic_launched.py:
+        allow_empty: true
+      test/distributed/launcher/bin/test_script_local_rank.py:
+        allow_empty: true
+      test/distributed/launcher/launch_test.py:
+        allow_empty: true
+      test/distributed/test_inductor_compile_collectives.py:
+        allow_empty: true
+      test/distributed/test_processgroup_jit.py:
+        allow_empty: true
+      test/distributed/tensor/test_math_ops.py:
+        select:
+          - "DTensorBoolReduction2DMeshTestCPU"
+          - "DTensorBoolReductionTestCPU"
+        allow_empty: true
+      test/distributed/tensor/test_experimental_ops.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_multiple_forward.py:
+        select:
+          - "TestMultiForwardCPU"
+        allow_empty: true
+      test/distributed/tensor/experimental/test_tp_transform.py:
+        allow_empty: true
+      test/distributed/checkpoint/e2e/test_e2e_save_and_load.py:
+        select:
+          - "TestNoCPU"
+        allow_empty: true
+      test/distributed/elastic/utils/distributed_test.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_pg_transport.py:
+        select:
+          - "PgTransportCPU"
+        allow_empty: true
+      test/distributed/checkpoint/test_planner.py:
+        allow_empty: true
+      test/distributed/elastic/timer/local_timer_test.py:
+        allow_empty: true
+      test/distributed/test_c10d_hooks.py:
+        allow_empty: true
+      test/distributed/pipelining/test_pipe.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_comm.py:
+        select:
+          - "TestFullyShardChunkCatMixedDtypeCPU"
+          - "TestFullyShardCustomAllocationCPU"
+          - "TestFullyShardDefaultAllGatherOutputFnCPU"
+          - "TestFullyShardNativeCollectiveCopyCPU"
+          - "TestFullyShardNativeReduceScatterInputFnCPU"
+        allow_empty: true
+      test/distributed/tensor/debug/test_op_coverage.py:
+        allow_empty: true
+      test/distributed/test_launcher.py:
+        allow_empty: true
+      test/distributed/_composable/test_contract.py:
+        allow_empty: true
+      test/distributed/pipelining/test_backward.py:
+        select:
+          - "StageBackwardTestsCPU"
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_fx.py:
+        allow_empty: true
+      test/distributed/test_functional_api.py:
+        select:
+          - "TestTraceableCollectivesCPU"
+        allow_empty: true
+      test/distributed/_pycute/test_coalesce.py:
+        allow_empty: true
+      test/distributed/_pycute/test_complement.py:
+        allow_empty: true
+      test/distributed/_pycute/test_composition.py:
+        allow_empty: true
+      test/distributed/_pycute/test_left_inverse.py:
+        allow_empty: true
+      test/distributed/_pycute/test_right_inverse.py:
+        allow_empty: true
+      test/distributed/_pycute/test_typing.py:
+        allow_empty: true
+      test/distributed/_shard/sharded_tensor/test_logger.py:
+        allow_empty: true
+      test/distributed/_tools/test_mod_tracker.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_compatibility.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_dedup_tensors.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_hf_storage.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_nested_dict.py:
+        allow_empty: true
+      test/distributed/checkpoint/test_traverse.py:
+        allow_empty: true
+      test/distributed/elastic/events/lib_test.py:
+        allow_empty: true
+      test/distributed/elastic/multiprocessing/test_api.py:
+        allow_empty: true
+      test/distributed/elastic/utils/logging_test.py:
+        allow_empty: true
+      test/distributed/elastic/utils/util_test.py:
+        allow_empty: true
+      test/distributed/optim/test_named_optimizer.py:
+        allow_empty: true
+      test/distributed/tensor/test_op_schema.py:
+        allow_empty: true
+      test/distributed/test_run.py:
+        allow_empty: true
+      test/distributed/_pycute/test_int_tuple.py:
+        allow_empty: true
+      test/distributed/elastic/metrics/api_test.py:
+        allow_empty: true
+      test/distributed/elastic/timer/api_test.py:
+        allow_empty: true
+      test/distributed/launcher/test_api.py:
+        allow_empty: true
+      test/distributed/pipelining/test_unflatten.py:
+        select:
+          - "UnflattenTestsCPU"
+        allow_empty: true
+      test/distributed/pipelining/test_transformer.py:
+        select:
+          - "TransformerTestsCPU"
+        allow_empty: true
+      test/distributed/test_backends.py:
+        select:
+          - "TestMiscCollectiveUtilsCPU"
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_spmd_types.py:
+        allow_empty: true
+      test/distributed/_composable/test_composability/test_pp_composability.py:
+        allow_empty: true
+      test/distributed/_composable/test_replicate_with_fsdp.py:
+        allow_empty: true
+      test/distributed/checkpoint/e2e/test_fsdp_ep.py:
+        allow_empty: true
+      test/distributed/fsdp/test_distributed_checkpoint.py:
+        allow_empty: true
+      test/distributed/test_c10d_nccl.py:
+        allow_empty: true
+      test/distributed/test_c10d_ops_nccl.py:
+        allow_empty: true
+  upstream_inductor:
+    pytorch:
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleCpu"
+      test/inductor/test_efficient_conv_bn_eval.py:
+        select:
+          - "EfficientConvBNEvalCpuTests"
+        allow_empty: true
+      test/inductor/test_aot_inductor_package.py:
+        select:
+          - "TestAOTInductorPackage_cpu"
+          - "TestAOTInductorPackageCpp_cpu"
+        allow_empty: true
+      test/inductor/test_minifier_isolate.py:
+        select:
+          - "MinifierIsolateTestsForCPU"
+        allow_empty: true
+      test/test_torch.py:
+        env:
+          PYTORCH_TEST_WITH_INDUCTOR: "1"
+        select:
+          - "TestTorch"
+      test/inductor/test_binary_folding.py:
+        select:
+          - "FreezingCpuTests"
+        allow_empty: true
+      test/inductor/test_decompose_mem_bound_mm.py:
+        select:
+          - "TestDecomposeBmmCpuDynamicShape"
+        allow_empty: true
+      test/inductor/test_aot_inductor_custom_ops.py:
+        select:
+          - "AOTInductorTestABICompatibleCpu"
+        allow_empty: true
+      test/inductor/test_inductor_freezing.py:
+        select:
+          - "FreezingCpuTests"
+        allow_empty: true
+      test/inductor/test_provenance_tracing.py:
+        select:
+          - "TestProvenanceTracingKernelContextCpu"
+        allow_empty: true
+      test/inductor/test_cpu_select_algorithm.py:
+        allow_empty: true
+      test/inductor/test_cpu_repro.py:
+        allow_empty: true
+      test/inductor/test_mps_basic.py:
+        allow_empty: true
+      test/inductor/test_triton_cpu_backend.py:
+        allow_empty: true
+      test/inductor/test_aot_inductor_utils.py:
+        allow_empty: true
+      test/inductor/test_cpu_cpp_wrapper.py:
+        allow_empty: true
+      test/inductor/test_helion_kernels.py:
+        allow_empty: true
+      test/inductor/test_torchinductor_opinfo.py:
+        select:
+          - "TestInductorOpInfoCPU"
+        allow_empty: true
+      test/inductor/test_mkldnn_pattern_matcher.py:
+        select:
+          - "TestPatternMatcherGenericCPU"
+          - "TestDynamicPatternMatcherGenericCPU"
+        allow_empty: true
+      test/inductor/test_aot_inductor_arrayref.py:
+        allow_empty: true
+      test/inductor/test_timm_emulate_precision_casts.py:
+        allow_empty: true
