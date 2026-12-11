@@ -1,0 +1,510 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# OMIX acceptance UT scope: exact deduplicated union of Driver (NEO, IGC, L0), Compiler, oneMKL, oneCCL, and PTI.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope omix
+groups:
+  neo-umd:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_xpu.py:
+        skip:
+          - "TestXpu::test_lazy_init"
+          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
+          - "TestXpu::test_wrong_xpu_fork"
+          - "TestXpu::test_xpu_pluggable_allocator"
+      test/inductor/test_memory_planning.py: {}
+      test/inductor/test_move_constructors_to_gpu.py: {}
+    xpu_ops:
+      test/xpu/test_tensor_creation_ops_xpu.py:
+        select:
+          - "TestTensorCreationXPU"
+          - "TestLikeTensorCreationXPU"
+          - "TestAsArrayXPU"
+      test/xpu/test_utils_xpu.py:
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/xpu/dynamo/test_streams_xpu.py: {}
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}
+      test/regressions/test_pin_memory.py: {}
+      test/regressions/test_record_stream.py: {}
+      test/regressions/test_copy.py: {}
+      test/regressions/test_copy_downcast_fp8.py: {}
+      test/regressions/test_transpose_alignment.py: {}
+      test/regressions/test_zero_xpu.py: {}
+      test/regressions/test_sleep.py: {}
+  igc-codegen:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_xpu_basic.py: {}
+      test/inductor/test_cudacodecache.py: {}
+      test/inductor/test_device_assert.py:
+        select:
+          - "TestTorchDeviceAssertTriggerAcceleratorXPU"
+      test/inductor/test_static_triton_launcher.py:
+        select:
+          - "TestStaticTritonCompileResultXPU"
+          - "TestFastLauncherXPU"
+      test/inductor/test_async_compile.py: {}
+      test/inductor/test_triton_kernels.py: {}
+      test/inductor/test_native_matmul.py:
+        filter: "TestNativeMatmulChoices or shape0 or shape5 or TestTritonDotReduction"
+      test/inductor/test_torchinductor.py:
+        select:
+          - "TritonCodeGenTests"
+          - "SweepInputsGPUTest"
+          - "PinMemoryTestsXPU"
+        skip:
+          - "TritonCodeGenTests::test_indirect_device_assert"
+      test/inductor/test_flex_decoding.py:
+        select:
+          - "TestFlexDecodingXPU"
+        filter: "test_built_in_score_mods or test_GQA_score_mod0 or test_gqa_block_m_fits_sparse_q_block"
+      test/inductor/test_max_autotune.py:
+        select:
+          - "TestPrologueFusion"
+      test/inductor/test_kernel_benchmark.py: {}
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "not float64 and not complex64 and not complex128"
+        skip:
+          - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
+    xpu_ops:
+      test/regressions/test_assert_async.py: {}
+      test/regressions/test_bessel.py: {}
+      test/regressions/test_maximum_minimum_signed_zero.py: {}
+  l0-runtime:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_dlpack.py:
+        select:
+          - "TestTorchDlPackDeviceXPU"
+      test/test_gpu_trace.py:
+        select:
+          - "TestGpuTraceDeviceXPU"
+      test/inductor/test_user_streams.py:
+        select:
+          - "TestUserStreamCompile"
+          - "TestAOTIUserStreams"
+    xpu_ops:
+      test/xpu/dynamo/test_cudagraphs_xpu.py: {}
+      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}
+  compiler-sycl-aot:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_aot_inductor_package.py:
+        select:
+          - "TestAOTInductorPackage_xpu"
+          - "TestAOTInductorPackageCpp_xpu"
+        skip:
+          - "TestAOTInductorPackageCpp_xpu::test_compile_with_exporter"
+          - "TestAOTInductorPackageCpp_xpu::test_compile_with_exporter_weights"
+          - "TestAOTInductorPackageCpp_xpu::test_compile_after_package_static"
+          - "TestAOTInductorPackageCpp_xpu::test_compile_standalone_cos"
+          - "TestAOTInductorPackageCpp_xpu::test_compile_after_package"
+          - "TestAOTInductorPackageCpp_xpu::test_compile_after_package_multi_arch"
+      test/inductor/test_aot_inductor_custom_ops.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+      test/inductor/test_cpp_wrapper_custom_ops.py: {}
+      test/test_cpp_extensions_jit.py:
+        select:
+          - "TestCppExtensionJITXPU"
+    xpu_ops:
+      test/xpu/test_cpp_extensions_aot_xpu.py: {}
+  compiler-sycl-kernels:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_masked.py:
+        select:
+          - "TestMaskedXPU"
+      test/test_view_ops.py:
+        select:
+          - "TestViewOpsXPU"
+          - "TestOldViewOpsDeviceTypeXPU"
+      test/test_reductions.py:
+        select:
+          - "TestReductionsDeviceXPU"
+        filter: "not float64 and not complex64 and not complex128"
+      test/test_indexing.py:
+        select:
+          - "TestIndexingDeviceXPU"
+          - "NumpyTestsDeviceXPU"
+      test/test_foreach.py:
+        select:
+          - "TestForeachDeviceXPU"
+          - "TestForeachMMDeviceXPU"
+        filter: "float16 or bfloat16"
+      test/functorch/test_ops.py:
+        select:
+          - "TestOperatorsDeviceXPU"
+        filter: "grid_sampler"
+      test/nn/test_embedding.py:
+        select:
+          - "TestEmbeddingNNDeviceTypeXPU"
+      test/nn/test_pooling.py:
+        select:
+          - "TestPoolingNNDeviceXPU"
+          - "TestAvgPoolDeviceXPU"
+      test/distributions/test_distributions.py:
+        select:
+          - "TestDistributionsDeviceXPU"
+        filter: "not float64"
+      test/test_scatter_gather_ops.py:
+        select:
+          - "TestScatterGatherDeviceXPU"
+      test/test_unary_ufuncs.py:
+        filter: "xpu and not __refs_ and not float64 and not complex128 and not complex64"
+    xpu_ops:
+      test/xpu/test_ops_xpu.py:
+        select:
+          - "TestCommonXPU"
+          - "TestCompositeComplianceXPU"
+        filter: "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or vdot or dot or ((mm or bmm or addmm or baddbmm) and (complex64 or complex128))) and not __refs_)"
+        skip:
+          - "TestCommonXPU::test_out_ormqr_xpu_float32"
+          - "TestCommonXPU::test_noncontiguous_samples_histogramdd_xpu_float32"
+          - "TestCompositeComplianceXPU::test_view_replay_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_compare_cpu_topk_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv1d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv2d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv3d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose1d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose2d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose3d_xpu_float32"
+          - "TestCompositeComplianceXPU::test_view_replay_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_torch_ops_aten__flash_attention_forward_xpu_float16"
+          - "TestCommonXPU::test_variant_consistency_eager_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_out_triangular_solve_xpu_float32"
+          - "TestCompositeComplianceXPU::test_cow_input_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_warning_histogramdd_xpu"
+          - "TestCommonXPU::test_variant_consistency_eager_torch_ops_aten__efficient_attention_forward_xpu_float32"
+          - "TestCommonXPU::test_out_warning_torch_ops_aten__efficient_attention_forward_xpu"
+          - "TestCommonXPU::test_out_warning_torch_ops_aten__flash_attention_forward_xpu"
+          - "TestCommonXPU::test_python_ref__refs_true_divide_xpu_complex32"
+          - "TestCommonXPU::test_out_cholesky_inverse_xpu_float32"
+          - "TestCommonXPU::test_out_geqrf_xpu_float32"
+          - "TestCommonXPU::test_out_histogramdd_xpu_float32"
+          - "TestCompositeComplianceXPU::test_operator_histogramdd_xpu_float32"
+          - "TestCommonXPU::test_dtypes_histogramdd_xpu"
+          - "TestCommonXPU::test_dtypes_torch_ops_aten__efficient_attention_forward_xpu"
+          - "TestCommonXPU::test_dtypes_torch_ops_aten__flash_attention_forward_xpu"
+          - "TestCompositeComplianceXPU::test_cow_input_nn_functional_grid_sample_xpu_float32"
+          - "TestCompositeComplianceXPU::test_forward_ad_nn_functional_grid_sample_xpu_float32"
+          - "TestCommonXPU::test_out_histc_xpu_float32"
+          - "TestCommonXPU::test_numpy_ref_linalg_tensorinv_xpu_float64"
+          - "TestCompositeComplianceXPU::test_backward_nn_functional_conv3d_xpu_float32"
+      test/xpu/test_binary_ufuncs_xpu.py:
+        filter: "not __refs_ and not float64 and not complex128 and not complex64 and not _jiterator_"
+      test/xpu/test_optim_xpu.py:
+        skip:
+          - "TestOptimRenewedXPU::test_state_dict_with_cuda_params_Muon_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_hook_skips_existing_state_amsgrad_True_Adam_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_numerics_AdamW_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_numerics_Adam_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_hook_skips_existing_state_amsgrad_False_AdamW_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_hook_skips_existing_state_amsgrad_False_Adam_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_hook_skips_existing_state_amsgrad_True_AdamW_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_False_AdamW_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_False_Adam_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_AdamW_xpu_float32"
+          - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_Adam_xpu_float32"
+          - "TestOptimRenewedXPU::test_state_dict_cross_device_Muon_xpu_float32"
+      test/xpu/test_sort_and_select_xpu.py: {}
+      test/xpu/test_autograd_xpu.py:
+        select:
+          - "TestAutogradDeviceTypeXPU"
+          - "TestAutogradStreamSynchronizationXPU"
+        skip:
+          - "TestAutogradDeviceTypeXPU::test_profiler_emit_nvtx_xpu"
+          - "TestAutogradDeviceTypeXPU::test_view_copy_xpu"
+          - "TestAutogradDeviceTypeXPU::test_foward_mode_AD_xpu"
+      test/xpu/test_torch_xpu.py:
+        select:
+          - "TestTorchDeviceTypeXPU"
+          - "TestDevicePrecisionXPU"
+        filter: "not float64 and not complex64 and not complex128"
+      test/xpu/quantization/core/test_quantized_op_xpu.py:
+        exclude:
+          - "test_add_scalar_relu_xpu"
+          - "test_cat_nhwc_xpu"
+          - "test_leaky_relu_observed_output_xpu"
+          - "test_max_pool2d_cudnn_xpu"
+          - "test_qgelu_xpu"
+          - "test_qrelu_xpu"
+          - "test_qsoftmax_qnnpack_xpu"
+      test/xpu/test_nestedtensor_xpu.py:
+        select:
+          - "TestNestedTensorDeviceTypeXPU"
+      test/regressions/test_layer_norm.py: {}
+      test/regressions/test_group_norm.py: {}
+      test/regressions/test_rms_norm.py: {}
+      test/regressions/test_softmax.py: {}
+      test/regressions/test_safe_softmax.py: {}
+      test/regressions/test_grid_sample.py: {}
+      test/regressions/test_index_and_index_put.py: {}
+      test/regressions/test_reduce.py: {}
+      test/regressions/test_scan.py: {}
+      test/regressions/test_foreach_metadata.py: {}
+      test/regressions/test_nll_loss2d_backward_large_offset.py: {}
+      test/repro/test_addcmul_cpu_scalar.py: {}
+      test/repro/test_embedding_renorm_row_width.py: {}
+      test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py: {}
+      test/repro/test_layer_norm_group_norm_align.py: {}
+  onemkl-dft-lapack-spblas:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_sparse_csr.py:
+        select:
+          - "TestSparseCSRDeviceXPU"
+          - "TestSparseCompressedDeviceXPU"
+        filter: "float32 or float16 or bfloat16"
+      test/inductor/test_torchinductor_opinfo.py:
+        select:
+          - "TestInductorOpInfoXPU"
+        filter: "fft or linalg_lu or solve_triangular or householder or vdot or dot"
+        skip:
+          - "TestInductorOpInfoXPU::test_comprehensive_combinations_xpu_float16"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float32"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
+          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_interpolate_bicubic_xpu_float16"
+    xpu_ops:
+      test/xpu/test_spectral_ops_xpu.py:
+        skip:
+          - "TestFFTXPU::test_cufft_plan_cache_xpu_float64"
+      test/xpu/test_sparse_csr_xpu.py:
+        select:
+          - "TestSparseCSRDeviceXPU"
+          - "TestSparseCompressedDeviceXPU"
+        filter: "float32 or float16 or bfloat16"
+      test/xpu/extended/test_ops_xpu.py:
+        filter: "fft or stft or istft or linalg_lu or solve_triangular or householder or orgqr or vdot or ((mm or bmm or addmm or baddbmm) and complex64)"
+        exclude:
+          - "test_compare_cpu_cumsum_xpu_bfloat16"
+          - "test_compare_cpu_cumsum_xpu_float16"
+          - "test_compare_cpu_logcumsumexp_xpu_bfloat16"
+          - "test_compare_cpu_log_xpu_complex64"
+          - "test_compare_cpu_log10_xpu_complex64"
+          - "test_compare_cpu_log1p_xpu_complex64"
+          - "test_compare_cpu_log2_xpu_complex64"
+          - "test_compare_cpu_log2_xpu_complex128"
+          - "test_compare_cpu_mul_xpu_complex64"
+          - "test_compare_cpu_pow_xpu_complex128"
+          - "test_compare_cpu_pow_xpu_complex64"
+          - "test_compare_cpu_tan_xpu_complex128"
+          - "test_compare_cpu_tan_xpu_complex64"
+          - "test_compare_cpu_tanh_xpu_complex128"
+          - "test_compare_cpu_tanh_xpu_complex64"
+          - "test_compare_cpu_rsqrt_xpu_bfloat16"
+          - "test_compare_cpu_pow_xpu_bfloat16"
+          - "test_compare_cpu__refs_rsub_xpu_bfloat16"
+          - "test_compare_cpu_add_xpu_bfloat16"
+          - "test_compare_cpu_sub_xpu_bfloat16"
+          - "test_compare_cpu_acos_xpu_complex128"
+          - "test_compare_cpu_acos_xpu_complex64"
+          - "test_compare_cpu_acosh_xpu_complex64"
+          - "test_compare_cpu_cross_xpu_float16"
+          - "test_compare_cpu_floor_divide_xpu_bfloat16"
+          - "test_compare_cpu_floor_divide_xpu_float16"
+          - "test_compare_cpu_polygamma_polygamma_n_0_xpu_bfloat16"
+          - "test_compare_cpu_polygamma_polygamma_n_0_xpu_float16"
+          - "test_compare_cpu_exp_xpu_bfloat16"
+          - "test_compare_cpu_exp_xpu_complex128"
+          - "test_compare_cpu_exp_xpu_complex64"
+          - "test_compare_cpu_acosh_xpu_complex64"
+          - "test_compare_cpu_asin_xpu_complex128"
+          - "test_compare_cpu_asin_xpu_complex64"
+          - "test_compare_cpu_asinh_xpu_complex128"
+          - "test_compare_cpu_asinh_xpu_complex64"
+          - "test_compare_cpu_atan_xpu_complex128"
+          - "test_compare_cpu_atan_xpu_complex64"
+          - "test_compare_cpu_exp2_xpu_complex128"
+          - "test_compare_cpu_exp2_xpu_complex64"
+          - "test_compare_cpu_nextafter_xpu_bfloat16"
+          - "test_non_standard_bool_values_native_dropout_backward_xpu_bool"
+          - "test_compare_cpu_log_softmax_xpu_bfloat16"
+          - "test_compare_cpu__softmax_backward_data_xpu_bfloat16"
+          - "test_compare_cpu__softmax_backward_data_xpu_float16"
+          - "test_compare_cpu_histc_xpu_bfloat16"
+          - "test_compare_cpu_histc_xpu_float16"
+          - "test_cow_input_addr_xpu_float32"
+          - "test_cow_input_cdist_xpu_float32"
+          - "test_cow_input_nn_functional_multi_head_attention_forward_xpu_float32"
+          - "test_cow_input_jiterator_unary_xpu_float32"
+          - "test_cow_input_jiterator_binary_xpu_float32"
+          - "test_cow_input_jiterator_binary_return_by_ref_xpu_float32"
+          - "test_cow_input_jiterator_2inputs_2outputs_xpu_float32"
+          - "test_cow_input_jiterator_4inputs_with_extra_args_xpu_float32"
+          - "test_compare_cpu_sigmoid_xpu_complex64"
+          - "test_compare_cpu_sigmoid_xpu_complex128"
+          - "test_compare_cpu_nn_functional_embedding_bag_xpu_bfloat16"
+          - "test_compare_cpu_cdist_xpu_float64"
+          - "test_compare_cpu_nn_functional_grid_sample_xpu_float64"
+          - "test_compare_cpu_grid_sampler_2d_xpu_bfloat16"
+          - "test_compare_cpu_grid_sampler_2d_xpu_float16"
+          - "test_compare_cpu_nn_functional_grid_sample_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_grid_sample_xpu_float16"
+          - "test_compare_cpu_nn_functional_upsample_bilinear_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_upsample_bilinear_xpu_float16"
+          - "test_compare_cpu_nn_functional_adaptive_avg_pool3d_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_adaptive_avg_pool3d_xpu_float16"
+          - "test_compare_cpu_nn_functional_interpolate_trilinear_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_trilinear_xpu_float16"
+          - "test_compare_cpu_nn_functional_group_norm_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_group_norm_xpu_float16"
+          - "test_compare_cpu_nn_functional_nll_loss_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_nll_loss_xpu_float16"
+          - "test_compare_cpu_nn_functional_batch_norm_xpu_bfloat16"
+          - "test_compare_cpu__batch_norm_with_update_xpu_bfloat16"
+          - "test_compare_cpu__batch_norm_with_update_xpu_float16"
+          - "test_compare_cpu_nn_functional_huber_loss_xpu_bfloat16"
+          - "test_compare_cpu_nansum_xpu_bfloat16"
+          - "test_compare_cpu_nanmean_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_bilinear_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_bilinear_xpu_float16"
+          - "test_compare_cpu_nn_functional_interpolate_linear_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_linear_xpu_float16"
+          - "test_compare_cpu_nn_functional_interpolate_bicubic_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_bicubic_xpu_float16"
+          - "test_compare_cpu_nn_functional_interpolate_area_xpu_bfloat16"
+          - "test_compare_cpu_nn_functional_interpolate_area_xpu_float16"
+          - "test_compare_cpu_hypot_xpu_bfloat16"
+          - "test_compare_cpu_polar_xpu_bfloat16"
+          - "test_compare_cpu_sub_xpu_float16"
+          - "test_compare_cpu_kthvalue_xpu_bfloat16"
+          - "test_compare_cpu_kthvalue_xpu_int16"
+          - "test_compare_cpu_kthvalue_xpu_int32"
+          - "test_compare_cpu_kthvalue_xpu_int64"
+          - "test_compare_cpu_kthvalue_xpu_int8"
+          - "test_compare_cpu_kthvalue_xpu_uint8"
+          - "test_compare_cpu_median_xpu_int16"
+          - "test_compare_cpu_median_xpu_int32"
+          - "test_compare_cpu_median_xpu_int64"
+          - "test_compare_cpu_median_xpu_int8"
+          - "test_compare_cpu_median_xpu_uint8"
+          - "test_compare_cpu_nanmedian_xpu_int16"
+          - "test_compare_cpu_nanmedian_xpu_int32"
+          - "test_compare_cpu_nanmedian_xpu_int64"
+          - "test_compare_cpu_nanmedian_xpu_int8"
+          - "test_compare_cpu_nanmedian_xpu_uint8"
+          - "_compare_cpu_argsort_xpu_"
+          - "test_non_standard_bool_values_argsort_xpu_bool"
+          - "test_compare_cpu_native_layer_norm_xpu_bfloat16"
+          - "test_compare_cpu_native_layer_norm_xpu_float16"
+          - "test_compare_cpu_square_xpu_complex64"
+          - "test_compare_cpu_square_xpu_complex128"
+          - "test_operator_multinomial_xpu_float32"
+          - "test_view_replay_multinomial_xpu_float32test_compare_cpu_mode"
+          - "test_compare_cpu_nextafter_xpu_float16"
+          - "test_compare_cpu_xlogy_xpu_bfloat16"
+          - "test_compare_cpu_div_trunc_rounding_xpu_float16"
+          - "test_compare_cpu_div_floor_rounding_xpu_float16"
+          - "test_compare_cpu_div_floor_rounding_xpu_bfloat16"
+          - "test_compare_cpu_index_reduce_mean_xpu_bfloat16"
+          - "test_compare_cpu_index_reduce_mean_xpu_float16"
+          - "test_compare_cpu_index_reduce_prod_xpu_bfloat16"
+          - "test_compare_cpu_index_reduce_prod_xpu_float16"
+          - "test_backward_nn_functional_interpolate_trilinear_xpu_float32"
+          - "test_cow_input_nn_functional_interpolate_trilinear_xpu_float32"
+      test/regressions/test_fft_c2c_sycl_kernel.py: {}
+      test/regressions/test_fft_out.py: {}
+      test/regressions/test_fft_r2c_bf16.py: {}
+      test/regressions/test_linalg.py: {}
+      test/regressions/test_triangular_solve_sparse.py: {}
+  oneccl-xccl:
+    env:
+      BACKEND: "xccl"
+      USE_CCL_V2: "1"
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+      PYTEST_ADDOPTS: "-v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
+    pytorch:
+      test/distributed/test_c10d_logger.py:
+        allow_empty: true
+      test/distributed/test_c10d_functional_native.py:
+        allow_empty: true
+      test/distributed/test_functional_api.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_comm.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_mixed_precision.py:
+        allow_empty: true
+      test/distributed/_composable/fsdp/test_fully_shard_frozen.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_comm.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_comm_hooks.py:
+        allow_empty: true
+      test/distributed/fsdp/test_fsdp_exec_order.py:
+        allow_empty: true
+      test/distributed/pipelining/test_stage.py:
+        allow_empty: true
+      test/distributed/pipelining/test_schedule_multiproc.py:
+        allow_empty: true
+      test/distributed/pipelining/test_backward.py:
+        allow_empty: true
+      test/distributed/pipelining/test_microbatch.py:
+        allow_empty: true
+      test/distributed/tensor/parallel/test_tp_examples.py:
+        allow_empty: true
+      test/distributed/tensor/parallel/test_parallelize_api.py:
+        allow_empty: true
+      test/distributed/tensor/test_math_ops.py:
+        allow_empty: true
+      test/distributed/tensor/test_matrix_ops.py:
+        allow_empty: true
+      test/distributed/optim/test_zero_redundancy_optimizer.py:
+        allow_empty: true
+    xpu_ops:
+      test/xpu/distributed/test_c10d_ops_xccl.py:
+        allow_empty: true
+      test/xpu/distributed/test_c10d_xccl.py:
+        skip:
+          - "ProcessGroupXCCLTest::test_nan_assert_float64"
+          - "ProcessGroupXCCLTest::test_nan_assert_float16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e5m2"
+          - "ProcessGroupXCCLTest::test_nan_assert_float32"
+          - "ProcessGroupXCCLTest::test_nan_assert_bfloat16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e4m3fn"
+        allow_empty: true
+  pti-profiling:
+    env:
+      BACKEND: "xccl"
+      USE_CCL_V2: "1"
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+      PYTEST_ADDOPTS: "-s -v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
+    pytorch:
+      test/profiler/test_xpu_profiler.py: {}
+      test/profiler/test_xpu_scope_profiler.py: {}
+      test/profiler/test_execution_trace.py:
+        select:
+          - "TestExecutionTraceXPU"
+      test/profiler/test_memory_profiler.py:
+        select:
+          - "TestMemoryProfilerTimelineXPU"
+          - "TestMemoryProfilerE2E"
+      test/profiler/test_profiler_tree.py:
+        select:
+          - "TestProfilerTreeDeviceXPU"
+    xpu_ops:
+      test/profiling/test_issue_reproducers.py: {}
+      test/profiling/test_rn50_profiling.py: {}
+      test/profiling/test_profiler_correctness.py: {}
+      test/xpu/profiler/test_cpp_thread_xpu.py:
+        select:
+          - "CppThreadTestXPU"
+      test/xpu/profiler/test_profiler_use_cases.py: {}
+      test/xpu/profiler/test_profiler_xpu.py:
+        exclude:
+          - "test_source_multithreaded"
