@@ -1,0 +1,99 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Driver acceptance UT scope: exact deduplicated union of NEO (Compute Runtime UMD), IGC (Intel Graphics Compiler), and L0 (Level Zero Runtime).
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope driver
+groups:
+  neo-umd:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_xpu.py:
+        skip:
+          - "TestXpu::test_lazy_init"
+          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
+          - "TestXpu::test_wrong_xpu_fork"
+          - "TestXpu::test_xpu_pluggable_allocator"
+      test/inductor/test_memory_planning.py: {}
+      test/inductor/test_move_constructors_to_gpu.py: {}
+    xpu_ops:
+      test/xpu/test_tensor_creation_ops_xpu.py:
+        select:
+          - "TestTensorCreationXPU"
+          - "TestLikeTensorCreationXPU"
+          - "TestAsArrayXPU"
+      test/xpu/test_utils_xpu.py:
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/xpu/dynamo/test_streams_xpu.py: {}
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}
+      test/regressions/test_pin_memory.py: {}
+      test/regressions/test_record_stream.py: {}
+      test/regressions/test_copy.py: {}
+      test/regressions/test_copy_downcast_fp8.py: {}
+      test/regressions/test_transpose_alignment.py: {}
+      test/regressions/test_zero_xpu.py: {}
+      test/regressions/test_sleep.py: {}
+  igc-codegen:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_xpu_basic.py: {}
+      test/inductor/test_cudacodecache.py: {}
+      test/inductor/test_device_assert.py:
+        select:
+          - "TestTorchDeviceAssertTriggerAcceleratorXPU"
+      test/inductor/test_static_triton_launcher.py:
+        select:
+          - "TestStaticTritonCompileResultXPU"
+          - "TestFastLauncherXPU"
+      test/inductor/test_async_compile.py: {}
+      test/inductor/test_triton_kernels.py: {}
+      test/inductor/test_native_matmul.py:
+        filter: "TestNativeMatmulChoices or shape0 or shape5 or TestTritonDotReduction"
+      test/inductor/test_torchinductor.py:
+        select:
+          - "TritonCodeGenTests"
+          - "SweepInputsGPUTest"
+          - "PinMemoryTestsXPU"
+        skip:
+          - "TritonCodeGenTests::test_indirect_device_assert"
+      test/inductor/test_flex_decoding.py:
+        select:
+          - "TestFlexDecodingXPU"
+        filter: "test_built_in_score_mods or test_GQA_score_mod0 or test_gqa_block_m_fits_sparse_q_block"
+      test/inductor/test_max_autotune.py:
+        select:
+          - "TestPrologueFusion"
+      test/inductor/test_kernel_benchmark.py: {}
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "not float64 and not complex64 and not complex128"
+        skip:
+          - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
+    xpu_ops:
+      test/regressions/test_assert_async.py: {}
+      test/regressions/test_bessel.py: {}
+      test/regressions/test_maximum_minimum_signed_zero.py: {}
+  l0-runtime:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_dlpack.py:
+        select:
+          - "TestTorchDlPackDeviceXPU"
+      test/test_gpu_trace.py:
+        select:
+          - "TestGpuTraceDeviceXPU"
+      test/inductor/test_user_streams.py:
+        select:
+          - "TestUserStreamCompile"
+          - "TestAOTIUserStreams"
+    xpu_ops:
+      test/xpu/dynamo/test_cudagraphs_xpu.py: {}
+      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}

@@ -30,6 +30,10 @@ on:
         type: string
         default: ''
         description: Linux test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml (BMG)
+      test_scope:
+        type: string
+        default: ''
+        description: "Optional named test scope ('p0', 'p1', 'p2', 'p0,p1', 'full', or 'acceptance/<component>'). Applies to UT and E2E."
       ut:
         type: string
         default: ''
@@ -76,6 +80,7 @@ jobs:
       torch_xpu_ops: ${{ steps.scope.outputs.torch_xpu_ops }}
       triton: ${{ steps.scope.outputs.triton }}
       python: ${{ steps.scope.outputs.python }}
+      test_scope: ${{ steps.scope.outputs.test_scope }}
       ut: ${{ steps.scope.outputs.ut }}
       suite: ${{ steps.scope.outputs.suite }}
       scenario: ${{ steps.scope.outputs.scenario }}
@@ -108,7 +113,7 @@ jobs:
           IN_PYTORCH: ${{ inputs.pytorch }}
           IN_TORCH_XPU_OPS: ${{ inputs.torch_xpu_ops }}
           IN_TRITON: ${{ inputs.triton }}
-          IN_PYTHON: ${{ inputs.python }}
+          IN_TEST_SCOPE: ${{ inputs.test_scope }}
           IN_UT: ${{ inputs.ut }}
           IN_SUITE: ${{ inputs.suite }}
           IN_SCENARIO: ${{ inputs.scenario }}
@@ -116,6 +121,7 @@ jobs:
           # comma list -> JSON array, dropping empty and the given non-matrix entries
           to_json() { tr ',' '\n' <<< "$1" | { grep -vxE "${2:-}|" || true; } | jq -Rnc '[inputs]'; }
           has() { tr ',' '\n' <<< "$1" | grep -qx "$2" && echo true || echo false; }
+          test_scope=""
           if [ "${EVENT}" == "schedule" ]; then
             case "${SCHEDULE}" in
               "10 13 * * 0-4") test_type="build-nightly" ;;
@@ -143,8 +149,31 @@ jobs:
             pytorch="${IN_PYTORCH}"
             torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
             [[ "${pytorch}" == *_wheel ]] && test_type="wheel-ondemand" || test_type="build-ondemand"
-            ut="$(to_json "${IN_UT}" 'microbench|windows')"
-            suite="$(to_json "${IN_SUITE}")"
+            test_scope="${IN_TEST_SCOPE}"
+            if [ -n "${test_scope}" ] && [ -z "${IN_UT}" ]; then
+              if [[ "${test_scope}" == acceptance/* || "${test_scope}" == acceptance_* ]]; then
+                comp="${test_scope#acceptance/}"; comp="${comp#acceptance_}"
+                ut="$(to_json "acceptance_${comp}")"
+              elif [[ "${test_scope}" =~ ^(p0|p1|p2|p0,p1|full)$ ]]; then
+                ut="$(to_json "scope_${test_scope}:distributed,scope_${test_scope}:op_ut,scope_${test_scope}:basic,scope_${test_scope}:upstream_distributed,scope_${test_scope}:upstream_inductor,scope_${test_scope}:upstream_default")"
+              else
+                ut="$(to_json "acceptance_${test_scope}")"
+              fi
+            elif [ -n "${test_scope}" ] && [ -n "${IN_UT}" ]; then
+              scoped_uts=""
+              for item in $(tr ',' ' ' <<< "${IN_UT}"); do
+                [[ "${item}" == "microbench" || "${item}" == "windows" ]] && continue
+                scoped_uts="${scoped_uts:+${scoped_uts},}scope_${test_scope}:${item}"
+              done
+              ut="$(to_json "${scoped_uts}")"
+            else
+              ut="$(to_json "${IN_UT}" 'microbench|windows')"
+            fi
+            if [ -n "${test_scope}" ] && [ -z "${IN_SUITE}" ]; then
+              suite="$(to_json huggingface,timm_models,torchbench)"
+            else
+              suite="$(to_json "${IN_SUITE}")"
+            fi
             scenario="$(to_json "${IN_SCENARIO:-accuracy,performance}")"
             triton="${IN_TRITON}"; python="${IN_PYTHON}"
             run_microbench="$(has "${IN_UT}" microbench)"
@@ -155,6 +184,8 @@ jobs:
             echo "pytorch=${pytorch}"
             echo "torch_xpu_ops=${torch_xpu_ops}"
             echo "triton=${triton}"
+            echo "python=${python}"
+            echo "test_scope=${test_scope}"
             echo "python=${python}"
             echo "ut=${ut}"
             echo "suite=${suite}"
@@ -228,6 +259,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ matrix.suite }}
       scenario: ${{ matrix.scenario }}
+      test_scope: ${{ needs.config.outputs.test_scope }}
       dt: ${{ inputs.dt }}
       mode: ${{ inputs.mode }}
       model: ${{ inputs.model }}
