@@ -25,6 +25,11 @@ on:
         type: string
         default: ''
         description: 'oneDNN ref (commit/branch/tag) or `repo@ref`. Empty/`pinned` keeps pytorch default.'
+      sycltla:
+        required: false
+        type: string
+        default: ''
+        description: 'SYCLTLA ref (commit/branch/tag) or `repo@ref`. Empty/`pinned` keeps torch-xpu-ops default.'
       python:
         type: string
         default: ''
@@ -145,7 +150,8 @@ jobs:
             --pytorch-commit="${PYTORCH_COMMIT}" \
             --torch-xpu-ops-repo="${TORCH_XPU_OPS_REPO}" \
             --torch-xpu-ops-commit="${TORCH_XPU_OPS_COMMIT}" \
-            --onednn-commit='${{ inputs.onednn }}'
+            --onednn-commit='${{ inputs.onednn }}' \
+            --sycltla-commit='${{ inputs.sycltla }}'
       - name: Build Pytorch
         env:
           INSTALL_TEST: '1'
