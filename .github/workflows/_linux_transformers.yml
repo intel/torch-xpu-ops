@@ -321,7 +321,7 @@ jobs:
             du -sh ${{ env.HF_HOME }}
             rm -rf ${{ env.HF_HOME }}
           fi
-          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || echo 1000:1000)" /__w /github ./
+          chown -hR "$(stat -c '%u:%g' /__e 2>/dev/null || stat -c '%u:%g' /__w)" /__w /github ./
       - name: Upload reports
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
