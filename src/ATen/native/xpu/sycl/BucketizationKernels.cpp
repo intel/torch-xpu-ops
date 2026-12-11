@@ -12,7 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/BucketizationUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
@@ -153,7 +154,7 @@ void searchsorted_template(
   sycl_kernel_submit<searchsorted_kernel_impl<input_t, output_t>>(
       grng,
       tile_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       right,
       numel_in,

@@ -10,16 +10,16 @@
 
 #pragma once
 #include <ATen/native/TensorIterator.h>
-#include <comm/xpu_aten.h>
 
 namespace at::native::xpu {
 
 TORCH_XPU_API void flip_kernel(TensorIterator& iter, bool quantized);
 
-TORCH_XPU_API void roll_kernel(
-    const Tensor& input,
-    Tensor& output,
-    IntArrayRef shifts,
-    IntArrayRef dims);
+// Rolls `input` along `dims` into a new contiguous tensor in a single pass.
+// Returns an undefined tensor, without allocating, if the shape is not
+// supported (64-bit indexing, or more than 6 dims left after merging
+// unshifted neighbouring dims).
+TORCH_XPU_API Tensor
+roll_kernel(const Tensor& input, IntArrayRef shifts, IntArrayRef dims);
 
 } // namespace at::native::xpu

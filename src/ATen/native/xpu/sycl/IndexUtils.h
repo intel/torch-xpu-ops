@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include <ATen/ATen.h>
+#include <ATen/core/TensorBase.h>
 #include <vector>
 
 namespace at {

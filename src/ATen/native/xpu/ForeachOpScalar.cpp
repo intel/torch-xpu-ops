@@ -24,6 +24,7 @@
 #include <ATen/native/xpu/sycl/ForeachBinaryOpScalarKernels.h>
 #include <ATen/native/xpu/sycl/ForeachPointwiseOpScalarKernels.h>
 #include <ATen/native/xpu/sycl/ForeachTernaryOpScalarKernels.h>
+#include <ATen/ops/empty_like.h>
 
 namespace at {
 namespace native {
