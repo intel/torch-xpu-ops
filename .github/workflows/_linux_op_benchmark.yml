@@ -46,9 +46,9 @@ jobs:
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
+              --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-add=SYS_PTRACE
               -v /sys/devices:/sys/devices:rw
-              -e ZE_AFFINITY_MASK
+              -e ZE_AFFINITY_MASK -e NUM_GPUS
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -81,13 +81,16 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
+          # Runner user's uid differs per node; /__e is its read-only externals mount.
           owner=''
           for mount in /__e /__w "$GITHUB_WORKSPACE"; do
             candidate=$(stat -c '%u:%g' "$mount" 2>/dev/null) || continue
             owner=$candidate
             [[ $owner == 0:* ]] || break
           done
-          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
+          : "${owner:?Cannot determine runner owner}"
+          find /__w /github ./ -path /github/home/.cache -prune -o \
+            \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "$owner" {} +
       - name: Upload Inductor XPU OP benchmark Log
         if: always()
         uses: actions/upload-artifact@v7

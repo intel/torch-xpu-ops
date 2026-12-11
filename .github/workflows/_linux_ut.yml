@@ -62,7 +62,7 @@ jobs:
         - /opt/xpu-test/_cache:/github/home/.cache/:rw
       options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1
               --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
-              -e ZE_AFFINITY_MASK
+              -e ZE_AFFINITY_MASK -e NUM_GPUS
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -104,7 +104,9 @@ jobs:
             owner=$candidate
             [[ $owner == 0:* ]] || break
           done
-          chown -hR "${owner:?Cannot determine runner owner}" /__w /github ./
+          : "${owner:?Cannot determine runner owner}"
+          find /__w /github ./ -path /github/home/.cache -prune -o \
+            \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "$owner" {} +
 
   check:
     needs: test-in-container

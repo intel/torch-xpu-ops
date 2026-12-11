@@ -179,6 +179,7 @@ EOF
 
   mkdir -p /github/home
   chown "${ci_uid}:${ci_gid}" /github /github/home 2>/dev/null || true
+  command -v git >/dev/null 2>&1 && git config --system --add safe.directory '*' 2>/dev/null || true
   for shared_dir in /github/home/.cache /opt/_dataset; do
     if [ -d "${shared_dir}" ]; then
       chmod a+rwX "${shared_dir}" 2>/dev/null || true
@@ -206,7 +207,7 @@ source /etc/ci-runner-user.env
 
 for dir in "${GITHUB_WORKSPACE:-}" /__w/_temp /__w/_tool /github/home "${VENV_ROOT:-}"; do
   if [ -n "${dir}" ] && [ -d "${dir}" ]; then
-    find "${dir}" -xdev -user 0 -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
+    find "${dir}" -xdev -path /github/home/.cache -prune -o -user 0 -exec chown -h "${CI_UID}:${CI_GID}" {} + 2>/dev/null || true
   fi
 done
 
@@ -354,13 +355,17 @@ for line in subprocess.check_output(["lscpu", "--parse=CPU,NODE,CORE"], text=Tru
             seen.add((node, core))
             numa_cpus.setdefault(node, []).append(cpu)
 
-# Map Intel renderD* devices (Level Zero / ZE_AFFINITY_MASK order) -> NUMA node
-render_nodes = []
-for r in sorted(glob.glob("/sys/class/drm/renderD*"), key=lambda s: int(s.rsplit("renderD", 1)[1])):
-    vid_f = os.path.join(r, "device", "vendor")
-    numa_f = os.path.join(r, "device", "numa_node")
+# Map bound discrete Intel renderD* devices (PCI BDF order == ZE_AFFINITY_MASK order) -> NUMA node
+render_records = []
+for r in glob.glob("/sys/class/drm/renderD*"):
+    dev_dir = os.path.realpath(os.path.join(r, "device"))
+    bdf = os.path.basename(dev_dir).lower()
+    if bdf == "0000:00:02.0" or not os.path.exists(os.path.join(dev_dir, "driver")):
+        continue
+    vid_f = os.path.join(dev_dir, "vendor")
+    numa_f = os.path.join(dev_dir, "numa_node")
     try:
-        if open(vid_f).read().strip() != "0x8086":
+        if open(vid_f).read().strip().lower() != "0x8086":
             continue
     except OSError:
         continue
@@ -368,9 +373,19 @@ for r in sorted(glob.glob("/sys/class/drm/renderD*"), key=lambda s: int(s.rsplit
         numa = int(open(numa_f).read().strip())
     except (OSError, ValueError):
         numa = -1
-    render_nodes.append(numa)
+    render_records.append((bdf, numa))
 
-if not numa_cpus or len(render_nodes) < max(gpu_ids) + 1 or any(render_nodes[g] not in numa_cpus for g in gpu_ids):
+render_nodes = [numa for _, numa in sorted(render_records)]
+total_slots = max(gpu_ids) + 1
+if not numa_cpus or not render_nodes:
+    raise SystemExit(1)
+if total_slots <= len(render_nodes):
+    tiles_per_card = 1
+elif total_slots % len(render_nodes) == 0:
+    tiles_per_card = total_slots // len(render_nodes)
+else:
+    raise SystemExit(1)
+if any(render_nodes[g // tiles_per_card] not in numa_cpus for g in gpu_ids):
     raise SystemExit(1)
 
 def to_range(cores: list[int]) -> str:
@@ -388,7 +403,7 @@ def to_range(cores: list[int]) -> str:
 
 by_numa: dict[int, list[int]] = {}
 for g in gpu_ids:
-    by_numa.setdefault(render_nodes[g], []).append(g)
+    by_numa.setdefault(render_nodes[g // tiles_per_card], []).append(g)
 
 assigned: dict[int, tuple[int, str, int]] = {}
 for numa, g_on_node in by_numa.items():
