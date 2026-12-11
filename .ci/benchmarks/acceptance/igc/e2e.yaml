@@ -1,0 +1,98 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: igc (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 110
+# Run with: python .ci/benchmarks/run_scope.py --test-scope igc --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 55 (31 inference, 24 training).
+models:
+  torchbench:
+    inference:  # 16 models
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - demucs
+    - dlrm
+    - llama
+    - maml_omniglot
+    - moondream
+    - nanogpt
+    - pyhpc_turbulent_kinetic_energy
+    - pytorch_unet
+    - resnet50
+    - sam
+    - speech_transformer
+    - torch_multimodal_clip
+    - tts_angular
+    - yolov3
+    training:  # 12 models
+    - basic_gnn_edgecnn
+    - BERT_pytorch
+    - demucs
+    - dlrm
+    - maml_omniglot
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - speech_transformer
+    - torch_multimodal_clip
+    - tts_angular
+    - yolov3
+  timm_models:
+    inference:  # 6 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - vit_base_patch14_dinov2.lvd142m
+    training:  # 6 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - vit_base_patch14_dinov2.lvd142m
+  huggingface:
+    inference:  # 9 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GoogleFnet
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel
+    training:  # 6 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GoogleFnet
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel

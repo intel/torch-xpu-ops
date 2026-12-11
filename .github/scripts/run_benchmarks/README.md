@@ -6,7 +6,7 @@ It is copied into the PyTorch checkout as `run_e2e` and executed from there (`py
 
 ## Design goals
 
-- **One runner, many tiers.** Test scope lives in data (tier YAML files), not in code. Adding or removing models means editing `.ci/benchmarks/<tier>/config.yaml`.
+- **One runner, many scopes.** Test scope lives in data (`e2e.yaml` files), not in code. Adding or removing models means editing `.ci/benchmarks/<scope>/e2e.yaml`.
 - **Saturate devices.** Each GPU (or NUMA-bound CPU slice) gets one worker thread that pulls tasks from a shared queue, so a slow task does not idle the other devices.
 - **Never hang the pipeline.** Each task is a subprocess with a wall-clock timeout, a GPU/host memory watchdog, and output-pattern kill rules. A failed task is recorded as a row and the run continues.
 - **Uniform results.** Every task, regardless of suite, produces a CSV row with the same prefix columns, so results can be merged into per-scenario summaries.
@@ -38,7 +38,7 @@ It is copied into the PyTorch checkout as `run_e2e` and executed from there (`py
 
 ### Task sources
 
-- **Tier YAML** (`.yaml`/`.yml`): a file such as [p0/config.yaml](../../../.ci/benchmarks/p0/config.yaml) declares `models` (per suite and mode) at the top level. Each `configs` entry (any name; `null` or `{}` is allowed) sets `mode`, `dtype` (string or list), `backends`, `suite`, and `scenario`, and may override `models` (same shape as the top-level `models`); omitted keys inherit from the top level, and if no mode is set anywhere, both modes are used. Combinations (suite, mode, dtype) not claimed by any entry come from the top-level config. CLI `--suite/--dt/--mode/--scenario` act as filters on top.
+- **Scope YAML** (`.yaml`/`.yml`): a file such as [p0/e2e.yaml](../../../.ci/benchmarks/p0/e2e.yaml) declares `models` (per suite and mode) at the top level. Each `configs` entry (any name; `null` or `{}` is allowed) sets `mode`, `dtype` (string or list), `backends`, `suite`, and `scenario`, and may override `models` (same shape as the top-level `models`); omitted keys inherit from the top level, and if no mode is set anywhere, both modes are used. Combinations (suite, mode, dtype) not claimed by any entry come from the top-level config. CLI `--suite/--dt/--mode/--scenario` act as filters on top.
 - **CSV**: header-named columns (`suite, dtype, mode, model[, scenario, backend, quant]`), so output summary CSVs work as-is. Missing `scenario` is derived from `result` (numeric means performance).
 - **TXT**: `suite dtype mode model result` per row, separated by commas or spaces; header row optional. Numeric `result` means performance, otherwise accuracy.
 - The `backend` column wins when present; otherwise `--backend` applies.
@@ -88,23 +88,24 @@ inductor_log/<label>/summary_accuracy.csv
 inductor_log/<label>/summary_performance.csv
 ```
 
-- `<label>` is the task file name (the parent folder for `config.yaml`) when more than one task file is given, and empty otherwise.
+- `<label>` is the task file name (the parent folder for `e2e.yaml`) when more than one task file is given, and empty otherwise.
 - `<backend>` is added only for non-default backends, and `<quant>` only for pt2e int8 performance. The default layout is unchanged.
 - Summary files merge rows by their `scenario` column. Their header is the union of columns seen.
 
 ## Usage
 
-Run from the PyTorch checkout, with `run_benchmarks/` copied to `./run_e2e` (CI does this with rsync):
+Run via `.ci/benchmarks/run_scope.py` or directly from the PyTorch checkout with `run_benchmarks/` staged at `./run_e2e`:
 
 ```bash
-# Tier scope (one or more files, run sequentially)
-python -m run_e2e --task-file ./benchmarks/dynamo/p0/config.yaml
-python -m run_e2e --task-file ./benchmarks/dynamo/p0/config.yaml,./benchmarks/dynamo/p1/config.yaml
+# Named scope (tier or component acceptance)
+python -m run_e2e --test-scope p0
+python -m run_e2e --test-scope p0,p1
+python -m run_e2e --test-scope onednn
 
-# Tier scope narrowed by filters
-python -m run_e2e --task-file ./benchmarks/dynamo/p0/config.yaml --suite huggingface --dtype float32 --mode inference
+# Scope narrowed by filters
+python -m run_e2e --test-scope p0 --suite huggingface --dtype bfloat16 --mode inference
 
-# Explicit filters without a task file
+# Explicit filters without a scope file
 python -m run_e2e --suite huggingface --dt bfloat16 --mode inference --scenario performance
 
 # Only some models
@@ -117,15 +118,16 @@ python -m run_e2e --task-file tasks.csv --backend cpp_wrapper
 python -m run_e2e --suite pt2e --scenario accuracy --dataset-dir /path/to/imagenet
 
 # CPU, 8 cores per worker instance
-python -m run_e2e --device cpu --cores-per-instance 8 --task-file ./benchmarks/dynamo/p0/config.yaml
+python -m run_e2e --device cpu --cores-per-instance 8 --test-scope p0
 ```
 
 ### Options
 
 | Option | Meaning |
 | --- | --- |
-| `--suite`, `--dt`/`--dtype`, `--mode`, `--scenario` | Comma/space-separated filters. Empty means all. With `--task-file` they filter the file. |
-| `--task-file` | Comma-separated tier YAML or CSV/TXT sources, run one after another. |
+| `--test-scope` | Named scope(s): `p0`, `p1`, `p2`, `full`, `<component>`, or `acceptance/<component>`. |
+| `--suite`, `--dt`/`--dtype`, `--mode`, `--scenario` | Comma/space-separated filters. Empty means all. With `--test-scope`/`--task-file` they filter the scope. |
+| `--task-file` | Comma-separated `e2e.yaml` or CSV/TXT sources, run one after another. |
 | `--model-only` | Model names, a CSV with a `<suite> <mode>` column, or tier YAML files. |
 | `--backend` | Inductor backend for CSV/TXT sources and filter runs. |
 | `--device` | `xpu` (default), `cuda`, or `cpu`. |
@@ -144,10 +146,11 @@ python -m run_e2e --device cpu --cores-per-instance 8 --task-file ./benchmarks/d
 
 ## CI integration
 
-[linux-e2etest/action.yml](../../actions/linux-e2etest/action.yml) maps the `test_scope` input to task files:
+[linux-e2etest/action.yml](../../actions/linux-e2etest/action.yml) delegates `--test-scope` to [run_scope.py](../../../.ci/benchmarks/run_scope.py):
 
-- `p0`, `p1`, `p2` map to `./benchmarks/dynamo/<tier>/config.yaml`.
-- `full` maps to p0, p1, and p2 in that order.
+- `p0`, `p1`, `p2` map to `./benchmarks/dynamo/<tier>/e2e.yaml`.
+- `<component>` or `acceptance/<component>` maps to `./benchmarks/dynamo/acceptance/<component>/e2e.yaml`.
+- `full` maps to `p0`, `p1`, and `p2` in that order.
 - Its `suite`, `dt`, `mode`, and `scenario` inputs are passed as filters.
 - `MODEL_ONLY_NAME`, when set, is passed as `--model-only` and filters the test scope to those models.
 
