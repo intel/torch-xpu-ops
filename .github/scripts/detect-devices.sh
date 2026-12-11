@@ -102,26 +102,37 @@ EOF
     return 0
   fi
 
-  if [[ "${RUNNER_UID:-}" =~ ^[0-9]+$ ]] && (( RUNNER_UID > 0 )) &&
-     [[ "${RUNNER_GID:-}" =~ ^[0-9]+$ ]] && (( RUNNER_GID > 0 )); then
-    owner="${RUNNER_UID}:${RUNNER_GID}"
-  else
-    for ref in /__e "${GITHUB_WORKSPACE:-}"; do
-      if [ -n "${ref}" ] && [ -e "${ref}" ]; then
-        cand="$(stat -c '%u:%g' "${ref}" 2>/dev/null || true)"
-        if [ -n "${cand}" ] && [ "${cand}" != "0:0" ]; then
-          owner="${cand}"
-          break
-        fi
+  # The test user must have the host runner user's UID/GID, so files it writes to the
+  # bind mounts stay owned by that user. The runner's own bind mounts carry its owner.
+  for ref in /__e /__w "${GITHUB_WORKSPACE:-}"; do
+    if [ -n "${ref}" ] && [ -e "${ref}" ]; then
+      cand="$(stat -c '%u:%g' "${ref}" 2>/dev/null || true)"
+      if [[ "${cand}" =~ ^[0-9]+:[0-9]+$ ]]; then
+        owner="${cand}"
+        if (( ${cand%%:*} != 0 )); then break; fi
       fi
-    done
+    fi
+  done
+  if [ -z "${owner}" ]; then
+    log "[Error] Cannot read the host runner UID/GID from /__e, /__w or GITHUB_WORKSPACE"
+    exit 1
   fi
-  owner="${owner:-1000:1000}"
-
   ci_uid="${owner%%:*}"
   ci_gid="${owner##*:}"
-  if [[ ! "${ci_uid}" =~ ^[0-9]+$ ]] || (( ci_uid == 0 )); then ci_uid=1000; fi
-  if [[ ! "${ci_gid}" =~ ^[0-9]+$ ]] || (( ci_gid == 0 )); then ci_gid=1000; fi
+
+  # The host runner itself runs as root: keep root so ownership still matches the host.
+  if (( ci_uid == 0 )); then
+    cat > "${bin_dir}/ci-as-user" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+    chmod 0755 "${bin_dir}/ci-as-user"
+    emit_var RUNNER_USER root
+    emit_var RUNNER_UID 0
+    emit_var RUNNER_GID "${ci_gid}"
+    printf 'root (0:%s, same as host runner)' "${ci_gid}"
+    return 0
+  fi
 
   wanted_name="${RUNNER_USER:-ciuser}"
   if ! [[ "${wanted_name}" =~ ^[a-z_][a-z0-9_-]*$ ]] || [ "${wanted_name}" = "root" ]; then
