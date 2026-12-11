@@ -13,6 +13,7 @@ from .tasks import (
     load_tasks_from_file,
     load_tasks_from_scope,
     parse_string_list,
+    resolve_e2e_scope_files,
 )
 from .workers import (
     generate_cpu_workers,
@@ -59,8 +60,11 @@ def main() -> None:
     parser.add_argument("--backend", default="default", choices=sorted(config.VALID_BACKENDS),
                         help="Inductor backend variant (default, dynamic, cpp_wrapper, freezing, "
                              "aot_inductor, inductor_deterministic_perf). Applies to inductor suites only.")
+    parser.add_argument("--test-scope", default=None,
+                        help="Named scope(s) to run (p0, p1, p2, full, <component>, or acceptance/<component>). "
+                             "Resolves benchmarks/dynamo/<scope>/e2e.yaml; comma-separated values run one by one.")
     parser.add_argument("--task-file", default=None,
-                        help="Comma-separated task sources, run one by one. A tier config .yaml uses its own "
+                        help="Comma-separated task sources, run one by one. A scope e2e.yaml uses its own "
                              "backends/group/scenarios/models (CLI --suite/--dt/--mode/--scenario filter it); "
                              ".csv/.txt holds task rows and uses --backend. --model-only filters the result.")
     parser.add_argument("--cores-per-instance", type=int, default=None,
@@ -93,12 +97,19 @@ def main() -> None:
     is_cpu = args.device == "cpu"
     num_gpus = get_num_gpus(required=not is_cpu)
 
-    if not Path("benchmarks/dynamo").is_dir() and not args.task_file:
+    if not Path("benchmarks/dynamo").is_dir() and not args.task_file and not args.test_scope:
         requested = parse_string_list(args.suite)
         if not requested or set(requested) != {"pt2e"}:
             sys.exit("ERROR: benchmarks/dynamo directory not found. Are you in the pytorch directory?")
 
-    task_files = [p.strip() for p in args.task_file.split(",") if p.strip()] if args.task_file else []
+    task_files: list[str] = []
+    if args.test_scope:
+        try:
+            task_files.extend(resolve_e2e_scope_files(args.test_scope))
+        except (ValueError, FileNotFoundError) as exc:
+            sys.exit(f"ERROR: {exc}")
+    if args.task_file:
+        task_files.extend(p.strip() for p in args.task_file.split(",") if p.strip())
 
     if task_files:
         runs = []
@@ -115,7 +126,7 @@ def main() -> None:
                 sys.exit(f"No valid tasks found in {path}.")
             label = None
             if len(task_files) > 1:
-                label = Path(path).parent.name if Path(path).stem == "config" else Path(path).stem
+                label = Path(path).parent.name if Path(path).stem in ("e2e", "config") else Path(path).stem
             runs.append((label, tasks))
         all_tasks = [t for _, ts in runs for t in ts]
         suites = sorted({t.suite for t in all_tasks})
