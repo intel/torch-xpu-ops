@@ -18,6 +18,7 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/native/xpu/sycl/ReduceOuterSplitK.h>
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
@@ -1251,6 +1252,10 @@ inline void gpu_reduce_kernel(
       !(is_inp_out_type_half_or_chalf || is_inp_out_type_bfloat16);
 
   bool can_use_32bit_indexing = iter.can_use_32bit_indexing();
+  if (detail::try_outer_splitk_reduce<scalar_t, out_scalar_t>(
+          iter, ops, static_cast<arg_t>(ident), can_use_32bit_indexing)) {
+    return;
+  }
   std::unique_ptr<AccumulationBuffer> owned_buf_ptr;
 
   // The acc_buf_ptr is a shared pointer. It is create at the first entrance
