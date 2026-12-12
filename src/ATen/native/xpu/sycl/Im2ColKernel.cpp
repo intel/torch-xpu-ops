@@ -781,10 +781,9 @@ bool try_im2col_fast_path(
 
   // Select channel-block count by maximizing dimensionless effective
   // occupancy with a small relative per-tile synchronization penalty
-  // (kTileSyncFrac of a full-budget tile). This favors larger tiles (fewer
-  // barriers) when occupancy is already high while splitting channels when
-  // doing so meaningfully improves wave utilization, without relying on
-  // device-specific bandwidth or latency constants.
+  // (kTileSyncFrac = 3% of a full-budget tile, chosen so splitting only
+  // happens when wave/padding utilization improves meaningfully; validated
+  // on Arc Pro B60 without device-specific bandwidth or latency constants).
   constexpr double kTileSyncFrac = 0.03;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
   const double tile_sync_penalty =
@@ -876,10 +875,10 @@ bool try_im2col_fast_path(
       static_cast<int>((wg_size * vec_elems) / plane_size);
   params.plane_step_pixels =
       static_cast<int>((wg_size * vec_elems) % plane_size);
-  const int64_t loads_per_item =
-      (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size;
-  if (loader != LoaderKind::kGenericStrided && loads_per_item > kMaxVecLoads) {
-    return false;
+  if (loader != LoaderKind::kGenericStrided) {
+    const int64_t loads_per_item =
+        (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size;
+    TORCH_INTERNAL_ASSERT(loads_per_item <= kMaxVecLoads);
   }
 
   const int64_t num_groups = std::min(total_tiles, max_resident_wgs);
@@ -889,7 +888,10 @@ bool try_im2col_fast_path(
   auto dispatch_for_elem_bytes = [&](auto elem_tag) -> bool {
     constexpr int kE = decltype(elem_tag)::value;
     if (loader == LoaderKind::kChannelsLastVec) {
-      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, kMaxVecLoads>(
+      return launch_im2col_tiled<
+          kE,
+          LoaderKind::kChannelsLastVec,
+          kMaxVecLoads>(
           in_ptr,
           out_ptr,
           params,

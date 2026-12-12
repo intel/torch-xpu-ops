@@ -92,11 +92,13 @@ class TestIm2Col(TestCase):
                 self._assert_im2col_matches_cpu(x, k, d, p, s)
 
     def test_im2col_persistent_multitile_and_prefetch(self):
-        # Ensure T = N * nblk >> conc across both B60 (conc=80/40) and PVC
-        # (conc=256/128, up to 512/256 on 2-tile), exercising the persistent
-        # multi-tile loop (t += G), next-tile prefetch issue(nxt, ...), and
-        # SLM reuse when a partial last channel block (cbv < CB) follows full
-        # tiles on the same work-group.
+        # Ensure total_tiles = N * tiles_per_image >> max_resident_wgs across
+        # both B60 (max_resident_wgs=80/40) and PVC (max_resident_wgs=256/128,
+        # up to 512/256 on 2-tile), exercising the persistent multi-tile loop
+        # (tile_idx += num_groups), next-tile prefetch_tile_to_regs, and SLM
+        # reuse when a partial last channel block
+        # (valid_channels < channels_per_tile) follows full tiles on the same
+        # work-group.
         persistent_cases = [
             # WG=256 persistent multi-tile (channels-last, contiguous, generic strided)
             (
@@ -126,8 +128,9 @@ class TestIm2Col(TestCase):
                 (1, 1),
                 (torch.float16,),
             ),
-            # WG=256 persistent multi-tile with partial last channel block (cbv < CB):
-            # prime C=23 (contiguous) and C=88 with CB=48/24 (channels-last)
+            # WG=256 persistent multi-tile with partial last channel block
+            # (valid_channels < channels_per_tile): prime C=23 (contiguous) and
+            # C=88 with channels_per_tile=48/24 (channels-last)
             (
                 (320, 23, 28, 28),
                 "contig",
@@ -179,9 +182,35 @@ class TestIm2Col(TestCase):
         x_small = torch.randn((2, 4, 2, 2), dtype=torch.float16)
         self._assert_im2col_matches_cpu(x_small, (1, 1), (1, 1), (0, 0), (1, 1))
 
-        # Large spatial plane exceeding int16 offset / SLM budget -> per-image fallback
+        # Large spatial plane exceeding uint16 offset / SLM budget -> per-image fallback
         x_large = torch.randn((1, 4, 200, 200), dtype=torch.float32)
         self._assert_im2col_matches_cpu(x_large, (3, 3), (1, 1), (1, 1), (2, 2))
+
+        # Input views whose data_ptr is not 16-byte aligned (odd storage offset):
+        # forces channels-last and plane-contiguous inputs onto kGenericStrided.
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            n, c, h, w = 4, 16, 16, 16
+            raw = torch.randn(1 + n * c * h * w, dtype=dtype, device="xpu")
+            x_cl_unaligned = raw[1:].view(n, h, w, c).permute(0, 3, 1, 2)
+            x_contig_unaligned = raw[1:].view(n, c, h, w)
+            for x_unaligned in (x_cl_unaligned, x_contig_unaligned):
+                self.assertNotEqual(x_unaligned.data_ptr() % 16, 0)
+                out = F.unfold(
+                    x_unaligned,
+                    kernel_size=(3, 3),
+                    dilation=(1, 1),
+                    padding=(1, 1),
+                    stride=(2, 2),
+                )
+                ref = F.unfold(
+                    x_unaligned.cpu(),
+                    kernel_size=(3, 3),
+                    dilation=(1, 1),
+                    padding=(1, 1),
+                    stride=(2, 2),
+                )
+                torch.xpu.synchronize()
+                self.assertEqual(out.cpu(), ref)
 
         # Misaligned output buffer -> per-image fallback
         x_in = torch.randn((1, 8, 8, 8), dtype=torch.float32, device="xpu")
