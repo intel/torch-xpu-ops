@@ -36,6 +36,7 @@ jobs:
     outputs:
       runner_ut: ${{ steps.ci-config.outputs.ut }}
       image_ut: ${{ steps.ci-config.outputs.ut_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
       gcc: ${{ steps.ci-config.outputs.gcc }}
     steps:
       - name: Checkout torch-xpu-ops
@@ -194,6 +195,7 @@ jobs:
       category: dpclang
       runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ github.base_ref || github.ref_name }}
       torch_xpu_ops: ${{ github.sha }}
       ut: ${{ matrix.ut_name }}

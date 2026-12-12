@@ -50,12 +50,15 @@ EOF
 require_command() {
   local cmd="$1"
   local package="$2"
-  local sudo=""
-  command -v "$cmd" >/dev/null 2>&1 && return 0
-  # containers such as OMIX run as root without sudo
-  [ "$(id -u)" -eq 0 ] || sudo="sudo -E"
-  ${sudo} apt-get update -qq
-  ${sudo} apt-get install -y -qq "${package}"
+  if command -v "$cmd" >/dev/null 2>&1; then
+    return 0
+  fi
+  local sudo_prefix=()
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo_prefix=(sudo -E)
+  fi
+  "${sudo_prefix[@]}" apt-get update -qq
+  "${sudo_prefix[@]}" apt-get install -y -qq "${package}"
   if ! command -v "$cmd" >/dev/null 2>&1; then
     log "[Error] Missing required command: ${cmd}"
     exit 1
@@ -136,6 +139,17 @@ detect_device_info() {
   DETECTED_DEVICE_NAMES="${joined_names}"
 }
 
+# Tiles per card from the lspci name, e.g. "Ponte Vecchio XT (2 Tile)"; 1 when not stated.
+detect_tiles_per_card() {
+  local device_rows="$1"
+
+  if [[ "${device_rows}" =~ \(([0-9]+)[[:space:]]Tile\) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '1'
+  fi
+}
+
 detect_available_gpu_ids() {
   local total_count="$1"
   local gpu_ids=()
@@ -172,11 +186,12 @@ count_csv_items() {
 compute_gpu_cpu_ranges() {
   local gpu_list="$1"
   local cpus_per_gpu="$2"
-  python3 - "${gpu_list}" "${cpus_per_gpu}" <<'PY' 2>/dev/null || true
+  python3 - "${gpu_list}" "${cpus_per_gpu}" "${TILES_PER_CARD:-1}" <<'PY' 2>/dev/null || true
 import glob, os, subprocess, sys
 
 gpu_ids = [int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()]
 cpus_per_gpu = max(1, int(sys.argv[2]))
+tiles_per_card = max(1, int(sys.argv[3]))
 if not gpu_ids:
     raise SystemExit(0)
 
@@ -193,13 +208,17 @@ for line in subprocess.check_output(["lscpu", "--parse=CPU,NODE,CORE"], text=Tru
             seen.add((node, core))
             numa_cpus.setdefault(node, []).append(cpu)
 
-# Map Intel renderD* devices (Level Zero / ZE_AFFINITY_MASK order) -> NUMA node
-render_nodes = []
-for r in sorted(glob.glob("/sys/class/drm/renderD*"), key=lambda s: int(s.rsplit("renderD", 1)[1])):
-    vid_f = os.path.join(r, "device", "vendor")
-    numa_f = os.path.join(r, "device", "numa_node")
+# Map bound discrete Intel renderD* devices (PCI BDF order == ZE_AFFINITY_MASK order) -> NUMA node
+render_records = []
+for r in glob.glob("/sys/class/drm/renderD*"):
+    dev_dir = os.path.realpath(os.path.join(r, "device"))
+    bdf = os.path.basename(dev_dir).lower()
+    if bdf == "0000:00:02.0" or not os.path.exists(os.path.join(dev_dir, "driver")):
+        continue
+    vid_f = os.path.join(dev_dir, "vendor")
+    numa_f = os.path.join(dev_dir, "numa_node")
     try:
-        if open(vid_f).read().strip() != "0x8086":
+        if open(vid_f).read().strip().lower() != "0x8086":
             continue
     except OSError:
         continue
@@ -207,9 +226,12 @@ for r in sorted(glob.glob("/sys/class/drm/renderD*"), key=lambda s: int(s.rsplit
         numa = int(open(numa_f).read().strip())
     except (OSError, ValueError):
         numa = -1
-    render_nodes.append(numa)
+    render_records.append((bdf, numa))
 
-if not numa_cpus or len(render_nodes) < max(gpu_ids) + 1 or any(render_nodes[g] not in numa_cpus for g in gpu_ids):
+render_nodes = [numa for _, numa in sorted(render_records)]
+if not numa_cpus or not render_nodes or max(gpu_ids) >= len(render_nodes) * tiles_per_card:
+    raise SystemExit(1)
+if any(render_nodes[g // tiles_per_card] not in numa_cpus for g in gpu_ids):
     raise SystemExit(1)
 
 def to_range(cores: list[int]) -> str:
@@ -227,7 +249,7 @@ def to_range(cores: list[int]) -> str:
 
 by_numa: dict[int, list[int]] = {}
 for g in gpu_ids:
-    by_numa.setdefault(render_nodes[g], []).append(g)
+    by_numa.setdefault(render_nodes[g // tiles_per_card], []).append(g)
 
 assigned: dict[int, tuple[int, str, int]] = {}
 for numa, g_on_node in by_numa.items():
@@ -394,6 +416,7 @@ main() {
   cpu_count="$(detect_cpu_count)"
   device_rows="$(get_device_rows)"
   detect_device_info "${device_rows}"
+  TILES_PER_CARD="$(detect_tiles_per_card "${device_rows}")"
   total_xpu_count="${DETECTED_GPU_COUNT}"
   device_names="${DETECTED_DEVICE_NAMES}"
   ze_affinity_mask="$(detect_available_gpu_ids "${total_xpu_count}")"

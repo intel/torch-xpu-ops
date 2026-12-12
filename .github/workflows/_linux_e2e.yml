@@ -11,6 +11,10 @@ on:
         required: true
         type: string
         description: Test container image, the `<type>_image` output of .github/actions/ci-config
+      container_options:
+        required: true
+        type: string
+        description: Test container docker options, the `container_options[_sysfs]` output of .github/actions/ci-config
       test_type:
         type: string
         default: "build-cicd"
@@ -79,9 +83,7 @@ jobs:
         - /opt/xpu-test/_dataset:/opt/_dataset/:rw
         - /etc/hostname:/host/etc/hostname:ro
         - /etc/os-release:/host/etc/os-release:ro
-      options: --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_ADMIN --shm-size=8g --privileged
-              -e ZE_AFFINITY_MASK
+      options: ${{ inputs.container_options }}
       env:
         MODEL_ONLY_NAME: ${{ inputs.model }}
         E2E_CONTAINER_IMAGE: ${{ inputs.image }}
@@ -204,8 +206,7 @@ jobs:
         if: ${{ always() }}
         run: |
           bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
-          chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+          bash ${{ github.workspace }}/.github/scripts/container-user.sh restore
       - name: Upload Inductor XPU E2E Data
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
