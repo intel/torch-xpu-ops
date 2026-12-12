@@ -37,7 +37,7 @@ on:
       suite:
         type: string
         default: ''
-        description: Dynamo benchmarks test suite. 'huggingface,timm_models,torchbench'. Delimiter is comma
+        description: Dynamo benchmarks test suite. 'huggingface,timm_models,torchbench,key_models'. Delimiter is comma
       dt:
         type: string
         default: ''
@@ -135,7 +135,7 @@ jobs:
               ut_list+=",upstream_distributed,upstream_inductor,upstream_default"
             fi
             ut="$(to_json "${ut_list}")"
-            suite="$(to_json huggingface,timm_models,torchbench)"
+            suite="$(to_json huggingface,timm_models,torchbench,key_models)"
             scenario="$(to_json accuracy,performance)"
             triton=""; python=""
             run_microbench=false; run_windows=true
