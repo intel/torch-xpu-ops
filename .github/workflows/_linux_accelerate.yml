@@ -8,7 +8,9 @@ on:
     branches:
       - main
     paths:
-      - '.github/scripts/parse-junitxml.py'
+      - '.github/scripts/hub_api_cache.py'
+      - '.github/scripts/patch-datasets-videoreader.sh'
+      - '.github/scripts/ut_results.py'
       - '.github/actions/print-environment/action.yml'
       - '.github/workflows/_linux_accelerate.yml'
   workflow_dispatch:
@@ -17,7 +19,7 @@ on:
         required: false
         type: string
         default: 'nightly'
-        description: Pytorch branch/commit
+        description: PyTorch nightly wheel version (e.g. 2.16.0.dev20261130), or 'nightly' for the latest
       python:
         required: false
         type: string
@@ -31,12 +33,12 @@ on:
       accelerate:
         required: false
         type: string
-        default: 'v1.6.0'
+        default: 'v1.16.0'
         description: Accelerate version
       transformers:
         required: false
         type: string
-        default: 'v4.51.3'
+        default: 'v5.27.0'
         description: Transformers version
 
 permissions: read-all
@@ -86,16 +88,18 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }}
       options: --device=/dev/dri
               --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
+              --ulimit nofile=65536:65536
               -e ZE_AFFINITY_MASK
       env:
         WORK_DIR: 'accelerate'
         PYTORCH_DEBUG_XPU_FALLBACK: 1
         HF_HUB_ETAG_TIMEOUT: 120
         HF_HUB_DOWNLOAD_TIMEOUT: 120
-        PARSE_JUNIT: ${{ github.workspace }}/.github/scripts/parse-junitxml.py
+        HF_HUB_DISABLE_XET: '1'
     env:
-      accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.6.0' }}
-      transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
+      accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.16.0' }}
+      transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v5.27.0' }}
+      PYTORCH_VERSION: ${{ inputs.pytorch }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -119,16 +123,23 @@ jobs:
       - name: Install pytorch and deps
         run: |
           uv pip install junitparser
-          uv pip install transformers==${{ env.transformers }}
-          uv pip install torch torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/nightly/xpu
+          torch_spec=torch
+          if [ -n "${PYTORCH_VERSION}" ] && [ "${PYTORCH_VERSION}" != "nightly" ]; then
+            torch_spec="torch==${PYTORCH_VERSION}"
+          fi
+          uv pip install "${torch_spec}" torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/nightly/xpu
       - name: Prepare Accelerate
         run: |
           cd $WORK_DIR
-          uv pip install -e .
-          uv pip install -e ".[testing]"
+          uv pip install \
+            transformers==${{ env.transformers }} \
+            -e . \
+            -e ".[testing]"
+          bash ${{ github.workspace }}/.github/scripts/patch-datasets-videoreader.sh
           rm -rf tests_log && mkdir -p tests_log
           rm -rf reports
           cp ${{ github.workspace }}/.github/scripts/spec.py ./
+          cp ${{ github.workspace }}/.github/scripts/hub_api_cache.py ./
       - name: Report installed versions
         run: |
           echo "pip installed packages:"
@@ -143,7 +154,7 @@ jobs:
           fi
       - name: Sanity check installed packages
         run: |
-          # Use latest pytest
+          # pytest 8.0.0 + xdist cannot send pytest-subtests' PosixPath kwargs (test_config_compatibility DumpError)
           uv pip install -U pytest pytest-timeout pytest-xdist
           # These checks are to exit earlier if for any reason torch
           # packages were reinstalled back to CUDA versions (not expected).
@@ -162,27 +173,30 @@ jobs:
           #   to not root caused environment configuration issue
           # * tests/test_big_modeling.py::test_dispatch_model_tied_weights_memory_with_nested_offload_cpu fails
           #   with OOM. That's a new test added by https://github.com/huggingface/accelerate/pull/3445
+          # * tests/test_cli.py::ModelEstimatorTester::test_invalid_model_name_transformers expects no Hub
+          #   config for muellerzr/dummy, but the Hub API now returns `config: {}` instead of null
           pattern="not test_profiler and not test_gated and not test_dispatch_model_tied_weights_memory_with_nested_offload_cpu"
-          cmd=(python -m pytest --junitxml=reports/accelerate.xml -k "$pattern" tests/)
+          pattern+=" and not test_invalid_model_name_transformers"
+          # PYTEST_ADDOPTS (detect-devices.sh) runs xdist with --dist worksteal, which splits a class across
+          # workers; test_load_states_* resume from checkpoints that earlier tests of the same class wrote
+          cmd=(python -m pytest --dist loadfile --junitxml=reports/accelerate.xml -k "$pattern" tests/)
           {
             echo "### Running"
             echo "\`\`\`"
             echo "${cmd[@]@Q}"
             echo "\`\`\`"
           } >> $GITHUB_STEP_SUMMARY
-          "${cmd[@]}"
-      - name: Print result tables
+          # transformers v5 loads Hub kernels by default; cache their read-only Hub API lookups per process.
+          PYTEST_PLUGINS=hub_api_cache "${cmd[@]}"
+      - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
+          ut_results="${{ github.workspace }}/.github/scripts/ut_results.py"
           cd $WORK_DIR
-          {
-            echo "### Results"
-            python $PARSE_JUNIT reports/accelerate.xml --stats
-            echo "### Failed"
-            python $PARSE_JUNIT reports/accelerate.xml --errors --failed
-            echo "### Skipped"
-            python $PARSE_JUNIT reports/accelerate.xml --skipped
-          } >> $GITHUB_STEP_SUMMARY
+          # The pytest step already failed on a failure; here it only goes into the report.
+          python "${ut_results}" junit-check --ut accelerate --out ut-ci/check reports/accelerate.xml || true
+          python "${ut_results}" summary --title "Accelerate UT Report" --checks ut-ci/check --out ut-ci/report
+          cat ut-ci/report/ut_report.md >> $GITHUB_STEP_SUMMARY
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./.github/actions/print-environment
@@ -196,6 +210,7 @@ jobs:
           path: |
             ${{ github.workspace }}/accelerate/reports
             ${{ github.workspace }}/accelerate/tests_log
+            ${{ github.workspace }}/accelerate/ut-ci
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
