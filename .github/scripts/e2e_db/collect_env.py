@@ -95,9 +95,14 @@ def collect_metadata(
         "gcc": run("gcc", "-dumpfullversion"),
     }
     in_container = bool(container_image)
-    host_os = os_name(host_etc) or "unknown"
+    env_host = os.environ.get("HOST_HOSTNAME", "").strip() or (
+        os.environ.get("RUNNER_NAME", "").strip() if in_container else ""
+    )
+    env_os = os.environ.get("HOST_OS_NAME", "").strip()
+    host_os = env_os or os_name(host_etc) or "unknown"
     host = {
-        "hostname": read(Path(host_etc) / "hostname").strip()
+        "hostname": env_host
+        or read(Path(host_etc) / "hostname").strip()
         or platform.node()
         or "unknown",
         "cpu": cpu(),

@@ -57,10 +57,6 @@ jobs:
           pytorch: ${{ inputs.pytorch }}
           torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
           python: ${{ inputs.python }}
-      - name: Fixed frequency
-        run: |
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh lock
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh status
       - name: Run Torch XPU Op Benchmark
         run: |
           mkdir -p ${{ github.workspace }}/op_benchmark
@@ -78,7 +74,6 @@ jobs:
       - name: Cleanup
         if: ${{ always() }}
         run: |
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
           # Runner user's uid differs per node; /__e is its read-only externals mount.
           chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
       - name: Upload Inductor XPU OP benchmark Log
