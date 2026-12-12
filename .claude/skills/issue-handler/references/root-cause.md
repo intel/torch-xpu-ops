@@ -407,6 +407,9 @@ If any check fails, revise before emitting.
   the orchestrator.
 - **Issue-driven** — address the root cause, not merely make one
   reproducer pass.
+- **Check accumulated feedback** — read [rules.md](../feedback/rules.md) and
+  [forbidden.md](../feedback/forbidden.md) before finalizing `fix_strategy` to
+  avoid known anti-patterns and stale repo precedents.
 
 ## Output
 

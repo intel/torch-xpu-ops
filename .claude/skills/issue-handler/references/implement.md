@@ -82,6 +82,14 @@ If the issue is not yet triaged, run Stage 3 ([root-cause.md](root-cause.md)) fi
   `src/ATen/native/xpu/sycl/`, read the "XPU (SYCL) Kernels" section of
   [review-checklist.md](../../pr-review/references/review-checklist.md) directly
   before making edits so the patch satisfies the blocking PR review gate.
+- **Follow test coding rules** — when editing Python tests (`test/`), read the
+  "Test Coverage" section of
+  [review-checklist.md](../../pr-review/references/review-checklist.md) directly
+  before making edits (`assertRaisesRegex`, `@parametrize`, placing tests in
+  existing suites).
+- **Follow accumulated feedback** — read [rules.md](../feedback/rules.md) and
+  [forbidden.md](../feedback/forbidden.md) before making edits so the patch
+  respects approved conventions and avoids known anti-patterns.
 - **Never modify unrelated files.**
 
 ### Fix strategies by category
