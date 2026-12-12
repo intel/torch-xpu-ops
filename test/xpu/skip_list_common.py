@@ -32,12 +32,7 @@ skip_dict = {
     "dynamo/test_streams_xpu.py": None,
     "dynamo/test_wrap_inductor_compiled_regions_xpu.py": None,
     "export/test_export_opinfo_xpu.py": None,
-    "profiler/test_cpp_thread_xpu.py": None,
     "profiler/test_profiler_use_cases.py": None,
-    "profiler/test_profiler_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/5638 (not XPU-specific, fix: pytorch/pytorch#200914)
-        "test_source_multithreaded",
-    ),
     "quantization/core/test_quantized_op_xpu.py": (
         # AssertionError: Tensor-likes are not close!
         # RuntimeError: value cannot be converted to type int without overflow
@@ -341,8 +336,13 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/nn/test_parametrization.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_pooling.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_pruning.py": None,
+    f"{PYTORCH_TEST_DIR}/profiler/test_cpp_thread.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_execution_trace.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_memory_profiler.py": None,
+    f"{PYTORCH_TEST_DIR}/profiler/test_profiler.py": (
+        # https://github.com/intel/torch-xpu-ops/issues/5638 (not XPU-specific, fix: pytorch/pytorch#200914)
+        "test_source_multithreaded",
+    ),
     f"{PYTORCH_TEST_DIR}/test_ao_sparsity.py": None,
     f"{PYTORCH_TEST_DIR}/custom_backend/test_custom_backend.py": {
         # Requires "custom_backend" target to be build
