@@ -17,16 +17,23 @@ When active, the plugin:
    `os.setsid()`), and immediately exits the worker with code `101`
    (`os._exit(101)`) without blocking on GPU synchronization, so xdist spawns a
    fresh worker with clean GPU memory.
-2. **Env-only rerun protection & duplicate crash-report suppression**:
+2. **Env-only rerun protection, device-error reruns & duplicate crash-report
+   suppression**:
    Restricts `pytest-rerunfailures` (`--reruns`) to xdist/IPC setup/transport
    failures (`failed on setup with.*crashed while running`, `BrokenPipeError`,
-   `ConnectionResetError`, `SocketError`), neutralizes
-   `pytest-rerunfailures`'s unconditional `pytest_handlecrashitem` hook so
-   crashing/hanging tests are never retried across replacement workers (while
-   preserving xdist's automatic rescheduling of other pre-queued tests on that
-   worker), and suppresses xdist's duplicate synthetic `worker 'gwN' crashed
-   while running ...` failure report when the worker already delivered the real
-   test failure before exiting with code `101`.
+   `ConnectionResetError`, `SocketError`) and neutralizes
+   `pytest-rerunfailures`'s unconditional `pytest_handlecrashitem` hook, so
+   ordinary test failures are never retried. A case whose worker restarted on
+   a device error (item 1, matched on the error message only) or died mid-test
+   is put back in the worker pool and rerun at most `XPU_PATTERN_RERUNS`
+   (default 2) times; the last attempt is the result and a pass on rerun is
+   reported as flaky. After a worker goes down its GPU is probed
+   (`XPU_GPU_RECOVERY_WAITS`) and taken offline if it does not recover, or
+   after `XPU_GPU_MAX_CRASHES` (default 10) distinct cases crashed it with no
+   clean case in between while another healthy GPU is left. The plugin also
+   suppresses xdist's duplicate synthetic `worker 'gwN' crashed while running
+   ...` failure report when the worker already delivered the real test failure
+   before exiting with code `101`.
 3. **Hang and crash root-cause capture**: Records each worker's active test
    `nodeid` and arms `faulthandler` (including `dump_traceback_later(timeout +
    30, exit=True)` for uninterruptible C++/GPU hangs holding the GIL) into a

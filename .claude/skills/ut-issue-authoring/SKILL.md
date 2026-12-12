@@ -61,6 +61,7 @@ GitHub access.
       // `tracebacks`. Omit when the case has no entry there.
       "traceback": ["Traceback (most recent call last):", "..."],
       "reproduce": "python -m pytest -sv pytorch/test/foo/test_bar.py::TestBar::test_baz",  // see Reproduce
+      "existing_issue": 6123, // optional: see Appending to an open issue
       "related": ["g2"]        // drafts sharing this root cause, if any
     }
   ],
@@ -114,7 +115,9 @@ issue.
 
 **Whole-module rows never share a group with ordinary cases.** A row with
 `is_collection_error: true` is a test *file* that would not import, standing in
-for every case in it. An issue cannot be both.
+for every case in it. An issue cannot be both. One whose message starts `no
+case of this module ran` was synthesized by the evidence step and has no
+traceback.
 
 One root cause can fall either side: a kernel change breaks `test_foo_float32`,
 which passed yesterday, while a new `test_foo_bfloat16` fails the first time it
@@ -150,6 +153,10 @@ fell off the bus. What does separate them:
 - **The traceback.** One ending inside a test's own allocation or a specific
   kernel is a product bug; one ending in driver teardown with nothing above it
   is weak evidence either way.
+- **The history.** A machine-like failure whose `module_history` entry is
+  `recurring: true` - the same kind in the same module had new failures on at
+  least 3 of the last 5 nightlies with data, on 2+ runners in all - is not a
+  machine fault. Always file it.
 
 Nothing checks this decision after you, so weigh the mistakes rather than try
 to be right: withholding a product bug is recoverable, muting a fault that will
@@ -161,6 +168,15 @@ nothing, but it does mean nobody looks. Withdraw a whole UT job the same way,
 every group from it marked `file: false`, when its failures are mostly such
 messages spread across unrelated files - on a night the machine misbehaved the
 ordinary-looking failures are not trustworthy either.
+
+## Appending to an open issue
+
+A fault can hit different cases each night. When an issue in `open_issues` for
+one of the group's modules is the same root cause - judged from its title
+and the tracebacks, not just the shared module - set `existing_issue` to its
+number: the cases are appended there instead of opening a new issue. Any other
+number rejects the draft. Still write `title_text` and `summary`, used if that
+issue is full.
 
 ## When `cls` is `unknown` because the module's names moved
 

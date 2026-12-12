@@ -8,9 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
-#include <ATen/core/Tensor.h>
 #include <ATen/native/Math.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/CopyKernel.h>
@@ -71,7 +69,10 @@ void trigamma_kernel(TensorIteratorBase& iter) {
 template <typename scalar_t>
 struct PolygammaFunctor {
   scalar_t operator()(scalar_t a) const {
-    return calc_polygamma<scalar_t, true>(a, static_cast<int>(n_));
+    // Avoid rounding zeta() to half before scaling by n!, which can overflow.
+    using opmath_t = at::opmath_type<scalar_t>;
+    return static_cast<scalar_t>(calc_polygamma<opmath_t, true>(
+        static_cast<opmath_t>(a), static_cast<int>(n_)));
   }
   PolygammaFunctor(const int64_t n) : n_(n) {}
 

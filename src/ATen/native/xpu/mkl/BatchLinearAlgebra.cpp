@@ -8,10 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
-#include <ATen/Functions.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/BatchLinearAlgebra.h>
 #include <ATen/native/LinearAlgebraUtils.h>
@@ -25,6 +23,14 @@
 #include <ATen/ops/from_blob.h>
 #include <ATen/ops/isnan.h>
 #include <ATen/ops/zeros_like.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/eye.h>
+#include <ATen/ops/where.h>
+#include <ATen/ops/zeros.h>
+#endif
 
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
@@ -206,7 +212,7 @@ static void apply_lu_xpu_(
   if (self_.numel() == 0)
     return;
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   int64_t batch_size = native::batchCount(self_);
   int64_t m = self_.size(-2);
   int64_t n = self_.size(-1);
@@ -246,7 +252,7 @@ static void apply_lu_solve_xpu_(
   if (lu_.numel() == 0)
     return;
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   int64_t batch_size = native::batchCount(b_);
 
   auto trans = to_blas_(t);
@@ -445,7 +451,7 @@ void apply_triangular_solve_mkl(
     bool upper,
     TransposeType transpose,
     bool unitriangular) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
 
   oneapi::mkl::side left_right =
       left ? oneapi::mkl::side::left : oneapi::mkl::side::right;
@@ -525,7 +531,7 @@ Tensor& ungqr_mkl(Tensor& result, const Tensor& tau) {
     return result;
   }
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   const int64_t m = result.size(-2);
   const int64_t n = result.size(-1);
   const int64_t k = tau.size(-1);
@@ -596,7 +602,7 @@ Tensor& orgqr_mkl(Tensor& result, const Tensor& tau) {
     return result;
   }
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   const int64_t m = result.size(-2);
   const int64_t n = result.size(-1);
   const int64_t k = tau.size(-1);
