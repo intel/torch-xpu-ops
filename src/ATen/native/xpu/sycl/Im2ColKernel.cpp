@@ -22,7 +22,7 @@
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
-#include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace at::native::xpu {
@@ -725,6 +725,13 @@ bool try_im2col_fast_path(
       static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()) *
           static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
   constexpr int64_t kSubgroupSize = 16;
+  constexpr int kMaxVecLoads = 8;
+  constexpr int64_t kMaxSlmDataBytes = 65535;
+  constexpr int64_t kMaxWgSize = 512;
+  const int64_t dev_max_wg = std::max<int64_t>(
+      kSubgroupSize,
+      std::min<int64_t>(
+          kMaxWgSize, static_cast<int64_t>(dev_prop->max_work_group_size)));
 
   auto calc_wgs_per_core = [&](int64_t wg_sz, int64_t slm_cap) -> int64_t {
     const int64_t by_slots =
@@ -734,37 +741,54 @@ bool try_im2col_fast_path(
     return std::min(by_slots, by_slm);
   };
 
-  int64_t slm_budget = std::min<int64_t>(32768, dev_slm_bytes);
-  int64_t wg_size = 256;
-  int64_t wgs_per_core = calc_wgs_per_core(wg_size, slm_budget);
-  int64_t max_ch_per_tile = slm_budget > table_bytes
-      ? (slm_budget - table_bytes) / bytes_per_channel / ch_unit * ch_unit
-      : 0;
-  if (max_ch_per_tile < ch_unit && dev_slm_bytes > slm_budget) {
-    slm_budget = std::min<int64_t>(65536, dev_slm_bytes);
-    wg_size = 512;
-    wgs_per_core = calc_wgs_per_core(wg_size, slm_budget);
-    max_ch_per_tile = slm_budget > table_bytes
-        ? (slm_budget - table_bytes) / bytes_per_channel / ch_unit * ch_unit
-        : 0;
+  // Derive per-WG SLM budget and work-group size from device capacity,
+  // stepping down target per-Xe-core concurrency (4 -> 2 -> 1) until at least
+  // one channel unit fits within both the uint16 SLM offset range and the
+  // vector-loader register prefetch cap (kMaxVecLoads).
+  int64_t wg_size = kSubgroupSize;
+  int64_t wgs_per_core = 1;
+  int64_t max_ch_per_tile = 0;
+  for (const int64_t target_wgs : {int64_t{4}, int64_t{2}, int64_t{1}}) {
+    int64_t cand_wg = std::clamp<int64_t>(
+        (slots_per_core / target_wgs) * kSubgroupSize,
+        kSubgroupSize,
+        dev_max_wg);
+    cand_wg = (cand_wg / kSubgroupSize) * kSubgroupSize;
+    const int64_t cand_slm = dev_slm_bytes / target_wgs;
+    if (cand_slm <= table_bytes) {
+      continue;
+    }
+    const int64_t data_cap = std::min<int64_t>(
+        (cand_slm - table_bytes) & ~int64_t{15}, kMaxSlmDataBytes);
+    int64_t cand_max_ch = (data_cap / bytes_per_channel) / ch_unit * ch_unit;
+    if (loader != LoaderKind::kGenericStrided) {
+      const int64_t prefetch_max_ch =
+          ((kMaxVecLoads * cand_wg * vec_elems) / plane_size) / ch_unit *
+          ch_unit;
+      cand_max_ch = std::min(cand_max_ch, prefetch_max_ch);
+    }
+    if (cand_max_ch >= ch_unit) {
+      wg_size = cand_wg;
+      wgs_per_core = calc_wgs_per_core(cand_wg, cand_slm);
+      max_ch_per_tile = cand_max_ch;
+      break;
+    }
   }
   if (max_ch_per_tile < ch_unit) {
     return false;
   }
   max_ch_per_tile = std::min(max_ch_per_tile, round_up(channels, ch_unit));
 
-  // Balance wave count against per-tile synchronization/setup overhead.
-  // Calibrated on Arc Pro B60 (34 KB/Xe-core ≈ 1.7 us barrier/setup latency at
-  // ~20 GB/s/Xe-core) and scaled linearly with Xe-core count because SYCL/L0
-  // does not portably expose DRAM bandwidth or barrier latency across devices.
-  // This constant only acts as a tie-breaker when choosing channel-block count
-  // within hardware SLM/slot limits; tile selection is stable across a 0.5x–2x
-  // range on DG2/BMG/PVC/CRI-class topologies.
-  constexpr double kTileOverheadBytesPerXeCore = 34000.0;
+  // Select channel-block count by maximizing dimensionless effective
+  // occupancy with a small relative per-tile synchronization penalty
+  // (kTileSyncFrac of a full-budget tile). This favors larger tiles (fewer
+  // barriers) when occupancy is already high while splitting channels when
+  // doing so meaningfully improves wave utilization, without relying on
+  // device-specific bandwidth or latency constants.
+  constexpr double kTileSyncFrac = 0.03;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
-  const double tile_ovh = kTileOverheadBytesPerXeCore /
-      static_cast<double>(wgs_per_core) /
-      static_cast<double>((plane_size + channel_out_elems) * elem_bytes);
+  const double tile_sync_penalty =
+      kTileSyncFrac * static_cast<double>(max_ch_per_tile);
   const int64_t min_blocks = (channels + max_ch_per_tile - 1) / max_ch_per_tile;
   const int64_t min_blocks_to_fill = batch_size >= max_resident_wgs
       ? 1
@@ -774,16 +798,19 @@ bool try_im2col_fast_path(
       (channels + ch_unit - 1) / ch_unit);
   int64_t best_ch_per_tile = max_ch_per_tile;
   int64_t best_num_blocks = min_blocks;
-  double best_cost = 1e300;
+  double best_eff_occ = -1.0;
+  const double total_work =
+      static_cast<double>(batch_size) * static_cast<double>(channels);
   for (int64_t nb = min_blocks; nb <= max_blocks; ++nb) {
     const int64_t cb = round_up((channels + nb - 1) / nb, ch_unit);
     const int64_t nbe = (channels + cb - 1) / cb;
     const int64_t waves =
         (batch_size * nbe + max_resident_wgs - 1) / max_resident_wgs;
-    const double cost =
-        static_cast<double>(waves) * (static_cast<double>(cb) + tile_ovh);
-    if (cost < best_cost) {
-      best_cost = cost;
+    const double eff_occ = total_work /
+        (static_cast<double>(waves) * static_cast<double>(max_resident_wgs) *
+         (static_cast<double>(cb) + tile_sync_penalty));
+    if (eff_occ > best_eff_occ) {
+      best_eff_occ = eff_occ;
       best_ch_per_tile = cb;
       best_num_blocks = nbe;
     }
@@ -851,7 +878,7 @@ bool try_im2col_fast_path(
       static_cast<int>((wg_size * vec_elems) % plane_size);
   const int64_t loads_per_item =
       (best_ch_per_tile * plane_size / vec_elems + wg_size - 1) / wg_size;
-  if (loader != LoaderKind::kGenericStrided && loads_per_item > 8) {
+  if (loader != LoaderKind::kGenericStrided && loads_per_item > kMaxVecLoads) {
     return false;
   }
 
@@ -862,7 +889,7 @@ bool try_im2col_fast_path(
   auto dispatch_for_elem_bytes = [&](auto elem_tag) -> bool {
     constexpr int kE = decltype(elem_tag)::value;
     if (loader == LoaderKind::kChannelsLastVec) {
-      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, 8>(
+      return launch_im2col_tiled<kE, LoaderKind::kChannelsLastVec, kMaxVecLoads>(
           in_ptr,
           out_ptr,
           params,
@@ -872,7 +899,7 @@ bool try_im2col_fast_path(
           slm_total_bytes);
     }
     if (loader == LoaderKind::kPlaneVec) {
-      return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, 8>(
+      return launch_im2col_tiled<kE, LoaderKind::kPlaneVec, kMaxVecLoads>(
           in_ptr,
           out_ptr,
           params,
