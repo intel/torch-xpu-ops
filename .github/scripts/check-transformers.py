@@ -21,46 +21,10 @@ args = parser.parse_args()
 # Use None if no metadata is needed.
 failing_cases = {
     'tests.generation.test_utils.GenerationIntegrationTests': {
-        'test_constrained_beam_search_mixin_type_checks': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
         'test_custom_stopping_criteria': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_max_time': { 'flaky': True },  # timing
-        'test_assisted_decoding_encoder_decoder_shared_encoder': { 'cuda': 'failed', },
-        'test_assisted_decoding_num_assistant_tokens_heuristic_schedule': { 'cuda': 'failed', },
-        'test_assisted_generation_early_exit': { 'cuda': 'failed', },
-        'test_custom_logits_processor': { 'cuda': 'failed', },
         # v4.50.0+ (regression)
         # https://github.com/huggingface/transformers/commit/fc8764c9a618add64c33e83720f974750bcd0978
         'test_custom_stopping_criteria_overload_error': {},
-        'test_default_max_length_warning': { 'cuda': 'failed', },
-        # v4.49.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/365fecb4d0b6c87f20b93561e11c3d4c77938012
-        'test_eos_token_id_int_and_list_beam_search': { 'cuda': 'failed', },
-        'test_eos_token_id_int_and_list_top_k_top_sampling': { 'cuda': 'failed', },
-        'test_generate_compile_fullgraph_tiny': { 'cuda': 'failed', },
-        # v4.50.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/55493f13906acaa6fc1b90601098c50c3d0cb6a5
-        'test_generate_encoder_outputs_attention_mask': {},
-        # v4.49.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/da334bcfa8ff7feb85138ce90ca7340e4fc6e704
-        'test_generate_input_features_as_encoder_kwarg': { 'cuda': 'failed' },
-        # v4.50.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/55493f13906acaa6fc1b90601098c50c3d0cb6a5
-        'test_generate_input_ids_as_encoder_kwarg': {},
-        'test_max_new_tokens_encoder_decoder': { 'cuda': 'failed', },
-        'test_min_length_if_input_embeds': { 'cuda': 'passed' },
-        'test_model_kwarg_assisted_decoding_decoder_only': { 'cuda': 'failed' },
-        'test_model_kwarg_assisted_decoding_encoder_decoder': { 'cuda': 'failed' },
-        'test_model_kwarg_encoder_signature_filtering': { 'cuda': 'failed' },
-        'test_prepare_inputs_for_generation_decoder_llm': { 'cuda': 'failed' },
-        'test_stop_sequence_stopping_criteria': { 'cuda': 'failed' },
-    },
-    'tests.generation.test_utils.UtilsFunctionsTest': {
-        # v4.51.0 (new test)
-        # https://github.com/huggingface/transformers/commit/6f5dc9c82efd347bcc1941da64739d269e741771
-        'test_cache_dependant_input_preparation_exporting': {},
-    },
-    'tests.models.detr.test_image_processing_detr.DetrImageProcessingTest': {
-        'test_fast_is_faster_than_slow': { 'flaky': True },
     },
     'tests.models.dpt.test_modeling_dpt_auto_backbone.DPTModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -71,153 +35,26 @@ failing_cases = {
     },
     'tests.models.git.test_modeling_git.GitModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_generate_continue_from_past_key_values': { 'flaky': True, 'cuda': 'passed' },
     },
     'tests.models.informer.test_modeling_informer.InformerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        # v4.51.0 (regression)
-        # https://github.com/huggingface/transformers/commit/f304318f5ffa530a4948aed552d3405708163b52
-        'test_encoder_decoder_model_standalone': {},
-    },
-    # v4.51.0 (new tests)
-    # https://github.com/huggingface/transformers/commit/25b7f272347a93d6fb73cad126f6f6dc88e8ce89
-    'tests.models.llama4.test_image_processing_llama4.Llama4ImageProcessingTest': {
-        'test_image_processor_save_load_with_autoimageprocessor': {},
-    },
-    # v4.51.0 (new tests)
-    # https://github.com/huggingface/transformers/commit/25b7f272347a93d6fb73cad126f6f6dc88e8ce89
-    'tests.models.llama4.test_processor_llama4.Llama4ProcessorTest': {
-        'test_image_chat_template_accepts_processing_kwargs': {},
-        'test_image_processor_defaults_preserved_by_image_kwargs': {},
-        'test_kwargs_overrides_default_image_processor_kwargs': {},
-        'test_kwargs_overrides_default_tokenizer_kwargs': {},
-        'test_structured_kwargs_nested': {},
-        'test_structured_kwargs_nested_from_dict': {},
-        'test_tokenizer_defaults_preserved_by_kwargs': {},
-        'test_unstructured_kwargs': {},
-        'test_unstructured_kwargs_batched': {},
-    },
-    # v4.51.0 (new test)
-    # https://github.com/huggingface/transformers/commit/90e2df5d5544e3624ce711a28717204b7779c2d7
-    'tests.models.mllama.test_modeling_mllama.MllamaForConditionalGenerationModelTest': {
-        'test_resize_embeddings_results_in_successful_loss': {},
-    },
-    'tests.models.pix2struct.test_modeling_pix2struct.Pix2StructModelTest': {
-        'test_new_cache_format_0': { 'cuda': 'passed' },
-        'test_new_cache_format_1': { 'cuda': 'passed' },
-        'test_new_cache_format_2': { 'cuda': 'passed' },
     },
     'tests.models.roberta.test_modeling_roberta.RobertaModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
         'test_cpu_offload': { 'cuda': 'failed' },
-        'test_disk_offload_bin': { 'cuda': 'failed' },
         'test_disk_offload_safetensors': { 'cuda': 'failed' },
-    },
-    'tests.models.roformer.test_modeling_roformer.RoFormerSinusoidalPositionalEmbeddingTest': {
-        # v4.51.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/f304318f5ffa530a4948aed552d3405708163b52
-        'test_basic': {},
-    },
-    'tests.models.roformer.test_modeling_roformer.RoFormerSelfAttentionRotaryPositionEmbeddingTest': {
-        # v4.51.0+ (regression)
-        # https://github.com/huggingface/transformers/commit/f304318f5ffa530a4948aed552d3405708163b52
-        'test_apply_rotary_position_embeddings': {},
-    },
-    'tests.models.rt_detr.test_image_processing_rt_detr.RtDetrImageProcessingTest': {
-        'test_fast_is_faster_than_slow': { 'flaky': True },
-    },
-    'tests.models.speecht5.test_modeling_speecht5.SpeechT5ForTextToSpeechIntegrationTests': {
-        'test_batch_generation': { 'cuda': 'passed' },
-    },
-    'tests.pipelines.test_pipelines_audio_classification.AudioClassificationPipelineTests': {
-        # v4.49.0+ (new test)
-        # https://github.com/huggingface/transformers/commit/f19135afc77053834f1b0cdf46d9a6bf7faf7cc3
-        'test_small_model_pt_fp16': { 'cuda': "failed", 'link': 'https://github.com/huggingface/transformers/issues/36340' },
-    },
-    'tests.pipelines.test_pipelines_automatic_speech_recognition.AutomaticSpeechRecognitionPipelineTests': {
-        'test_small_model_pt_seq2seq': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_common.CustomPipelineTest': {
-        'test_custom_code_with_string_tokenizer': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_depth_estimation.DepthEstimationPipelineTests': {
-        'test_multiprocess': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_image_to_text.ImageToTextPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_summarization.SummarizationPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_text_generation.TextGenerationPipelineTests': {
-        # v4.49.0+ (new test)
-        # https://github.com/huggingface/transformers/commit/23d782ead2fceec3e197c57de70489ccfc3bd0ee
-        'test_return_dict_in_generate': { 'cuda': "failed" },
-        # v4.47.0+
-        'test_small_model_pt': { 'cuda': "failed" },
-        # v4.49.0+ (generalized for non-cuda devices)
-        # https://github.com/huggingface/transformers/commit/2fa876d2d824123b80ced9d689f75a153731769b
-        'test_small_model_pt_bloom_accelerate': { 'cuda': "failed" },
-        # v4.47.0+
-        'test_stop_sequence_stopping_criteria': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_visual_question_answering.VisualQuestionAnsweringPipelineTests': {
-        'test_small_model_pt_blip2': { 'cuda': "failed" },
-    },
-    'tests.pipelines.test_pipelines_zero_shot_image_classification.ZeroShotImageClassificationPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-        'test_small_model_pt_fp16': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.AutomaticSpeechRecognitionPipelineTests': {
-        'test_small_model_pt': { 'flaky': True },
-        'test_small_model_pt_bf16': { 'flaky': True },
-        'test_small_model_pt_fp16': { 'flaky': True },
-        'test_small_model_pt_seq2seq': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.DepthEstimationPipelineTests': {
-        'test_multiprocess': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.ImageToTextPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.SummarizationPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.TextGenerationPipelineTests': {
-        # v4.49.0+ (new test)
-        # https://github.com/huggingface/transformers/commit/23d782ead2fceec3e197c57de70489ccfc3bd0ee
-        'test_return_dict_in_generate': { 'cuda': "failed" },
-        # v4.47.0+
-        'test_small_model_pt': { 'cuda': "failed" },
-        # v4.49.0+ (generalized for non-cuda devices)
-        # https://github.com/huggingface/transformers/commit/2fa876d2d824123b80ced9d689f75a153731769b
-        'test_small_model_pt_bloom_accelerate': { 'cuda': "failed" },
-        # v4.47.0+
-        'test_stop_sequence_stopping_criteria': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.VisualQuestionAnsweringPipelineTests': {
-        'test_small_model_pt_blip2': { 'cuda': "failed" },
-    },
-    'tests.test_pipeline_mixin.ZeroShotImageClassificationPipelineTests': {
-        'test_small_model_pt': { 'cuda': "failed" },
-        'test_small_model_pt_fp16': { 'cuda': "failed" },
     },
     'tests.generation.test_logits_process.LogitsProcessorTest': {
         'test_synthidtext_watermark_processor_bias_uniformity_across_vocab_0': {},  # watermark statistics outside tolerance
         'test_synthidtext_watermark_processor_bias_uniformity_across_vocab_1': {},  # watermark statistics outside tolerance
         'test_synthidtext_watermark_processor_distributional_convergence_0': {},  # watermark statistics outside tolerance
         'test_synthidtext_watermark_processor_distributional_convergence_2': {},  # watermark statistics outside tolerance
-        'test_watermarking_processor': {},  # watermark statistics outside tolerance
     },
     'tests.models.albert.test_modeling_albert.AlbertModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.audio_spectrogram_transformer.test_modeling_audio_spectrogram_transformer.ASTModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.auto.test_modeling_auto.AutoModelTest': {
-        'test_from_identifier_from_model_type': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_from_pretrained_identifier': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.autoformer.test_modeling_autoformer.AutoformerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -231,18 +68,11 @@ failing_cases = {
     'tests.models.bart.test_modeling_bart.BartStandaloneDecoderModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.beit.test_image_processing_beit.BeitImageProcessingTest': {
-        'test_call_segmentation_maps': {},  # segmentation fixture dataset has no 'file' column
-        'test_reduce_labels': {},  # segmentation fixture dataset has no 'file' column
-    },
     'tests.models.beit.test_modeling_beit.BeitModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.bert.test_modeling_bert.BertModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.bert.test_tokenization_bert.BertTokenizationTest': {
-        'test_tokenizer_mismatch_warning': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
     },
     'tests.models.bert_generation.test_modeling_bert_generation.BertGenerationEncoderTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -310,9 +140,6 @@ failing_cases = {
     'tests.models.canine.test_modeling_canine.CanineModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.canine.test_tokenization_canine.CanineTokenizationTest': {
-        'test_max_length_integration': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
     'tests.models.chameleon.test_modeling_chameleon.ChameleonModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -338,9 +165,6 @@ failing_cases = {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.cohere2.test_modeling_cohere2.Cohere2ModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.cohere2.test_modeling_cohere2.CohereModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.conditional_detr.test_modeling_conditional_detr.ConditionalDetrModelTest': {
@@ -415,10 +239,6 @@ failing_cases = {
     'tests.models.dpr.test_modeling_dpr.DPRModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.dpt.test_image_processing_dpt.DPTImageProcessingTest': {
-        'test_call_segmentation_maps': {},  # segmentation fixture dataset has no 'file' column
-        'test_reduce_labels': {},  # segmentation fixture dataset has no 'file' column
-    },
     'tests.models.dpt.test_modeling_dpt.DPTModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -473,16 +293,7 @@ failing_cases = {
     'tests.models.gemma2.test_modeling_gemma2.Gemma2ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.gemma2.test_modeling_gemma2.GemmaModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.gemma3.test_modeling_gemma3.Gemma3ModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
     'tests.models.glm.test_modeling_glm.GlmModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.glm4.test_modeling_glm4.GemmaModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.glm4.test_modeling_glm4.Glm4ModelTest': {
@@ -490,9 +301,6 @@ failing_cases = {
     },
     'tests.models.glpn.test_modeling_glpn.GLPNModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.got_ocr2.test_image_processing_got_ocr2.GotOcr2ProcessingTest': {
-        'test_slow_fast_equivalence_crop_to_patches': {},  # slow vs fast image processor mismatch
     },
     'tests.models.gpt2.test_modeling_gpt2.GPT2ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -527,9 +335,6 @@ failing_cases = {
     'tests.models.grounding_dino.test_modeling_grounding_dino.GroundingDinoModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.helium.test_modeling_helium.GemmaModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
     'tests.models.helium.test_modeling_helium.HeliumModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -561,7 +366,6 @@ failing_cases = {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.imagegpt.test_modeling_imagegpt.ImageGPTModelTest': {
-        'test_beam_search_generate_dict_outputs_use_cache': {},  # subprocess pytest inherits xdist PYTEST_ADDOPTS
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.jamba.test_modeling_jamba.JambaModelTest': {
@@ -591,35 +395,6 @@ failing_cases = {
     'tests.models.llama.test_modeling_llama.LlamaModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.llava.test_processor_llava.LlavaProcessorTest': {
-        'test_chat_template': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
-    'tests.models.llava_next_video.test_processor_llava_next_video.LlavaNextVideoProcessorTest': {
-        'test_chat_template_save_loading': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_doubly_passed_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_doubly_passed_kwargs_audio': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_image_chat_template_accepts_processing_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_processor_to_json_string': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_structured_kwargs_nested_from_dict_video': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_unstructured_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_unstructured_kwargs_audio': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_unstructured_kwargs_batched_video': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
-    'tests.models.llava_onevision.test_processor_llava_onevision.LlavaOnevisionProcessorTest': {
-        'test_chat_template': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template_is_saved': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template_video_special_processing': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_doubly_passed_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_image_chat_template_accepts_processing_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_image_chat_template_batched': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_kwargs_overrides_default_tokenizer_kwargs_audio': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_kwargs_overrides_default_tokenizer_kwargs_video': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_prepare_and_validate_optional_call_args': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_structured_kwargs_nested': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_tokenizer_defaults_preserved_by_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_unstructured_kwargs_batched': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_unstructured_kwargs_video': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
     'tests.models.longformer.test_modeling_longformer.LongformerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -643,19 +418,6 @@ failing_cases = {
     },
     'tests.models.m2m_100.test_modeling_m2m_100.M2M100ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.m2m_100.test_tokenization_m2m_100.M2M100TokenizationTest': {
-        'test_add_tokens_tokenizer': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_added_token_are_matched_longest_first': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_call': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template_file_priority': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_get_vocab': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_number_of_added_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_padding_to_multiple_of': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
-    'tests.models.m2m_100.test_tokenization_m2m_100.M2M100TokenizerIntegrationTest': {
-        'test_tokenizer_target_mode': {},  # AttributeError: 'bool' object has no attribute 'tgt_lang'
     },
     'tests.models.mamba.test_modeling_mamba.MambaModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -699,9 +461,6 @@ failing_cases = {
     'tests.models.mobilenet_v2.test_modeling_mobilenet_v2.MobileNetV2ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.mobilevit.test_image_processing_mobilevit.MobileViTImageProcessingTest': {
-        'test_call_segmentation_maps': {},  # segmentation fixture dataset has no 'file' column
-    },
     'tests.models.mobilevit.test_modeling_mobilevit.MobileViTModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -719,32 +478,6 @@ failing_cases = {
     },
     'tests.models.moshi.test_modeling_moshi.MoshiTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.moshi.test_tokenization_moshi.CommonSpmIntegrationTests': {
-        'test_edge_case_tabulation': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
-    'tests.models.moshi.test_tokenization_moshi.MoshiIntegrationTest': {
-        'test_fast_special_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_no_differences_decode': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_simple_encode_decode': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
-    'tests.models.moshi.test_tokenization_moshi.MoshiTokenizationTest': {
-        'test_add_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_batch_encode_dynamic_overflowing': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template_return_assistant_tokens_mask': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_chat_template_return_assistant_tokens_mask_truncated': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_compare_add_special_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_fast_only_inputs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_is_fast': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_offsets_mapping': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_padding_side_in_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_rust_tokenizer_add_prefix_space_0': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_rust_tokenizer_add_prefix_space_1': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_saving_tokenizer_trainer': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_special_token_addition': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_special_tokens_initialization': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_tokenizer_mismatch_warning': {},  # expected warning not raised
-        'test_truncation_side_in_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
     },
     'tests.models.mpnet.test_modeling_mpnet.MPNetModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -773,18 +506,11 @@ failing_cases = {
     'tests.models.mvp.test_modeling_mvp.MvpStandaloneDecoderModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.nemotron.test_modeling_nemotron.GemmaModelTest': {
-        'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
     'tests.models.nemotron.test_modeling_nemotron.NemotronModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.nllb_moe.test_modeling_nllb_moe.NllbMoeModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.nougat.test_image_processing_nougat.NougatImageProcessingTest': {
-        'test_crop_margin_equality_cv2_python': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_expected_output': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
     },
     'tests.models.nystromformer.test_modeling_nystromformer.NystromformerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -795,24 +521,11 @@ failing_cases = {
     'tests.models.olmo2.test_modeling_olmo2.Olmo2ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.olmoe.test_modeling_olmoe.OlmoeIntegrationTest': {
-        'test_simple_encode_decode': {},  # tiktoken not installed
-    },
     'tests.models.olmoe.test_modeling_olmoe.OlmoeModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.oneformer.test_image_processing_oneformer.OneFormerImageProcessingTest': {
-        'test_call_pytorch': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_image_processor_to_json_string': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_post_process_semantic_segmentation': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
     'tests.models.oneformer.test_modeling_oneformer.OneFormerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.oneformer.test_processor_oneformer.OneFormerProcessingTest': {
-        'test_call_pytorch': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_call_with_segmentation_maps': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_post_process_panoptic_segmentation': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
     },
     'tests.models.openai.test_modeling_openai.OpenAIGPTModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -890,14 +603,10 @@ failing_cases = {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.qwen2_5_vl.test_modeling_qwen2_5_vl.Qwen2_5_VLModelTest': {
-        'test_constrained_beam_search_generate_dict_output': { 'flaky': True },  # worker crash
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.qwen2_moe.test_modeling_qwen2_moe.Qwen2MoeModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.qwen2_vl.test_image_processing_qwen2_vl.Qwen2VLImageProcessingTest': {
-        'test_slow_fast_equivalence_batched': {},  # slow vs fast image processor mismatch
     },
     'tests.models.qwen2_vl.test_modeling_qwen2_vl.Qwen2VLModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -917,24 +626,11 @@ failing_cases = {
     'tests.models.reformer.test_modeling_reformer.ReformerLocalAttnModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.reformer.test_tokenization_reformer.ReformerTokenizationTest': {
-        'test_compare_prepare_for_model': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_save_slow_from_fast_and_reload_fast': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_special_tokens_map_equal': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
     'tests.models.regnet.test_modeling_regnet.RegNetModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.rembert.test_modeling_rembert.RemBertModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.rembert.test_tokenization_rembert.RemBertTokenizationTest': {
-        'test_add_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_build_inputs_with_special_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_compare_add_special_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_create_token_type_ids': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_embeded_special_tokens': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_padding_different_model_input_name': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
     },
     'tests.models.resnet.test_modeling_resnet.ResNetModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -968,10 +664,6 @@ failing_cases = {
     },
     'tests.models.seamless_m4t_v2.test_modeling_seamless_m4t_v2.SeamlessM4Tv2ModelWithTextInputTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.models.segformer.test_image_processing_segformer.SegformerImageProcessingTest': {
-        'test_call_segmentation_maps': {},  # segmentation fixture dataset has no 'file' column
-        'test_reduce_labels': {},  # segmentation fixture dataset has no 'file' column
     },
     'tests.models.segformer.test_modeling_segformer.SegformerModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -1150,14 +842,6 @@ failing_cases = {
     'tests.models.xlnet.test_modeling_xlnet.XLNetModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.models.xlnet.test_tokenization_xlnet.XLNetTokenizationTest': {
-        'test_alignement_methods': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_batch_encode_dynamic_overflowing': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_num_special_tokens_to_add_equal': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_rust_tokenizer_add_prefix_space_0': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_special_tokens_initialization': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-        'test_truncation_side_in_kwargs': { 'flaky': True },  # Hub download (rate limit, removed or gated repo)
-    },
     'tests.models.xmod.test_modeling_xmod.XmodModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
@@ -1173,49 +857,7 @@ failing_cases = {
     'tests.models.zamba2.test_modeling_zamba2.Zamba2ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
-    'tests.test_pipeline_mixin.AudioClassificationPipelineTests': {
-        'test_small_model_pt_fp16': {},  # fp16 pipeline scores differ
-    },
-    'tests.test_pipeline_mixin.FillMaskPipelineTests': {
-        'test_model_no_pad_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.test_pipeline_mixin.QAPipelineTests': {
-        'test_small_model_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_bf16': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_fp16': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_iterator': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_softmax_trick': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.test_pipeline_mixin.Text2TextGenerationPipelineTests': {
-        'test_small_model_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.test_pipeline_mixin.TokenClassificationPipelineTests': {
-        'test_aggregation_strategy': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_aggregation_strategy_example2': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_aggregation_strategy_no_b_i_prefix': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_gather_pre_entities': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.test_pipeline_mixin.TranslationPipelineTests': {
-        'test_en_to_de_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.test_pipeline_mixin.ZeroShotClassificationPipelineTests': {
-        'test_small_model_pt': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_bf16': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_small_model_pt_fp16': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_truncation': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-    },
-    'tests.trainer.test_trainer.TrainerIntegrationTest': {
-        'test_evaluate_with_jit': {},  # torch.jit.trace removed
-        'test_predict_with_jit': {},  # torch.jit.trace removed
-    },
-    'tests.utils.test_generic.CanReturnTupleDecoratorTester': {
-        'test_decorator_torchscript': {},  # torch.jit.trace removed
-    },
     'tests.utils.test_modeling_utils.ModelUtilsTest': {
-        'test_model_from_config_torch_dtype_str': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
-        'test_model_from_pretrained_torch_dtype': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
         'test_model_from_pretrained_with_different_pretrained_model_name': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
         'test_save_and_load_config_with_custom_generation': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
