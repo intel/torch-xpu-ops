@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 import tempfile
 import unittest
@@ -80,6 +81,11 @@ def _make_minimal_repo(root: Path) -> None:
         "          sparse-checkout: .claude/skills/ut-refactor-review\n",
     )
     _write(root / "CLAUDE.md", "# Guide\n")
+    for fname in csr.ISSUE_HANDLER_FEEDBACK_FILES:
+        _write(
+            root / ".claude" / "skills" / "issue-handler" / "feedback" / fname,
+            f"# {fname}\n",
+        )
 
 
 class CheckSkillsRefsTests(unittest.TestCase):
@@ -196,6 +202,129 @@ class CheckSkillsRefsTests(unittest.TestCase):
         self.assertTrue(any("LABELS_JSON" in e for e in errs))
         self.assertTrue(any("missing.md" in e for e in errs))
         self.assertTrue(any("JSON domain list" in e for e in errs))
+
+    def test_feedback_valid_entries_and_fenced_examples_pass(self) -> None:
+        fb = self.root / ".claude" / "skills" / "issue-handler" / "feedback"
+        _write(
+            fb / "rules.md",
+            "# Rules\n\n"
+            "```markdown\n"
+            "### [R-999] Ignored fenced example without metadata\n"
+            "```\n\n"
+            "### [R-001] Use > 0 for SymInt non-zero checks\n\n"
+            "- **Meta:** `source: scan (#5126 -> pytorch/pytorch#203198)` | "
+            "`pattern_key: symint-gt-zero`\n"
+            "- **When:** Checking non-negative SymInt sizes in Meta kernels.\n"
+            "- **Do:** Prefer `> 0` / `sym_gt(0)` over `!= 0`.\n"
+            "- **Except:** Signed sentinel values such as `-1` where `!= 0` is intended.\n"
+            "- **Verify:** Add a symbolic shape test covering `0` and positive sizes.\n",
+        )
+        _write(
+            fb / "forbidden.md",
+            "# Forbidden\n\n"
+            "### [F-001] Do not infer hardware capability via driver_version.split\n\n"
+            "- **Meta:** `source: human (#4358)` | `pattern_key: no-driver-split` | "
+            "`status: active`\n"
+            "- **Why:** Fragile across driver formats and misclassifies hardware generations.\n"
+            "- **Instead:** Use existing XPU device capability helpers.\n"
+            "- **Except:** Explicit driver-version compatibility gates.\n",
+        )
+        _write(
+            fb / "dismissed.md",
+            "# Dismissed\n\n"
+            "### [D-001] Single-PR rollout gating\n\n"
+            "- **Meta:** `pattern_key: single-pr-rollout`\n"
+            "- **Why dismissed:** One-off upstream release constraint.\n",
+        )
+        self.assertEqual(csr.check_issue_handler_feedback(self.root), [])
+
+    def test_feedback_catches_cap_missing_meta_fields_and_duplicate_keys(self) -> None:
+        fb = self.root / ".claude" / "skills" / "issue-handler" / "feedback"
+        many_rules = "\n".join(
+            f"### [R-{i:03d}] Rule {i}\n"
+            f"- **Meta:** `source: scan (#{i} -> #{i + 100})` | `pattern_key: key-{i}`\n"
+            f"- **When:** Condition {i}\n"
+            f"- **Do:** Action {i}\n"
+            f"- **Except:** Exception {i}\n"
+            for i in range(1, csr.MAX_FEEDBACK_RULES + 2)
+        )
+        _write(fb / "rules.md", "# Rules\n\n" + many_rules)
+        _write(
+            fb / "forbidden.md",
+            "# Forbidden\n\n"
+            "### [R-001] Wrong prefix and bare source\n"
+            "- **Meta:** `source: scan` | `pattern_key: key-1` | `status: invalid`\n"
+            "- **Why:** Reason\n"
+            "- **Instead:** Replacement\n\n"
+            "### [F-001] Missing pattern key and bare human source\n"
+            "- **Meta:** `source: human` | `status: active`\n"
+            "- **Why:** Reason\n"
+            "- **Instead:** Replacement\n"
+            "- **Except:** Legitimate case\n\n"
+            "### [F-001] Duplicate id with empty source parens\n"
+            "- **Meta:** `source: scan ()` | `pattern_key: dup-ok` | "
+            "`status: pending-cleanup`\n"
+            "- **Why:** Reason\n"
+            "- **Instead:** Replacement\n"
+            "- **Except:** Legitimate case\n",
+        )
+        _write(
+            fb / "dismissed.md",
+            "# Dismissed\n\n"
+            "### [D-001] Conflicts with forbidden key and misses reason\n"
+            "- **Meta:** `pattern_key: dup-ok`\n",
+        )
+        errs = csr.check_issue_handler_feedback(self.root)
+        self.assertTrue(any("cap is 25" in e for e in errs))
+        self.assertTrue(any("must start with 'F-'" in e for e in errs))
+        self.assertEqual(
+            sum("missing required `source: human|scan (<#ref>)`" in e for e in errs), 3
+        )
+        self.assertTrue(any("invalid status 'invalid'" in e for e in errs))
+        self.assertTrue(any("missing required `pattern_key:" in e for e in errs))
+        self.assertTrue(any("duplicate entry ID 'F-001'" in e for e in errs))
+        self.assertTrue(any("duplicate pattern_key 'key-1'" in e for e in errs))
+        self.assertTrue(any("duplicate pattern_key 'dup-ok'" in e for e in errs))
+        self.assertTrue(any("missing required `- **Except:**`" in e for e in errs))
+        self.assertTrue(
+            any("missing required `- **Why dismissed:**`" in e for e in errs)
+        )
+
+    def test_feedback_rejects_malformed_headings(self) -> None:
+        fb = self.root / ".claude" / "skills" / "issue-handler" / "feedback"
+        _write(
+            fb / "rules.md",
+            "# Rules\n\n"
+            "## Rules\n\n"
+            "### [R-01] Too few digits\n"
+            "### R-002 Missing brackets\n"
+            "### [r-003] Lowercase prefix\n"
+            "## [R-004] Wrong heading level\n",
+        )
+        errs = csr.check_issue_handler_feedback(self.root)
+        self.assertEqual(len(errs), 4)
+        self.assertTrue(all("malformed entry heading" in e for e in errs))
+
+    def test_feedback_rejects_missing_dir_file_and_nested_skill(self) -> None:
+        fb = self.root / ".claude" / "skills" / "issue-handler" / "feedback"
+        (fb / "dismissed.md").unlink()
+        _write(fb / "SKILL.md", "---\nname: feedback\n---\n")
+        self.assertTrue(
+            any(
+                "Missing feedback file" in e
+                for e in csr.check_issue_handler_feedback(self.root)
+            )
+        )
+        self.assertTrue(
+            any("Nested SKILL.md not allowed" in e for e in csr.check_skills_layout(self.root))
+        )
+        shutil.rmtree(fb)
+        self.assertTrue(
+            any(
+                "Missing feedback directory" in e
+                for e in csr.check_issue_handler_feedback(self.root)
+            )
+        )
 
 
 if __name__ == "__main__":
