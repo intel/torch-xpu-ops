@@ -74,6 +74,7 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 
 - [ ] **No new `src/comm/` includes in installed headers** — `src/comm/` is not installed, so a `*.h` in a directory passed to `install_xpu_headers` (`src/ATen/CMakeLists.txt`) must not gain a `comm/...` include, directly or via another non-installed header. Flag only includes the PR adds, including in new headers and headers moved into an installed directory; includes already present before the PR are not flagged.
 - [ ] **No unguarded ATen umbrella headers (`<ATen/ATen.h>`, `<ATen/Functions.h>`, `<ATen/NativeFunctions.h>`)** — do not include `<ATen/ATen.h>` (which pulls in both `Functions.h` and `NativeFunctions.h`), `<ATen/Functions.h>`, or `<ATen/NativeFunctions.h>` unconditionally; replace `<ATen/ATen.h>` with narrower headers (e.g., `<ATen/core/Tensor.h>`) and wrap `<ATen/Functions.h>` / `<ATen/NativeFunctions.h>` in `#ifndef AT_PER_OPERATOR_HEADERS` with only the needed per-operator `<ATen/ops/...>` headers in the `#else` branch.
+- [ ] **`TORCH_ASSERT_*` guard in touched `src/ATen/` `.cpp` files** — every added or modified `.cpp` under `src/ATen/` `#define`s, before its `#include`s, `TORCH_ASSERT_NO_OPERATORS` if it calls no ATen operators (no `<ATen/ops/*>` includes, only `TensorBase` / `TensorIterator`), otherwise `TORCH_ASSERT_ONLY_METHOD_OPERATORS`.
 
 ## Correctness And Semantics
 
@@ -118,6 +119,7 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
   - [ ] CUDA uses `at::opmath_type<scalar_t>` for compute → XPU does the same and casts back to `scalar_t` on store. Example sites: element-wise / pointwise.
   - [ ] No `T_ACC` -> `T` -> `T_ACC` round-trip within one op. If a `T_ACC` value is consumed by another kernel or functor in the same op, route it as `T_ACC` end-to-end — use a separate buffer when the public output must stay `T`.
 - [ ] **Atomic ops go through XPU wrappers** — use `atomicAdd`, `atomicCAS`, etc. from `src/ATen/native/xpu/sycl/Atomics.h`, not raw `sycl::atomic_ref::fetch_add` / `compare_exchange_strong`.
+- [ ] **No divergent group functions** — `sycl::group_barrier` and other group functions/algorithms (e.g., `sycl::reduce_over_group`, `sycl::group_broadcast`, `sycl::inclusive_scan_over_group`) act as synchronization points and must be encountered in converged control flow by all work-items in the group (work-group or sub-group), or by none at all. Flag calls inside a divergent branch, after a work-item-dependent early `return`, or inside a loop with a varying trip count across the group.
 - [ ] **SYCL math functions** — for newly added or newly touched math calls, prefer `std::<fn>`; `sycl::<fn>` is also acceptable except for half-precision (`c10::Half`) inputs, which should use `std::<fn>`; `sycl::native::<fn>` only when it exists AND the matching CUDA kernel uses a fast intrinsic (e.g., `__expf`); use `sycl::ext::intel::math::<fn>` only when the function has no `std::`, `sycl::`, or `sycl::native::` equivalent. Does not apply to existing math calls left untouched by the PR
 
 ### Performance
@@ -140,6 +142,7 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 - [ ] **Kernel launch** — reuse `sycl_kernel_submit` (free-function `sycl_kernel_submit<&my_kernel_fn>(...)` overloads and functor forms in `src/comm/SYCLHelpers.h`) rather than calling `.submit(...)` directly on a `sycl::queue` instance (e.g. `queue.submit(...)`, `q.submit(...)`), except inside the implementation of `sycl_kernel_submit` itself.
 - [ ] **Device properties** — use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` directly.
 - [ ] **Grid-stride loops** — Internal grid-stride loops use `XPU_KERNEL_LOOP(item, index, bound)` rather than hand-written `get_global_id`/`get_global_range` iteration, unless a documented custom mapping is required
+- [ ] **Work-group barriers** — use `sycl::group_barrier(<group>)` only; do not use the deprecated `barrier()` member of `sycl::nd_item`
 
 ## Host-Side Performance
 
