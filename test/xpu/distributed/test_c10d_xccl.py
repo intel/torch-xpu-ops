@@ -2179,8 +2179,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
     """XPU SymmetricMemory tests (SYCL IPC backend)."""
 
     @classmethod
-    def backend_str(cls) -> str:
-        return "xccl"
+    def backend_str(cls, device) -> str:
+        return dist.get_default_backend_for_device(device=device)
 
     @classmethod
     def setUpClass(cls):
