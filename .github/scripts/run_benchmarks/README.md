@@ -44,7 +44,7 @@ It is copied into the PyTorch checkout as `run_e2e` and executed from there (`py
 - The `backend` column wins when present; otherwise `--backend` applies.
 - **No task file**: the cross product of the filters is generated from the model list files (`benchmarks/dynamo/<suite>_models_list.txt`), or from `--model-only`.
 
-Models listed in `benchmarks/dynamo/<suite>.yaml` under `skip` (including `device.xpu`) are dropped with a warning.
+Models listed in `benchmarks/dynamo/<suite>.yaml` under `skip` (including `device.xpu`) and in `benchmarks/dynamo/<tier>/skip.yaml` (`linux.<suite>.<scenario>.<mode>` on Linux, `skip.<suite>.<scenario>.<mode>` on Windows) are dropped at launch with a warning.
 
 Models listed under `emulate_precision_casts` in the same file (XPU-local key, absent upstream) get `--inductor-config emulate_precision_casts=True` for `huggingface` inference accuracy tasks in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance). `timm_models` reads this key in its own upstream harness.
 
@@ -65,7 +65,15 @@ Models listed under `emulate_precision_casts` in the same file (XPU-local key, a
 
 ## Safety rules
 
-- **Timeout**: `--task-timeout` (default 10800 s) kills a task that runs too long.
+- **Timeout**: `--task-timeout` (default 3600 s) kills a task that runs too long.
+- **Reruns and GPU health**: a task killed by an error pattern, the memory threshold or the
+  timeout goes back in the pool and is rerun on another GPU, at most `XPU_PATTERN_RERUNS`
+  (2) times; the last attempt is the result. After every kill the GPU is probed (shared
+  `gpu_health.py`, retried after `XPU_GPU_RECOVERY_WAITS` seconds) and taken offline if
+  it does not recover, or after `XPU_GPU_MAX_CRASHES` (10) distinct tasks were killed on it
+  with no clean task in between while another healthy GPU is left.
+  `inductor_log/xpu_events.{json,md}` lists flaky reruns, failures
+  after rerun and offline GPUs.
 - **Memory watchdog**: GPU memory is polled with `xpu-smi` (or the host memory on CPU). Crossing the threshold kills the task. The default in [config.py](config.py) is 1.0 on Linux and Windows. Disable with `--no-gpu-memory-monitor`.
 - **Error patterns**: output containing `out of memory`, `OutOfMemory`, or `UR_RESULT_ERROR` (case-insensitive) kills the task.
 - Failures are recorded as rows with `failed`, so a single bad model never aborts the run.

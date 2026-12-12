@@ -8,14 +8,21 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/core/TensorAccessor.h>
 #include <ATen/native/StridedRandomAccessor.h>
 #include <ATen/native/nested/NestedTensorUtils.h>
 #include <ATen/native/nested/xpu/sycl/NestedTensorTransformerFunctionKernels.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#endif
 
 // keep align with cuda, global range0 is set to output_batch_size, global_range
 // for dim1 is set to 16,
@@ -153,7 +160,6 @@ void remove_padding_kernel(
     const int* output_sizes,
     int64_t output_dim,
     const int64_t batch_size) {
-  auto queue = getCurrentSYCLQueue();
   if (output_dim == 2) {
     constexpr auto kptr = remove_padding2_fn<T>;
     int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -162,7 +168,7 @@ void remove_padding_kernel(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -179,7 +185,7 @@ void remove_padding_kernel(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -204,7 +210,6 @@ void remove_padding_transform0213_kernel(
       output_dim == 2,
       "remove padding transform0213 only support output dim == 2");
 
-  auto queue = getCurrentSYCLQueue();
   constexpr auto kptr = remove_padding_transform0213_fn<T>;
 
   int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -214,7 +219,7 @@ void remove_padding_transform0213_kernel(
   sycl_kernel_submit<kptr>(
       global_range,
       local_range,
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -451,7 +456,6 @@ void add_padding_kernel_impl(
     const std::vector<int64_t>& output_sizes,
     const int batch_size,
     const int output_batch_size) {
-  auto queue = getCurrentSYCLQueue();
   if (input_dim == 1) {
     constexpr auto kptr = add_padding1_fn<T>;
     int64_t max_wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -460,7 +464,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -479,7 +483,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -499,7 +503,7 @@ void add_padding_kernel_impl(
     sycl_kernel_submit<kptr>(
         global_range,
         local_range,
-        queue,
+        getCurrentXPUStream(),
         0,
         input,
         output,
@@ -808,7 +812,7 @@ void jagged_dense_elementwise_dense_template(
     sycl_kernel_submit<kptr>(                                                \
         global_range,                                                        \
         local_range,                                                         \
-        getCurrentSYCLQueue(),                                               \
+        getCurrentXPUStream(),                                               \
         0,                                                                   \
         x_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),        \
         x_offset_ptrs,                                                       \
@@ -845,103 +849,80 @@ inline int upper_bound_minus1(const index_t* offsets, int n, int val) {
 }
 
 template <int NUM_JAGGED_DIM, typename index_t, typename scalar_t, typename F>
-struct JaggedDenseDenseElementwiseJaggedOutputFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    const int outer_dense_size = y_0_.size(0);
-    const int inner_dense_size = y_0_.size(2);
-    const int nnz = x_values_.size(0);
-    auto output_values = output_values_;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void jagged_dense_dense_elementwise_jagged_output_fn(
+    const at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> x_values,
+    StackArray<index_t*> x_offsets,
+    StackArray<int64_t> x_offsets_sizes,
+    const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_0,
+    const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_1,
+    at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> output_values,
+    StackArray<int64_t> jagged_dims,
+    F f) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  const int outer_dense_size = y_0.size(0);
+  const int inner_dense_size = y_0.size(2);
+  const int nnz = x_values.size(0);
 
-    const int offset_begin =
-        item.get_group(0) * item.get_local_range(1) + item.get_local_id(1);
-    const int offset_stride = item.get_group_range(0) * item.get_local_range(1);
-    for (int offset = offset_begin; offset < nnz; offset += offset_stride) {
-      // Resolve flat packed index -> (batch_idx, jidx) in the dense tensor.
-      // Each jagged dim narrows batch_idx from a flat NNZ index to a batch row.
-      int batch_idx = offset;
-      int jidx = 0;
-      bool truncated = false;
-      int dim_prod = 1;
+  const int offset_begin =
+      item.get_group(0) * item.get_local_range(1) + item.get_local_id(1);
+  const int offset_stride = item.get_group_range(0) * item.get_local_range(1);
+  for (int offset = offset_begin; offset < nnz; offset += offset_stride) {
+    // Resolve flat packed index -> (batch_idx, jidx) in the dense tensor.
+    // Each jagged dim narrows batch_idx from a flat NNZ index to a batch row.
+    int batch_idx = offset;
+    int jidx = 0;
+    bool truncated = false;
+    int dim_prod = 1;
 #pragma unroll
-      for (int d = NUM_JAGGED_DIM - 1; d >= 0; --d) {
-        const int n_seqs = x_offsets_sizes_.vals[d] - 1;
-        const int seq =
-            upper_bound_minus1(x_offsets_.vals[d], n_seqs, batch_idx);
-        const int pos = batch_idx - x_offsets_.vals[d][seq];
-        if (pos >= jagged_dims_.vals[d]) {
-          truncated = true;
-          break;
-        }
-        jidx += pos * dim_prod;
-        dim_prod *= jagged_dims_.vals[d];
-        batch_idx = seq;
-      }
-
-      if (batch_idx >= outer_dense_size) {
+    for (int d = NUM_JAGGED_DIM - 1; d >= 0; --d) {
+      const int n_seqs = x_offsets_sizes.vals[d] - 1;
+      const int seq = upper_bound_minus1(x_offsets.vals[d], n_seqs, batch_idx);
+      const int pos = batch_idx - x_offsets.vals[d][seq];
+      if (pos >= jagged_dims.vals[d]) {
         truncated = true;
+        break;
       }
+      jidx += pos * dim_prod;
+      dim_prod *= jagged_dims.vals[d];
+      batch_idx = seq;
+    }
 
-      const int oidx = batch_idx;
-      int iidx;
-      for (iidx = item.get_local_id(0); iidx * 2 + 1 < inner_dense_size;
-           iidx += item.get_local_range(0)) {
-        if (!truncated) {
-          output_values[offset][2 * iidx] =
-              f_(x_values_[offset][2 * iidx],
-                 y_0_[oidx][jidx][2 * iidx],
-                 y_1_[oidx][jidx][2 * iidx]);
-          output_values[offset][2 * iidx + 1] =
-              f_(x_values_[offset][2 * iidx + 1],
-                 y_0_[oidx][jidx][2 * iidx + 1],
-                 y_1_[oidx][jidx][2 * iidx + 1]);
-        } else {
-          output_values[offset][2 * iidx] =
-              f_(x_values_[offset][2 * iidx], 0, 0);
-          output_values[offset][2 * iidx + 1] =
-              f_(x_values_[offset][2 * iidx + 1], 0, 0);
-        }
+    if (batch_idx >= outer_dense_size) {
+      truncated = true;
+    }
+
+    const int oidx = batch_idx;
+    int iidx;
+    for (iidx = item.get_local_id(0); iidx * 2 + 1 < inner_dense_size;
+         iidx += item.get_local_range(0)) {
+      if (!truncated) {
+        output_values[offset][2 * iidx] =
+            f(x_values[offset][2 * iidx],
+              y_0[oidx][jidx][2 * iidx],
+              y_1[oidx][jidx][2 * iidx]);
+        output_values[offset][2 * iidx + 1] =
+            f(x_values[offset][2 * iidx + 1],
+              y_0[oidx][jidx][2 * iidx + 1],
+              y_1[oidx][jidx][2 * iidx + 1]);
+      } else {
+        output_values[offset][2 * iidx] = f(x_values[offset][2 * iidx], 0, 0);
+        output_values[offset][2 * iidx + 1] =
+            f(x_values[offset][2 * iidx + 1], 0, 0);
       }
-      if (iidx * 2 + 1 == inner_dense_size) {
-        if (!truncated) {
-          output_values[offset][2 * iidx] =
-              f_(x_values_[offset][2 * iidx],
-                 y_0_[oidx][jidx][2 * iidx],
-                 y_1_[oidx][jidx][2 * iidx]);
-        } else {
-          output_values[offset][2 * iidx] =
-              f_(x_values_[offset][2 * iidx], 0, 0);
-        }
+    }
+    if (iidx * 2 + 1 == inner_dense_size) {
+      if (!truncated) {
+        output_values[offset][2 * iidx] =
+            f(x_values[offset][2 * iidx],
+              y_0[oidx][jidx][2 * iidx],
+              y_1[oidx][jidx][2 * iidx]);
+      } else {
+        output_values[offset][2 * iidx] = f(x_values[offset][2 * iidx], 0, 0);
       }
     }
   }
-  JaggedDenseDenseElementwiseJaggedOutputFunctor(
-      const at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> x_values,
-      StackArray<index_t*> x_offsets,
-      StackArray<int64_t> x_offsets_sizes,
-      const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_0,
-      const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_1,
-      at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> output_values,
-      StackArray<int64_t> jagged_dims,
-      F f)
-      : x_values_(x_values),
-        x_offsets_(x_offsets),
-        x_offsets_sizes_(x_offsets_sizes),
-        y_0_(y_0),
-        y_1_(y_1),
-        output_values_(output_values),
-        jagged_dims_(jagged_dims),
-        f_(f) {}
-
- private:
-  const at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> x_values_;
-  StackArray<index_t*> x_offsets_;
-  StackArray<int64_t> x_offsets_sizes_;
-  const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_0_;
-  const at::PackedTensorAccessor32<scalar_t, 3, RestrictPtrTraits> y_1_;
-  at::PackedTensorAccessor32<scalar_t, 2, RestrictPtrTraits> output_values_;
-  StackArray<int64_t> jagged_dims_;
-  F f_;
-};
+}
 
 template <typename scalar_t>
 struct DenseToJaggedFunctor {
@@ -988,34 +969,38 @@ void jagged_dense_elementwise_jagged_output_template(
   const int num_group = div_round_up(x_values.size(0), wg_size_y);
   global_range[0] = num_group * local_range[0];
 
-#define INVOKE_KERNEL_WITH_DIM(NUM_JAGGED_DIM)                                 \
-  {                                                                            \
-    std::vector<Tensor> x_offsets_contig;                                      \
-    x_offsets_contig.resize(num_jagged_dim);                                   \
-    StackArray<index_t*> x_offset_ptrs;                                        \
-    x_offset_ptrs.ndim = num_jagged_dim;                                       \
-    StackArray<int64_t> x_offset_sizes;                                        \
-    x_offset_sizes.ndim = num_jagged_dim;                                      \
-    for (int d = 0; d < num_jagged_dim; ++d) {                                 \
-      x_offsets_contig[d] = x_offsets[d].contiguous();                         \
-      x_offset_ptrs.vals[d] =                                                  \
-          x_offsets_contig[d].template data_ptr<index_t>();                    \
-      x_offset_sizes.vals[d] = x_offsets[d].numel();                           \
-    }                                                                          \
-    auto kfn = JaggedDenseDenseElementwiseJaggedOutputFunctor<                 \
-        NUM_JAGGED_DIM,                                                        \
-        index_t,                                                               \
-        scalar_t,                                                              \
-        F>(                                                                    \
-        x_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),          \
-        x_offset_ptrs,                                                         \
-        x_offset_sizes,                                                        \
-        y_reshaped.packed_accessor32<scalar_t, 3, RestrictPtrTraits>(),        \
-        y_reshaped.packed_accessor32<scalar_t, 3, RestrictPtrTraits>(),        \
-        output_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),     \
-        jagged_dims_tensor,                                                    \
-        f);                                                                    \
-    sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn); \
+#define INVOKE_KERNEL_WITH_DIM(NUM_JAGGED_DIM)                             \
+  {                                                                        \
+    std::vector<Tensor> x_offsets_contig;                                  \
+    x_offsets_contig.resize(num_jagged_dim);                               \
+    StackArray<index_t*> x_offset_ptrs;                                    \
+    x_offset_ptrs.ndim = num_jagged_dim;                                   \
+    StackArray<int64_t> x_offset_sizes;                                    \
+    x_offset_sizes.ndim = num_jagged_dim;                                  \
+    for (int d = 0; d < num_jagged_dim; ++d) {                             \
+      x_offsets_contig[d] = x_offsets[d].contiguous();                     \
+      x_offset_ptrs.vals[d] =                                              \
+          x_offsets_contig[d].template data_ptr<index_t>();                \
+      x_offset_sizes.vals[d] = x_offsets[d].numel();                       \
+    }                                                                      \
+    constexpr auto kptr = jagged_dense_dense_elementwise_jagged_output_fn< \
+        NUM_JAGGED_DIM,                                                    \
+        index_t,                                                           \
+        scalar_t,                                                          \
+        F>;                                                                \
+    sycl_kernel_submit<kptr>(                                              \
+        global_range,                                                      \
+        local_range,                                                       \
+        getCurrentXPUStream(),                                             \
+        0,                                                                 \
+        x_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(),      \
+        x_offset_ptrs,                                                     \
+        x_offset_sizes,                                                    \
+        y_reshaped.packed_accessor32<scalar_t, 3, RestrictPtrTraits>(),    \
+        y_reshaped.packed_accessor32<scalar_t, 3, RestrictPtrTraits>(),    \
+        output_values.packed_accessor32<scalar_t, 2, RestrictPtrTraits>(), \
+        jagged_dims_tensor,                                                \
+        f);                                                                \
   }
 
   JAGGED_TENSOR_DISPATCH_DIMS();

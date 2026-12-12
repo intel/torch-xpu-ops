@@ -6,6 +6,8 @@
 #
 # http://www.apache.org/licenses/LICENSE-2.0
 
+from skip_list_common import PYTORCH_TEST_DIR
+
 skip_dict = {
     "test_binary_ufuncs_xpu": (
         "test_batch_vs_slicing___rpow___xpu_complex64",
@@ -40,7 +42,7 @@ skip_dict = {
         "test_non_contig_pow_xpu_complex64",
     ),
     "test_nn_xpu.py": ("test_adaptiveavg_pool1d_shmem_xpu",),
-    "test_unary_ufuncs_xpu.py": (
+    f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": (
         "test_batch_vs_slicing__refs_acos_xpu_complex64",
         "test_batch_vs_slicing__refs_acosh_xpu_complex64",
         "test_batch_vs_slicing__refs_log_xpu_complex64",
