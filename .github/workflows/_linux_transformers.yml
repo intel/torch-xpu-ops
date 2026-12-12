@@ -37,17 +37,17 @@ on:
       accelerate:
         required: false
         type: string
-        default: 'v1.7.0'
+        default: 'v1.16.0'
         description: Accelerate version
       datasets:
         required: false
         type: string
-        default: 'v3.6.0'
-        description: Accelerate version
+        default: 'v5.2.0'
+        description: Datasets version
       transformers:
         required: false
         type: string
-        default: 'v4.51.3'
+        default: 'v5.27.0'
         description: Transformers version
 
 permissions: read-all
@@ -61,9 +61,9 @@ env:
   HF_HUB_ETAG_TIMEOUT: 120
   HF_HUB_DOWNLOAD_TIMEOUT: 120
   HF_HUB_DISABLE_XET: '1'
-  accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0'}}
-  datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0'}}
-  transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
+  accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.16.0'}}
+  datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v5.2.0'}}
+  transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v5.27.0' }}
   # No libav*-dev: they conflict with Intel libva2 in container images, and PyAV wheels bundle FFmpeg.
   PACKAGES: |
     espeak-ng
@@ -272,25 +272,13 @@ jobs:
         run: |
           pwd
           cd transformers
-          # Upper bounds for transformers v4.51.x: numpy<2 (pyarrow>=20 needs numpy 2), pandas<3, timm<=1.0.11.
+          # transformers v5 has no dev-torch extra; `all` covers torch, vision, audio, video, timm and tokenizers.
           uv pip install \
             accelerate==${{ env.accelerate }} \
             datasets==${{ env.datasets }} \
-            "pyarrow<20" \
-            "pandas<3" \
-            "timm<=1.0.11" \
             -e . \
-            -e ".[dev-torch,testing,video]"
-          # PyTorch >= 2.16 removes @torch.jit.script/@torch.jit.interface: make them no-ops in transformers and timm.
-          for pkg in transformers timm; do
-            pkg_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('${pkg}').origin).parent)")
-            (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' "${pkg_dir}" || true) | xargs -r sed -i -E \
-              's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
-          done
-          # torchvision >= 0.30 removes torchvision.io.VideoReader, which the datasets 3.6 formatters isinstance-check.
-          ds_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('datasets').origin).parent)")
-          (grep -rlF 'from torchvision.io import VideoReader' "${ds_dir}/formatting" || true) | xargs -r sed -i \
-            's/from torchvision\.io import VideoReader/VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", ())/'
+            -e ".[all,testing,sklearn]"
+          bash ${{ github.workspace }}/torch-xpu-ops/.github/scripts/patch-datasets-videoreader.sh
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
@@ -309,8 +297,8 @@ jobs:
           fi
       - name: Sanity check installed packages
         run: |
-          # transformers v4.51 report hooks (--make-reports) need pytest < 8.
-          uv pip install "pytest>=7.2.0,<8.0.0" pytest-timeout pytest-xdist pytest-shard
+          # transformers v5 supports pytest < 9.
+          uv pip install "pytest>=7.2.0,<9.0.0" pytest-timeout pytest-xdist pytest-shard
           # These checks are to exit earlier if for any reason Transformers
           # reinstalled torch packages back to CUDA versions (not expected).
           uv pip show torch | grep Version | grep xpu

@@ -1289,11 +1289,18 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
                        for c, row in zip(was_known, report.failure_rows(was_known))]
         pass_rows += [md_row([category, c.classname, c.name, links[f"{c.classname}::{c.name}"]])
                       for c in passes]
-        ok = not new and any(c.status == "passed" for c in cases)
-        failed = failed or not ok
+        # Same verdict as check-transformers.py: new failures and new passes fail, all-skipped does not.
+        if new or passes:
+            result = "failed"
+        elif any(c.status == "passed" for c in cases):
+            result = "passed"
+        else:
+            result = "skipped"
+        failed = failed or result == "failed"
         verdict["categories"].append({
             "category": category, "total": len(cases), "known": len(was_known),
-            "new": len(new), "new_passes": len(passes), "passed": ok,
+            "new": len(new), "new_passes": len(passes), "passed": result != "failed",
+            "status": result,
         })
 
     write_lines(out_job / NEW_FAILURES_TXT, [c.line for c in report.failures

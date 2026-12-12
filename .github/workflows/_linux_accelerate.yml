@@ -31,12 +31,12 @@ on:
       accelerate:
         required: false
         type: string
-        default: 'v1.6.0'
+        default: 'v1.16.0'
         description: Accelerate version
       transformers:
         required: false
         type: string
-        default: 'v4.51.3'
+        default: 'v5.27.0'
         description: Transformers version
 
 permissions: read-all
@@ -95,8 +95,8 @@ jobs:
         HF_HUB_DOWNLOAD_TIMEOUT: 120
         HF_HUB_DISABLE_XET: '1'
     env:
-      accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.6.0' }}
-      transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
+      accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.16.0' }}
+      transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v5.27.0' }}
       PYTORCH_VERSION: ${{ inputs.pytorch }}
     steps:
       - name: Checkout torch-xpu-ops
@@ -129,26 +129,11 @@ jobs:
       - name: Prepare Accelerate
         run: |
           cd $WORK_DIR
-          # Upper bounds for accelerate v1.6.0 / transformers v4.51.x: timm>=1.0.16 rejects 'timm/...' model ids
-          # without an 'hf-hub:' prefix (test_cli.py); pyarrow>=20 needs numpy 2; pandas<3; sentencepiece<=0.2.0.
           uv pip install \
             transformers==${{ env.transformers }} \
-            "timm<=1.0.11" \
-            "pyarrow<20" \
-            "pandas<3" \
-            "sentencepiece<=0.2.0" \
             -e . \
             -e ".[testing]"
-          # PyTorch >= 2.16 removes @torch.jit.script/@torch.jit.interface: make them no-ops in transformers and timm.
-          for pkg in transformers timm; do
-            pkg_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('${pkg}').origin).parent)")
-            (grep -rlE '^\s*@torch\.jit\.(script|interface)\s*$' "${pkg_dir}" || true) | xargs -r sed -i -E \
-              's/^(\s*)@torch\.jit\.(script|interface)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
-          done
-          # torchvision >= 0.30 removes torchvision.io.VideoReader, which the datasets formatters isinstance-check.
-          ds_dir=$(cd /tmp && python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('datasets').origin).parent)")
-          (grep -rlF 'from torchvision.io import VideoReader' "${ds_dir}/formatting" || true) | xargs -r sed -i \
-            's/from torchvision\.io import VideoReader/VideoReader = getattr(__import__("torchvision.io", fromlist=["io"]), "VideoReader", ())/'
+          bash ${{ github.workspace }}/.github/scripts/patch-datasets-videoreader.sh
           rm -rf tests_log && mkdir -p tests_log
           rm -rf reports
           cp ${{ github.workspace }}/.github/scripts/spec.py ./
