@@ -9,6 +9,8 @@ on:
       - main
     paths:
       - '.github/scripts/check-transformers.py'
+      - '.github/scripts/hub_api_cache.py'
+      - '.github/scripts/patch-datasets-videoreader.sh'
       - '.github/scripts/spec.py'
       - '.github/scripts/ut_results.py'
       - '.github/workflows/_linux_transformers.yml'
@@ -64,9 +66,10 @@ env:
   accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.16.0'}}
   datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v5.2.0'}}
   transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v5.27.0' }}
-  # No libav*-dev: they conflict with Intel libva2 in container images, and PyAV wheels bundle FFmpeg.
+  # No libav*-dev: they conflict with Intel libva2 in container images. torchcodec loads the FFmpeg runtime libraries.
   PACKAGES: |
     espeak-ng
+    ffmpeg
     git-lfs
     pkg-config
     pciutils
@@ -108,6 +111,7 @@ jobs:
       torch: ${{ steps.getver.outputs.torch }}
       torchvision: ${{ steps.getver.outputs.torchvision }}
       torchaudio: ${{ steps.getver.outputs.torchaudio }}
+      torchcodec: ${{ steps.getver.outputs.torchcodec }}
       triton_spec: ${{ steps.getver.outputs.triton_spec }}
     steps:
       - name: Checkout torch-xpu-ops
@@ -142,6 +146,15 @@ jobs:
           done
           [ -n "${triton_spec}" ] || { cat _log.txt; exit 1; }
           echo "triton_spec=${triton_spec}" | tee -a "$GITHUB_OUTPUT"
+          # datasets >= 4 and transformers v5 decode audio/video with torchcodec, built per torch nightly date.
+          torch_date=$(sed -nE 's/^ \+ torch==[^ ]*\.dev([0-9]{8}).*$/\1/p' _log.txt | head -n 1)
+          torchcodec=""
+          if [ -n "${torch_date}" ]; then
+            torchcodec=$(curl -fsSL https://download.pytorch.org/whl/nightly/xpu/torchcodec/ \
+              | sed -nE "s/.*>torchcodec-([0-9.]+dev${torch_date}\+cpu)-.*/\1/p" | head -n 1) || true
+          fi
+          [ -n "${torchcodec}" ] || echo "::warning::No torchcodec nightly for torch ${torch_date:-<unknown>}"
+          echo "torchcodec=${torchcodec}" | tee -a "$GITHUB_OUTPUT"
 
   tests:
     needs: [config, prepare]
@@ -268,6 +281,9 @@ jobs:
             torchvision==${{ needs.prepare.outputs.torchvision }} \
             torchaudio==${{ needs.prepare.outputs.torchaudio }} \
             "${{ needs.prepare.outputs.triton_spec }}"
+          if [ -n "${{ needs.prepare.outputs.torchcodec }}" ]; then
+            uv pip install --no-deps $TORCH_INDEX torchcodec==${{ needs.prepare.outputs.torchcodec }}
+          fi
       - name: Prepare Transformers
         run: |
           pwd
@@ -282,6 +298,7 @@ jobs:
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
+          cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/hub_api_cache.py ./
       - name: Report installed versions
         run: |
           LOGS_DIR="${{ github.workspace }}/transformers/logs"
@@ -308,7 +325,13 @@ jobs:
       - name: Run tests
         run: |
           cd transformers
-          python -m pytest --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \
+          # Tests that re-run themselves in a nested pytest would inherit PYTEST_ADDOPTS and start xdist
+          # workers pinned to other cores; pass these options on the command line instead.
+          mapfile -t addopts < <(python -c 'import os, shlex; print("\n".join(shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))))')
+          unset PYTEST_ADDOPTS
+          # Hub kernels repeat read-only Hub API lookups on every load; cache them per process to stay under the rate limit.
+          export PYTEST_PLUGINS=hub_api_cache
+          python -m pytest "${addopts[@]}" --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \
                   -k "${{ matrix.test.filter}}" ${{ matrix.test.cmd }} || true
       - name: Check for errors in tests
         run: |

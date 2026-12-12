@@ -8,6 +8,8 @@ on:
     branches:
       - main
     paths:
+      - '.github/scripts/hub_api_cache.py'
+      - '.github/scripts/patch-datasets-videoreader.sh'
       - '.github/scripts/ut_results.py'
       - '.github/actions/print-environment/action.yml'
       - '.github/workflows/_linux_accelerate.yml'
@@ -137,6 +139,7 @@ jobs:
           rm -rf tests_log && mkdir -p tests_log
           rm -rf reports
           cp ${{ github.workspace }}/.github/scripts/spec.py ./
+          cp ${{ github.workspace }}/.github/scripts/hub_api_cache.py ./
       - name: Report installed versions
         run: |
           echo "pip installed packages:"
@@ -183,7 +186,8 @@ jobs:
             echo "${cmd[@]@Q}"
             echo "\`\`\`"
           } >> $GITHUB_STEP_SUMMARY
-          "${cmd[@]}"
+          # transformers v5 loads Hub kernels by default; cache their read-only Hub API lookups per process.
+          PYTEST_PLUGINS=hub_api_cache "${cmd[@]}"
       - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
