@@ -17,7 +17,8 @@ each category's baseline. Answer the two questions that comparison cannot:
 rather than a bug at all**. Write one draft per group to `drafts.json`;
 `ut_create_issues.py` turns the drafts into issues.
 
-Every issue it files carries the `skipped` label, and the next nightly
+Every issue it files carries a skip label - `skipped` for a Linux run,
+`skipped_windows` for a Windows run (`run.platform`) - and the next nightly
 subtracts that issue's cases from its own results. **Filing an issue mutes a
 test** until somebody closes it; a group left unfiled keeps running and keeps
 appearing in the nightly report, where a human still sees it. When in doubt,
@@ -201,7 +202,8 @@ leave `reproduce` out. Write it for `error_case` (else the first case), from
 how CI ran that case, never from the failure text:
 
 1. Find the command that ran the case's file: the `ut_job`'s step in
-   `.github/actions/linux-uttest/action.yml`, and for `upstream_*` the
+   `.github/actions/linux-uttest/action.yml` (`windows-uttest` when
+   `run.platform` is `windows`), and for `upstream_*` the
    `*_jobs` functions and `*_ENV` dicts of `.github/scripts/run_upstream_ut.py`
    it calls.
 2. From the workspace root (`${GITHUB_WORKSPACE}` is `$PWD`): `export` what
@@ -212,7 +214,7 @@ how CI ran that case, never from the failure text:
 3. Leave out what only serves CI: junit, logs, `tee`, timeouts, xdist, reruns,
    `PATH`, `PYTEST_ADDOPTS`.
 
-Allowed: `cd <dir>`, `export NAME=value`, `# comment`, and
+Allowed, POSIX-style even for a Windows run: `cd <dir>`, `export NAME=value`, `# comment`, and
 `[NAME=value ...] python -m pytest ...` or `pytest ...`; no `;&|<>`,
 backticks, `$(` or `\`; no plugin, config or file-writing pytest options;
 at most 20 lines and 2000 characters; a pytest line must contain `test_name`
