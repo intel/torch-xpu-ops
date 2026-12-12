@@ -3,10 +3,15 @@
 CRUD client (`db.py`) and test-environment collector (`collect_env.py`) for storing and querying
 E2E inductor accuracy and performance results in PostgreSQL.
 
+The PostgreSQL service, backup scripts, and table/view schema (`services/e2e-db/schema/common.sql`,
+`services/e2e-db/schema/accuracy.sql`, and `services/e2e-db/schema/performance.sql`) live in
+`torchxpubot/ci-infra` under `services/e2e-db/`.
+
 | File | Purpose |
 | --- | --- |
 | `collect_env.py` | Collects `host`, `container`, `torch`, and `python` metadata JSON in the test environment |
-| `db.py` | CRUD (`load`, `query`, `compare`, `update`, `delete`) CLI and Python API |
+| `db.py` | CRUD (`load`, `query`, `compare`, `reference`, `update`, `delete`) CLI and Python API |
+| `../e2e_results.py` | Pure-Python E2E check & report generator (`e2e-test-result.html`, `e2e_verdict.json`) |
 
 ## Connection settings
 
@@ -41,19 +46,57 @@ python .github/scripts/e2e_db/db.py load \
 Re-loading a shard updates matching `(run, device, backend, suite, dtype, mode, model)` rows in
 place without duplicating records.
 
-### 2. Read (`query` and `compare`)
+`device` is the GPU model id derived from `host.gpu` in `--meta` (e.g. `b60`, `b70`, `b580`,
+`pvc1100`, `pvc1550`); the CSV `dev` column (`xpu`/`cuda`/`cpu`) is only used when the GPU is
+unknown. Rows loaded before this used `xpu`; relabel them once with
+`python .github/scripts/e2e_db/db.py relabel-devices`.
+
+### 2. Read (`query`, `reference`, and `compare`)
+
+Reference resolution and classification rules (the goal is the same case on the same device type in a
+different env, so regressions/improvements come from the env change):
+- **Same device type**: reference cases come only from runs with the target's device id (`b60`,
+  `pvc1550`, ...; any machine), within the last 30 days (`--max-age-days`), excluding the target run.
+- **CI & Nightly targets** use the latest passed case per `(device, backend, suite, dtype, mode, model)`
+  across `nightly` runs.
+- **All other targets (weekly, acceptance, on-demand)** use the latest passed case across `weekly` runs.
+- Nightly/weekly targets compare all reference cases; other targets only compare the cases they ran.
+- `reference --output` also writes `reference_env.json` (env of every reference run). With the
+  target's env (`e2e_results.py --target-env`), the report shows the env fields that differ
+  (hostname, memory and disks are not shown).
+- **Accuracy classification**:
+  - **Regressions (`failed`)**: target is `NULL` or does not contain `pass`, while reference contains `pass`.
+  - **Improvements (`passed`)**: target contains `pass`, while reference is `NULL` or does not contain `pass`.
+- **Performance classification**:
+  - **Regressions**:
+    - `failed`: target is `NULL` or failed, while reference passed.
+    - `drops`: both target and reference passed, and either `inductor_latency` or `eager_latency` has `target / baseline > 1.1`.
+  - **Improvements**:
+    - `passed`: target passed, while reference is `NULL` or failed.
+    - `improves`: both target and reference passed, and either `inductor_latency` or `eager_latency` has `target / baseline < 0.9` (with neither `> 1.1`).
 
 ```bash
 # List recent nightly runs
 python .github/scripts/e2e_db/db.py query --db accuracy --runs --run-type nightly --limit 10
 
-# Query failed cases in a specific run
+# Query failed cases in a specific run (pass and pass_due_to_skip are excluded)
 python .github/scripts/e2e_db/db.py query \
   --db accuracy --run 123456789 --only-failed --format tsv
 
-# Compare latest vs. previous nightly run (only differences)
+# Export latest passed reference CSVs of one device (nightly for CI/nightly, weekly for weekly)
+python .github/scripts/e2e_db/db.py reference \
+  --run-type ci --device b60 --exclude-run 123456789 --output baseline/
+
+# Device id of a collect_env.py JSON (or --gpu '<name>')
+python .github/scripts/e2e_db/db.py device --meta env.json
+
+# Compare latest nightly run against latest passed nightly reference cases (only regressions & improvements)
 python .github/scripts/e2e_db/db.py compare \
   --db accuracy --run-type nightly --only-diff --format tsv
+
+# Compare a target CI run against latest passed nightly reference cases
+python .github/scripts/e2e_db/db.py compare \
+  --db performance --target 123456789 --only-diff
 
 # Compare two explicit performance runs
 python .github/scripts/e2e_db/db.py compare \
