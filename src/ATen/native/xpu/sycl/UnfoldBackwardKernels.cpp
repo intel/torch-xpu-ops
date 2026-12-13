@@ -300,9 +300,11 @@ bool try_unfold_backward_fast_path(
     int64_t step) {
   // Fast path handles overlapping windows (0 < step < size) on contiguous,
   // non-aliased floating-point tensors without materializing expanded views.
-  // All other cases (step >= size, expanded zero-stride or non-contiguous
-  // grads, integer/bool/complex dtypes, or >32-bit indexing) fall back to the
-  // stride-aware TensorIterator kernel.
+  // All other cases (expanded zero-stride or non-contiguous grads,
+  // integer/bool/complex dtypes, or >32-bit indexing) fall back to the
+  // stride-aware TensorIterator kernel. The step >= size check below is a
+  // defensive guard (upstream at::native::unfold_backward handles step >= size
+  // via copy_ before dispatching this stub).
   if (step <= 0 || size <= 0 || step >= size) {
     return false;
   }
@@ -358,6 +360,8 @@ bool try_unfold_backward_fast_path(
   if (grad_in.numel() > max_int32 || output_numel > max_int32 - vec_elems) {
     return false;
   }
+  // Defensive check for 16-byte aligned_vector stores (public
+  // at::native::unfold_backward allocates a fresh 16-byte-aligned grad_out).
   if (reinterpret_cast<uintptr_t>(grad_out.data_ptr()) % 16 != 0) {
     return false;
   }
@@ -440,8 +444,8 @@ void unfold_backward_kernel(
   }
 
   // Fallback: upstream stride-aware implementation supporting all dtypes,
-  // expanded/non-contiguous gradients without materialization, step >= size,
-  // and inputs requiring 64-bit indexing.
+  // expanded/non-contiguous gradients without materialization, and inputs
+  // requiring 64-bit indexing.
   auto last_dim = maybe_wrap_dim(-1, grad_in.dim());
 
   auto grad_in_dim_stride = ensure_nonempty_stride(grad_in, dim);

@@ -32,7 +32,10 @@ class TestUnfoldBackward(TestCase):
             ((30,), 0, 7, 4),
             ((2, 3, 17, 5), 2, 6, 3),
         ]
-        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        dtypes = [torch.float32, torch.float16, torch.bfloat16]
+        if torch.xpu.get_device_properties(0).has_fp64:
+            dtypes.append(torch.float64)
+        for dtype in dtypes:
             for shape, dim, size, step in configs:
                 x_cpu = torch.randn(shape, dtype=dtype, requires_grad=True)
                 y_cpu = x_cpu.unfold(dim, size, step)
@@ -46,7 +49,31 @@ class TestUnfoldBackward(TestCase):
 
                 self.assertEqual(x_xpu.grad.cpu(), x_cpu.grad)
 
+        # Contiguous grad_in with misaligned device storage offset runs on the
+        # fast path (grad_in is read per scalar; grad_out is freshly allocated
+        # 16-byte aligned).
+        raw_xpu = torch.randn(1000, dtype=torch.float32, device="xpu")
+        g_mis_xpu = raw_xpu[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
+        self.assertNotEqual(g_mis_xpu.data_ptr() % 16, 0)
+        ref_m = torch.ops.aten.unfold_backward(g_mis_xpu.cpu(), [2, 15, 5], 1, 6, 3)
+        out_m = torch.ops.aten.unfold_backward(g_mis_xpu, [2, 15, 5], 1, 6, 3)
+        torch.xpu.synchronize()
+        self.assertEqual(out_m.cpu(), ref_m)
+
+        # Large block (> 8 KB) runs directly on the no-SLM vectorized fast path.
+        x_lg = torch.randn(2, 128, 128, dtype=torch.float32, requires_grad=True)
+        y_lg = x_lg.unfold(1, 16, 8)
+        g_lg = torch.randn_like(y_lg)
+        y_lg.backward(g_lg)
+        x_lg_xpu = x_lg.detach().to("xpu").requires_grad_()
+        x_lg_xpu.unfold(1, 16, 8).backward(g_lg.to("xpu"))
+        torch.xpu.synchronize()
+        self.assertEqual(x_lg_xpu.grad.cpu(), x_lg.grad)
+
     def test_unfold_backward_step_ge_size(self):
+        # Upstream at::native::unfold_backward handles step >= size via
+        # grad_input.unfold(...).copy_(grad) before dispatching the XPU stub;
+        # keep end-to-end parity coverage for autograd and direct aten calls.
         configs = [
             ((4, 16, 20, 12), 2, 4, 4),
             ((4, 16, 20, 12), 2, 4, 6),
@@ -120,32 +147,14 @@ class TestUnfoldBackward(TestCase):
             self.assertEqual(out.cpu(), ref)
 
     def test_unfold_backward_fallbacks(self):
-        # Non-contiguous / permuted grad, misaligned storage offset, and large block (> 8 KB SLM)
+        # Fallback paths: non-contiguous/permuted grad, invalid non-fold shape
+        # rejection, and singleton broadcasting along a non-fold axis.
         g_base = torch.randn(4, 6, 3, 4, dtype=torch.float32)
         g_perm = g_base.permute(0, 2, 1, 3)
         ref = torch.ops.aten.unfold_backward(g_perm, [4, 10, 6], 1, 4, 3)
         out = torch.ops.aten.unfold_backward(g_perm.to("xpu"), [4, 10, 6], 1, 4, 3)
         torch.xpu.synchronize()
         self.assertEqual(out.cpu(), ref)
-
-        # Misaligned storage offset on device (slice on XPU so data_ptr is unaligned)
-        raw_xpu = torch.randn(1000, dtype=torch.float32, device="xpu")
-        g_mis_xpu = raw_xpu[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
-        self.assertNotEqual(g_mis_xpu.data_ptr() % 16, 0)
-        ref_m = torch.ops.aten.unfold_backward(g_mis_xpu.cpu(), [2, 15, 5], 1, 6, 3)
-        out_m = torch.ops.aten.unfold_backward(g_mis_xpu, [2, 15, 5], 1, 6, 3)
-        torch.xpu.synchronize()
-        self.assertEqual(out_m.cpu(), ref_m)
-
-        # Large block (> 8 KB) covered by the no-SLM vectorized fast path
-        x_lg = torch.randn(2, 128, 128, dtype=torch.float32, requires_grad=True)
-        y_lg = x_lg.unfold(1, 16, 8)
-        g_lg = torch.randn_like(y_lg)
-        y_lg.backward(g_lg)
-        x_lg_xpu = x_lg.detach().to("xpu").requires_grad_()
-        x_lg_xpu.unfold(1, 16, 8).backward(g_lg.to("xpu"))
-        torch.xpu.synchronize()
-        self.assertEqual(x_lg_xpu.grad.cpu(), x_lg.grad)
 
         # Mismatched non-fold axes with equal numel must be rejected (matching CPU)
         g_bad = torch.randn(3, 3, 2, 2, dtype=torch.float32, device="xpu")
