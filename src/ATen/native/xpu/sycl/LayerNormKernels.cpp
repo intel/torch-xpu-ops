@@ -1678,7 +1678,7 @@ void layer_norm_backward_kernel_impl(
   const bool two_stage_wins = tile_config.eff_occupancy > simple_eff_occupancy;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
-      M >= kMinTileSizeM * 2 && two_stage_wins) {
+      num_tile_m >= 2 && two_stage_wins) {
     Tensor dgamma_blocks;
     Tensor dbeta_blocks;
     accscalar_t* dgamma_blocks_ptr = nullptr;
