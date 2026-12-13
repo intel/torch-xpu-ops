@@ -1413,7 +1413,7 @@ struct LayerNormBwdTileConfig {
   int num_tile_m;
   int num_tile_n;
   int num_wg;
-  // Active HW threads over HW thread slots across all waves of the persistent
+  // Useful vectors over vector capacity across all waves of the persistent
   // reduce kernel.
   float eff_occupancy;
 };
@@ -1424,9 +1424,8 @@ constexpr float kMinEffOccupancy = 0.8f;
 
 // Tiles along M by powers of two; along N a tile is one row segment of
 // lanes_n * vec columns. Picks the tile_size_m with the highest effective
-// occupancy, i.e. active HW threads over HW thread slots across all waves:
-// occupancy for a single partial wave; with more waves only the last one can
-// idle. Work-items on rows past M in the tail M tile count as idle.
+// occupancy, i.e. useful vectors over vector capacity across all waves, so
+// work-items on rows past M or columns past N in tail tiles count as idle.
 inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int64_t M,
     int64_t N,
@@ -1462,14 +1461,9 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     const int64_t num_tile_m = (M + tile_size_m - 1) / tile_size_m;
     const int64_t num_tiles = num_tile_m * num_tile_n;
     const int64_t waves = (num_tiles + max_num_wg - 1) / max_num_wg;
-    // Rows past M.
-    const int64_t tail_idle_rows = num_tile_m * tile_size_m - M;
-    // Tail idle threads in the last M tile.
-    const float tail_idle_threads =
-        float(tail_idle_rows) / tile_size_m * sg_per_wg * num_tile_n;
-    // TODO: also account for idle lanes past N in the last N tile.
-    const float eff_occupancy =
-        (num_tiles * sg_per_wg - tail_idle_threads) / (waves * thread_slots);
+    const int64_t vectors_per_work_item = tile_size_m / rows_per_iter;
+    const float eff_occupancy = float(M * n_vec) /
+        (waves * thread_slots * SIMD * vectors_per_work_item);
     // Strict '>' keeps the larger tile on ties: fewer partial rows to sum.
     if (eff_occupancy > best_eff_occupancy) {
       best_tile_size_m = tile_size_m;
@@ -1669,16 +1663,18 @@ void layer_norm_backward_kernel_impl(
       sizeof(accscalar_t));
   const int num_tile_m = tile_config.num_tile_m;
 
-  // Compare effective occupancy (active HW threads over HW thread slots across
+  // Compare effective occupancy (useful vectors over vector capacity across
   // all waves) of the two-stage reduce kernel and the simple path.
   const int64_t simple_total_sg =
       norm_config_global_size / at::xpu::getDeviceMaxSubGroupSize();
   const int64_t simple_waves =
       (simple_total_sg + thread_slots - 1) / thread_slots;
-  const float simple_eff_occupancy =
-      float(simple_total_sg) / (simple_waves * thread_slots);
-  // TODO: both the simple path and the two-stage reduce path should use the
-  // same work-item-based effective occupancy estimate.
+  const int64_t simple_n_vec =
+      (N + config_w.max_vec_size - 1) / config_w.max_vec_size;
+  const int64_t simple_vectors_per_work_item =
+      (M + config_w.block_row - 1) / config_w.block_row;
+  const float simple_eff_occupancy = float(M * simple_n_vec) /
+      (simple_waves * thread_slots * SIMD * simple_vectors_per_work_item);
   const bool two_stage_wins = tile_config.eff_occupancy > simple_eff_occupancy;
 
   if (use_two_stage_col_reduction && tile_n < xe_core_count * 2 &&
