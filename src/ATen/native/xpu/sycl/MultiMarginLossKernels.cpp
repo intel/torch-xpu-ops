@@ -198,7 +198,7 @@ Tensor& multi_margin_loss_kernel(
             sycl_kernel_submit<kernelFunc>(
                 local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 out.mutable_data_ptr<scalar_t>(),
                 input.const_data_ptr<scalar_t>(),
@@ -217,7 +217,7 @@ Tensor& multi_margin_loss_kernel(
             sycl_kernel_submit<kernelFunc>(
                 local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 out.mutable_data_ptr<scalar_t>(),
                 input.const_data_ptr<scalar_t>(),
@@ -246,7 +246,7 @@ Tensor& multi_margin_loss_kernel(
               sycl_kernel_submit<kernelFunc>(
                   nframe * local_size,
                   local_size,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   local_size * sizeof(accscalar_t),
                   out.mutable_data_ptr<scalar_t>(),
                   input.const_data_ptr<scalar_t>(),
@@ -265,7 +265,7 @@ Tensor& multi_margin_loss_kernel(
               sycl_kernel_submit<kernelFunc>(
                   nframe * local_size,
                   local_size,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   local_size * sizeof(accscalar_t),
                   out.mutable_data_ptr<scalar_t>(),
                   input.const_data_ptr<scalar_t>(),
@@ -287,7 +287,7 @@ Tensor& multi_margin_loss_kernel(
               sycl_kernel_submit<kernelFunc>(
                   nframe * local_size,
                   local_size,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   local_size * sizeof(accscalar_t),
                   tmp_output.mutable_data_ptr<scalar_t>(),
                   input.const_data_ptr<scalar_t>(),
@@ -306,7 +306,7 @@ Tensor& multi_margin_loss_kernel(
               sycl_kernel_submit<kernelFunc>(
                   nframe * local_size,
                   local_size,
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   local_size * sizeof(accscalar_t),
                   tmp_output.mutable_data_ptr<scalar_t>(),
                   input.const_data_ptr<scalar_t>(),
@@ -383,7 +383,7 @@ Tensor& multi_margin_loss_backward_kernel(
             sycl_kernel_submit<kernelFunc>(
                 local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 grad_input.mutable_data_ptr<scalar_t>(),
                 grad_output.const_data_ptr<scalar_t>(),
@@ -404,7 +404,7 @@ Tensor& multi_margin_loss_backward_kernel(
             sycl_kernel_submit<kernelFunc>(
                 local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 grad_input.mutable_data_ptr<scalar_t>(),
                 grad_output.const_data_ptr<scalar_t>(),
@@ -434,7 +434,7 @@ Tensor& multi_margin_loss_backward_kernel(
             sycl_kernel_submit<kernelFunc>(
                 in_sizes[0] * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 grad_input.mutable_data_ptr<scalar_t>(),
                 grad_output.const_data_ptr<scalar_t>(),
@@ -455,7 +455,7 @@ Tensor& multi_margin_loss_backward_kernel(
             sycl_kernel_submit<kernelFunc>(
                 in_sizes[0] * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 local_size * sizeof(accscalar_t),
                 grad_input.mutable_data_ptr<scalar_t>(),
                 grad_output.const_data_ptr<scalar_t>(),

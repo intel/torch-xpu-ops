@@ -9,10 +9,10 @@
  */
 
 #include <ATen/AccumulateType.h>
+#include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/UpSampleNearest1dKernels.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -62,7 +62,6 @@ void upsample_nearest1d_backward_frame(
     scalar_t* grad_i,
     float scale_factor,
     index_bw_op_t index_bw_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t global_range =
@@ -71,7 +70,7 @@ void upsample_nearest1d_backward_frame(
       upsample_nearest1d_backward_kernel<scalar_t, accscalar_t, index_bw_op_t>>(
       global_range,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       grad_o,
       dim_b,
@@ -190,8 +189,6 @@ void upsample_nearest1d_frame(
     scalar_t* output,
     float scale_factor,
     index_op_t index_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
-
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t global_range =
@@ -200,7 +197,7 @@ void upsample_nearest1d_frame(
   sycl_kernel_submit<upsample_nearest1d_kernel<scalar_t, index_op_t>>(
       global_range,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       input,
       dim_b,

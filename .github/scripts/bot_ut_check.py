@@ -493,6 +493,7 @@ def collect_data(repo, pr_number, run_id_arg):
         )
         return None
 
+    head_sha = json.loads(run(f"gh run view {run_id} --repo {repo} --json headSha"))["headSha"]
     download_dir = "/tmp/ut_artifacts"
     run(f"rm -rf {download_dir}", check=False)
     has_new_failures, new_failures_dir = download_artifacts(repo, run_id, download_dir)
@@ -515,6 +516,7 @@ def collect_data(repo, pr_number, run_id_arg):
 
     return {
         "pr_number": pr_number,
+        "head_sha": head_sha,
         "run_id": run_id,
         "failures": failures,
         "changed_files": changed_files,

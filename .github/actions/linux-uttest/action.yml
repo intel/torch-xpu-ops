@@ -78,7 +78,7 @@ runs:
       if: ${{ inputs.ut_name == 'skipped_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
-        export PYTEST_ADDOPTS="$(echo "${PYTEST_ADDOPTS}" | sed 's/--timeout 600/--timeout 3600/')"
+        export PYTEST_ADDOPTS="$(echo "${PYTEST_ADDOPTS}" | sed 's/--timeout 600/--timeout 1800/')"
         cd pytorch/third_party/torch-xpu-ops/test/xpu
         python run_test_with_skip.py --test-cases skipped \
           2>&1 | \
@@ -107,7 +107,7 @@ runs:
         cd pytorch/third_party/torch-xpu-ops
         # xdist (-n / --tx from detect-devices.sh) captures stdout and would drop
         # the profiler tables the cases print for manual check
-        export PYTEST_ADDOPTS="-v --timeout 3600 --timeout_method=thread"
+        export PYTEST_ADDOPTS="-v --timeout 1800 --timeout_method=thread"
         # RN50 Test (runs rn50.py, then checks its kernel events, runtime op time and .pt artifact)
         # the xpu_profiling_ prefix is what ut_results.py uses to group these reports;
         # it also fails the check when any --junitxml report listed here is missing
@@ -169,13 +169,6 @@ runs:
       run: |
         test_scope="${{ inputs.ut_name }}"
         xpu-smi topology -m
-        if [[ "${test_scope}" == "xpu_distributed_weekly" ]]; then
-          git -C pytorch/third_party/torch-xpu-ops fetch --depth=1 \
-            https://github.com/intel/torch-xpu-ops.git daisyden/distributed_2.16
-          git -C pytorch/third_party/torch-xpu-ops checkout \
-            -B daisyden/distributed_2.16 FETCH_HEAD
-        fi
-
         XCCL_ENABLE=$(python -c "import torch; print(torch.distributed.is_xccl_available())")
         if [[ "${XCCL_ENABLE,,}" == 'false' ]] || [[ "${XCCL_ENABLE}" == '0' ]]; then
           echo -e "[ERROR] XCCL is not enabled"
@@ -189,23 +182,8 @@ runs:
           export USE_CCL_V2=1
           uv pip install transformers pulp
           export TORCHINDUCTOR_CACHE_DIR="${RUNNER_TEMP}/torchinductor-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          torch_distributed_test=$(python -c "import inspect, torch.testing._internal.distributed.distributed_test as m; print(inspect.getsourcefile(m) or m.__file__)")
-          torch_distributed_test_backup="${RUNNER_TEMP}/distributed_test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.py"
-          cp "${torch_distributed_test}" "${torch_distributed_test_backup}"
-          restore_torch_distributed_test() {
-            local test_status=$?
-            trap - EXIT TERM INT HUP
-            if ! cp "${torch_distributed_test_backup}" "${torch_distributed_test}"; then
-              echo "::error::Failed to restore ${torch_distributed_test}"
-              exit 1
-            fi
-            exit "${test_status}"
-          }
-          trap restore_torch_distributed_test EXIT
-          trap 'exit 143' TERM
-          trap 'exit 130' INT
-          trap 'exit 129' HUP
-          cp distributed/distributed_test.py "${torch_distributed_test}"
+          cp "${GITHUB_WORKSPACE}/torch-xpu-ops/test/xpu/run_distributed_local.py" .
+          cp "${GITHUB_WORKSPACE}/torch-xpu-ops/test/xpu/skip_list_dist_local.py" .
           python run_distributed_local.py \
             2>&1 | tee "${UT_LOG_DIR}/${test_scope}_test.log"
         else

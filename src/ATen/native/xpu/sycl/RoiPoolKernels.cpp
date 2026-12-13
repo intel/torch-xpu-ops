@@ -21,9 +21,11 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/RoiPoolKernels.h>
+#include <ATen/ops/zeros.h>
 
 namespace at::native::xpu {
 
@@ -132,7 +134,7 @@ std::tuple<Tensor, Tensor> roi_pool_kernel(
         sycl_kernel_submit<kptr>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             output_size,
             input_.const_data_ptr<scalar_t>(),
@@ -230,7 +232,7 @@ Tensor roi_pool_backward_kernel(
         sycl_kernel_submit<kptr>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             grad.numel(),
             grad.const_data_ptr<scalar_t>(),

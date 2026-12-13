@@ -51,7 +51,9 @@ function foldDetails(text, onMissingVerdict) {
 // The bot review gate's verdict: the first non-blank line after the VERDICT
 // line, found the same way foldDetails finds VERDICT. Only that line counts, so
 // a `GATE: ready_for_human_review` quoted further down cannot flip a failing
-// review. Returns "ready_for_human_review", "changes_requested" or null.
+// review. Returns "ready_for_human_review", "changes_requested" (review),
+// "unrelated", "related" (ut-check) or null. Callers check for their own
+// passing value, so another skill's value fails closed.
 const GATE_RE = /^\**GATE:\**\s*[`*]*(ready_for_human_review|changes_requested)[`*]*\.?$/i;
 
 function parseGate(text) {

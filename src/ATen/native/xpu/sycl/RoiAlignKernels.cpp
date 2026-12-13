@@ -22,9 +22,11 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/RoiAlignKernels.h>
+#include <ATen/ops/zeros.h>
 
 namespace at::native::xpu {
 
@@ -420,7 +422,7 @@ Tensor roi_align_kernel(
         sycl_kernel_submit<roi_align_forward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             input_.const_data_ptr<scalar_t>(),
             (scalar_t)spatial_scale,
@@ -479,7 +481,7 @@ Tensor roi_align_backward_kernel(
         sycl_kernel_submit<roi_align_backward_kernel_impl<scalar_t>>(
             global_range * local_range,
             local_range,
-            at::xpu::getCurrentSYCLQueue(),
+            at::xpu::getCurrentXPUStream(),
             0,
             (int)grad.numel(),
             grad.const_data_ptr<scalar_t>(),
