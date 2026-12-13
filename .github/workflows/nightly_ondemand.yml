@@ -134,9 +134,6 @@ jobs:
             if [[ "${test_type}" == *-weekly ]]; then
               ut_list+=",upstream_distributed,upstream_inductor,upstream_default"
             fi
-            if [[ "${test_type}" == "build-nightly" ]]; then
-              ut_list+=",xpu_distributed_bmg"
-            fi
             if [[ "${test_type}" == "wheel-weekly" ]]; then
               ut_list+=",xpu_distributed_weekly"
             fi
@@ -207,7 +204,7 @@ jobs:
         ut_name: ${{ fromJSON(needs.config.outputs.ut) }}
     uses: ./.github/workflows/_linux_ut.yml
     with:
-      runner: ${{ inputs.runner || ((matrix.ut_name == 'xpu_distributed' || matrix.ut_name == 'upstream_distributed') && 'distributed' || ((matrix.ut_name == 'xpu_distributed_bmg' || matrix.ut_name == 'xpu_distributed_weekly') && 'bmg-test' || needs.config.outputs.runner_ut)) }}
+      runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}

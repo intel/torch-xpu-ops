@@ -1,4 +1,4 @@
-﻿skip_dict = {
+skip_dict = {
     "distributed/test_c10d_ops_xccl.py": (
         # https://github.com/intel/torch-xpu-ops/issues/3570
         "test_allgather_graph_replay",
@@ -264,7 +264,7 @@
     #     "test_trace_while_stuck_timing_enabled_False",
     # ),
     "../../../../test/distributed/test_overlap_bucketing_unit.py": None,
-    "../../../../test/distributed/pipelining/test_schedule_multiproc.py":None,
+    "../../../../test/distributed/pipelining/test_schedule_multiproc.py": None,
     "../../../../test/distributed/algorithms/quantization/test_quantization.py": None,
     "../../../../test/distributed/pipelining/test_dtensor_pp_integration.py": None,
     "../../../../test/distributed/pipelining/test_dtensor_pp_unit_tests.py": None,

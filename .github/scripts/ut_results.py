@@ -101,7 +101,6 @@ MAIN_CATEGORIES = (
 JOB_CATEGORIES = {
     "linux": {
         "basic": ("op_regression", "op_extended", "op_regression_dev1"),
-        "xpu_distributed_bmg": ("xpu_distributed",),
         "xpu_distributed_weekly": ("xpu_distributed",),
     },
     "windows": {"basic": ("op_extended", "test_xpu", "test_cpp_extensions_aot_xpu")},

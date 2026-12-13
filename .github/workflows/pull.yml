@@ -356,10 +356,9 @@ jobs:
       fail-fast: false
       matrix:
         ut_name: [xpu_distributed]
-        runner: [distributed, bmg-test]
     uses: ./.github/workflows/_linux_ut.yml
     with:
-      runner: ${{ matrix.runner }}
+      runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
       image: ${{ needs.preci-lint-check.outputs.image_ut }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
