@@ -1,14 +1,14 @@
 # `l0` — Level Zero (l0) Acceptance Test Scope
 
-Validates Level Zero loader and runtime APIs (`libze_loader`), immediate/regular command lists, XPU Command Graphs capture and replay, `zeVirtualMem`/`zePhysicalMem` expandable `MemPool` allocator, user streams, DLPack zero-copy interop, GPU trace hooks, and Sysman device queries.
+Validates Level Zero loader and runtime APIs (`libze_loader`), immediate/regular command lists, XPU Command Graphs capture and replay, `zeVirtualMem`/`zePhysicalMem` `expandable_segments` & `MemPool` allocator (`test/test_xpu.py` + `test/test_xpu_expandable_segments.py`), user streams, DLPack zero-copy interop, GPU trace hooks, and Sysman device queries.
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 13 files / ~452 cases | 4.6 min (0.08 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 14 files / ~532 cases | 5.5 min (0.09 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 24 inf + 20 trn = 88 tasks | 67.4 min (1.12 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 13 UT files + 88 E2E tasks | **72.0 min (1.20 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 14 UT files + 88 E2E tasks | **72.9 min (1.21 h)** |
 
 ## How to Test
 
@@ -42,13 +42,14 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `l0-runtime` | 13 | 452 | 4.6 min |
+| `l0-runtime` | 14 | 532 | 5.5 min |
 
 ### Included UT Files & Case Selectors
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `l0-runtime` | `pytorch` | `test/test_xpu.py` | full XPU file | 194 |
+| `l0-runtime` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
+| `l0-runtime` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
 | `l0-runtime` | `pytorch` | `test/test_dlpack.py` | classes: `TestTorchDlPackDeviceXPU` | 115 |
 | `l0-runtime` | `pytorch` | `test/test_gpu_trace.py` | classes: `TestGpuTraceDeviceXPU` | 11 |
 | `l0-runtime` | `pytorch` | `test/inductor/test_user_streams.py` | classes: `TestUserStreamCompile`, `TestAOTIUserStreams` | 43 |
