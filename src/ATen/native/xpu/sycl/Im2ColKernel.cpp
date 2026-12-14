@@ -203,14 +203,9 @@ struct TileDesc {
   int valid_channels;
 };
 
-// Scalar register buffer for 16-byte prefetched vectors to keep IGC from
-// spilling struct-of-array allocations under register pressure.
 template <int kMaxLoads>
 struct PrefetchBuffer {
-  uint32_t w0[kMaxLoads];
-  uint32_t w1[kMaxLoads];
-  uint32_t w2[kMaxLoads];
-  uint32_t w3[kMaxLoads];
+  memory::aligned_vector<uint32_t, 4> words[kMaxLoads];
   int slm_byte_offset[kMaxLoads];
 };
 
@@ -259,10 +254,7 @@ inline void prefetch_tile_to_regs(
           (pix_idx * params.pixel_stride + ch_vec_idx * kVecElems) & valid_mask;
       const WordVec vec =
           *reinterpret_cast<const WordVec*>(tile_src + src_offset);
-      buf.w0[j] = vec[0];
-      buf.w1[j] = vec[1];
-      buf.w2[j] = vec[2];
-      buf.w3[j] = vec[3];
+      buf.words[j] = vec;
 
       ch_vec_idx += step_ch_vec;
       pix_idx += step_pix;
@@ -287,10 +279,7 @@ inline void prefetch_tile_to_regs(
       const int src_offset = (ch_idx * ch_stride + pix_idx) & valid_mask;
       const WordVec vec =
           *reinterpret_cast<const WordVec*>(tile_src + src_offset);
-      buf.w0[j] = vec[0];
-      buf.w1[j] = vec[1];
-      buf.w2[j] = vec[2];
-      buf.w3[j] = vec[3];
+      buf.words[j] = vec;
 
       pix_idx += params.plane_step_pixels;
       ch_idx += params.plane_step_channels;
@@ -332,11 +321,7 @@ inline void store_tile_to_slm(
 #pragma unroll
     for (int j = 0; j < kMaxLoads; ++j) {
       if (buf.slm_byte_offset[j] >= 0) {
-        WordVec vec;
-        vec[0] = buf.w0[j];
-        vec[1] = buf.w1[j];
-        vec[2] = buf.w2[j];
-        vec[3] = buf.w3[j];
+        const WordVec vec = buf.words[j];
         *reinterpret_cast<WordVec*>(slm_data + buf.slm_byte_offset[j]) = vec;
       }
     }
