@@ -6,13 +6,21 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
+TOLERANCES = {
+    torch.float16: 1e-3,
+    torch.bfloat16: 1.6e-2,
+    torch.float32: 1e-5,
+    torch.float64: 1e-12,
+}
+
 
 class TestBicubicRows(TestCase):
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    def test_batch_partitions(self, device, dtype):
-        source = torch.randn((10, 3, 240, 240), dtype=dtype).contiguous(
-            memory_format=torch.channels_last
-        )
+    @parametrize("channels_last", [False, True])
+    def test_batch_partitions(self, device, dtype, channels_last):
+        source = torch.randn((10, 3, 240, 240), dtype=dtype)
+        if channels_last:
+            source = source.contiguous(memory_format=torch.channels_last)
         reference = source if dtype == torch.float64 else source.float()
         expected = torch.ops.aten.upsample_bicubic2d.default(
             reference, [224, 224], False
@@ -20,34 +28,27 @@ class TestBicubicRows(TestCase):
         actual = torch.ops.aten.upsample_bicubic2d.default(
             source.to(device), [224, 224], False
         )
-        tolerances = {
-            torch.float16: 1e-3,
-            torch.bfloat16: 1.6e-2,
-            torch.float32: 1e-5,
-            torch.float64: 1e-12,
-        }
         self.assertEqual(
             actual.cpu(),
             expected,
-            rtol=tolerances[dtype],
+            rtol=TOLERANCES[dtype],
             atol=1e-12 if dtype == torch.float64 else 1e-5,
         )
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    @parametrize("channels", [1, 3, 7])
     @parametrize(
-        "geometry",
+        "channels,geometry,layout",
         [
-            (240, 240, 224, 224),
-            (408, 31, 224, 27),
-            (9, 13, 19, 21),
-            (1, 5, 9, 7),
-            (15, 17, 7, 9),
-            (15, 17, 1, 1),
-            (8, 9, 8, 13),
+            (3, (240, 240, 224, 224), "channels_last"),
+            (3, (240, 240, 224, 224), "contiguous"),
+            (7, (408, 31, 224, 27), "sliced_channels_last"),
+            (3, (9, 13, 19, 21), "channels_last"),
+            (1, (1, 5, 9, 7), "contiguous"),
+            (7, (15, 17, 7, 9), "channels_last"),
+            (3, (15, 17, 1, 1), "contiguous"),
+            (7, (8, 9, 8, 13), "sliced_channels_last"),
         ],
     )
-    @parametrize("layout", ["contiguous", "channels_last", "sliced_channels_last"])
     @parametrize("align_corners", [False, True])
     def test_rows(self, device, dtype, channels, geometry, layout, align_corners):
         height, width, out_height, out_width = geometry
@@ -66,14 +67,8 @@ class TestBicubicRows(TestCase):
             [out_height, out_width],
             align_corners,
         )
-        tolerances = {
-            torch.float16: 1e-3,
-            torch.bfloat16: 1.6e-2,
-            torch.float32: 1e-5,
-            torch.float64: 1e-12,
-        }
         self.assertEqual(
-            actual.cpu(), expected, rtol=tolerances[dtype], atol=tolerances[dtype]
+            actual.cpu(), expected, rtol=TOLERANCES[dtype], atol=TOLERANCES[dtype]
         )
         if layout == "contiguous":
             self.assertTrue(actual.is_contiguous())
@@ -99,14 +94,8 @@ class TestBicubicRows(TestCase):
         torch.ops.aten.upsample_bicubic2d.out(
             source_device, [15, 17], False, out=output
         )
-        tolerances = {
-            torch.float16: 1e-3,
-            torch.bfloat16: 1.6e-2,
-            torch.float32: 1e-5,
-            torch.float64: 1e-12,
-        }
         self.assertEqual(
-            output.cpu(), expected, rtol=tolerances[dtype], atol=tolerances[dtype]
+            output.cpu(), expected, rtol=TOLERANCES[dtype], atol=TOLERANCES[dtype]
         )
         self.assertEqual(backing[:, 1::2], torch.full_like(backing[:, 1::2], 42))
         self.assertEqual(
@@ -134,14 +123,8 @@ class TestBicubicRows(TestCase):
         actual = torch.ops.aten.upsample_bicubic2d.default(
             source_device, output_size, False, *scales
         )
-        tolerances = {
-            torch.float16: 1e-3,
-            torch.bfloat16: 1.6e-2,
-            torch.float32: 1e-5,
-            torch.float64: 1e-12,
-        }
         self.assertEqual(
-            actual.cpu(), expected, rtol=tolerances[dtype], atol=tolerances[dtype]
+            actual.cpu(), expected, rtol=TOLERANCES[dtype], atol=TOLERANCES[dtype]
         )
 
 

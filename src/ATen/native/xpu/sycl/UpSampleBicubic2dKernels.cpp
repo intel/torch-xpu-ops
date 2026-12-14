@@ -29,11 +29,15 @@ namespace at::native::xpu {
 
 constexpr int kBicubicInterpolationTaps = 4;
 // Seven consecutive output centers share ten source rows instead of 28.
-constexpr int kBicubicOutputRowsPerThread = 7;
+constexpr int kBicubicRowsPerWorkItem = 7;
 constexpr int kBicubicReusedInputRows =
-    kBicubicOutputRowsPerThread + kBicubicInterpolationTaps - 1;
-// Reuse geometry across batches while keeping independent work groups busy.
+    kBicubicRowsPerWorkItem + kBicubicInterpolationTaps - 1;
+// Reuse geometry across batches while keeping independent work-groups busy.
 constexpr int kBicubicMaxBatchPartitions = 8;
+
+static inline int bicubic_source_center(float coordinate) {
+  return static_cast<int>(sycl::floor(coordinate));
+}
 
 template <typename accscalar_t>
 static inline accscalar_t bicubic_weighted_sum(
@@ -57,8 +61,8 @@ void upsample_bicubic2d_kernel(
   const int64_t work_item = sycl::ext::oneapi::this_work_item::get_nd_item<1>()
                                 .get_global_linear_id();
   const index_t row_width = output.size(3) * output.size(1);
-  const index_t tile_count = at::ceil_div(
-      int64_t(output.size(2)), int64_t(kBicubicOutputRowsPerThread));
+  const index_t tile_count =
+      at::ceil_div(int64_t(output.size(2)), int64_t(kBicubicRowsPerWorkItem));
   const index_t partition_size = tile_count * row_width;
   const index_t batch_step =
       sycl::min(input.size(0), index_t(kBicubicMaxBatchPartitions));
@@ -66,24 +70,24 @@ void upsample_bicubic2d_kernel(
     return;
   }
   const index_t batch_start = work_item / partition_size;
-  const index_t tile_lane = work_item % partition_size;
-  // Match adjacent lanes to the faster output dimension, without requiring
-  // either input or output to be dense.
+  const index_t partition_offset = work_item % partition_size;
+  // Map adjacent work-items along the faster output dimension. Neither tensor
+  // needs to be dense.
   const index_t output_y =
-      (channels_last ? tile_lane / row_width
-                     : (tile_lane / output.size(3)) % tile_count) *
-      kBicubicOutputRowsPerThread;
+      (channels_last ? partition_offset / row_width
+                     : (partition_offset / output.size(3)) % tile_count) *
+      kBicubicRowsPerWorkItem;
   const index_t output_x = channels_last
-      ? (tile_lane % row_width) / output.size(1)
-      : tile_lane % output.size(3);
+      ? (partition_offset % row_width) / output.size(1)
+      : partition_offset % output.size(3);
   const index_t channel = channels_last
-      ? tile_lane % output.size(1)
-      : tile_lane / (tile_count * output.size(3));
-  const int valid_rows = sycl::min(
-      index_t(kBicubicOutputRowsPerThread), output.size(2) - output_y);
+      ? partition_offset % output.size(1)
+      : partition_offset / (tile_count * output.size(3));
+  const int valid_rows =
+      sycl::min(index_t(kBicubicRowsPerWorkItem), output.size(2) - output_y);
   const accscalar_t real_x = area_pixel_compute_source_index(
       width_scale, output_x, align_corners, true);
-  const int input_x = floorf(real_x);
+  const int input_x = bicubic_source_center(real_x);
   accscalar_t width_weights[kBicubicInterpolationTaps];
   get_cubic_upsampling_coefficients(width_weights, real_x - input_x);
   index_t column_offsets[kBicubicInterpolationTaps];
@@ -105,24 +109,25 @@ void upsample_bicubic2d_kernel(
     }
     return bicubic_weighted_sum(values, width_weights);
   };
-  const int first_center = floorf(area_pixel_compute_source_index(
-      height_scale, output_y, align_corners, true));
+  const int first_center =
+      bicubic_source_center(area_pixel_compute_source_index(
+          height_scale, output_y, align_corners, true));
   bool consecutive = true;
 #pragma unroll
-  for (int row = 1; row < kBicubicOutputRowsPerThread; ++row) {
+  for (int row = 1; row < kBicubicRowsPerWorkItem; ++row) {
     if (row < valid_rows) {
-      const int center = floorf(area_pixel_compute_source_index(
+      const int center = bicubic_source_center(area_pixel_compute_source_index(
           height_scale, output_y + row, align_corners, true));
       consecutive = consecutive && center == first_center + row;
     }
   }
   if (!consecutive) {
 #pragma unroll 1
-    for (int row = 0; row < kBicubicOutputRowsPerThread; ++row) {
+    for (int row = 0; row < kBicubicRowsPerWorkItem; ++row) {
       if (row < valid_rows) {
         const accscalar_t real_y = area_pixel_compute_source_index(
             height_scale, output_y + row, align_corners, true);
-        const int center = floorf(real_y);
+        const int center = bicubic_source_center(real_y);
         accscalar_t weights[kBicubicInterpolationTaps];
         get_cubic_upsampling_coefficients(weights, real_y - center);
         for (index_t batch = batch_start; batch < input.size(0);
@@ -141,10 +146,10 @@ void upsample_bicubic2d_kernel(
     }
     return;
   }
-  accscalar_t height_weights[kBicubicOutputRowsPerThread]
+  accscalar_t height_weights[kBicubicRowsPerWorkItem]
                             [kBicubicInterpolationTaps];
 #pragma unroll
-  for (int row = 0; row < kBicubicOutputRowsPerThread; ++row) {
+  for (int row = 0; row < kBicubicRowsPerWorkItem; ++row) {
     const int valid_row = sycl::min(row, valid_rows - 1);
     const accscalar_t real_y = area_pixel_compute_source_index(
         height_scale, output_y + valid_row, align_corners, true);
@@ -164,7 +169,7 @@ void upsample_bicubic2d_kernel(
       horizontal[row] = interpolate_row(source, first_center - 1 + row);
     }
 #pragma unroll
-    for (int row = 0; row < kBicubicOutputRowsPerThread; ++row) {
+    for (int row = 0; row < kBicubicRowsPerWorkItem; ++row) {
       if (row < valid_rows) {
         destination[row * output.stride(2)] = static_cast<scalar_t>(
             bicubic_weighted_sum(horizontal + row, height_weights[row]));
@@ -182,8 +187,7 @@ static void launch_upsample_bicubic2d_out_kernel(
     const accscalar_t height_scale,
     const accscalar_t width_scale) {
   const int64_t work_items =
-      at::ceil_div(
-          int64_t(output.size(2)), int64_t(kBicubicOutputRowsPerThread)) *
+      at::ceil_div(int64_t(output.size(2)), int64_t(kBicubicRowsPerWorkItem)) *
       output.size(3) * output.size(1) *
       std::min<int64_t>(input.size(0), kBicubicMaxBatchPartitions);
   const int64_t group_size = at::xpu::getKernelMaxWorkGroupSize<
