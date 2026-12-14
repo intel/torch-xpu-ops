@@ -427,7 +427,9 @@ static inline void launch_vectorized_kernel(
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t wg_sz = max_wg_sz;
 
-  // Keep WG=256 for full-width (16B) large-tensor loads; use WG=64 for
+  // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
+  // (e.g., 32 * 8 = 256 on PVC/BMG), specialized for compile-time offset math.
+  // Keep 256 for full-width (16B) loads and specialize 64 (2 subgroups) for
   // sub-width (<16B) loads to reduce wave-tail imbalance on small tensors.
 #define VEC_KER(vec_size)                                                 \
   {                                                                       \
