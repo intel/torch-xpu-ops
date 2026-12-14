@@ -8,7 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/FunctionOfAMatrixUtilsKernels.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
@@ -51,7 +51,7 @@ void _elemwise_kernel(int total_n_elems, func_t f) {
   sycl_kernel_submit<elem_wise_kernel_impl<n_elems_per_work_item, func_t>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       total_n_elems,
       f,

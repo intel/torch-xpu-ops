@@ -54,7 +54,7 @@ function foldDetails(text, onMissingVerdict) {
 // review. Returns "ready_for_human_review", "changes_requested" (review),
 // "unrelated", "related" (ut-check) or null. Callers check for their own
 // passing value, so another skill's value fails closed.
-const GATE_RE = /^\**GATE:\**\s*[`*]*(ready_for_human_review|changes_requested|unrelated|related)[`*]*\.?$/i;
+const GATE_RE = /^\**GATE:\**\s*[`*]*(ready_for_human_review|changes_requested)[`*]*\.?$/i;
 
 function parseGate(text) {
   const lines = String(text).trim().split("\n");

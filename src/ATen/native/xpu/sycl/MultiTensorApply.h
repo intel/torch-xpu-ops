@@ -10,10 +10,10 @@
 
 #pragma once
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 #include <vector>
 
 #include <ATen/core/CachingHostAllocator.h>
@@ -124,7 +124,7 @@ struct MultiTensorApplyMetadata {
   // Copies the packed metadata to the device and keeps the pinned host block
   // alive until the copy completes.
   void copy_to_device() {
-    getCurrentSYCLQueue().memcpy(
+    getCurrentXPUStream().queue().memcpy(
         device_.get(), host_.get(), addr_bytes_ + wg_bytes_);
     at::getHostAllocator(at::kXPU)->record_event(
         host_address_meta(),
@@ -169,8 +169,10 @@ static inline int64_t multi_tensor_apply_fused_kernel_get_chunk_size() {
 }
 
 // functions marked with `nd_range_kernel` cannot be variadic.
-// For the variadic kernel template, fold the extra args into
-// a single non-variadic, device-copyable functor
+// Functors that reduce over a fixed sub-group width specialize this trait.
+template <typename T, typename = void>
+struct CallableSubGroupSize : std::integral_constant<int, -1> {};
+
 template <typename T, typename Y, typename U>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void multi_tensor_apply_kernel(
@@ -178,10 +180,41 @@ void multi_tensor_apply_kernel(
     T tlAddressMeta,
     Y tlWGMeta,
     U callable) {
+  static_assert(
+      CallableSubGroupSize<U>::value == -1,
+      "callables with a fixed sub-group width must use the pinned kernel");
   auto item = syclext::this_work_item::get_nd_item<1>();
   callable(kChunkSize, tlAddressMeta, tlWGMeta, item);
 }
 
+template <int SG_SIZE, typename T, typename Y, typename U>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SG_SIZE>))
+void multi_tensor_apply_kernel_with_sub_group_size(
+    int64_t kChunkSize,
+    T tlAddressMeta,
+    Y tlWGMeta,
+    U callable) {
+  static_assert(
+      SG_SIZE == CallableSubGroupSize<U>::value,
+      "launched sub-group width must match the callable's sub-group width");
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  callable(kChunkSize, tlAddressMeta, tlWGMeta, item);
+}
+
+// SG_SIZE == -1 keeps the default kernel for callables that are not templated
+// on the sub-group width.
+template <int SG_SIZE, typename T, typename Y, typename U>
+constexpr auto multi_tensor_apply_kernel_for() {
+  if constexpr (SG_SIZE == -1) {
+    return multi_tensor_apply_kernel<T, Y, U>;
+  } else {
+    return multi_tensor_apply_kernel_with_sub_group_size<SG_SIZE, T, Y, U>;
+  }
+}
+
+// For the variadic kernel template, fold the extra args into
+// a single non-variadic, device-copyable functor
 template <typename U, typename... ArgTypes>
 struct MultiTensorApplyCallableWrapper {
   U callable;
@@ -198,6 +231,11 @@ struct MultiTensorApplyCallableWrapper {
   }
 };
 
+template <typename U, typename... ArgTypes>
+struct CallableSubGroupSize<
+    MultiTensorApplyCallableWrapper<U, ArgTypes...>,
+    void> : CallableSubGroupSize<U> {};
+
 template <
     bool fused_kernel,
     typename T,
@@ -210,8 +248,11 @@ void launch_multi_tensor_apply_kernel(
     U callable,
     int num_wg,
     ArgTypes... args) {
-  auto& q = getCurrentSYCLQueue();
-  int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
+  constexpr int SG_SIZE = CallableSubGroupSize<U>::value;
+  static_assert(
+      !(fused_kernel && SG_SIZE != -1),
+      "fused optimizer kernels do not reduce over a fixed sub-group width");
+  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
   int64_t max_wg_size = multi_tensor_apply_kernel_get_wg_size(simd);
   int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
 
@@ -225,12 +266,13 @@ void launch_multi_tensor_apply_kernel(
   using WrappedCallable = MultiTensorApplyCallableWrapper<U, ArgTypes...>;
   WrappedCallable wrapped{callable, std::tuple<ArgTypes...>(args...)};
 
-  constexpr auto kfn = multi_tensor_apply_kernel<T, Y, WrappedCallable>;
+  constexpr auto kfn =
+      multi_tensor_apply_kernel_for<SG_SIZE, T, Y, WrappedCallable>();
 
   sycl_kernel_submit<kfn>(
       sycl::range<1>(num_wg * max_wg_size),
       sycl::range<1>(max_wg_size),
-      q,
+      getCurrentXPUStream(),
       0,
       kChunkSize,
       tlAddressMeta,
@@ -250,7 +292,8 @@ void multi_tensor_apply(
       "Number of tensor lists has to match he depth");
   size_t n_tensors = tensor_lists[0].size();
 
-  int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
+  constexpr int SG_SIZE = CallableSubGroupSize<T>::value;
+  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
   int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
 
   MultiTensorApplyMetadata<TLMetaForAddressScalar<scalar_vals_t, depth>>
@@ -287,7 +330,8 @@ void multi_tensor_apply(
       "Number of tensor lists has to match he depth");
   size_t n_tensors = tensor_lists[0].size();
 
-  int64_t simd = at::xpu::getDeviceMaxSubGroupSize();
+  constexpr int SG_SIZE = CallableSubGroupSize<T>::value;
+  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
   int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
 
   MultiTensorApplyMetadata<TLMetaForAddress<depth>> metadata(

@@ -17,11 +17,9 @@
  */
 
 #include <ATen/Dispatch.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -105,7 +103,6 @@ static void col2im_kernel(
     const int64_t dilation_h,
     const int64_t dilation_w,
     T* data_im) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   auto total_threads = channels * width * height;
 
   auto in_data = data_col;
@@ -119,7 +116,7 @@ static void col2im_kernel(
   sycl_kernel_submit<col2im_ff_kernel<T>>(
       ::sycl::range<1>(global_range),
       ::sycl::range<1>(local_range),
-      sycl_queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       in_data,
       channels,

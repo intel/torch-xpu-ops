@@ -141,7 +141,6 @@ void avg_pool3d_out_template(
       ceil_div<index_t>(work_output.size(-2), height_group_size);
 
   index_t z_group_range = totalZ > 65535 ? 65535 : totalZ;
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<avg_pool3d_kernel_impl<scalar_t, accscalar_t, index_t>>(
       sycl::range<3>{
           size_t(z_group_range),
@@ -149,7 +148,7 @@ void avg_pool3d_out_template(
           size_t(width_group_range * width_group_size),
       },
       sycl::range<3>{1, size_t(height_group_size), size_t(width_group_size)},
-      queue,
+      getCurrentXPUStream(),
       0,
       kT,
       kH,
@@ -349,7 +348,6 @@ void avg_pool3d_backward_stride1_template(
 
   index_t z_group_range = totalZ > 65535 ? 65535 : totalZ;
 
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<
       avg_pool3d_backward_stride1_kernel_impl<scalar_t, accscalar_t, index_t>>(
       sycl::range<3>{
@@ -358,7 +356,7 @@ void avg_pool3d_backward_stride1_template(
           size_t(width_group_range * width_group_size),
       },
       sycl::range<3>{1, size_t(height_group_size), size_t(width_group_size)},
-      queue,
+      getCurrentXPUStream(),
       0,
       kT,
       kH,
@@ -475,7 +473,6 @@ void avg_pool3d_backward_atomic_template(
 
   index_t z_group_range = totalZ > 65535 ? 65535 : totalZ;
 
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<
       avg_pool3d_backward_atomic_kernel_impl<scalar_t, accscalar_t, index_t>>(
       sycl::range<3>{
@@ -484,7 +481,7 @@ void avg_pool3d_backward_atomic_template(
           size_t(width_group_range * width_group_size),
       },
       sycl::range<3>{1, size_t(height_group_size), size_t(width_group_size)},
-      queue,
+      getCurrentXPUStream(),
       0,
       kT,
       kH,
@@ -602,7 +599,6 @@ void avg_pool3d_backward_template(
 
   index_t z_group_range = totalZ > 65535 ? 65535 : totalZ;
 
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<
       avg_pool3d_backward_kernel_impl<scalar_t, accscalar_t, index_t>>(
       sycl::range<3>{
@@ -611,7 +607,7 @@ void avg_pool3d_backward_template(
           size_t(width_group_range * width_group_size),
       },
       sycl::range<3>{1, size_t(height_group_size), size_t(width_group_size)},
-      queue,
+      getCurrentXPUStream(),
       0,
       kT,
       kH,
