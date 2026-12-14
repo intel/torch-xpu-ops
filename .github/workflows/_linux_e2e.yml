@@ -77,8 +77,6 @@ jobs:
         - ${{ github.workspace }}:${{ github.workspace }}
         - /opt/xpu-test/_cache:/github/home/.cache/:rw
         - /opt/xpu-test/_dataset:/opt/_dataset/:rw
-        - /etc/hostname:/host/etc/hostname:ro
-        - /etc/os-release:/host/etc/os-release:ro
       options: --device=/dev/dri
               --security-opt seccomp=unconfined --cap-add=SYS_ADMIN --shm-size=8g --privileged
               -e ZE_AFFINITY_MASK
@@ -96,11 +94,9 @@ jobs:
           python: ${{ inputs.python }}
           suite: ${{ inputs.suite }}
           category: ${{ inputs.category }}
-      - name: Fixed frequency
+      - name: Record test start
         id: start
         run: |
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh lock
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh status
           rm -rf ${{ github.workspace }}/pytorch/inductor_log
           echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
 
@@ -195,7 +191,7 @@ jobs:
             exit 0
           fi
           python ${{ github.workspace }}/.github/scripts/e2e_db/collect_env.py \
-            --output /tmp/e2e-env.json --host-etc /host/etc \
+            --output /tmp/e2e-env.json \
             --torch-name "${{ inputs.pytorch }}" --pytorch-dir pytorch --torchbench-dir benchmark
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:E2E_ENV_KEY \
             -in /tmp/e2e-env.json -out ${{ github.workspace }}/upload_files/e2e-env.json.enc
@@ -203,7 +199,6 @@ jobs:
       - name: Cleanup
         if: ${{ always() }}
         run: |
-          bash ${{ github.workspace }}/.github/scripts/freq-fixed.sh unlock
           # Runner user's uid differs per node; /__e is its read-only externals mount.
           chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
       - name: Upload Inductor XPU E2E Data

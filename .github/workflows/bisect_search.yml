@@ -72,7 +72,6 @@ jobs:
         with:
           sparse-checkout: |
             .github
-            .ci/docker/common
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
         with:
@@ -83,10 +82,6 @@ jobs:
           pytorch: nightly_wheel
           torch_xpu_ops: main
           python: ${{ inputs.python }}
-      - name: Fixed frequency
-        run: |
-          bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh lock
-          bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh status
       - name: Install oneAPI DLE
         if: ${{ inputs.oneapi != 'installed' }}
         run: |
@@ -212,7 +207,6 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          bash ${{ github.workspace }}/gs-scripts/.github/scripts/freq-fixed.sh unlock
           # Runner user's uid differs per node; /__e is its read-only externals mount.
           chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
       - name: Upload Logs

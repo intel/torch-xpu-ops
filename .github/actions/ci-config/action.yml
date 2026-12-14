@@ -13,7 +13,7 @@ inputs:
     description: Runner label override applied to every job type. Empty uses the `runner` entries of the config
   setup_gcc:
     default: 'false'
-    description: Install the base packages with .ci/docker/common/install_base.sh and make the configured gcc the default (containers only)
+    description: Install the base packages with .github/actions/ci-config/install_base.sh and make the configured gcc the default (containers only)
 
 outputs:
   python:
@@ -76,7 +76,7 @@ runs:
       env:
         # keep the image's driver packages as shipped
         APT_UPGRADE: '0'
-        INSTALL_BASE: ${{ github.action_path }}/../../../.ci/docker/common/install_base.sh
+        INSTALL_BASE: ${{ github.action_path }}/install_base.sh
       run: |
         if [ ! -f /.dockerenv ]; then
           echo "Not in a container, keeping the host gcc"
