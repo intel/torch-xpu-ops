@@ -63,8 +63,8 @@ struct DensePackedSigmoidKernel {
       sycl::ext::oneapi::bfloat16>;
   using pack_t = sycl::vec<element_t, width>;
 
-  const pack_t* input;
-  pack_t* output;
+  DensePackedSigmoidKernel(const pack_t* input, pack_t* output)
+      : input_(input), output_(output) {}
 
   // A fixed group size lets the compiler compute the global ID without
   // loading the local size from the kernel arguments.
@@ -72,20 +72,23 @@ struct DensePackedSigmoidKernel {
   operator()(sycl::nd_item<1> item) const {
     const uint32_t i = item.get_global_linear_id();
     const sycl::vec<float, width> one(1.0f);
-    const auto y = one / (one + sycl::exp(-input[i].template convert<float>()));
-    output[i] = y.template convert<element_t, sycl::rounding_mode::rte>();
+    const auto y =
+        one / (one + sycl::exp(-input_[i].template convert<float>()));
+    output_[i] = y.template convert<element_t, sycl::rounding_mode::rte>();
   }
+
+ private:
+  const pack_t* input_;
+  pack_t* output_;
 };
 
-// Loops.h selects this overload only for contiguous, no-cast sigmoid.
-// Keep its original vector width for the generic fallback.
+// The unqualified launch_vectorized_kernel call in gpu_kernel_impl_nocast
+// relies on argument-dependent lookup (ADL) to select this overload for
+// contiguous sigmoid inputs that require no dtype conversion.
 template <typename scalar_t>
   requires(
-      std::is_same_v<scalar_t, at::Half>
-#if defined(SYCL_EXT_ONEAPI_BFLOAT16_MATH_FUNCTIONS)
-      || std::is_same_v<scalar_t, at::BFloat16>
-#endif
-      )
+      std::is_same_v<scalar_t, at::Half> ||
+      std::is_same_v<scalar_t, at::BFloat16>)
 static inline void launch_vectorized_kernel(
     int64_t n,
     const SigmoidFunctor<scalar_t>& f,
@@ -95,6 +98,8 @@ static inline void launch_vectorized_kernel(
   constexpr int group = 64;
   constexpr int subgroup = 32;
   const int64_t wave = at::xpu::getDeviceMaxWorkItems();
+  // The 2.75-wave cutoff is empirical. Width 2 exposes more parallelism
+  // on small inputs, while width 4 works better on larger inputs.
   const int width = n <= 11 * wave / 4 ? 2 : 4;
   const auto* device = at::xpu::getCurrentDeviceProperties();
   const auto& sizes = device->sub_group_sizes;
