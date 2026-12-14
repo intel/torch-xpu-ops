@@ -116,6 +116,7 @@ _SCOPE_ALIASES = {
     "triton": "triton-xpu",
     "sycl-tla": "sycltla",
     "level-zero": "l0",
+    "umd": "neo",
 }
 _ACCEPTANCE_SCOPES = (
     "onednn",
@@ -139,12 +140,13 @@ def resolve_e2e_scope_files(scope_spec: str, dynamo_dir: Path | None = None) -> 
     files: list[str] = []
     seen: set[Path] = set()
     for raw in scope_spec.replace(",", " ").split():
-        tokens = ("p0", "p1", "p2") if raw == "full" else (raw,)
+        tokens = ("p0", "p1", "p2") if raw.lower() == "full" else (raw,)
         for tok in tokens:
-            is_acc = tok.startswith(("acceptance/", "acceptance_"))
+            low = tok.lower()
+            is_acc = low.startswith(("acceptance/", "acceptance_"))
             clean = _SCOPE_ALIASES.get(
-                tok.removeprefix("acceptance/").removeprefix("acceptance_"),
-                tok.removeprefix("acceptance/").removeprefix("acceptance_"),
+                low.removeprefix("acceptance/").removeprefix("acceptance_"),
+                low.removeprefix("acceptance/").removeprefix("acceptance_"),
             )
             if not is_acc and clean in ("p0", "p1", "p2"):
                 sdir = base / clean

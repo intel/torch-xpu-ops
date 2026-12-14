@@ -6,9 +6,9 @@ Overall OMIX bundle acceptance scope formed as the exact deduplicated union of `
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 114 files / ~35,895 cases | 192.1 min (3.20 h) |
+| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 115 files / ~35,975 cases | 193.0 min (3.22 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 45 inf + 37 trn = 164 tasks | 132.7 min (2.21 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 114 UT files + 164 E2E tasks | **324.8 min (5.41 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 115 UT files + 164 E2E tasks | **325.7 min (5.43 h)** |
 
 ## How to Test
 
@@ -42,7 +42,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `neo-umd` | 14 | 764 | 9.2 min |
+| `neo-umd` | 15 | 844 | 10.1 min |
 | `igc-codegen` | 15 | 1,174 | 62.4 min |
 | `l0-runtime` | 5 | 180 | 2.2 min |
 | `compiler-sycl-aot` | 5 | 72 | 12.6 min |
@@ -55,7 +55,8 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `neo-umd` | `pytorch` | `test/test_xpu.py` | full XPU file | 194 |
+| `neo-umd` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
+| `neo-umd` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
 | `neo-umd` | `pytorch` | `test/inductor/test_memory_planning.py` | full XPU file | 23 |
 | `neo-umd` | `pytorch` | `test/inductor/test_move_constructors_to_gpu.py` | full XPU file | 10 |
 | `neo-umd` | `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestTensorCreationXPU`, `TestLikeTensorCreationXPU`, `TestAsArrayXPU` | 429 |
