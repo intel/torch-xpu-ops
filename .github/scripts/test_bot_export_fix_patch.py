@@ -99,12 +99,13 @@ def test_passed_exports_a_patch(tmp_path, space):
 def test_repo_owned_by_another_uid_still_exports(tmp_path, space, monkeypatch):
     # The fix job runs as root while the checkout belongs to the runner uid; with
     # no matching global safe.directory git calls it "dubious ownership" and the
-    # branch looked missing (intel/torch-xpu-ops#5272, run 49194407178).
+    # branch looked missing (pytorch/pytorch#209317, run 49194407178).
     agent_space, out = space
     base, branch = make_repo(tmp_path / "repo")
     write_result(agent_space, tmp_path / "repo", base, branch)
     monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
 

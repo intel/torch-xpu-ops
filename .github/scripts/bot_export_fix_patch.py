@@ -33,7 +33,7 @@ def git(repo, *args):
     this step runs as root in the container, so git would otherwise refuse it
     ("dubious ownership") and every lookup below would look like a missing ref.
     """
-    return subprocess.run(["git", "-c", f"safe.directory={repo}", "-C", repo, *args],
+    return subprocess.run(["git", "-c", f"safe.directory={os.path.abspath(repo)}", "-C", repo, *args],
                           capture_output=True, text=True)
 
 
