@@ -836,7 +836,7 @@ inline bool try_backward(
   } else {
     layout = BackwardLayout::Mixed;
     if (!go.is_contiguous(MemoryFormat::ChannelsLast) || W % 2 || C % 32 ||
-      !pool3 || (sh == 1 && include)) {
+        !pool3 || (sh == 1 && include)) {
       return false;
     }
   }
