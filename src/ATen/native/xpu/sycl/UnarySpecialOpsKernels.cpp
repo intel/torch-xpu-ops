@@ -17,9 +17,11 @@
 #include <ATen/native/Math.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/xpu/XPUContext.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/complex.h>
+#include <algorithm>
 #include <numbers>
 
 #define SYCL_EXT_ONEAPI_COMPLEX
@@ -52,6 +54,74 @@ struct SigmoidFunctor {
     }
   }
 };
+
+template <typename scalar_t, int width>
+struct DensePackedSigmoidKernel {
+  using element_t = std::conditional_t<
+      std::is_same_v<scalar_t, at::Half>,
+      sycl::half,
+      sycl::ext::oneapi::bfloat16>;
+  using pack_t = sycl::vec<element_t, width>;
+
+  const pack_t* input;
+  pack_t* output;
+
+  // A fixed group size lets the compiler compute the global ID without
+  // loading the local size from the kernel arguments.
+  [[sycl::reqd_work_group_size(64)]] SYCL_REQD_SUB_GROUP_SIZE(
+      32) void operator()(sycl::nd_item<1> item) const {
+    const uint32_t i = item.get_global_linear_id();
+    const sycl::vec<float, width> one(1.0f);
+    const auto y = one / (one + sycl::exp(-input[i].template convert<float>()));
+    output[i] = y.template convert<element_t, sycl::rounding_mode::rte>();
+  }
+};
+
+// Loops.h selects this overload only for contiguous, no-cast sigmoid.
+// Keep its original vector width for the generic fallback.
+template <typename scalar_t>
+  requires(
+      std::is_same_v<scalar_t, at::Half>
+#if defined(SYCL_EXT_ONEAPI_BFLOAT16_MATH_FUNCTIONS)
+      || std::is_same_v<scalar_t, at::BFloat16>
+#endif
+      )
+static inline void launch_vectorized_kernel(
+    int64_t n,
+    const SigmoidFunctor<scalar_t>& f,
+    at::detail::Array<char*, 2> data,
+    TrivialOffsetCalculator<1> input_calc,
+    int vec_size) {
+  constexpr int group = 64;
+  constexpr int subgroup = 32;
+  const int64_t wave = at::xpu::getDeviceMaxWorkItems();
+  const int width = n <= 11 * wave / 4 ? 2 : 4;
+  const auto* device = at::xpu::getCurrentDeviceProperties();
+  const auto& sizes = device->sub_group_sizes;
+  if (vec_size < width || n % (group * width) != 0 ||
+      device->max_work_group_size < group ||
+      std::find(sizes.begin(), sizes.end(), subgroup) == sizes.end()) {
+    return launch_vectorized_kernel<SigmoidFunctor<scalar_t>>(
+        n, f, data, input_calc, vec_size);
+  }
+
+  auto launch = [&]<int W>() {
+    using kernel_t = DensePackedSigmoidKernel<scalar_t, W>;
+    using pack_t = typename kernel_t::pack_t;
+    sycl_kernel_submit(
+        n / W,
+        group,
+        getCurrentXPUStream(),
+        kernel_t{
+            reinterpret_cast<const pack_t*>(data[1]),
+            reinterpret_cast<pack_t*>(data[0])});
+  };
+  if (width == 2) {
+    launch.template operator()<2>();
+  } else {
+    launch.template operator()<4>();
+  }
+}
 
 void sigmoid_kernel(TensorIteratorBase& iter) {
   AT_DISPATCH_V2(

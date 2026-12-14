@@ -114,6 +114,19 @@ class TestSimpleUnary(TestCase):
         actual = torch.ops.aten.sigmoid_backward(grad, out)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
+    @Dtypes([torch.float16, torch.bfloat16])
+    def test_sigmoid_low_precision_opmath(self, dtype):
+        bits = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16)
+        values = bits.view(dtype).xpu().repeat(17)
+        for numel, offset in [(65536, 0), (1048576, 0), (65535, 0), (1048576, 1)]:
+            with self.subTest(dtype=dtype, numel=numel, offset=offset):
+                x = values[offset : offset + numel]
+                expected = x.float().sigmoid().to(dtype)
+                self.assertEqual(x.sigmoid(), expected, atol=0, rtol=0, equal_nan=True)
+                self.assertEqual(
+                    x.clone().sigmoid_(), expected, atol=0, rtol=0, equal_nan=True
+                )
+
     def test_sigmoid_special_value_complex(self):
         # (xpu_dtype, compare_dtype, numpy_dtype, z)
         cases = [
