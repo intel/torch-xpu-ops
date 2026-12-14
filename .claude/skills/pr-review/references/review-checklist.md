@@ -134,6 +134,9 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
   - [ ] Loads use reinterpret cast + index: `const vec_t* RESTRICT input_vec = reinterpret_cast<const vec_t*>(input);` then `vec_t data = input_vec[i]`
   - [ ] Computation operates on the loaded `vec_t` local, not on raw pointer arithmetic
 - [ ] **Pointwise launch range** — Grid-stride pointwise launches bound `global_range` by resident capacity with `xpuKernelLoopGroupRange(static_cast<int64_t>(tensor.numel()), work_group_size)`, rather than calculating one work-item per element with `ceil_div(numel, work_group_size)`
+- [ ] **Avoid runtime dynamic indexing into by-value parameter arrays** — Avoid dynamic indexing into by-value kernel argument arrays (prefer compile-time constant bounds/indices), as runtime indexing spills the array to per-work-item private memory, adding VRAM and latency overhead. Applies to newly added or modified kernels only
+  - [ ] Small arrays with runtime loop bound: `for (int i = 0; i < n; ++i) arr[i]` → `#pragma unroll` + `for (int i = 0; i < kMaxDims; ++i) { if (i < n) { ... arr[i] ... } }`
+  - [ ] Large read-only metadata structs with runtime subscript: `inputs.ptr[item.get_group(0)]` → stage `inputs` once per work-group into SLM (Shared Local Memory) with `sycl::group_barrier` and index SLM, or pass via device memory when SLM is tight
 - [ ] Claimed optimizations come with benchmark evidence or at least a concrete design rationale
 
 ### Conventions
