@@ -17,7 +17,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/UnfoldBackward.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
@@ -66,12 +65,11 @@ static void _launch_unfold_backward_kernel(int total_n_elems, func_t f) {
   int64_t global_range =
       xpuKernelLoopGroupRange(total_work_items, work_group_size) *
       work_group_size;
-  auto& queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<kfn>(
       sycl::range<1>(global_range),
       sycl::range<1>(work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       total_work_items,
       total_n_elems,

@@ -31,8 +31,8 @@
  * (halving radix passes vs the original RADIX_BITS=2).
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/SortingRadixSelect.h>
 #include <ATen/native/xpu/sycl/TensorTopKSingleWgKernel.h>
@@ -576,7 +576,7 @@ static void single_wg_launch_impl(
   sycl_kernel_submit<kernel>(
       static_cast<int64_t>(numSlices) * SBTOPK_BLOCK,
       static_cast<int64_t>(SBTOPK_BLOCK),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_sz,
       input,
       topK,

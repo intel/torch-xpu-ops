@@ -41,7 +41,7 @@ void resize_bytes_xpu(StorageImpl* storage, size_t size_bytes) {
   if (storage->data_ptr()) {
     at::globalContext().lazyInitDevice(c10::DeviceType::XPU);
 
-    auto q = at::xpu::getCurrentSYCLQueue();
+    auto q = at::xpu::getCurrentXPUStream().queue();
     q.memcpy(
         data.get(), storage->data(), std::min(storage->nbytes(), size_bytes));
   }

@@ -8,7 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/TensorUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/AdaptivePooling.h>
 
 #include <ATen/native/xpu/sycl/AdaptiveMaxPooling2dKernels.h>

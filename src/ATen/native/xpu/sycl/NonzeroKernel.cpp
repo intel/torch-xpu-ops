@@ -211,7 +211,6 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   const int64_t num_dim = self.dim();
   const int64_t N = self.numel();
   const scalar_t* self_data = self.const_data_ptr<scalar_t>();
-  auto& queue = getCurrentSYCLQueue();
   auto long_options = out.options().dtype(at::kLong).memory_format(
       LEGACY_CONTIGUOUS_MEMORY_FORMAT);
 
@@ -261,7 +260,7 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       const auto wg_sz =
           std::min<int64_t>(at::xpu::getKernelMaxWorkGroupSize(kfn), total);
       const auto num_wg = at::ceil_div(total, wg_sz);
-      sycl_kernel_submit(wg_sz * num_wg, wg_sz, queue, kfn);
+      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), kfn);
     }
 
     if (need_to_copy) {
@@ -304,7 +303,10 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
         all_partial_sums_ptr + ci * max_wgs_per_chunk,
         count_wg_size);
     sycl_kernel_submit(
-        num_wgs * count_wg_size, count_wg_size, queue, count_kfn);
+        num_wgs * count_wg_size,
+        count_wg_size,
+        getCurrentXPUStream(),
+        count_kfn);
   }
 
   // Single device→host sync: retrieve all partial sums at once.
@@ -373,7 +375,8 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
       // elsewhere.
       IsNonzeroKernelFunctor<scalar_t> mask_kfn(
           self_data + start, global_mask_ptr);
-      sycl_kernel_submit(sycl::range<1>(this_chunk), queue, mask_kfn);
+      sycl_kernel_submit(
+          sycl::range<1>(this_chunk), getCurrentXPUStream(), mask_kfn);
 
       // Inclusive prefix sum of global_mask → target_pos[i] = number of
       // nonzeros in [0..i] of this chunk. Used by ScatterToOutKernelFunctor to
@@ -395,7 +398,8 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
           num_dim,
           divisor,
           sizes);
-      sycl_kernel_submit(sycl::range<1>(this_chunk), queue, scatter_kfn);
+      sycl_kernel_submit(
+          sycl::range<1>(this_chunk), getCurrentXPUStream(), scatter_kfn);
     }
   }
 

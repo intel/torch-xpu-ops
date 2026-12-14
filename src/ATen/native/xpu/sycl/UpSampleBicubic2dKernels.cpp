@@ -21,7 +21,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/UpSample.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/UpSampleBicubic2dKernels.h>
 
@@ -109,7 +108,7 @@ void upsample_bicubic2d_kernel(
         }
 
         out_data[n][c][output_y][output_x] =
-            static_cast<scalar_t>(cubic_interp1d<scalar_t, accscalar_t>(
+            static_cast<scalar_t>(cubic_interp1d<accscalar_t, accscalar_t>(
                 coefficients[0],
                 coefficients[1],
                 coefficients[2],
@@ -131,12 +130,11 @@ static void launch_upsample_bicubic2d_out_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bicubic2d_kernel<scalar_t, accscalar_t>>();
   int64_t num_wg = at::ceil_div(onum, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bicubic2d_kernel<scalar_t, accscalar_t>>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       odata,
       idata,
@@ -268,12 +266,11 @@ static void launch_upsample_bicubic2d_backward_out_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>();
   int64_t num_wg = at::ceil_div(num_elements, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       (int)num_elements,
       height_scale,

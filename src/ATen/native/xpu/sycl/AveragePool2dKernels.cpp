@@ -18,12 +18,12 @@
 #include <ATen/native/Pool.h>
 #include <c10/util/safe_conv.h>
 
+#include <ATen/Dispatch.h>
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -801,7 +801,6 @@ void launch_avg_pool2d_channels_last_kernel(
   scalar_t* top_data = output.mutable_data_ptr<scalar_t>();
   const scalar_t* bottom_data = input.const_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -921,7 +920,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                            \
         gr,                                                                   \
         group_size,                                                           \
-        queue,                                                                \
+        at::xpu::getCurrentXPUStream(),                                       \
         0,                                                                    \
         reinterpret_cast<vec_t*>(top_data),                                   \
         reinterpret_cast<const vec_t*>(bottom_data),                          \
@@ -971,7 +970,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                     \
         gr,                                                            \
         group_size,                                                    \
-        queue,                                                         \
+        at::xpu::getCurrentXPUStream(),                                \
         0,                                                             \
         reinterpret_cast<vec_t*>(top_data),                            \
         reinterpret_cast<const vec_t*>(bottom_data),                   \
@@ -1019,7 +1018,7 @@ void launch_avg_pool2d_channels_last_kernel(
         index_t>>(                                                      \
         gr,                                                             \
         group_size,                                                     \
-        queue,                                                          \
+        at::xpu::getCurrentXPUStream(),                                 \
         0,                                                              \
         reinterpret_cast<vec_t*>(top_data),                             \
         reinterpret_cast<const vec_t*>(bottom_data),                    \
@@ -1090,7 +1089,7 @@ void launch_avg_pool2d_channels_last_kernel(
             index_t>>(
             global_range,
             group_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             0,
             top_data,
             bottom_data,
@@ -1146,7 +1145,6 @@ void launch_avg_pool2d_kernel(
   scalar_t* top_data = output.mutable_data_ptr<scalar_t>();
   const scalar_t* bottom_data = input.const_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1156,7 +1154,7 @@ void launch_avg_pool2d_kernel(
   sycl_kernel_submit<avg_pool2d_kernel_impl<scalar_t, accscalar_t, index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,
@@ -1336,7 +1334,6 @@ void launch_avg_pool2d_backward_channels_last_kernel(
   const scalar_t* top_data = grad_output.const_data_ptr<scalar_t>();
   scalar_t* bottom_data = grad_input.mutable_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1349,7 +1346,7 @@ void launch_avg_pool2d_backward_channels_last_kernel(
       index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,
@@ -1392,7 +1389,6 @@ void launch_avg_pool2d_backward_kernel(
   const scalar_t* top_data = grad_output.const_data_ptr<scalar_t>();
   scalar_t* bottom_data = grad_input.mutable_data_ptr<scalar_t>();
 
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   const int64_t group_size = static_cast<int64_t>(
       at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore());
@@ -1403,7 +1399,7 @@ void launch_avg_pool2d_backward_kernel(
       avg_pool2d_backward_kernel_impl<scalar_t, accscalar_t, index_t>>(
       global_range,
       group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       top_data,
       bottom_data,

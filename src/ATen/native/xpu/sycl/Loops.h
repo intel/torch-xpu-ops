@@ -19,6 +19,7 @@
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 
+#include <ATen/native/xpu/sycl/BinaryLayoutKernel.h>
 #include <ATen/native/xpu/sycl/ElementwiseInvoke.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
@@ -348,7 +349,7 @@ static void launch_legacy_group_range_kernel(int64_t N, const func_t& f) {
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <typename func_t>
@@ -365,7 +366,7 @@ static void launch_legacy_global_range_kernel(int64_t N, const func_t& f) {
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz);
   int64_t hw_max_num_wg = at::xpu::getDeviceMaxWorkItems() / wg_sz;
   num_wg = num_wg > hw_max_num_wg ? hw_max_num_wg : num_wg;
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <
@@ -391,7 +392,7 @@ static inline void launch_unrolled_kernel(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 constexpr int max_scalar_size_(std::tuple<>) {
@@ -411,6 +412,36 @@ constexpr static inline int max_scalar_size() {
   constexpr auto size = max_scalar_size_(args_t{});
   using return_t = typename traits::result_type;
   return std::max<int>(sizeof(return_t), size);
+}
+
+template <int vec_size, bool unary, typename func_t, typename in_calc_t>
+class StridedElementwiseKernel;
+
+// Density is relative to TI's reordered/coalesced iteration dimensions, not
+// the tensor's logical memory format. Alignment remains path-specific.
+static inline bool has_dense_output(
+    const TensorIteratorBase& iter,
+    int64_t element_size) {
+  int64_t expected = element_size;
+  for (int dim = 0; dim < iter.ndim(); ++dim) {
+    if (iter.shape()[dim] != 1 && iter.strides(0)[dim] != expected) {
+      return false;
+    }
+    expected *= iter.shape()[dim];
+  }
+  return true;
+}
+
+// Conservative bounding-range overlap check for broadcast inputs.
+// Requires the output to be dense in iteration order.
+static inline bool overlaps_dense_output(
+    const TensorIteratorBase& iter,
+    const void* output,
+    uintptr_t input_begin,
+    uintptr_t input_end) {
+  const auto output_begin = reinterpret_cast<uintptr_t>(output);
+  const auto output_end = output_begin + iter.numel() * iter.element_size(0);
+  return input_begin < output_end && output_begin < input_end;
 }
 
 template <typename func_t, typename array_t, typename in_calc_t>
@@ -449,7 +480,7 @@ static inline void launch_vectorized_kernel(
               decltype(group_size)::value>(N, f, data, input_calc);       \
           int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);       \
           sycl_kernel_submit(                                             \
-              cur_wg* num_wg, cur_wg, getCurrentSYCLQueue(), ker);        \
+              cur_wg* num_wg, cur_wg, getCurrentXPUStream(), ker);        \
         };                                                                \
         if (N % (cur_wg * vec_size) == 0) {                               \
           launch(std::true_type{});                                       \
@@ -489,7 +520,7 @@ static inline void launch_vectorized_kernel(
       using ker_t = decltype(ker);
 
       int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
       break;
     }
     default:
@@ -522,7 +553,7 @@ static inline void launch_unrolled_kernel_for_multi_outputs(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, ker_t::item_work_size * wg_sz);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 template <typename func_t, typename data_t>
@@ -558,6 +589,256 @@ static inline bool can_vectorize_for_non_contigouous(
   return vec_size > 1;
 }
 
+// WG128 was slightly faster than WG256 in local strided unary tests.
+constexpr int strided_work_group_size = 128;
+
+// Reuse the outer quotient directly for a two-dimensional binary iterator.
+static inline auto strided_binary_offsets(
+    const OffsetCalculator<2>& ic,
+    uint32_t first) {
+  if (ic.dims == 2) {
+    const auto divmod = ic.sizes_[0].divmod(first);
+    OffsetCalculator<2>::offset_type offsets;
+#pragma unroll
+    for (int arg = 0; arg < 2; ++arg) {
+      offsets[arg] =
+          divmod.mod * ic.strides_[0][arg] + divmod.div * ic.strides_[1][arg];
+    }
+    return offsets;
+  }
+  return ic.get(first);
+}
+
+// An inner broadcast may need values from two adjacent rows.
+template <int vec_size, typename input_t, typename in_calc_t>
+static inline auto load_strided_unary_input(
+    bool broadcast,
+    const input_t* input,
+    uint32_t first,
+    at::detail::IntDivider<uint32_t> div0,
+    uint32_t base,
+    uint32_t size0,
+    const in_calc_t& ic) {
+  if (!broadcast) {
+    return memory::load_vector<vec_size>(input + first, 0);
+  }
+  const uint32_t pos0 = div0.divmod(base).mod;
+  const uint32_t second =
+      pos0 + vec_size > size0 ? ic.get(base - pos0 + size0)[0] : first;
+  const input_t a = c10::load(input + first);
+  const input_t b = c10::load(input + second);
+  memory::aligned_vector<input_t, vec_size> values;
+#pragma unroll
+  for (int i = 0; i < vec_size; ++i) {
+    values.val[i] = pos0 + i < size0 ? a : b;
+  }
+  return values;
+}
+
+template <int vec_size, typename func_t, typename... inputs_t>
+static inline void apply_strided_vector(
+    const func_t& f,
+    typename function_traits<func_t>::result_type* output,
+    int64_t index,
+    const inputs_t&... inputs) {
+  using output_t = typename function_traits<func_t>::result_type;
+  memory::aligned_vector<output_t, vec_size> results;
+#pragma unroll
+  for (int i = 0; i < vec_size; ++i) {
+    results.val[i] = f(inputs.val[i]...);
+  }
+  reinterpret_cast<memory::aligned_vector<output_t, vec_size>*>(output)[index] =
+      results;
+}
+
+template <int vec_size, typename func_t, typename array_t, typename in_calc_t>
+static inline void launch_strided_unary(
+    int numel,
+    const func_t& f,
+    const array_t& data,
+    const in_calc_t& ic,
+    bool broadcast,
+    uint32_t size0) {
+  using traits = function_traits<func_t>;
+  using input_t = std::decay_t<typename traits::template arg<0>::type>;
+  using output_t = typename traits::result_type;
+  constexpr int work_group_size = strided_work_group_size;
+  const int vectors = numel / vec_size;
+  const int64_t items = vectors + (numel % vec_size != 0);
+  const auto groups = ceil_div<int64_t>(items, work_group_size);
+  const auto div0 = at::detail::IntDivider<uint32_t>(size0);
+  const auto* input0 = reinterpret_cast<const input_t*>(data[1]);
+  auto* output = reinterpret_cast<output_t*>(data[0]);
+  using kernel_name =
+      StridedElementwiseKernel<vec_size, true, func_t, in_calc_t>;
+  const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
+  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
+    handler.parallel_for<kernel_name>(
+        range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+          const int64_t index = int64_t(item.get_group(0)) * work_group_size +
+              item.get_local_id(0);
+          if (index < vectors) {
+            const uint32_t base = uint32_t(index) * vec_size;
+            const auto offsets = ic.get(base);
+            const auto a = load_strided_unary_input<vec_size>(
+                broadcast, input0, offsets[0], div0, base, size0, ic);
+            apply_strided_vector<vec_size>(f, output, index, a);
+          } else if (index == vectors) {
+            for (int i = vectors * vec_size; i < numel; ++i) {
+              output[i] = f(c10::load(input0 + ic.get(i)[0]));
+            }
+          }
+        });
+  });
+}
+
+template <int vec_size, typename func_t, typename array_t, typename in_calc_t>
+static inline void launch_strided_binary(
+    int numel,
+    const func_t& f,
+    const array_t& data,
+    const in_calc_t& ic) {
+  using traits = function_traits<func_t>;
+  using input0_t = std::decay_t<typename traits::template arg<0>::type>;
+  using input1_t = std::decay_t<typename traits::template arg<1>::type>;
+  using output_t = typename traits::result_type;
+  constexpr int work_group_size = strided_work_group_size;
+  const int vectors = numel / vec_size;
+  const auto groups = ceil_div<int64_t>(vectors, work_group_size);
+  const auto* input0 = reinterpret_cast<const input0_t*>(data[1]);
+  const auto* input1 = reinterpret_cast<const input1_t*>(data[2]);
+  auto* output = reinterpret_cast<output_t*>(data[0]);
+  using kernel_name =
+      StridedElementwiseKernel<vec_size, false, func_t, in_calc_t>;
+  const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
+  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
+    handler.parallel_for<kernel_name>(range, [=](sycl::nd_item<1> item) {
+      const int64_t index =
+          int64_t(item.get_group(0)) * work_group_size + item.get_local_id(0);
+      if (index < vectors) {
+        const uint32_t base = uint32_t(index) * vec_size;
+        const auto offsets = strided_binary_offsets(ic, base);
+        const auto a = memory::load_vector<vec_size>(input0 + offsets[0], 0);
+        const auto b = memory::load_vector<vec_size>(input1 + offsets[1], 0);
+        apply_strided_vector<vec_size>(f, output, index, a, b);
+      }
+    });
+  });
+}
+
+static inline bool is_aligned_strided_row(
+    const TensorIteratorBase& iter,
+    int input,
+    int vec_size) {
+  const auto element_size = iter.element_size(input);
+  const auto strides = iter.strides(input);
+  const auto vector_bytes = element_size * vec_size;
+  if (vector_bytes > 16 || strides[0] != element_size ||
+      iter.shape()[0] % vec_size != 0 ||
+      reinterpret_cast<uintptr_t>(iter.data_ptr(input)) % vector_bytes != 0) {
+    return false;
+  }
+  for (int dim = 1; dim < iter.ndim(); ++dim) {
+    if (strides[dim] % vector_bytes != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Pack aligned unary rows and inner broadcasts.
+template <typename func_t, typename array_t>
+static inline bool try_launch_strided_unary(
+    TensorIteratorBase& iter,
+    const func_t& f,
+    const array_t& data,
+    bool dense_output) {
+  using traits = function_traits<func_t>;
+  static_assert(traits::arity == 1);
+  using output_t = typename traits::result_type;
+  constexpr int vec_size = std::min<int>(8, 16 / sizeof(output_t));
+  if constexpr (vec_size < 2) {
+    return false;
+  } else {
+    if (iter.ndim() < 1 || !dense_output ||
+        memory::can_vectorize_up_to<output_t>(data[0]) < vec_size) {
+      return false;
+    }
+    const uint32_t size0 = iter.shape()[0];
+    const bool broadcast = iter.strides(1)[0] == 0;
+    if (broadcast ? size0 < vec_size
+                  : !is_aligned_strided_row(iter, 1, vec_size)) {
+      return false;
+    }
+    auto ic = make_input_offset_calculator<1>(iter);
+    launch_strided_unary<vec_size>(iter.numel(), f, data, ic, broadcast, size0);
+    return true;
+  }
+}
+
+// Binary vectors stay within one aligned row.
+template <typename func_t, typename array_t>
+static inline bool try_launch_strided_binary(
+    TensorIteratorBase& iter,
+    const func_t& f,
+    const array_t& data,
+    bool dense_output) {
+  using traits = function_traits<func_t>;
+  static_assert(traits::arity == 2);
+  using output_t = typename traits::result_type;
+  constexpr int max_bytes = max_scalar_size<func_t>();
+  if constexpr (max_bytes > 4) {
+    return false;
+  } else {
+    if (iter.ndim() < 2 || !dense_output) {
+      return false;
+    }
+    const auto shape = iter.shape();
+    for (int input = 1; input <= 2; ++input) {
+      const auto strides = iter.strides(input);
+      const auto begin = reinterpret_cast<uintptr_t>(data[input]);
+      auto end = begin + iter.element_size(input);
+      bool broadcast = false;
+      for (int dim = 0; dim < iter.ndim(); ++dim) {
+        broadcast |= shape[dim] > 1 && strides[dim] == 0;
+        end += (shape[dim] - 1) * strides[dim];
+      }
+      if (broadcast && overlaps_dense_output(iter, data[0], begin, end)) {
+        return false;
+      }
+    }
+    constexpr int max_vec_size = std::min(8, 16 / max_bytes);
+    const auto numel = iter.numel();
+    for (int vec_size = max_vec_size; vec_size > 1; vec_size /= 2) {
+      if (memory::can_vectorize_up_to<output_t>(data[0]) < vec_size ||
+          !is_aligned_strided_row(iter, 1, vec_size) ||
+          !is_aligned_strided_row(iter, 2, vec_size)) {
+        continue;
+      }
+      auto ic = make_input_offset_calculator<2>(iter);
+      switch (vec_size) {
+        case 8:
+          if constexpr (max_vec_size == 8) {
+            launch_strided_binary<8>(numel, f, data, ic);
+            return true;
+          }
+          return false;
+        case 4:
+          launch_strided_binary<4>(numel, f, data, ic);
+          return true;
+        case 2:
+          launch_strided_binary<2>(numel, f, data, ic);
+          return true;
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
+}
+
+// Packed-strided unary dispatch is independent of contiguous launch geometry.
+// Captured CPU-scalar functors are unary here too.
 template <typename func_t, bool enable_broadcast_vec = true>
 void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   using traits = function_traits<func_t>;
@@ -581,6 +862,8 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
                                    at::xpu::getDeviceEUCountPerXeCore()) *
           4; /* on tuning for different data types */
 
+  // Prefer contiguous indexing and aligned-row vectors. Packed strided paths
+  // handle remaining legal layouts.
   int vec_size;
   if (contiguous) {
     auto input_calc = TrivialOffsetCalculator<traits::arity>();
@@ -605,11 +888,31 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
     return;
   } else {
+    // Keep the legacy row-vector restrictions for split iterators. Packed
+    // strided paths validate their own geometry and also serve split iterators.
     if constexpr (enable_broadcast_vec) {
       if (!latency_case &&
           can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
         auto input_calc = make_input_offset_calculator<traits::arity>(iter);
         launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
+        return;
+      }
+    }
+    if (!latency_case) {
+      if constexpr (traits::arity == 1) {
+        if (try_launch_strided_unary(
+                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
+          return;
+        }
+      } else if constexpr (traits::arity == 2) {
+        if (try_launch_strided_binary(
+                iter, f, data, has_dense_output(iter, sizeof(arg0_t)))) {
+          return;
+        }
+      }
+    }
+    if constexpr (traits::arity == 2) {
+      if (!latency_case && try_launch_layout_conflict_binary_kernel(iter, f)) {
         return;
       }
     }
@@ -756,6 +1059,8 @@ void gpu_kernel(TensorIteratorBase& iter, const func_t& f) {
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       // Broadcasting vectorization is disabled for sub-iterators to prevent
       // potential output offset calculation issues.
+      // enable_broadcast_vec controls only legacy row vectorization. Packed
+      // unary and binary paths check output density and input layout per split.
       gpu_kernel<func_t, false>(sub_iter, f);
     }
     return;

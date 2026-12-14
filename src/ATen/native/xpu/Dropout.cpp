@@ -16,8 +16,6 @@
 #include <ATen/ops/native_dropout_backward_native.h>
 #include <ATen/ops/native_dropout_native.h>
 
-#include <comm/xpu_aten.h>
-
 namespace at {
 namespace native {
 

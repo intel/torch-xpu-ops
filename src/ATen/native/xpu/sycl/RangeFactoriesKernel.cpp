@@ -14,8 +14,8 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/RangeUtils.h>
+#include <ATen/ops/empty_like.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/RangeFactoriesKernel.h>
 
@@ -46,14 +46,13 @@ void gpu_kernel_with_index(at::Tensor& output, func_t f) {
     return;
   }
   int64_t num_wg = (N + group_work_size - 1) / group_work_size;
-  auto queue = at::xpu::getCurrentSYCLQueue();
   using scalar_t = typename function_traits<func_t>::result_type;
   if (N <= std::numeric_limits<int>::max()) {
     sycl_kernel_submit<
         element_wise_with_index_kernel_impl<int, func_t, scalar_t>>(
         num_wg * nitem_per_wg,
         nitem_per_wg,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         N,
         f,
@@ -63,7 +62,7 @@ void gpu_kernel_with_index(at::Tensor& output, func_t f) {
         element_wise_with_index_kernel_impl<int64_t, func_t, scalar_t>>(
         num_wg * nitem_per_wg,
         nitem_per_wg,
-        queue,
+        at::xpu::getCurrentXPUStream(),
         0,
         N,
         f,

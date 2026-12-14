@@ -18,14 +18,13 @@
  */
 #pragma once
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/TensorTopKSbtopkKernel.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cstdint>
 #include <limits>
@@ -298,7 +297,7 @@ inline void sbtopk_launch_impl(
   sycl_kernel_submit<kernel>(
       num_wgs * WG_SIZE,
       WG_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       input,
       topK,

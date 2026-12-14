@@ -13,7 +13,6 @@
 #include <ATen/native/cpu/mixed_data_type.h>
 #include <ATen/native/group_norm.h>
 #include <ATen/native/xpu/sycl/GroupNormKernels.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

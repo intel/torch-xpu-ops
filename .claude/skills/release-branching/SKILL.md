@@ -12,7 +12,13 @@ Set up torch-xpu-ops for a new PyTorch release cycle: create the release
 branch, open the tracker issue, submit the workflow-defaults PR, and post
 the initial tracker comment.
 
-**Invocation:** `/xpu-release-branching release/X.Y`
+Since 2.16, PyTorch release branches consume the torch-xpu-ops release
+branch directly: `third_party/xpu.txt` on PyTorch `release/X.Y` contains
+`release/X.Y` instead of a SHA, so hotfixes merged into the torch-xpu-ops
+release branch need no PyTorch pin-update PR. See
+https://github.com/pytorch/pytorch/issues/202621.
+
+**Invocation:** `/release-branching release/X.Y`
 
 ## Terminology
 
@@ -44,18 +50,34 @@ These dates are needed for the torch-xpu-ops tracker issue.
 
 ## Step 2 — Create torch-xpu-ops Release Branch
 
-Get the pinned commit from pytorch's release branch and create the
-torch-xpu-ops branch from it. If the branch already exists (e.g. retrying
-after a partial failure), skip this step and verify the branch directly.
+The torch-xpu-ops release branch must start from the XPU pin recorded at
+the PyTorch branch cut. It may already exist (created by the release team,
+or a retry after a partial failure); if so, skip creation and only verify.
 
 ```bash
-# Get the pinned torch-xpu-ops commit on the pytorch release branch
-PINNED=$(gh api repos/pytorch/pytorch/contents/third_party/xpu.txt \
-  --jq '.content' -H 'Accept: application/vnd.github.v3+json' \
-  -f ref=release/MAJOR_MINOR | base64 -d | tr -d '[:space:]')
+gh api repos/intel/torch-xpu-ops/branches/release/MAJOR_MINOR --jq '.commit.sha'
+```
 
-# Create the release branch at that commit
-gh api repos/intel/torch-xpu-ops/git/refs -f ref=refs/heads/release/MAJOR_MINOR -f sha=$PINNED
+Otherwise, find the pin. On PyTorch `release/MAJOR_MINOR`, `xpu.txt` is
+either a SHA (old process) or `release/MAJOR_MINOR` (new process). In the
+latter case, read `xpu.txt` at the branch-cut commit, i.e. the merge base
+of `release/MAJOR_MINOR` and `main`:
+
+```bash
+read_pin() {
+  gh api "repos/pytorch/pytorch/contents/third_party/xpu.txt?ref=$1" \
+    --jq '.content' | base64 -d | tr -d '[:space:]'
+}
+PINNED=$(read_pin release/MAJOR_MINOR)
+if [[ ! "$PINNED" =~ ^[0-9a-f]{40}$ ]]; then
+  CUT=$(gh api repos/pytorch/pytorch/compare/main...release/MAJOR_MINOR \
+    --jq '.merge_base_commit.sha')
+  PINNED=$(read_pin "$CUT")
+fi
+echo "$PINNED"   # must be a 40-char SHA; stop and ask if not
+
+gh api repos/intel/torch-xpu-ops/git/refs \
+  -f ref=refs/heads/release/MAJOR_MINOR -f sha="$PINNED"
 ```
 
 Verify the branch was created:
@@ -68,8 +90,9 @@ gh api repos/intel/torch-xpu-ops/branches/release/MAJOR_MINOR --jq '.name'
 Create a milestone `PTMAJOR_MINOR` in torch-xpu-ops if it does not exist yet:
 
 ```bash
-# Check if milestone exists; create if not
-gh api repos/intel/torch-xpu-ops/milestones --jq '.[] | select(.title == "PTMAJOR_MINOR") | .title' \
+# Check if milestone exists (open or closed); create if not
+[ -n "$(gh api "repos/intel/torch-xpu-ops/milestones?state=all&per_page=100" \
+  --jq '.[] | select(.title == "PTMAJOR_MINOR") | .title')" ] \
   || gh api repos/intel/torch-xpu-ops/milestones -f title="PTMAJOR_MINOR" -f state=open
 ```
 
@@ -128,10 +151,21 @@ git checkout -b release_MAJOR_MINOR_change origin/BRANCH
 
 ### 4b. Edit workflow files
 
-Two files need updating — `.github/workflows/_linux_build.yml` and
-`.github/workflows/_windows_ut.yml`:
+The set of workflows changes over time, so find them instead of relying on
+a fixed list:
 
-For each file, change the `pytorch` and `torch_xpu_ops` input defaults:
+```bash
+grep -rn -A3 -E "^      (pytorch|torch_xpu_ops):" .github/workflows/ | grep "default:"
+```
+
+Rules:
+- Every `pytorch` input with `default: 'main'` -> `'BRANCH'`.
+- `torch_xpu_ops` inputs with `default: 'main'` -> `'BRANCH'`.
+- Leave `torch_xpu_ops` inputs with `default: 'pinned'` unchanged: with
+  `pytorch` on `BRANCH`, `pinned` already resolves to `BRANCH` via `xpu.txt`.
+- If a `description` says `main by default`, change it to `BRANCH by default`.
+
+Example:
 
 ```yaml
 # Before
@@ -155,13 +189,13 @@ For each file, change the `pytorch` and `torch_xpu_ops` input defaults:
         description: Torch-xpu-ops BRANCH by default, ...
 ```
 
-Only change the `default` value and update `main` to `BRANCH` in the
-`description` string. Do not touch any other fields.
+Do not touch any other fields. Check with `git diff` that only `default:`
+and `description:` lines changed.
 
 ### 4c. Commit and push
 
 ```bash
-git add .github/workflows/_linux_build.yml .github/workflows/_windows_ut.yml
+git add .github/workflows
 git commit -m "[RELEASE MAJOR_MINOR] Release only changes"
 git push origin release_MAJOR_MINOR_change
 ```
@@ -172,10 +206,11 @@ git push origin release_MAJOR_MINOR_change
 gh pr create -R intel/torch-xpu-ops \
   --base BRANCH \
   --head release_MAJOR_MINOR_change \
-  --title "[RELEASE MAJOR_MINOR] Release only changes"
+  --title "[RELEASE MAJOR_MINOR] Release only changes" \
+  --body ""
 ```
 
-No description body is needed.
+No description body is needed (`--body ""` is required when non-interactive).
 
 ## Step 5 — Comment on Release Tracker Issue
 
@@ -201,7 +236,7 @@ Where `<PR_URL>` is the URL from Step 4d.
 ## Checklist
 
 - [ ] PyTorch release branch exists and tracker issue located
-- [ ] torch-xpu-ops release branch created from pinned commit
+- [ ] torch-xpu-ops release branch exists at the branch-cut XPU pin
 - [ ] Release tracker issue created with correct milestone and dates
 - [ ] Workflow defaults PR opened against release branch
 - [ ] Tracker comment posted with PR link
