@@ -22,7 +22,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/UpSample.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/UpSampleBicubic2dKernels.h>
 
@@ -30,23 +29,18 @@ namespace at::native::xpu {
 
 constexpr int kBicubicInterpolationTaps = 4;
 // Seven consecutive output centers share ten source rows instead of 28.
-// This tile improved the measured 240-to-224 resize; it is not a shape guard.
 constexpr int kBicubicOutputRowsPerThread = 7;
 constexpr int kBicubicReusedInputRows =
     kBicubicOutputRowsPerThread + kBicubicInterpolationTaps - 1;
-// Cap repeated geometry work while exposing independent batches. Eight is the
-// current measured-workload tuning choice, not a hardware or correctness limit.
+// Reuse geometry across batches while keeping independent work groups busy.
 constexpr int kBicubicMaxBatchPartitions = 8;
 
-template <typename scalar_t, typename accscalar_t, typename index_t>
-inline accscalar_t bicubic_interpolate_row(
-    const scalar_t* source_row,
-    const index_t* column_offsets,
+template <typename accscalar_t>
+static inline accscalar_t bicubic_weighted_sum(
+    const accscalar_t* values,
     const accscalar_t* weights) {
-  return static_cast<accscalar_t>(source_row[column_offsets[0]]) * weights[0] +
-      static_cast<accscalar_t>(source_row[column_offsets[1]]) * weights[1] +
-      static_cast<accscalar_t>(source_row[column_offsets[2]]) * weights[2] +
-      static_cast<accscalar_t>(source_row[column_offsets[3]]) * weights[3];
+  return values[0] * weights[0] + values[1] * weights[1] +
+      values[2] * weights[2] + values[3] * weights[3];
 }
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
@@ -100,6 +94,17 @@ void upsample_bicubic2d_kernel(
             input_x - 1 + column, 0, static_cast<int>(input.size(3)) - 1) *
         input.stride(3);
   }
+  const auto interpolate_row = [&](const scalar_t* source, int input_y) {
+    const auto bounded =
+        sycl::clamp(input_y, 0, static_cast<int>(input.size(2)) - 1);
+    const scalar_t* source_row = source + bounded * input.stride(2);
+    accscalar_t values[kBicubicInterpolationTaps];
+#pragma unroll
+    for (int tap = 0; tap < kBicubicInterpolationTaps; ++tap) {
+      values[tap] = static_cast<accscalar_t>(source_row[column_offsets[tap]]);
+    }
+    return bicubic_weighted_sum(values, width_weights);
+  };
   const int first_center = floorf(area_pixel_compute_source_index(
       height_scale, output_y, align_corners, true));
   bool consecutive = true;
@@ -127,17 +132,10 @@ void upsample_bicubic2d_kernel(
           accscalar_t horizontal[kBicubicInterpolationTaps];
 #pragma unroll
           for (int tap = 0; tap < kBicubicInterpolationTaps; ++tap) {
-            const scalar_t* source_row = source +
-                sycl::clamp(
-                    center - 1 + tap, 0, static_cast<int>(input.size(2)) - 1) *
-                    input.stride(2);
-            horizontal[tap] = bicubic_interpolate_row<scalar_t, accscalar_t>(
-                source_row, column_offsets, width_weights);
+            horizontal[tap] = interpolate_row(source, center - 1 + tap);
           }
           output[batch][channel][output_y + row][output_x] =
-              static_cast<scalar_t>(
-                  horizontal[0] * weights[0] + horizontal[1] * weights[1] +
-                  horizontal[2] * weights[2] + horizontal[3] * weights[3]);
+              static_cast<scalar_t>(bicubic_weighted_sum(horizontal, weights));
         }
       }
     }
@@ -163,21 +161,13 @@ void upsample_bicubic2d_kernel(
     accscalar_t horizontal[kBicubicReusedInputRows];
 #pragma unroll
     for (int row = 0; row < kBicubicReusedInputRows; ++row) {
-      const scalar_t* source_row = source +
-          sycl::clamp(
-              first_center - 1 + row, 0, static_cast<int>(input.size(2)) - 1) *
-              input.stride(2);
-      horizontal[row] = bicubic_interpolate_row<scalar_t, accscalar_t>(
-          source_row, column_offsets, width_weights);
+      horizontal[row] = interpolate_row(source, first_center - 1 + row);
     }
 #pragma unroll
     for (int row = 0; row < kBicubicOutputRowsPerThread; ++row) {
       if (row < valid_rows) {
         destination[row * output.stride(2)] = static_cast<scalar_t>(
-            horizontal[row] * height_weights[row][0] +
-            horizontal[row + 1] * height_weights[row][1] +
-            horizontal[row + 2] * height_weights[row][2] +
-            horizontal[row + 3] * height_weights[row][3]);
+            bicubic_weighted_sum(horizontal + row, height_weights[row]));
       }
     }
   }
@@ -202,7 +192,7 @@ static void launch_upsample_bicubic2d_out_kernel(
   sycl_kernel_submit<upsample_bicubic2d_kernel<scalar_t, accscalar_t, index_t>>(
       at::ceil_div(work_items, group_size) * group_size,
       group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       output,
       input,
@@ -357,12 +347,11 @@ static void launch_upsample_bicubic2d_backward_out_kernel(
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>();
   int64_t num_wg = at::ceil_div(num_elements, wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<upsample_bicubic2d_backward_kernel<scalar_t, accscalar_t>>(
       num_wg * wg_size,
       wg_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       (int)num_elements,
       height_scale,

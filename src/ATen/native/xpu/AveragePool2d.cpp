@@ -10,7 +10,6 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/native/Pool.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/AveragePool2dKernels.h>
 

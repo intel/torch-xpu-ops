@@ -14,6 +14,12 @@
 #include <ATen/native/Padding.h>
 #include <ATen/native/xpu/sycl/ReplicationPaddingKernels.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty_like.h>
+#endif
+
 #include <ATen/ops/replication_pad1d_backward_native.h>
 #include <ATen/ops/replication_pad1d_native.h>
 #include <ATen/ops/replication_pad2d_backward_native.h>
