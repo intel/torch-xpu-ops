@@ -1574,9 +1574,11 @@ jobs:
       - name: Configure git identity
         run: |
           # Keep the workspace checkout trusted (the previous job's cleanup chowns it to another uid).
-          git config --global --add safe.directory "${{ github.workspace }}"
+          # $GITHUB_WORKSPACE, not the github.workspace expression: in a container job the expression is the
+          # host path (/home/jenkins/...), but the checkout git sees lives at the container path (/__w/...).
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # A source-build fix clones PyTorch as root under agent_space_xpu/; /* covers every nested repo there.
-          git config --global --add safe.directory "${{ github.workspace }}/agent_space_xpu/*"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/agent_space_xpu/*"
           git config --global user.name "torchxpubot"
           git config --global user.email "torchxpubot@intel.com"
 
