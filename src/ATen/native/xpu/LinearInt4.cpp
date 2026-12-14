@@ -15,7 +15,7 @@
 
 #include <ATen/native/xpu/sycl/Dequant_int4.h>
 #include <ATen/native/xpu/sycl/LinearInt4.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty.h>
 
 namespace at::native {
 Tensor _weight_int4pack_mm_xpu(

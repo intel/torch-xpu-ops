@@ -1,5 +1,6 @@
 """Shared configuration: types, constants, and mutable global settings."""
 
+import os
 import platform
 import threading
 from dataclasses import dataclass
@@ -53,12 +54,25 @@ BACKEND_ENV: dict[str, dict[str, str]] = {
 }
 
 # GPU memory monitoring settings (mutable at runtime via CLI args)
-gpu_memory_threshold: float = 0.9000 if IS_WINDOWS else 0.9999
+gpu_memory_threshold: float = 1.0
 gpu_memory_monitor_enabled: bool = True
 
 # Maximum wall-clock time (seconds) a single task's process may run before the
 # monitor kills it. Mutable at runtime via the --task-timeout CLI arg.
-task_timeout_seconds: int = 10800
+task_timeout_seconds: int = 3600
+
+# Cooldown (seconds) after killing a faulted/OOM/timed-out benchmark subprocess so
+# the kernel xe/i915 driver finishes async DRM fd close and BCS VRAM teardown
+# before the replacement worker initializes the same GPU.
+worker_restart_cooldown_seconds: float = 2.0
+
+# A task killed by an error pattern / memory threshold / timeout is put back in
+# the pool and rerun on another GPU at most this many times (XPU_PATTERN_RERUNS).
+pattern_reruns: int = (
+    max(0, int(os.environ["XPU_PATTERN_RERUNS"]))
+    if os.environ.get("XPU_PATTERN_RERUNS", "").strip().isdigit()
+    else 2
+)
 
 # Patterns that trigger process kill when detected in output or GPU metrics.
 # Text patterns are matched case-insensitively; "Memory>N" triggers GPU memory
