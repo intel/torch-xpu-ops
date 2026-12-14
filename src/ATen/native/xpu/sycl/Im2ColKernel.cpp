@@ -512,10 +512,10 @@ void im2col_tiled_kernel_impl(
   auto* slm_table =
       reinterpret_cast<uint16_t*>(slm_data + slm_table_byte_offset);
 
-  int tile_idx = static_cast<int>(item.get_group(0));
+  const int first_tile_idx = static_cast<int>(item.get_group(0));
   im2col_detail::PrefetchBuffer<kMaxLoads> prefetch_buf;
   im2col_detail::TileDesc cur_tile =
-      im2col_detail::decode_tile(params, tile_idx);
+      im2col_detail::decode_tile(params, first_tile_idx);
   if constexpr (kLoader != im2col_detail::LoaderKind::kGenericStrided) {
     im2col_detail::prefetch_tile_to_regs<kElemBytes, kLoader, kMaxLoads>(
         in_ptr, params, cur_tile, local_id, wg_size, prefetch_buf);
@@ -524,17 +524,18 @@ void im2col_tiled_kernel_impl(
   im2col_detail::init_slm_zero_and_offset_table<kElemBytes, kLoader>(
       params, local_id, wg_size, slm_data, slm_table);
 
-  for (;;) {
+  for (int tile_idx = first_tile_idx; tile_idx < params.total_tiles;
+       tile_idx += num_groups) {
     sycl::group_barrier(item.get_group());
     im2col_detail::store_tile_to_slm<kElemBytes, kLoader, kMaxLoads>(
         in_ptr, params, cur_tile, local_id, wg_size, slm_data, prefetch_buf);
     sycl::group_barrier(item.get_group());
 
     const int next_tile_idx = tile_idx + num_groups;
-    const im2col_detail::TileDesc next_tile = im2col_detail::decode_tile(
-        params, next_tile_idx < params.total_tiles ? next_tile_idx : tile_idx);
-    if constexpr (kLoader != im2col_detail::LoaderKind::kGenericStrided) {
-      if (next_tile_idx < params.total_tiles) {
+    im2col_detail::TileDesc next_tile = cur_tile;
+    if (next_tile_idx < params.total_tiles) {
+      next_tile = im2col_detail::decode_tile(params, next_tile_idx);
+      if constexpr (kLoader != im2col_detail::LoaderKind::kGenericStrided) {
         im2col_detail::prefetch_tile_to_regs<kElemBytes, kLoader, kMaxLoads>(
             in_ptr, params, next_tile, local_id, wg_size, prefetch_buf);
       }
@@ -543,10 +544,6 @@ void im2col_tiled_kernel_impl(
     im2col_detail::gather_tile_to_output<kElemBytes>(
         out_ptr, params, cur_tile, local_id, wg_size, slm_data, slm_table);
 
-    if (next_tile_idx >= params.total_tiles) {
-      break;
-    }
-    tile_idx = next_tile_idx;
     cur_tile = next_tile;
   }
 }
@@ -780,10 +777,9 @@ bool try_im2col_fast_path(
   max_ch_per_tile = std::min(max_ch_per_tile, round_up(channels, ch_unit));
 
   // Select channel-block count by maximizing dimensionless effective
-  // occupancy with a small relative per-tile synchronization penalty
-  // (kTileSyncFrac = 3% of a full-budget tile, chosen so splitting only
-  // happens when wave/padding utilization improves meaningfully; validated
-  // on Arc Pro B60 without device-specific bandwidth or latency constants).
+  // occupancy with an empirical relative per-tile synchronization penalty
+  // (kTileSyncFrac = 3% of a full-budget tile) so we prefer larger tiles
+  // unless splitting meaningfully improves wave/padding utilization.
   constexpr double kTileSyncFrac = 0.03;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
   const double tile_sync_penalty =
