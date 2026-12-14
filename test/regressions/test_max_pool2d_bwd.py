@@ -234,6 +234,36 @@ class TestMaxPool2dLayouts(TestCase):
             self.assertTrue(result.is_contiguous(memory_format=torch.channels_last))
 
     @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("grad_offset,out_offset", [(8, 8), (2, 8), (8, 2)])
+    def test_compact_backward_alignment(self, device, dtype, grad_offset, out_offset):
+        batch, channels, height, width, pitch = 2, 40, 7, 9, 48
+        cpu = torch.randn(batch, channels, height, width, dtype=dtype)
+        args = ([3, 3], [1, 1], [1, 1], [1, 1], False)
+        _, indices = aten.max_pool2d_with_indices(cpu.float(), *args)
+        grad_cpu = torch.randint(-2, 3, cpu.shape).to(dtype)
+        op = aten.max_pool2d_with_indices_backward
+        expected = op(grad_cpu.float(), cpu.float(), *args, indices).to(dtype)
+
+        grad_storage = torch.empty(
+            grad_offset + batch * height * width * pitch, device=device, dtype=dtype
+        )
+        pixels = grad_storage[grad_offset:].view(batch, height, width, pitch)
+        grad = pixels[..., :channels].permute(0, 3, 1, 2).copy_(grad_cpu)
+        storage = torch.full(
+            (out_offset + cpu.numel() + 1,), -99, device=device, dtype=dtype
+        )
+        out = (
+            storage[out_offset:-1]
+            .view(batch, height, width, channels)
+            .permute(0, 3, 1, 2)
+        )
+        source = cpu.to(device=device, memory_format=torch.channels_last)
+        op.grad_input(grad, source, *args, indices.to(device), grad_input=out)
+        self.assertEqual(out.cpu(), expected, rtol=0, atol=0)
+        self.assertEqual(storage[:out_offset].tolist(), [-99] * out_offset)
+        self.assertEqual(storage[-1].item(), -99)
+
+    @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
         "shape,kernel,stride,padding,dilation,ceil_mode,gap",
         [

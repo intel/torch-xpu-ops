@@ -11,11 +11,8 @@
 #pragma once
 
 #include <ATen/native/Pool.h>
-#include <ATen/native/xpu/sycl/MaxPool2dOrdinaryKernels.h>
-
-#ifdef __linux__
 #include <ATen/native/xpu/sycl/MaxPool2dBlockKernels.h>
-#endif
+#include <ATen/native/xpu/sycl/MaxPool2dOrdinaryKernels.h>
 
 namespace at::native::xpu::max_pool_optimized {
 
@@ -110,10 +107,6 @@ inline bool forward(
     return false;
   if (!can_launch(128, 16))
     return false;
-#ifdef __linux__
-  if (try_block_forward(x, v, idx, K, S, P))
-    return true;
-#endif
   if (S == 1)
     forward_tile_launch<3, 1, 1>(x, v, idx);
   else if (K == 2)
@@ -176,10 +169,8 @@ inline bool backward(
   if (reinterpret_cast<uintptr_t>(v.data_ptr()) % 4 ||
       reinterpret_cast<uintptr_t>(out.data_ptr()) % 4)
     return false;
-#ifdef __linux__
   if (H * W < 65535 && try_block_backward(x, v, idx, out, K, S, P))
     return true;
-#endif
   if (x.scalar_type() == at::kHalf)
     return dispatch_backward<sycl::half>(x, v, idx, out, K, S, P);
   return dispatch_backward<c10::BFloat16>(x, v, idx, out, K, S, P);

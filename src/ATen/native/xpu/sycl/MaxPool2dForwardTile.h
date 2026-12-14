@@ -36,7 +36,7 @@ memory::aligned_vector<D, N> vector_cast(memory::aligned_vector<T, N> v) {
   return out;
 }
 
-template <int K, int S, int P, typename BlockLoad = void>
+template <int K, int S, int P>
 struct ForwardTile {
   const uint32_t* x;
   uint32_t* y;
@@ -71,17 +71,12 @@ struct ForwardTile {
       if (ih >= 0 && ih < H) {
         constexpr int Columns = S == 1 ? 4 : 8;
         memory::aligned_vector<uint32_t, Columns> raw;
-        if constexpr (!std::is_void_v<BlockLoad>) {
-          BlockLoad::load(
-              x + ((n * H + ih) * W) * (C / 2), C, W, cb, ox * S - P, raw);
-        } else {
 #pragma unroll
-          for (int w = 0; w < Columns; ++w) {
-            const int iw = ox * S - P + w;
-            raw[w] = c < C && iw >= 0 && iw < W
-                ? x[((n * H + ih) * W + iw) * (C / 2) + c / 2]
-                : 0;
-          }
+        for (int w = 0; w < Columns; ++w) {
+          const int iw = ox * S - P + w;
+          raw[w] = c < C && iw >= 0 && iw < W
+              ? x[((n * H + ih) * W + iw) * (C / 2) + c / 2]
+              : 0;
         }
 #pragma unroll
         for (int w = 0; w < K + (NX - 1) * S; ++w) {
@@ -121,7 +116,7 @@ struct ForwardTile {
     }
   }
 };
-template <int K, int S, int P, typename BlockLoad = void>
+template <int K, int S, int P>
 void forward_tile_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
   const int C = x.size(1), CT = (x.size(1) + 31) / 32,
             XT = (v.size(3) + (S == 1 ? 1 : 2)) / (S == 1 ? 2 : 3);
@@ -131,7 +126,7 @@ void forward_tile_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
       (int64_t(count) + 7) / 8 * 128,
       128,
       c10::xpu::getCurrentXPUStream().queue(),
-      ForwardTile<K, S, P, BlockLoad>{
+      ForwardTile<K, S, P>{
           reinterpret_cast<const uint32_t*>(x.data_ptr()),
           reinterpret_cast<uint32_t*>(v.data_ptr()),
           idx.data_ptr<int64_t>(),
