@@ -222,6 +222,17 @@ inline at::detail::Array<arg_t, out_vec_sz> group_y_reduce(
 }
 
 } // namespace detail
+} // namespace xpu
+} // namespace native
+} // namespace at
+
+#include <ATen/native/xpu/sycl/ReduceShortInner.h>
+
+namespace at {
+namespace native {
+namespace xpu {
+
+using namespace at::xpu;
 
 using namespace detail;
 using at::detail::Array;
@@ -1251,6 +1262,10 @@ inline void gpu_reduce_kernel(
       !(is_inp_out_type_half_or_chalf || is_inp_out_type_bfloat16);
 
   bool can_use_32bit_indexing = iter.can_use_32bit_indexing();
+  if (detail::try_short_inner_reduce<scalar_t, out_scalar_t>(
+          iter, ops, static_cast<arg_t>(ident), can_use_32bit_indexing)) {
+    return;
+  }
   std::unique_ptr<AccumulationBuffer> owned_buf_ptr;
 
   // The acc_buf_ptr is a shared pointer. It is create at the first entrance
