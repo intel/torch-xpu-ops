@@ -765,6 +765,7 @@ bool try_im2col_fast_path(
   // occupancy with an empirical relative per-tile synchronization penalty
   // (kTileSyncFrac = 3% of a full-budget tile) so we prefer larger tiles
   // unless splitting meaningfully improves wave/padding utilization.
+  // TODO: Refine these tuning parameters and scale them by device capabilities.
   constexpr double kTileSyncFrac = 0.03;
   const int64_t max_resident_wgs = num_xe_cores * wgs_per_core;
   const double tile_sync_penalty =
