@@ -223,46 +223,6 @@ skip_dict = {
     ),
     "test_tensor_creation_ops_xpu.py": None,
     "test_torch_xpu.py": None,
-    "test_transformers_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/3127
-        "test_math_backend_high_precision_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3133#issuecomment-4211942967
-        # https://github.com/intel/torch-xpu-ops/issues/3482
-        "test_fused_kernels_nested_broadcasting_kernel",
-        # https://github.com/intel/torch-xpu-ops/issues/3133
-        "test_scaled_dot_product_attention_fused_kernels_packed_type_nested_is_contiguous_False_xpu",
-        "test_fused_kernels_seq_len_1_inputs_fused_kernel1_xpu",
-        "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel1_xpu",
-        "test_fused_kernels_nested_broadcasting_query_dense_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3129
-        "test_fused_backwards_throws_determinism_warning_fused_kernel1_warn_only_True_xpu",
-        "test_invalid_fused_inputs_dim_3_kernel2_xpu",
-        "test_invalid_last_dim_stride_kernel2_xpu",
-        "test_mask_invalid_last_dim_stride_kernel1_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3128
-        "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3126
-        "test_nested_fails_on_padding_head_dim_xpu",
-        "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3137
-        "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_12_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_256_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3136
-        "test_disable_fastpath_xpu",
-        "test_fused_sdp_priority_order_use_compile_False_xpu",
-        "test_fused_sdp_priority_order_use_compile_True_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3132
-        "test_cudnn_attention_seqlen1_dropout_heuristic_xpu",
-        "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel0_xpu",
-        "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_True_xpu",
-        "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_False_xpu",
-        "test_fused_kernels_seq_len_1_inputs_fused_kernel0_xpu",
-        # Sporadic worker crash on BMG
-        # https://github.com/intel/torch-xpu-ops/issues/3326
-        "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
-    ),
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
@@ -425,6 +385,11 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
+    f"{PYTORCH_TEST_DIR}/test_transformers.py": (
+        # Sporadic worker crash on BMG
+        # https://github.com/intel/torch-xpu-ops/issues/3326
+        "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
+    ),
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
     f"{PYTORCH_TEST_DIR}/test_utils.py": None,
