@@ -107,6 +107,7 @@ template <
     typename factor_t = acc_t,
     typename out_t = acc_t>
 struct MeanOps {
+  using native_sycl_op = sycl::plus<acc_t>;
   factor_t factor;
 
   inline acc_t reduce(acc_t a, scalar_t b, int64_t /*idx*/) const {

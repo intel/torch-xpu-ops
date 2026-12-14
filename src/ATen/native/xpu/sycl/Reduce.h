@@ -18,6 +18,7 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/native/xpu/sycl/ReduceDense.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/macros/Macros.h>
@@ -39,17 +40,6 @@ using namespace at::xpu;
 using at::detail::Array;
 
 namespace detail {
-
-template <class T, class = void>
-struct get_native_sycl_op {
-  using type = void;
-};
-template <class T>
-struct get_native_sycl_op<T, std::void_t<typename T::native_sycl_op>> {
-  using type = typename T::native_sycl_op;
-};
-template <class T>
-using native_sycl_op_t = typename get_native_sycl_op<T>::type;
 
 template <class arg_t, class CombineFunc, class NativeOp, int out_vec_sz>
 void subgroup_tree_reduce(
@@ -1228,6 +1218,12 @@ inline void gpu_reduce_kernel(
       !(is_inp_out_type_half_or_chalf || is_inp_out_type_bfloat16);
 
   bool can_use_32bit_indexing = iter.can_use_32bit_indexing();
+  if (can_use_32bit_indexing && acc_buf_ptr == nullptr &&
+      detail::try_dense_reduce<scalar_t, out_scalar_t, arg_t>(
+          iter, ops, ident)) {
+    return;
+  }
+
   std::unique_ptr<AccumulationBuffer> owned_buf_ptr;
 
   // The acc_buf_ptr is a shared pointer. It is create at the first entrance
