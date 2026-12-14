@@ -1,6 +1,6 @@
 # `src/comm/` review guide
 
-Files here (e.g. `SYCLHelpers.h`, `Memory.h`, `TensorInfo.h`, `Runtime.h`) are shared low-level infrastructure consumed across the whole XPU backend. Because these headers may eventually be upstreamed into PyTorch, the bar for adding new surface area is high.
+Files here (e.g. `SYCLHelpers.h`, `Memory.h`, `TensorInfo.h`, `SYCLContext.h`) are shared low-level infrastructure consumed across the whole XPU backend. Because these headers may eventually be upstreamed into PyTorch, the bar for adding new surface area is high.
 
 ## Adding new APIs
 

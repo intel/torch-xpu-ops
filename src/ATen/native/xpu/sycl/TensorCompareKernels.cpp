@@ -13,7 +13,6 @@
 #include <ATen/NumericUtils.h>
 #include <ATen/native/TensorCompare.h>
 #include <ATen/native/TensorIterator.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Loops.h>
 
@@ -200,7 +199,7 @@ void launch_assert_async_kernel(
     const scalar_t* input,
     [[maybe_unused]] Msg msg) {
   sycl_kernel_submit<assert_async_kernel<scalar_t>>(
-      1, 1, getCurrentSYCLQueue(), 0, input);
+      1, 1, getCurrentXPUStream(), 0, input);
 }
 
 void _assert_async_msg_kernel(

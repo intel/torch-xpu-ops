@@ -12,7 +12,7 @@
 
 #ifdef USE_C10D_XCCL
 
-#include <ATen/ATen.h>
+#include <ATen/core/Tensor.h>
 #include <comm/Macros.h>
 DISABLE_SYCL_DEPRECATED_WARNING_BEGIN
 // Official suppression macro provided by Intel SYCL headers for

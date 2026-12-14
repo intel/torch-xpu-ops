@@ -208,7 +208,7 @@ static void launch_scatter_gather_kernel(int64_t N, const func_t& f) {
   sycl_kernel_submit<scatter_gather_elementwise_kernel<func_t>>(
       global_range,
       local_range,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       (int)N,
       f,

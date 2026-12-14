@@ -8,10 +8,69 @@
 
 # Owner(s): ["module: intel"]
 import torch
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, TestCase
 
 cpu_device = torch.device("cpu")
 xpu_device = torch.device("xpu")
+
+
+class TestBinaryLayout(TestCase):
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize(
+        "batches,rows,cols,pitch,broadcast,offset",
+        [
+            # A 5x129 tile uses scalar loads and stores and ends with a partial chunk.
+            (19, 5, 129, 7, False, 3),
+            # With 12x256 tiles, loads from the batch-broadcast input use vec8.
+            # Direct loads and output stores are scalar.
+            (17, 12, 531, 12, True, 8),
+            # Regular 32x64 tiles leave row and column tails. Transposed loads
+            # use vec2. Direct loads and output stores are scalar.
+            (3, 65, 257, 66, False, 4),
+        ],
+    )
+    def test_conflicting_layout_sub(
+        self, device, dtype, batches, rows, cols, pitch, broadcast, offset
+    ):
+        shape = (batches, rows, cols)
+        count = batches * rows * cols
+        transposed_batches = 1 if broadcast else batches
+        transposed_count = (transposed_batches * cols - 1) * pitch + rows
+        direct = (torch.arange(count).reshape(shape) % 23 - 11).to(dtype)
+        storage = (torch.arange(transposed_count) % 19 - 9).to(dtype)
+
+        def transposed(backing):
+            return backing.as_strided(
+                shape, (0 if broadcast else cols * pitch, 1, pitch)
+            )
+
+        tensors = (direct, transposed(storage))
+        device_tensors = (direct.to(device), transposed(storage.to(device)))
+        guard = 8
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                args = tensors[::-1] if reverse else tensors
+                device_args = device_tensors[::-1] if reverse else device_tensors
+                backing = torch.full((offset + count + guard,), -127, dtype=dtype)
+                result = backing.to(device)
+                torch.sub(
+                    *device_args, alpha=0.5, out=result[offset:-guard].view(shape)
+                )
+                backing[offset:-guard] = torch.sub(*args, alpha=0.5).flatten()
+                self.assertEqual(result.cpu(), backing, atol=0, rtol=0)
+
+        expected = torch.sub(*tensors, alpha=0.5)
+        device_tensors[0].sub_(device_tensors[1], alpha=0.5)
+        self.assertEqual(device_tensors[0].cpu(), expected, atol=0, rtol=0)
+
+
+instantiate_device_type_tests(
+    TestBinaryLayout, globals(), only_for="xpu", allow_xpu=True
+)
 
 
 class TestSimpleBinary(TestCase):
@@ -309,3 +368,45 @@ class TestSimpleBinary(TestCase):
         x_cpu_clone.ldexp_(e_cpu)
         x_xpu_clone.ldexp_(e_xpu)
         self.assertEqual(x_cpu_clone, x_xpu_clone.to(cpu_device))
+
+
+class TestAlignedRowBinary(TestCase):
+    @parametrize(
+        "cols,dtype",
+        [(126, torch.float32), (128, torch.float32), (128, torch.bfloat16)],
+    )
+    def test_transposed_padded_rows(self, device, cols, dtype):
+        # Different pitches require independent input offsets. A 126-element
+        # row only admits vec2; 128 also admits FP32 vec4 or BF16 vec8.
+        a = torch.randn(16384, 136, dtype=dtype)
+        b = torch.randn(16384, 144, dtype=dtype)
+
+        def apply(a, b):
+            a, b = a[:, :cols].t(), b[:, :cols].t()
+            if dtype == torch.bfloat16:
+                return torch.ops.aten.leaky_relu_backward(a, b, 0.125, False)
+            return torch.sub(a, b)
+
+        actual = apply(a.to(device), b.to(device))
+        self.assertEqual(actual.stride(), (1, cols))
+        self.assertEqual(actual.cpu(), apply(a, b))
+
+    def test_inplace_outer_broadcast(self, device):
+        x = torch.randn(16, 128, 32, 32, dtype=torch.float16).contiguous(
+            memory_format=torch.channels_last
+        )
+        bias = torch.randn(16, 128, 1, 1, dtype=x.dtype)
+        mask = bias < 0
+        actual = x.to(device)
+        actual.add_(bias.to(device))
+        x.add_(bias)
+        self.assertEqual(actual.cpu(), x)
+        actual.masked_fill_(mask.to(device), 3)
+        x.masked_fill_(mask, 3)
+        self.assertEqual(actual.stride(), x.stride())
+        self.assertEqual(actual.cpu(), x)
+
+
+instantiate_device_type_tests(
+    TestAlignedRowBinary, globals(), only_for="xpu", allow_xpu=True
+)

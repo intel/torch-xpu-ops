@@ -16,6 +16,13 @@
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <comm/SYCLContext.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/sum.h>
+#endif
+
 #include <ATen/native/xpu/sycl/MultiLabelMarginLossKernels.h>
 
 namespace at::native::xpu {
@@ -217,7 +224,7 @@ void multilabel_margin_loss_kernel(
               accscalar_t>>(
               local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               output.mutable_data_ptr<scalar_t>(),
               input_.const_data_ptr<scalar_t>(),
@@ -245,7 +252,7 @@ void multilabel_margin_loss_kernel(
                 accscalar_t>>(
                 input.size(0) * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 slm_sz,
                 output_tmp.mutable_data_ptr<scalar_t>(),
                 input_.const_data_ptr<scalar_t>(),
@@ -277,7 +284,7 @@ void multilabel_margin_loss_kernel(
                 accscalar_t>>(
                 input.size(0) * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 slm_sz,
                 output.mutable_data_ptr<scalar_t>(),
                 input_.const_data_ptr<scalar_t>(),
@@ -340,7 +347,7 @@ void multilabel_margin_loss_backward_kernel(
               accscalar_t>>(
               local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               grad_input.mutable_data_ptr<scalar_t>(),
               grad_output_.const_data_ptr<scalar_t>(),
@@ -374,7 +381,7 @@ void multilabel_margin_loss_backward_kernel(
               accscalar_t>>(
               grad_input.size(0) * local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               grad_input.mutable_data_ptr<scalar_t>(),
               grad_output_.const_data_ptr<scalar_t>(),

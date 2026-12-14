@@ -12,9 +12,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
@@ -26,6 +26,12 @@
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 #include <comm/TensorInfo.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
 
 #include <bit>
 
@@ -462,7 +468,7 @@ void handle_fused_mode(
   sycl_kernel_submit<compute_mode_kernel<scalar_t, size>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       self.const_data_ptr<scalar_t>(),
       ti_values,

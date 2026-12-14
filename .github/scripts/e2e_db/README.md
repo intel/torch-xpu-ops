@@ -7,7 +7,6 @@ E2E inductor accuracy and performance results in PostgreSQL.
 | --- | --- |
 | `collect_env.py` | Collects `host`, `container`, `torch`, and `python` metadata JSON in the test environment |
 | `db.py` | CRUD (`load`, `query`, `compare`, `update`, `delete`) CLI and Python API |
-| `test_db.py` | Unit tests for CRUD operations, CSV parsing, error handling, and metadata collection |
 
 ## Connection settings
 

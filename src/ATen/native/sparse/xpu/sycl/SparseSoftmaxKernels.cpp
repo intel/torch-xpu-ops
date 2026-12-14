@@ -108,7 +108,6 @@ OutputIt max_row(
     T nvalues) {
   RECORD_FUNCTION("max_row_xpu", {});
   const auto N = std::distance(pool_sizes_first, pool_sizes_last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       max_row_kernel<T, InputIt1, InputIt2, OutputIt>>();
@@ -117,7 +116,7 @@ OutputIt max_row(
   sycl_kernel_submit<max_row_kernel<T, InputIt1, InputIt2, OutputIt>>(
       global_range,
       local_range,
-      q,
+      getCurrentXPUStream(),
       0,
       static_cast<int64_t>(N),
       pool_sizes_first,
@@ -487,7 +486,7 @@ void xpu_sparse_coo_softmax(
     sycl_kernel_submit<sparse_coo_softmax_kernel<scalar_t, LogSoftMax>>(
         global_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices.template data_ptr<int64_t>(),
         pool_size,
@@ -620,7 +619,7 @@ void xpu_sparse_coo_softmax_backward(
         sparse_coo_softmax_backward_kernel<scalar_t, LogSoftMax>>(
         global_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices.template data_ptr<int64_t>(),
         pool_size,

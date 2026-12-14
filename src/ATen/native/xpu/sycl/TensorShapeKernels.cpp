@@ -681,7 +681,7 @@ void _chunk_cat_out_xpu_contiguous(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       /*srcs=*/reinterpret_cast<src_t**>(packed.second[0]),
       reinterpret_cast<dst_t*>(out.data_ptr()),
@@ -766,7 +766,7 @@ void split_with_sizes_copy_out_xpu_contiguous_no_cast(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       /*dst_base_addrs=*/reinterpret_cast<char**>(ptrs[0]),
       /*src_base_addrs=*/reinterpret_cast<char**>(ptrs[1]),

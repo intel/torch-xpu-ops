@@ -12,12 +12,14 @@
 
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Array.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {
@@ -26,9 +28,9 @@ namespace xpu {
 using namespace at::native::memory;
 using namespace at::xpu;
 
-// syclDeviceMaxWorkGroup is allowed for launching Norm kernels, only if SIMD
-// is 32. Related kernels include fused_norm_kernel and row_wise_moments_kernel.
-// Don't change SIMD, unless refactor the kernels.
+// The device max work-group size is allowed for launching Norm kernels, only if
+// SIMD is 32. Related kernels include fused_norm_kernel and
+// row_wise_moments_kernel. Don't change SIMD, unless refactor the kernels.
 constexpr int SIMD = 32;
 
 template <
@@ -544,7 +546,7 @@ void launch_vectorized_fused_norm_kernel(
       vec_size,
       Norm,
       rms_norm>>(
-      global_range, local_range, getCurrentSYCLQueue(), slm_sz, norm, cfg);
+      global_range, local_range, getCurrentXPUStream(), slm_sz, norm, cfg);
 }
 
 template <
@@ -697,7 +699,7 @@ void launch_rowwise_moments_kernel(
       vec_size,
       Norm,
       rms_norm>>(
-      global_range, local_range, getCurrentSYCLQueue(), slm_sz, norm, cfg);
+      global_range, local_range, getCurrentXPUStream(), slm_sz, norm, cfg);
 }
 
 template <
@@ -802,7 +804,7 @@ void launch_norm_update_kernel(
       vec_size,
       Norm,
       rms_norm>>(
-      global_range, local_range, getCurrentSYCLQueue(), 0, norm, cfg);
+      global_range, local_range, getCurrentXPUStream(), 0, norm, cfg);
 }
 
 template <

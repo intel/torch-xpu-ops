@@ -8,7 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/Repeat.h>
 #include <ATen/native/xpu/sycl/RepeatKernel.h>
 #include <ATen/xpu/XPUContext.h>
@@ -56,12 +57,10 @@ static void compute_xpu(
   int64_t local_range = size < wg_size ? size : wg_size;
   int64_t global_range = ((size + local_range - 1) / local_range) * local_range;
 
-  auto queue = getCurrentSYCLQueue();
-
   sycl_kernel_submit<repeat_interleave_kernel_implement<index_t>>(
       global_range,
       local_range,
-      queue,
+      getCurrentXPUStream(),
       0,
       repeat_ptr,
       cumsum_ptr,
