@@ -66,6 +66,8 @@ runs:
       if: ${{ inputs.ut_name == 'op_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
+        export PYTORCH_TESTING_DEVICE_ONLY_FOR="xpu"
+        export PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION="GENERIC"
         cd pytorch/third_party/torch-xpu-ops/test/xpu
         python run_test_with_skip.py \
           2>&1 | \
@@ -78,6 +80,8 @@ runs:
       if: ${{ inputs.ut_name == 'skipped_ut' }}
       run: |
         export PYTORCH_TEST_WITH_SLOW=1
+        export PYTORCH_TESTING_DEVICE_ONLY_FOR="xpu"
+        export PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION="GENERIC"
         export PYTEST_ADDOPTS="$(echo "${PYTEST_ADDOPTS}" | sed 's/--timeout 600/--timeout 1800/')"
         cd pytorch/third_party/torch-xpu-ops/test/xpu
         python run_test_with_skip.py --test-cases skipped \
