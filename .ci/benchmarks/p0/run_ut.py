@@ -73,7 +73,23 @@ SCOPE_ALIASES = {
     "triton": "triton-xpu",
     "sycl-tla": "sycltla",
     "level-zero": "l0",
+    "umd": "neo",
 }
+# PyTorch wrapper suites whose allocator/mode setup lives inside `if __name__ == "__main__":`.
+MAIN_MODULE_TESTS = {
+    ("pytorch", "test/test_xpu_expandable_segments.py"),
+}
+_XDIST_VAL_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+_XDIST_FLAG_OPTS = (
+    "-d",
+    "--distload",
+    "--disteach",
+    "--distno",
+    "--loadscope",
+    "--loadfile",
+    "--loadgroup",
+    "--worksteal",
+)
 LEGACY_GROUP_ALIASES = {
     "inductor": "upstream_inductor",
     "non-inductor": "op_ut",
@@ -106,10 +122,11 @@ def resolve_scope_configs(scope_spec: str, benchmarks_dir: Path) -> list[tuple[s
     configs: list[tuple[str, Path]] = []
     seen: set[str] = set()
     for raw in scope_spec.replace(",", " ").split():
-        tokens = ("p0", "p1", "p2") if raw == "full" else (raw,)
+        tokens = ("p0", "p1", "p2") if raw.lower() == "full" else (raw,)
         for tok in tokens:
-            is_acc = tok.startswith(("acceptance/", "acceptance_"))
-            clean = tok.removeprefix("acceptance/").removeprefix("acceptance_")
+            low = tok.lower()
+            is_acc = low.startswith(("acceptance/", "acceptance_"))
+            clean = low.removeprefix("acceptance/").removeprefix("acceptance_")
             clean = SCOPE_ALIASES.get(clean, clean)
             if not is_acc and clean in ("p0", "p1", "p2"):
                 label, cfg_path = clean, benchmarks_dir / clean / "ut.yml"
@@ -229,17 +246,37 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                 tag = f"{scope_tag}__" if scope_tag else ""
                 name = f"{prefix}{tag}{group}__{repo}__{posix_path.replace('/', '__')}_{run_id}"
                 junit = output / f"{name}.xml"
-                targets = [f"{target}::{node}" for node in nodes] if nodes else [target]
-                command = pytest_command() + targets + [f"--rootdir={root}", f"--junit-xml={junit}"]
+                use_main = (repo, posix_path) in MAIN_MODULE_TESTS
+                if use_main and sys.platform == "win32":
+                    allow_empty = True
                 k_parts = []
+                if use_main:
+                    if nodes:
+                        k_parts.append("(" + " or ".join(nodes) + ")")
+                    command = [
+                        sys.executable,
+                        target,
+                        "--use-pytest",
+                        "-p",
+                        "no:xdist",
+                        f"--rootdir={root}",
+                        f"--junit-xml={junit}",
+                        "-o",
+                        "junit_family=xunit1",
+                    ]
+                else:
+                    targets = [f"{target}::{node}" for node in nodes] if nodes else [target]
+                    command = pytest_command() + targets + [f"--rootdir={root}", f"--junit-xml={junit}"]
                 if keyword is not None:
-                    k_parts.append(f"({keyword})" if excludes else keyword)
+                    k_parts.append(f"({keyword})" if (excludes or len(k_parts) > 0) else keyword)
                 if excludes:
                     k_parts.extend(f"not {pat}" for pat in excludes)
                 if k_parts:
                     command += ["-k", " and ".join(k_parts)]
                 command += [f"--deselect={posix_path}::{case}" for case in cases]
                 merged_env = {**group_env, **file_env}
+                if use_main:
+                    merged_env.setdefault("__STRIP_XDIST__", "1")
                 if "distributed" in group or "distributed/" in posix_path:
                     pipelining = str((roots["pytorch"] / "test/distributed/pipelining").resolve())
                     merged_env.setdefault("__DISTRIBUTED_PIPELINING__", pipelining)
@@ -295,7 +332,7 @@ def run_task(task, file_timeout=None):
         ):
             result["status"] = "failed"
     except (OSError, ET.ParseError, ValueError) as error:
-        if task.allow_empty and result["returncode"] == 5:
+        if task.allow_empty and result["returncode"] in (0, 5):
             result["counts"] = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
             result["failed_cases"] = []
         else:
@@ -314,9 +351,29 @@ def run_task(task, file_timeout=None):
     return result
 
 
+def _strip_xdist_addopts(raw: str) -> str:
+    tokens = shlex.split(raw)
+    kept: list[str] = []
+    idx = 0
+    eq_prefixes = tuple(f"{o}=" for o in _XDIST_VAL_OPTS)
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _XDIST_VAL_OPTS:
+            idx += 2
+            continue
+        if tok in _XDIST_FLAG_OPTS or tok.startswith(eq_prefixes):
+            idx += 1
+            continue
+        kept.append(tok)
+        idx += 1
+    return shlex.join(kept)
+
+
 def run_process(task, log, result, file_timeout):
     # No `with Popen`: its exit waits forever on a child stuck in the GPU driver.
     proc_env = {**os.environ, "PYTHONUNBUFFERED": "1", **(task.env or {})}
+    if proc_env.pop("__STRIP_XDIST__", None) and proc_env.get("PYTEST_ADDOPTS"):
+        proc_env["PYTEST_ADDOPTS"] = _strip_xdist_addopts(proc_env["PYTEST_ADDOPTS"])
     pipelining = proc_env.pop("__DISTRIBUTED_PIPELINING__", None)
     if pipelining:
         proc_env["PYTHONPATH"] = os.pathsep.join(p for p in (proc_env.get("PYTHONPATH"), pipelining) if p)

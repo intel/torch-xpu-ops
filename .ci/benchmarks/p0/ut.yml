@@ -537,12 +537,7 @@ groups:
           - "TestIndexingDeviceXPU"
       test/dynamo/test_export.py: {}
       test/test_utils.py: {}
-      test/test_xpu.py:
-        skip:
-          - "TestXpu::test_lazy_init"
-          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
-          - "TestXpu::test_wrong_xpu_fork"
-          - "TestXpu::test_xpu_pluggable_allocator"
+      test/test_xpu.py: {}
       test/higher_order_ops/test_with_effects.py: {}
       test/test_fake_tensor.py: {}
       test/functorch/test_compile_to_python.py: {}
@@ -652,6 +647,7 @@ groups:
       test/dynamo/test_sdpa.py:
         select:
           - "TestSDPA"
+      test/test_xpu_expandable_segments.py: {}
   basic:
     xpu_ops:
       test/profiling/test_rn50_profiling.py:

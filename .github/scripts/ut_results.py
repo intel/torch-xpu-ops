@@ -280,7 +280,7 @@ def _determine_run_ut_category(stem: str) -> str | None:
         return "upstream_inductor"
     if rel.startswith("test/profiler/"):
         return "xpu_profiling"
-    if rel == "test/test_xpu.py":
+    if rel in ("test/test_xpu.py", "test/test_xpu_expandable_segments.py"):
         return "test_xpu"
     return "upstream_default"
 
