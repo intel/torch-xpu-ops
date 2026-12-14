@@ -35,10 +35,11 @@ def resolve_scope_dirs(scope_spec: str, benchmarks_dir: Path = BENCHMARKS_DIR) -
     resolved: list[tuple[str, Path]] = []
     seen: set[str] = set()
     for raw in scope_spec.replace(",", " ").split():
-        tokens = ("p0", "p1", "p2") if raw == "full" else (raw,)
+        tokens = ("p0", "p1", "p2") if raw.lower() == "full" else (raw,)
         for tok in tokens:
-            is_acc = tok.startswith(("acceptance/", "acceptance_"))
-            clean = tok.removeprefix("acceptance/").removeprefix("acceptance_")
+            low = tok.lower()
+            is_acc = low.startswith(("acceptance/", "acceptance_"))
+            clean = low.removeprefix("acceptance/").removeprefix("acceptance_")
             clean = run_ut.SCOPE_ALIASES.get(clean, clean)
             if not is_acc and clean in ("p0", "p1", "p2"):
                 label, sdir = clean, benchmarks_dir / clean
