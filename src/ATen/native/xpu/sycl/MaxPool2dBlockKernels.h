@@ -222,7 +222,7 @@ static bool launch_block_forward(
     const Tensor& v,
     const Tensor& idx) {
   if (!has_block_image<ForwardTile<K, S, P, BlockRowLoad>, 128>(
-          at::xpu::getCurrentSYCLQueue()))
+          at::xpu::getCurrentXPUStream().queue()))
     return false;
   forward_tile_launch<K, S, P, BlockRowLoad>(x, v, idx);
   return true;
@@ -481,7 +481,7 @@ bool backward_tile_impl(
   const int C = x.size(1), CT = (C + 31) / 32,
             XT = WholeRow ? 1 : (x.size(3) + 13) / 14, YT = (x.size(2) + 1) / 2;
   using Kernel = BackwardTile<scalar_t, K, P, WholeRow>;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   if (!has_block_image<Kernel, 16>(queue))
     return false;
   sycl_kernel_submit(
@@ -627,7 +627,7 @@ bool compact_backward_launch(
   if (C % 8 || v.stride(3) % 8 || 2 * W + 2 >= 255 || x.sizes() != v.sizes())
     return false;
   const int CP = (C + 63) / 64 * 64;
-  auto& q = at::xpu::getCurrentSYCLQueue();
+  auto& q = at::xpu::getCurrentXPUStream().queue();
   if (!block_surface(HW * 16, C / 2, HW * 16) || !block_surface(CP, HW, CP) ||
       x.size(0) * HW > INT_MAX / CP || !has_block_image<CompactIndex, 128>(q) ||
       !has_block_image<CompactBackward<scalar_t>, 256>(q))
@@ -698,7 +698,7 @@ static bool launch_block_backward(
   if (kernel == 2) {
     if (height % 2 == 0 && width % 2 == 0 &&
         has_block_image<BackwardNonoverlap<scalar_t>, 16>(
-            at::xpu::getCurrentSYCLQueue())) {
+            at::xpu::getCurrentXPUStream().queue())) {
       nonoverlap_launch<scalar_t>(x, v, idx, out);
       return true;
     }

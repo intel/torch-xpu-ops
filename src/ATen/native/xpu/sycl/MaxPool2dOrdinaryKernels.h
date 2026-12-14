@@ -103,7 +103,7 @@ template <bool ChannelsLast>
 void packed_forward(const Tensor& x, const Tensor& v, const Tensor& idx) {
   sycl_kernel_submit(
       sycl::range<1>(v.numel() / 2),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       PackedForward<ChannelsLast>{
           reinterpret_cast<const sycl::half*>(x.const_data_ptr<Half>()),
           reinterpret_cast<uint32_t*>(v.mutable_data_ptr<Half>()),
@@ -227,7 +227,7 @@ inline bool large_launch(const Tensor& x, const Tensor& v, const Tensor& idx) {
   sycl_kernel_submit(
       x.size(0) * (pairs / Kernel::lanes) * Kernel::group,
       Kernel::group,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       Kernel{
           {},
           reinterpret_cast<const typename Kernel::Pair*>(
