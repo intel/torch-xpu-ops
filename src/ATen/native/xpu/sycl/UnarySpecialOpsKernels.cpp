@@ -68,8 +68,8 @@ struct DensePackedSigmoidKernel {
 
   // A fixed group size lets the compiler compute the global ID without
   // loading the local size from the kernel arguments.
-  [[sycl::reqd_work_group_size(64)]] SYCL_REQD_SUB_GROUP_SIZE(
-      32) void operator()(sycl::nd_item<1> item) const {
+  [[sycl::reqd_work_group_size(64)]] SYCL_REQD_SUB_GROUP_SIZE(32) void
+  operator()(sycl::nd_item<1> item) const {
     const uint32_t i = item.get_global_linear_id();
     const sycl::vec<float, width> one(1.0f);
     const auto y = one / (one + sycl::exp(-input[i].template convert<float>()));
