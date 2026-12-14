@@ -38,6 +38,11 @@ namespace xpu {
 using namespace at::xpu;
 using at::detail::Array;
 
+template <typename T>
+inline constexpr bool is_xpu_pair_v = false;
+template <typename T1, typename T2>
+inline constexpr bool is_xpu_pair_v<at::xpu::pair<T1, T2>> = true;
+
 namespace detail {
 
 template <class T, class = void>
@@ -980,6 +985,32 @@ struct ReduceOp {
       at::detail::Array<arg_t, output_vec_size> value,
       at::detail::Array<index_t, output_vec_size> base_offset) const {
     assert(final_output);
+    using res_t = std::decay_t<decltype(ops.project(value[0]))>;
+    if constexpr (output_vec_size > 1 && !is_xpu_pair_v<res_t>) {
+      // Separate stores of 1/2-byte outputs leave dwords partially written in
+      // each store message, which runs several times slower on some
+      // platforms. Store consecutive outputs as one vector instead.
+      using vec_t = memory::aligned_vector<out_scalar_t, output_vec_size>;
+      char* out = (char*)dst[0] + base_offset[0];
+      bool dense = reinterpret_cast<uintptr_t>(out) % alignof(vec_t) == 0;
+#pragma unroll(output_vec_size)
+      for (int i = 1; i < output_vec_size; ++i) {
+        dense = dense &&
+            base_offset[i] ==
+                base_offset[0] + i * (index_t)sizeof(out_scalar_t);
+      }
+      if (dense) {
+        vec_t v;
+        // output_vec_size depends on iterator layout, so explicitly build the
+        // vector store instead of relying on the compiler to vectorize writes.
+#pragma unroll(output_vec_size)
+        for (int i = 0; i < output_vec_size; ++i) {
+          v.val[i] = ops.project(value[i]);
+        }
+        *reinterpret_cast<vec_t*>(out) = v;
+        return;
+      }
+    }
 #pragma unroll(output_vec_size)
     for (int i = 0; i < output_vec_size; ++i) {
       set_results(ops.project(value[i]), base_offset[i]);
