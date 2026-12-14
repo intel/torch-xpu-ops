@@ -492,6 +492,67 @@ struct ScatterGatherBaseKernel {
     }
   }
 
+  void operator()(
+      const Tensor& self,
+      int64_t dim,
+      const Tensor& index,
+      const Tensor& src,
+      const std::string& method_name,
+      const ReduceMultiply& f) {
+    at::assert_no_internal_overlap(self);
+
+    auto index_sizes = ensure_nonempty_vec(index.sizes().vec());
+    auto self_strides = ensure_nonempty_vec(self.strides().vec());
+    auto src_strides = ensure_nonempty_vec(src.strides().vec());
+
+    auto self_restrided = is_scatter_like
+        ? restride_dim(self, dim, index_sizes)
+        : self.as_strided(index_sizes, self_strides);
+    auto src_restrided = is_scatter_like
+        ? src.as_strided(index_sizes, src_strides)
+        : restride_dim(src, dim, index_sizes);
+
+    auto iter = TensorIteratorConfig()
+                    .set_check_mem_overlap(false)
+                    .check_all_same_dtype(false)
+                    .resize_outputs(false)
+                    .add_output(self_restrided)
+                    .add_const_input(src_restrided)
+                    .add_const_input(index)
+                    .build();
+
+    auto self_dim_stride = ensure_nonempty_stride(self, dim);
+    auto self_dim_size = ensure_nonempty_size(self, dim);
+
+    auto src_dim_stride = ensure_nonempty_stride(src, dim);
+    auto src_dim_size = ensure_nonempty_size(src, dim);
+
+    auto index_size = is_scatter_like ? self_dim_size : src_dim_size;
+    auto index_stride = is_scatter_like ? self_dim_stride : src_dim_stride;
+
+    // No kComplexDouble: atomicMul has no 16-byte implementation.
+    AT_DISPATCH_V2(
+        iter.dtype(),
+        "scatter_gather_base_kernel_func",
+        AT_WRAP([&] {
+          using dtype = std::conditional_t<
+              cast_to_opaque,
+              OpaqueType<sizeof(scalar_t)>,
+              scalar_t>;
+          AT_DISPATCH_INDEX_TYPES(
+              index.scalar_type(),
+              "xpu_scatter_gather_base_kernel_func",
+              [&]() {
+                ScatterGatherInternalKernel<is_scatter_like, dtype, index_t>()(
+                    iter, index_size, index_stride, self.numel(), f);
+              });
+        }),
+        AT_EXPAND(AT_ALL_TYPES),
+        kHalf,
+        kBFloat16,
+        kComplexFloat);
+  }
+
   template <typename func_t>
   void operator()(
       const Tensor& self,

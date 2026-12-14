@@ -96,8 +96,12 @@ concept atomic_fp_t =
     std::same_as<T, at::Half> || std::same_as<T, at::BFloat16> ||
     std::same_as<T, float> || std::same_as<T, double>;
 
+// c10::complex<double> is excluded: sycl::atomic_ref has no 16-byte type.
+template <typename T>
+concept atomic_cas_t = atomic_fp_t<T> || std::same_as<T, c10::complex<float>>;
+
 // CAS compares object representations, so NaN cannot livelock the loop.
-template <template <typename> class atomic_ref_t, atomic_fp_t T>
+template <template <typename> class atomic_ref_t, atomic_cas_t T>
 struct AtomicFPImplBase {
   template <typename func_t>
   inline void operator()(T* address, T val, const func_t& func) {
@@ -224,6 +228,22 @@ static inline void atomicMul(const sycl_local_ptr<T>& address, T val) {
   } else {
     AtomicFPImplLocal<T>()(address, val, std::multiplies<T>());
   }
+}
+
+// Unlike atomicAdd, a complex product mixes real and imag, so it cannot be
+// split into per-component atomics.
+static inline void atomicMul(
+    const sycl_global_ptr<c10::complex<float>>& address,
+    c10::complex<float> val) {
+  AtomicFPImpl<c10::complex<float>>()(
+      address, val, std::multiplies<c10::complex<float>>());
+}
+
+static inline void atomicMul(
+    const sycl_local_ptr<c10::complex<float>>& address,
+    c10::complex<float> val) {
+  AtomicFPImplLocal<c10::complex<float>>()(
+      address, val, std::multiplies<c10::complex<float>>());
 }
 
 // Atomic maximum.
