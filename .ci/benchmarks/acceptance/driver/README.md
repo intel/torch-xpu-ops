@@ -6,9 +6,9 @@ Overall GPU Driver acceptance scope formed as the exact deduplicated union of `n
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 3 group(s), XPU-only | 34 files / ~2,118 cases | 73.9 min (1.23 h) |
+| **Unit Tests (`ut.yml`)** | 3 group(s), XPU-only | 35 files / ~2,198 cases | 74.7 min (1.25 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 36 inf + 29 trn = 130 tasks | 106.2 min (1.77 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 34 UT files + 130 E2E tasks | **180.0 min (3.00 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 35 UT files + 130 E2E tasks | **180.9 min (3.01 h)** |
 
 ## How to Test
 
@@ -42,7 +42,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `neo-umd` | 14 | 764 | 9.2 min |
+| `neo-umd` | 15 | 844 | 10.1 min |
 | `igc-codegen` | 15 | 1,174 | 62.4 min |
 | `l0-runtime` | 5 | 180 | 2.2 min |
 
@@ -50,7 +50,8 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `neo-umd` | `pytorch` | `test/test_xpu.py` | full XPU file | 194 |
+| `neo-umd` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
+| `neo-umd` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
 | `neo-umd` | `pytorch` | `test/inductor/test_memory_planning.py` | full XPU file | 23 |
 | `neo-umd` | `pytorch` | `test/inductor/test_move_constructors_to_gpu.py` | full XPU file | 10 |
 | `neo-umd` | `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestTensorCreationXPU`, `TestLikeTensorCreationXPU`, `TestAsArrayXPU` | 429 |
