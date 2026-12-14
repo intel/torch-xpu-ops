@@ -10,10 +10,10 @@
 
 #pragma once
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 #include <vector>
 
 #include <ATen/core/CachingHostAllocator.h>

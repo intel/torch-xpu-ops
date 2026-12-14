@@ -9,9 +9,12 @@
  */
 
 #include <ATen/AccumulateType.h>
+#include <ATen/core/Tensor.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
+#include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
 #include <ATen/native/xpu/sycl/NMSKernel.h>
 

@@ -20,7 +20,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/ceil_div.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/xpu/sycl/LaunchUtils.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/UpSample.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
@@ -29,6 +28,8 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 
 #include <ATen/native/xpu/sycl/UpSampleBilinear2dKernels.h>
 
+#include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <limits>
 
 namespace at::native::xpu {

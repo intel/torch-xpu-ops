@@ -27,7 +27,6 @@ DISABLE_SYCL_DEPRECATED_WARNING_END
 #include <c10/core/ScalarType.h>
 #include <c10/util/env.h>
 #include <c10/xpu/XPUStream.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/CopyKernel.h>
 #include <ATen/native/xpu/sycl/TransposeKernel.h>

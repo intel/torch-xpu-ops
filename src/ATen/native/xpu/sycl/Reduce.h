@@ -18,12 +18,12 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/macros/Macros.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUPair.h>
-#include <comm/xpu_aten.h>
 #include <functional>
 #include <iosfwd>
 #include <memory>

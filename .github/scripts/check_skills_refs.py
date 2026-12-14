@@ -22,11 +22,6 @@ import re
 import sys
 from pathlib import Path
 
-# Temporary Phase 1 exemptions (see issue #6513):
-# remove "action" in PR 1 and "domain-knowledge" in PR 2.
-EXEMPT_NESTED_SKILL_DIRS = frozenset({"action"})
-EXEMPT_NON_SKILL_DIRS = frozenset({"domain-knowledge"})
-
 # Allowed top-level non-directory files directly under .claude/skills/.
 ALLOWED_SKILLS_ROOT_FILES = frozenset({"README.md"})
 
@@ -34,7 +29,6 @@ ALLOWED_SKILLS_ROOT_FILES = frozenset({"README.md"})
 PROTECTED_SKILLS = (
     "auto-label",
     "issue-handler",
-    "issue-triage",
     "label-issue",
     "pr-review",
     "skill-writer",
@@ -54,7 +48,7 @@ _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 _REL_KNOWLEDGE_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])((?:\.\./)+(?:knowledge|domain-knowledge)/[A-Za-z0-9_./<>*-]+)"
+    r"(?<![A-Za-z0-9_./-])((?:\.\./)+knowledge/[A-Za-z0-9_./<>*-]+)"
 )
 _BARE_KNOWLEDGE_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])(\.claude/knowledge/[A-Za-z0-9_./<>*-]+)"
@@ -177,25 +171,7 @@ def check_skills_layout(root: Path) -> list[str]:
                 )
             continue
 
-        if entry.name in EXEMPT_NON_SKILL_DIRS:
-            nested = sorted(entry.rglob("SKILL.md"))
-            if nested:
-                errors.append(
-                    f"Exempt non-skill dir {entry.relative_to(root)} unexpectedly "
-                    f"contains SKILL.md: {nested[0].relative_to(root)}"
-                )
-            continue
-
         found = sorted(entry.rglob("SKILL.md"))
-        if entry.name in EXEMPT_NESTED_SKILL_DIRS:
-            if not found:
-                errors.append(
-                    f"Exempt nested dir {entry.relative_to(root)} contains no SKILL.md "
-                    "(remove it from EXEMPT_NESTED_SKILL_DIRS if migrated)"
-                )
-            skill_mds.extend(found)
-            continue
-
         top_skill = entry / "SKILL.md"
         if not top_skill.is_file():
             errors.append(
@@ -525,24 +501,11 @@ def check_contracts(root: Path) -> list[str]:
                     )
 
     # 6b. Domain registry table reference_file + closed JSON set.
-    candidates = [
-        root / ".claude" / "knowledge" / "domain" / "registry.md",
-        root / ".claude" / "skills" / "domain-knowledge" / "domain-registry.md",
-    ]
-    existing = [p for p in candidates if p.is_file()]
-    if not existing:
-        errors.append(
-            "Domain registry missing (expected .claude/knowledge/domain/registry.md "
-            "or .claude/skills/domain-knowledge/domain-registry.md)"
-        )
+    reg_path = root / ".claude" / "knowledge" / "domain" / "registry.md"
+    if not reg_path.is_file():
+        errors.append("Domain registry missing: .claude/knowledge/domain/registry.md")
         return errors
-    if len(existing) > 1:
-        errors.append(
-            "Duplicate domain registries exist simultaneously: "
-            + ", ".join(str(p.relative_to(root)) for p in existing)
-        )
 
-    reg_path = existing[0]
     reg_rel = reg_path.relative_to(root)
     reg_text = reg_path.read_text(encoding="utf-8")
 

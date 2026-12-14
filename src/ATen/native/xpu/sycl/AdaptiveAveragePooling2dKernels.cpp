@@ -9,15 +9,16 @@
  */
 
 #include <ATen/AccumulateType.h>
+#include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
 #include <ATen/ceil_div.h>
 #include <ATen/native/AdaptivePooling.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/xpu/sycl/LaunchUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/MemoryFormat.h>
-#include <comm/xpu_aten.h>
 #include <vector>
 
 #include <ATen/native/xpu/sycl/AdaptiveAveragePooling2dKernels.h>

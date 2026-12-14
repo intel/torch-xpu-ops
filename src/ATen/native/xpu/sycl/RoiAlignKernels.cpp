@@ -22,9 +22,11 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/RoiAlignKernels.h>
+#include <ATen/ops/zeros.h>
 
 namespace at::native::xpu {
 

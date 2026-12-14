@@ -17,7 +17,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/UnfoldBackward.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>

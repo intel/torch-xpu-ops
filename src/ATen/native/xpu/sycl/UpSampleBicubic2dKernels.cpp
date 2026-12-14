@@ -21,7 +21,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/UpSample.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/UpSampleBicubic2dKernels.h>
 
@@ -109,7 +108,7 @@ void upsample_bicubic2d_kernel(
         }
 
         out_data[n][c][output_y][output_x] =
-            static_cast<scalar_t>(cubic_interp1d<scalar_t, accscalar_t>(
+            static_cast<scalar_t>(cubic_interp1d<accscalar_t, accscalar_t>(
                 coefficients[0],
                 coefficients[1],
                 coefficients[2],
