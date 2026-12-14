@@ -45,7 +45,10 @@ Determine where to create the Skill:
 - Team workflows and conventions
 - Project-specific expertise
 - Shared utilities (committed to git)
-- In `torch-xpu-ops`, follow [skill-conventions.md](../../knowledge/skill-conventions.md) for flat skill layout, `tool-*` vs workflow vs shared knowledge placement, and relative paths. When reviewing a PR, apply these repo conventions only to newly added skills and sections modified in the PR so unrelated legacy skills are not blocked.
+
+#### Repo conventions (`torch-xpu-ops`)
+
+Follow [skill-conventions.md](../../knowledge/skill-conventions.md) for flat skill layout, `tool-*` vs workflow vs shared knowledge placement, and relative paths. When reviewing a PR under the `pr-review` gate, apply these repo conventions only to newly added skills and sections modified in the PR so unrelated legacy skills are not blocked.
 
 ### Step 3: Create Skill structure
 

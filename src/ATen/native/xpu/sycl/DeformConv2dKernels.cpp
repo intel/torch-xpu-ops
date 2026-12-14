@@ -89,6 +89,15 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <c10/core/DeviceGuard.h>
 #include <comm/SYCLContext.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/ones_like.h>
+#include <ATen/ops/zeros.h>
+#include <ATen/ops/zeros_like.h>
+#endif
+
 #include <ATen/native/xpu/sycl/DeformConv2dKernels.h>
 
 namespace at::native::xpu {
