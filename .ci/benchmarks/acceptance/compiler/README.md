@@ -1,14 +1,14 @@
 # `compiler` — oneAPI DPC++/SYCL Compiler Acceptance Test Scope
 
-Validates the oneAPI DPC++/SYCL compiler (`icpx`), SYCL runtime (`libsycl`), and Unified Runtime (`libur`), covering AOTInductor packaging and custom ops, C++ JIT/AOT XPU extensions, and native SYCL ATen operator kernels (elementwise ufuncs, reductions, norms, softmax, indexing, sorting/scan, foreach, functorch vmap, quantization, optim, autograd).
+Validates the oneAPI DPC++/SYCL compiler (`icpx`), SYCL runtime (`libsycl`), and Unified Runtime (`libur`), covering AOTInductor packaging and custom ops, C++ JIT/AOT XPU extensions, XPU runtime/allocator (`test/test_xpu.py` + `test/test_xpu_expandable_segments.py`), and native SYCL ATen operator kernels (elementwise ufuncs, reductions, norms, softmax, indexing, sorting/scan, foreach, functorch vmap, quantization, optim, autograd).
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 40 files / ~29,535 cases | 87.5 min (1.46 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 42 files / ~29,809 cases | 89.7 min (1.50 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 33 inf + 27 trn = 120 tasks | 107.5 min (1.79 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 40 UT files + 120 E2E tasks | **194.9 min (3.25 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 42 UT files + 120 E2E tasks | **197.2 min (3.29 h)** |
 
 ## How to Test
 
@@ -43,7 +43,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `compiler-sycl-aot` | 6 | 470 | 36.6 min |
-| `compiler-sycl-kernels` | 34 | 29,065 | 50.9 min |
+| `compiler-sycl-kernels` | 36 | 29,339 | 53.1 min |
 
 ### Included UT Files & Case Selectors
 
@@ -55,6 +55,8 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | `compiler-sycl-aot` | `pytorch` | `test/inductor/test_cpp_wrapper_custom_ops.py` | full XPU file | 14 |
 | `compiler-sycl-aot` | `pytorch` | `test/test_cpp_extensions_jit.py` | classes: `TestCppExtensionJITXPU` | 3 |
 | `compiler-sycl-aot` | `xpu_ops` | `test/xpu/test_cpp_extensions_aot_xpu.py` | full XPU file | 1 |
+| `compiler-sycl-kernels` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
+| `compiler-sycl-kernels` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
 | `compiler-sycl-kernels` | `pytorch` | `test/test_masked.py` | classes: `TestMaskedXPU` | 142 |
 | `compiler-sycl-kernels` | `pytorch` | `test/test_view_ops.py` | classes: `TestViewOpsXPU`, `TestOldViewOpsDeviceTypeXPU` | 281 |
 | `compiler-sycl-kernels` | `pytorch` | `test/test_reductions.py` | classes: `TestReductionsDeviceXPU`; `-k "not float64 and not complex64 and not complex128"` | 3,503 |

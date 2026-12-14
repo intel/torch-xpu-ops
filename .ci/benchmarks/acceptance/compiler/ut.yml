@@ -1,7 +1,7 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 #
-# oneAPI Compiler (DPC++/SYCL & Unified Runtime) acceptance UT scope: icpx/libsycl/libur device-code linking, AOTInductor C++/SYCL packaging & custom ops, C++ JIT/AOT extensions, and ATen native SYCL kernels (ops, ufuncs, reductions, norms, softmax, indexing, sorting/scan, foreach, functorch vmap grid_sampler, quantized ops, optim, autograd).
+# oneAPI Compiler (DPC++/SYCL & Unified Runtime) acceptance UT scope: icpx/libsycl/libur device-code linking, AOTInductor C++/SYCL packaging & custom ops, C++ JIT/AOT extensions, XPU runtime/allocator (test_xpu & expandable_segments), and ATen native SYCL kernels (ops, ufuncs, reductions, norms, softmax, indexing, sorting/scan, foreach, functorch vmap grid_sampler, quantized ops, optim, autograd).
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope compiler
 groups:
@@ -40,6 +40,8 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
+      test/test_xpu.py: {}
+      test/test_xpu_expandable_segments.py: {}
       test/test_masked.py:
         select:
           - "TestMaskedXPU"

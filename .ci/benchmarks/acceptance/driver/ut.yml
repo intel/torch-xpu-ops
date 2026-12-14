@@ -9,12 +9,8 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_xpu.py:
-        skip:
-          - "TestXpu::test_lazy_init"
-          - "TestXpu::test_no_xpu_device_query_on_inductor_import"
-          - "TestXpu::test_wrong_xpu_fork"
-          - "TestXpu::test_xpu_pluggable_allocator"
+      test/test_xpu.py: {}
+      test/test_xpu_expandable_segments.py: {}
       test/inductor/test_memory_planning.py: {}
       test/inductor/test_move_constructors_to_gpu.py: {}
     xpu_ops:
