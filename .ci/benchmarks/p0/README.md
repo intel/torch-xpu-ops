@@ -30,8 +30,8 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `basic` | `xpu_ops` | 80 | 703 | ~2.2 min (0.04 h) |
 | `upstream_distributed` | `pytorch` | 58 | 1,634 | ~76.0 min (1.27 h) |
 | `upstream_inductor` | `pytorch` | 50 | 8,092 | ~51.6 min (0.86 h) |
-| `upstream_default` | `pytorch` | 131 | 101,243 | ~37.8 min (0.63 h) |
-| **Total** | — | **360** | **180,347** | — |
+| `upstream_default` | `pytorch` | 132 | 101,323 | ~38.0 min (0.63 h) |
+| **Total** | — | **361** | **180,427** | — |
 
 ### `distributed` (2 files)
 
@@ -287,7 +287,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/inductor/test_torchinductor_strided_blocks.py` | full XPU file | 61 |
 | `pytorch` | `test/inductor/test_user_streams.py` | classes: `TestUserStreamCompile`, `TestAOTIUserStreams` | 43 |
 
-### `upstream_default` (131 files)
+### `upstream_default` (132 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -348,7 +348,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/test_indexing.py` | classes: `NumpyTestsDeviceXPU`, `TestIndexing`, `TestIndexingDeviceXPU` | 243 |
 | `pytorch` | `test/dynamo/test_export.py` | full XPU file | 186 |
 | `pytorch` | `test/test_utils.py` | full XPU file | 80 |
-| `pytorch` | `test/test_xpu.py` | full XPU file | 194 |
+| `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
 | `pytorch` | `test/higher_order_ops/test_with_effects.py` | full XPU file | 25 |
 | `pytorch` | `test/test_fake_tensor.py` | full XPU file | 1,103 |
 | `pytorch` | `test/functorch/test_compile_to_python.py` | full XPU file | 53 |
@@ -422,6 +422,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/test_shape_ops.py` | full XPU file | 104 |
 | `pytorch` | `test/functorch/test_ops.py` | classes: `TestOperatorsDeviceXPU`; `-k "(not float64 and not complex64 and not complex128 and not __refs_) or..."` | 12 |
 | `pytorch` | `test/dynamo/test_sdpa.py` | classes: `TestSDPA` | 7 |
+| `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
 
 ## E2E Benchmark Scope (`e2e.yaml`)
 
