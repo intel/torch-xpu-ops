@@ -793,7 +793,8 @@ inline bool try_backward(
       out.scalar_type() != input.scalar_type() || divisor ||
       input.numel() == 0 || kh != kw || sh != sw || ph != pw ||
       !canUse32BitIndexMath(input) || !canUse32BitIndexMath(go) ||
-      !canUse32BitIndexMath(out) || out.sizes() != input.sizes()) {
+      !canUse32BitIndexMath(out) || out.sizes() != input.sizes() ||
+      go.is_alias_of(out)) {
     return false;
   }
   const int C = input.size(1), H = input.size(2), W = input.size(3);
@@ -834,8 +835,8 @@ inline bool try_backward(
     }
   } else {
     layout = BackwardLayout::Mixed;
-    if (go.is_alias_of(out) || !go.is_contiguous(MemoryFormat::ChannelsLast) ||
-        W % 2 || C % 32 || !pool3 || (sh == 1 && include)) {
+    if (!go.is_contiguous(MemoryFormat::ChannelsLast) || W % 2 || C % 32 ||
+      !pool3 || (sh == 1 && include)) {
       return false;
     }
   }
