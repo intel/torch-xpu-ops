@@ -324,7 +324,12 @@ void philox_distribution_kernel(
   }
 
   auto output = self.contiguous();
-  const auto key_contig = key.contiguous();
+  auto key_contig = key.contiguous();
+  // Contiguous views can still be misaligned for the vector load.
+  if (memory::get_alignment(key_contig.const_data_ptr()) <
+      alignof(memory::uint4)) {
+    key_contig = key_contig.clone();
+  }
 
   int64_t elems_per_key = 1;
   int64_t key_dims = self.dim();
