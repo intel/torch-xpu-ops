@@ -372,6 +372,8 @@ static inline void launch_index_kernel(IdxConfig& cfg) {
 
 template <typename func_t, typename index_buf_type>
 struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
+  static constexpr int kMaxSmallIndexDims = 3;
+
   void operator()(sycl::nd_item<1> item_id) const {
     auto local_id = item_id.get_local_id(0);
     auto group_id = item_id.get_group(0);
@@ -380,8 +382,10 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
     for (int64_t local_index = local_id; local_index < indices_size_;
          local_index += wgroup_size_) {
       int64_t offset = 0;
+      // Keep a compile-time loop bound so IGC keeps index_ptrs_/sizes_/strides_
+      // in registers instead of spilling to ~24 MB per-kernel PRIVATE_SURFACE.
 #pragma unroll
-      for (size_t i = 0; i < XPU_MAX_TENSORINFO_DIMS; i++) {
+      for (size_t i = 0; i < kMaxSmallIndexDims; i++) {
         if (i < num_indices_) {
           // handle int32 index tensor according to the indice_size_bytes.
           // we didn't use template parametor to avoid too many kernels'
@@ -431,8 +435,10 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       auto out_offset = linear_id * element_size_bytes_;
       auto src_linear_id = linear_id / indices_size_;
       int64_t in_offset = 0;
+      // Keep a compile-time loop bound so IGC keeps src_sizes_/src_strides_ in
+      // registers instead of spilling to PRIVATE_SURFACE.
 #pragma unroll
-      for (size_t i = XPU_MAX_TENSORINFO_DIMS - 1; i > 0; --i) {
+      for (size_t i = kMaxSmallIndexDims - 1; i > 0; --i) {
         if (i < num_non_indices_) {
           in_offset += (src_linear_id % src_sizes_[i]) * src_strides_[i];
           src_linear_id /= src_sizes_[i];
@@ -551,6 +557,7 @@ void small_index_kernel(
   auto global_size = max_group_num * wgroup_size;
 
   size_t num_non_indices = non_index_size.size();
+  TORCH_INTERNAL_ASSERT(num_non_indices <= KernelClass::kMaxSmallIndexDims);
   at::detail::Array<int64_t, XPU_MAX_TENSORINFO_DIMS> src_sizes(0);
   at::detail::Array<int64_t, XPU_MAX_TENSORINFO_DIMS> src_strides(0);
   for (size_t i = 0; i < num_non_indices; ++i) {
@@ -560,6 +567,7 @@ void small_index_kernel(
   auto src_strides0 = non_index_stride[0];
 
   size_t num_indices = index_size.size();
+  TORCH_INTERNAL_ASSERT(num_indices <= KernelClass::kMaxSmallIndexDims);
   at::detail::Array<int64_t, XPU_MAX_TENSORINFO_DIMS> sizes(0);
   at::detail::Array<int64_t, XPU_MAX_TENSORINFO_DIMS> strides(0);
   for (size_t i = 0; i < num_indices; i++) {
@@ -615,6 +623,9 @@ struct IndexKernelFunctor {
     auto out_ptr = out_data_ + offsets[0];
     auto in_ptr = in_data_ + offsets[1];
     int64_t offset = 0;
+    // Keep a compile-time loop bound so IGC keeps index_ptrs_/sizes_/strides_
+    // in registers instead of spilling to ~24 MB per-kernel PRIVATE_SURFACE
+    // (which empty_cache() cannot free).
 #pragma unroll
     for (size_t i = 0; i < XPU_MAX_TENSORINFO_DIMS; i++) {
       if (i < num_indices_) {
