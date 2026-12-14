@@ -121,7 +121,8 @@ class IndexKernelConfig : public BatchKernelConfig {
     return;
   }
 
-  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config_impl(
+  template <auto* kptr>
+  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
       SrcInfo& src_info,
       DstInfo& dst_info,
       IdxInfo& index_info,
@@ -169,7 +170,7 @@ class IndexKernelConfig : public BatchKernelConfig {
           problem_inner);
     }
 
-    return {
+    IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> cfg = {
         src_info,
         dst_info,
         index_info,
@@ -184,34 +185,6 @@ class IndexKernelConfig : public BatchKernelConfig {
         stride,
         problem_batch,
         problem_along_x};
-  }
-
-  template <class KernelClass>
-  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
-      SrcInfo& src_info,
-      DstInfo& dst_info,
-      IdxInfo& index_info,
-      ValType alpha,
-      int64_t dim,
-      bool indexing_dst,
-      FuncType func) {
-    auto cfg = make_config_impl(
-        src_info, dst_info, index_info, alpha, dim, indexing_dst, func);
-    cfg.template build<KernelClass>();
-    return cfg;
-  }
-
-  template <auto* kptr>
-  static IndexKernelConfig<SrcInfo, DstInfo, IdxInfo, FuncType> make_config(
-      SrcInfo& src_info,
-      DstInfo& dst_info,
-      IdxInfo& index_info,
-      ValType alpha,
-      int64_t dim,
-      bool indexing_dst,
-      FuncType func) {
-    auto cfg = make_config_impl(
-        src_info, dst_info, index_info, alpha, dim, indexing_dst, func);
     cfg.template build<kptr>();
     return cfg;
   }
