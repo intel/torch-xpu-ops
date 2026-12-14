@@ -39,12 +39,16 @@ class TestUnfoldBackward(TestCase):
             for shape, dim, size, step in configs:
                 x_cpu = torch.randn(shape, dtype=dtype, requires_grad=True)
                 y_cpu = x_cpu.unfold(dim, size, step)
-                grad_cpu = torch.randn_like(y_cpu)
+                grad_cpu = torch.randn_like(
+                    y_cpu, memory_format=torch.contiguous_format
+                )
                 y_cpu.backward(grad_cpu)
 
                 x_xpu = x_cpu.detach().to("xpu").requires_grad_()
                 y_xpu = x_xpu.unfold(dim, size, step)
-                y_xpu.backward(grad_cpu.to("xpu"))
+                grad_xpu = grad_cpu.to("xpu")
+                self.assertTrue(grad_xpu.is_contiguous())
+                y_xpu.backward(grad_xpu)
                 torch.xpu.synchronize()
 
                 self.assertEqual(x_xpu.grad.cpu(), x_cpu.grad)
@@ -54,6 +58,7 @@ class TestUnfoldBackward(TestCase):
         # 16-byte aligned).
         raw_xpu = torch.randn(1000, dtype=torch.float32, device="xpu")
         g_mis_xpu = raw_xpu[1 : 1 + 2 * 4 * 5 * 6].view(2, 4, 5, 6)
+        self.assertTrue(g_mis_xpu.is_contiguous())
         self.assertNotEqual(g_mis_xpu.data_ptr() % 16, 0)
         ref_m = torch.ops.aten.unfold_backward(g_mis_xpu.cpu(), [2, 15, 5], 1, 6, 3)
         out_m = torch.ops.aten.unfold_backward(g_mis_xpu, [2, 15, 5], 1, 6, 3)
@@ -63,10 +68,12 @@ class TestUnfoldBackward(TestCase):
         # Large block (> 8 KB) runs directly on the no-SLM vectorized fast path.
         x_lg = torch.randn(2, 128, 128, dtype=torch.float32, requires_grad=True)
         y_lg = x_lg.unfold(1, 16, 8)
-        g_lg = torch.randn_like(y_lg)
+        g_lg = torch.randn_like(y_lg, memory_format=torch.contiguous_format)
         y_lg.backward(g_lg)
         x_lg_xpu = x_lg.detach().to("xpu").requires_grad_()
-        x_lg_xpu.unfold(1, 16, 8).backward(g_lg.to("xpu"))
+        g_lg_xpu = g_lg.to("xpu")
+        self.assertTrue(g_lg_xpu.is_contiguous())
+        x_lg_xpu.unfold(1, 16, 8).backward(g_lg_xpu)
         torch.xpu.synchronize()
         self.assertEqual(x_lg_xpu.grad.cpu(), x_lg.grad)
 

@@ -326,19 +326,15 @@ bool try_unfold_backward_fast_path(
 
   // Verify every axis matches (returning false on mismatch so TensorIterator
   // handles legitimate singleton broadcasting or reports shape errors).
-  int64_t outer_size = 1;
-  int64_t inner_size = 1;
   for (int64_t d = 0; d < dim; ++d) {
     if (grad_in.size(d) != grad_out.size(d)) {
       return false;
     }
-    outer_size *= grad_out.size(d);
   }
   for (int64_t d = dim + 1; d < out_ndim; ++d) {
     if (grad_in.size(d) != grad_out.size(d)) {
       return false;
     }
-    inner_size *= grad_out.size(d);
   }
   const int64_t dim_size = grad_out.size(dim);
   if (size > dim_size) {
@@ -364,6 +360,15 @@ bool try_unfold_backward_fast_path(
   // at::native::unfold_backward allocates a fresh 16-byte-aligned grad_out).
   if (reinterpret_cast<uintptr_t>(grad_out.data_ptr()) % 16 != 0) {
     return false;
+  }
+
+  int64_t outer_size = 1;
+  int64_t inner_size = 1;
+  for (int64_t d = 0; d < dim; ++d) {
+    outer_size *= grad_out.size(d);
+  }
+  for (int64_t d = dim + 1; d < out_ndim; ++d) {
+    inner_size *= grad_out.size(d);
   }
 
   if (step > max_int32 || size > max_int32 || dim_size > max_int32 ||
