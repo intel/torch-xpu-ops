@@ -85,6 +85,7 @@ jobs:
       image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
+        - /localdisk/xpu-test/_cache:/github/home/.cache/:rw
       options: ${{ needs.config.outputs.container_options }}
       env:
         WORK_DIR: 'accelerate'
