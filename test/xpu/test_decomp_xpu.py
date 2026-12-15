@@ -42,7 +42,6 @@ with XPUImportCtx(False):
         CROSS_REF_EXCLUDE_SET,
         DecompOneOffTests,
         decomposition_names,
-        HasDecompTest,
         normalize_op_input_output,
         op_assert_equal_tol_table,
         op_assert_ref_tol_table,
