@@ -4,6 +4,11 @@
 # Triton-XPU acceptance UT scope: Triton kernels/heuristics/syntax/wrapper/helpers, static launcher, combo kernels, cooperative reductions, FP8 dots, grouped_mm autotune, FlexAttention/Decoding, BSR/CSR sparse Triton, and OpInfo properties.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope triton-xpu
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   triton-core:
     env:
@@ -77,6 +82,8 @@ groups:
         filter: "not conv2d_backward_parametrized and not float64 and not complex64 and not complex128 and not freezing and not cudagraph and not profiler"
         skip:
           - "GPUTests::test_topk_xpu"
+          # Additional failures observed in the 2.15 BMG CI run 40892572474.
+          # https://github.com/intel/torch-xpu-ops/issues/5860
           - "TritonCodeGenTests::test_indirect_device_assert"
       test/inductor/test_torchinductor_opinfo.py:
         select:
@@ -87,7 +94,9 @@ groups:
           - "TestInductorOpInfoXPU::test_comprehensive_combinations_xpu_float16"
           - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float32"
           - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
+          # https://github.com/intel/torch-xpu-ops/issues/5860
           - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_interpolate_bicubic_xpu_float16"
+          # https://github.com/intel/torch-xpu-ops/issues/6011
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_False_xpu_float32"
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_False_xpu_float64"
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_True_xpu_float32"

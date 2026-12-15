@@ -6,9 +6,9 @@ Overall OMIX bundle acceptance scope formed as the exact deduplicated union of `
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 164 files / ~36,402 cases | 202.3 min (3.37 h) |
+| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 165 files / ~36,412 cases | 202.4 min (3.37 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 45 inf + 37 trn = 164 tasks | 132.7 min (2.21 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 164 UT files + 164 E2E tasks | **335.0 min (5.58 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 165 UT files + 164 E2E tasks | **335.1 min (5.59 h)** |
 
 ## How to Test
 
@@ -34,7 +34,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
 python .ci/benchmarks/run_scope.py --test-scope omix --dry-run --pytorch-root /path/to/pytorch
 ```
 
-Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
+Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
 
 ## Unit Test Cases (`ut.yml`)
 
@@ -43,7 +43,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `neo-umd` | 16 | 851 | 10.2 min |
-| `igc-codegen` | 79 | 1,748 | 72.3 min |
+| `igc-codegen` | 80 | 1,758 | 72.4 min |
 | `l0-runtime` | 5 | 180 | 2.2 min |
 | `compiler-sycl-aot` | 5 | 72 | 12.6 min |
 | `compiler-sycl-kernels` | 23 | 29,520 | 52.7 min |
@@ -110,6 +110,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_foreach_scalarlist.py` | full XPU file | 1 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_grid_sample.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_group_norm.py` | full XPU file | 10 |
+| `igc-codegen` | `xpu_ops` | `test/regressions/test_im2col.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_index_add_fp64.py` | full XPU file | 4 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_index_and_index_put.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_int4pack.py` | full XPU file | 10 |

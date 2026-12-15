@@ -4,6 +4,11 @@
 # IGC (Intel Graphics Compiler) acceptance UT scope: SPIR-V to vISA/Xe2 codegen, 128/256-GRF register allocation & divergent SIMD16/32 branches, SWSB hazard scheduling, DPAS matmul & FlexDecoding Triton/SYCL JIT kernels, Zebinary require_assert_buffer, ocloc AOT binary loading, and all XPU regression suites.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope igc
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   igc-codegen:
     env:
@@ -28,6 +33,8 @@ groups:
           - "SweepInputsGPUTest"
           - "PinMemoryTestsXPU"
         skip:
+          # Additional failures observed in the 2.15 BMG CI run 40892572474.
+          # https://github.com/intel/torch-xpu-ops/issues/5860
           - "TritonCodeGenTests::test_indirect_device_assert"
       test/inductor/test_flex_decoding.py:
         select:
@@ -43,6 +50,7 @@ groups:
         filter: "not float64 and not complex64 and not complex128"
         skip:
           - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent 2.15 release-wheel P0 failures; independent causes)
           - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
     xpu_ops:
       test/regressions/test_adaptive_pool_alignment.py: {}
@@ -74,6 +82,7 @@ groups:
       test/regressions/test_foreach_scalarlist.py: {}
       test/regressions/test_grid_sample.py: {}
       test/regressions/test_group_norm.py: {}
+      test/regressions/test_im2col.py: {}
       test/regressions/test_index_add_fp64.py: {}
       test/regressions/test_index_and_index_put.py: {}
       test/regressions/test_int4pack.py: {}
