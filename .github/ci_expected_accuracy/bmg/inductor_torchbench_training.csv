@@ -20,7 +20,8 @@ drq,pass,pass,pass,pass,pass
 fastNLP_Bert,pass,pass,pass,pass,pass
 # functorch_dp_cifar10 float32/bfloat16/float16: fail_accuracy - also fails on PVC, #1877
 functorch_dp_cifar10,fail_accuracy,fail_accuracy,fail_accuracy,pass,pass
-functorch_maml_omniglot,pass,pass,pass,pass,pass
+# functorch_maml_omniglot float32/bfloat16/float16/amp_bf16/amp_fp16: pass_due_to_skip - legacy batch.pt rejected by torch.load, pytorch#204437
+functorch_maml_omniglot,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip
 hf_Albert,pass,pass,pass,pass,pass
 hf_Bart,pass,pass,pass,pass,pass
 hf_Bert,pass,pass,pass,pass,pass
@@ -50,7 +51,8 @@ hf_distil_whisper,model_fail_to_load,model_fail_to_load,model_fail_to_load,model
 lennard_jones,pass,pass,pass,pass,pass
 # llava float32/bfloat16/float16/amp_bf16/amp_fp16: eager_fail_to_run - out of memory on B60 (24 GB) (also OOM on PVC)
 llava,eager_fail_to_run,eager_fail_to_run,eager_fail_to_run,eager_fail_to_run,eager_fail_to_run
-maml_omniglot,pass,pass,pass,pass,pass
+# maml_omniglot float32/bfloat16/float16/amp_bf16/amp_fp16: pass_due_to_skip - legacy batch.pt rejected by torch.load, pytorch#204437
+maml_omniglot,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip,pass_due_to_skip
 microbench_unbacked_tolist_sum,pass,pass,pass,pass,pass
 mnasnet1_0,pass,pass,pass,pass,pass
 mobilenet_v2,pass,pass,pass,pass,pass

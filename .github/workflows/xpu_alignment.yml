@@ -39,11 +39,19 @@ jobs:
     timeout-minutes: 30
     outputs:
       scan_date: ${{ steps.context.outputs.scan_date }}
+      image: ${{ steps.ci-config.outputs.ut_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
     steps:
       - name: Checkout deterministic collector
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Resolve CI config
+        id: ci-config
+        uses: ./.github/actions/ci-config
+        with:
+          runner: xpu-agent
 
       - name: Resolve scan window
         id: context
@@ -217,15 +225,10 @@ jobs:
     runs-on: xpu-agent
     timeout-minutes: 120
     container:
-      # xpu-agent runners are BMG
-      image: intel/omix:0.5.0-devel-ubuntu26.04
+      image: ${{ needs.collect.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: >-
-        --device=/dev/mem --device=/dev/dri
-        --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
-        --cap-add=NET_ADMIN --shm-size=8g
-        -e ZE_AFFINITY_MASK
+      options: ${{ needs.collect.outputs.container_options }} --cap-add=NET_ADMIN
     steps:
       - name: Checkout deterministic runner
         uses: actions/checkout@v4
@@ -318,7 +321,13 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          runner_owner="$(stat --format='%u:%g' /__e)"
+          runner_owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat --format='%u:%g' "$mount" 2>/dev/null) || continue
+            runner_owner=$candidate
+            [[ $runner_owner == 0:* ]] || break
+          done
+          : "${runner_owner:?Cannot determine runner owner}"
           for target in \
             "$GITHUB_WORKSPACE" \
             /__w/_actions \

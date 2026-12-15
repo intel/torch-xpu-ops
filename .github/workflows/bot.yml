@@ -42,6 +42,7 @@ jobs:
       github.event_name == 'issue_comment'
       && startsWith(github.event.comment.body, '@torchxpubot')
     permissions:
+      contents: read
       pull-requests: read
       issues: read
     outputs:
@@ -55,6 +56,7 @@ jobs:
       fixes: ${{ steps.parse.outputs.fixes }}
       fix_runner: ${{ steps.parse.outputs.fix_runner }}
       fix_image: ${{ steps.parse.outputs.fix_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
       omix_note: ${{ steps.parse.outputs.omix_note }}
       dry_run: ${{ steps.parse.outputs.dry_run }}
       pr_number: ${{ steps.parse.outputs.pr_number }}
@@ -66,6 +68,14 @@ jobs:
       enter_gate: ${{ steps.parse.outputs.enter_gate }}
       skip_review: ${{ steps.parse.outputs.skip_review }}
     steps:
+      - name: Checkout CI config
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Resolve CI config
+        id: ci-config
+        uses: ./.github/actions/ci-config
       - name: Acknowledge Command
         uses: actions/github-script@v9
         with:
@@ -1514,9 +1524,7 @@ jobs:
       image: ${{ needs.parse-command.outputs.fix_image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_ADMIN
-              --shm-size=8g --privileged -e ZE_AFFINITY_MASK
+      options: ${{ needs.parse-command.outputs.container_options }}
     env:
       ISSUE_NUMBER: ${{ needs.parse-command.outputs.issue_number }}
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
@@ -2050,17 +2058,14 @@ jobs:
         if: ${{ always() }}
         run: rm -rf "$AGENT_SPACE"
 
-      # Hand back root-owned files so the next job on this shared runner isn't
-      # denied access to its bind mounts. `chown -R /__w` crosses mount
-      # boundaries (no --one-file-system), so it already covers the _actions /
-      # _tool / _temp bind mounts -- no need to list them. No `|| true`: a chown
-      # that cannot hand everything back is exactly the state that breaks the
-      # next run's "Prepare workflow directory", so let it surface. Matches the
-      # form used by the repo's other container jobs (e.g. _linux_ut.yml).
+      # Hand files back to the runner user so the next job on this shared runner isn't
+      # denied its bind mounts. No `|| true`: a partial hand-back breaks the next run's
+      # "Prepare workflow directory", so let it surface.
       - name: Cleanup workspace
         if: ${{ always() }}
-        # Runner user's uid differs per node; /__e is its read-only externals mount.
-        run: chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
+        shell: bash
+        run: |
+          bash ${{ github.workspace }}/.github/scripts/container-user.sh restore
 
   label:
     needs: parse-command
