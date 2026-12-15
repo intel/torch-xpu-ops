@@ -26,6 +26,9 @@ runs:
       with:
         python: ${{ inputs.python }}
         setup_gcc: 'true'
+    - name: Set up test user
+      shell: bash -e {0}
+      run: bash "${{ github.action_path }}/../../scripts/container-user.sh" setup
     - name: Check runner
       shell: bash -xe {0}
       run: |
@@ -242,9 +245,9 @@ runs:
       shell: bash -euo pipefail {0}
       run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-v -rfEsxw --only-rerun crashed.*while.*running --reruns 2'
     - name: Torch Config
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
-        printenv
+        id && printenv
         python -c "import torch; print(torch.__config__.show())"
         python -c "import torch; print(torch.__config__.parallel_info())"
         python -c "import torch; print(torch.__config__.torch.xpu.device_count())"

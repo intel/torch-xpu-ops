@@ -201,20 +201,22 @@ def _ut_file_class(tc, xml_file):
     """Determine a canonical (test_file, test_class) for a JUnit <testcase> so the
     same case matches across runs even when run from a different root directory
     (which otherwise makes the file path and classname differ):
-      0. `run_ut.py` XML stem (`*__(pytorch|xpu_ops)__<path>_<timestamp>`) -> exact repo-relative path;
+      0. `run_ut.py` XML stem (`*__(pytorch|xpu_ops)__<path>_<timestamp>`) -> exact
+         repo-relative path normalised via `_norm_ut_file`;
       1. `file` attribute present -> use it (root-normalised);
       2. classname under `third_party.torch-xpu-ops.` -> derive the file path;
       3. upstream-style dotted classname (e.g. `test.dynamo.test_functions.Foo`,
          emitted when the same case runs from a different root) -> map to the xpu
          mirror file `test/xpu/dynamo/test_functions_xpu.py`;
       4. otherwise fall back to the xml file name.
-    The test class is always reduced to its short (last) component.
+    The test class is always reduced to its short (last) component; test files are
+    canonicalised to their `test/xpu/.../<name>_xpu.py` mirror form.
     """
     cls = tc.get("classname", "")
     klass = cls.rsplit(".", 1)[-1] if "." in cls else cls
     m = _RUN_UT_XML_RX.match(xml_file)
     if m:
-        return m.group(2).replace("__", "/").removesuffix(".py") + ".py", klass
+        return _norm_ut_file(m.group(2).replace("__", "/").removesuffix(".py") + ".py"), klass
     file_attr = (tc.get("file") or "").strip()
     if file_attr:
         return _norm_ut_file(file_attr), klass
