@@ -1,7 +1,7 @@
 # `p1` — PyTorch XPU p1 Nightly Priority Test Scope
 
 - **Target Cadence & Budget:** < 12.0 h per category/job on 8x Intel Arc Pro B60 GPUs
-- **Disjoint Partition Invariant:** `p0`, `p1`, and `p2` are pairwise disjoint across both UT cases and E2E `(suite, mode, dtype, model)` tasks (`full = p0 + p1 + p2`).
+- **Disjoint Partition Invariant:** `p0` and `p1` are pairwise disjoint across UT cases, and `p0`, `p1`, and `p2` are pairwise disjoint across E2E `(suite, mode, dtype, model)` tasks.
 
 ## How to Test
 
@@ -39,12 +39,12 @@ python .ci/benchmarks/run_scope.py --test-scope p1 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_ops_xpu.py` | `-k "(TestFakeTensorXPU or TestForwardADWithScalarsXPU or TestMathBitsXPU)..."` | 25,197 |
 | `xpu_ops` | `test/xpu/test_meta_xpu.py` | full XPU file | 25,279 |
 | `xpu_ops` | `test/xpu/test_decomp_xpu.py` | full XPU file | 8,540 |
-| `xpu_ops` | `test/xpu/test_sparse_xpu.py` | classes: `TestSparseAnyXPU`, `TestSparseLegacyAndDeprecation`, `TestSparseMaskedReductionsXPU` (+4) | 0 |
+| `xpu_ops` | `test/xpu/test_sparse_xpu.py` | classes: `TestSparseAnyXPU`, `TestSparseMaskedReductionsXPU`, `TestSparseOneOffXPU` (+2) | 0 |
 | `xpu_ops` | `test/xpu/test_schema_check_xpu.py` | full XPU file | 6,057 |
 | `xpu_ops` | `test/xpu/test_binary_ufuncs_xpu.py` | `-k "float64 or complex64 or complex128 or __refs_"` | 6,055 |
 | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | `-k "float64 or complex64 or complex128 or __refs_"` | 1,159 |
 | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "not ((not float64 and not complex64 and not complex128) or ((mm or bm..."` | 0 |
-| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestAddRelu`, `TestConstantPadNd`, `TestFunctionalPickle` (+5); `-k "not ((not float64 and not complex64 and not complex128 and not __refs..."` | 46 |
+| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestConstantPadNd`, `TestNN`, `TestNNDeviceTypeXPU`; `-k "not ((not float64 and not complex64 and not complex128 and not __refs..."` | 46 |
 | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestAttnBiasXPU`, `TestSDPACudaOnlyXPU`, `TestSDPAFailureModesXPU` (+3); `-k "float64 or complex64 or complex128 or __refs_"` | 3 |
 
 ### `basic` (1 files)
