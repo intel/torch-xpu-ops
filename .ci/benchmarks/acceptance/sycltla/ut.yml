@@ -1,7 +1,7 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 #
-# SYCLTLA acceptance UT scope: CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward & backward (hdim 32..256, causal, GQA, nestedtensor, dropout, LSC 2D block loads), full XPU SDPA backend dispatch (test/test_transformers.py -k xpu), and Dynamo/Inductor/AOTInductor FlashAttention compilation.
+# SYCLTLA acceptance UT scope: CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward & backward (hdim 32..256, causal, GQA, nestedtensor, dropout, LSC 2D block loads), full XPU SDPA backend dispatch (test/test_transformers.py -k xpu), Dynamo/Inductor/AOTInductor FlashAttention compilation, and TorchInductor CUTLASS/SYCL-TLA backend & EVT suites.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope sycltla
 groups:
@@ -61,6 +61,10 @@ groups:
       test/dynamo/test_sdpa.py:
         select:
           - "TestSDPA"
+      test/inductor/test_cutlass_backend.py:
+        allow_empty: true
+      test/inductor/test_cutlass_evt.py:
+        allow_empty: true
       test/inductor/test_torchinductor.py:
         select:
           - "GPUTests"
