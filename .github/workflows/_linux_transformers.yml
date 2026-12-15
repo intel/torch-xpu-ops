@@ -265,7 +265,8 @@ jobs:
             if (( SECONDS - start_time > 180 )); then exit 1; fi
           done
           start_time=$SECONDS
-          while ! git lfs install; do
+          # --skip-repo: the workspace root may hold another job's checkout; hooks there break later checkouts without git-lfs.
+          while ! git lfs install --skip-repo; do
             sleep 1
             if (( SECONDS - start_time > 60 )); then exit 1; fi
           done
