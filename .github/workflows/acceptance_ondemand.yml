@@ -92,6 +92,8 @@ jobs:
       python: ${{ steps.pick.outputs.python }}
       runner: ${{ steps.config.outputs.ut }}
       image: ${{ steps.config.outputs.ut_image }}
+      container_options: ${{ steps.config.outputs.container_options }}
+      container_options_sysfs: ${{ steps.config.outputs.container_options_sysfs }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -155,6 +157,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner }}
       image: ${{ needs.config.outputs.image }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
@@ -170,6 +173,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner }}
       image: ${{ needs.config.outputs.image }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       test_type: build-acceptance
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
@@ -210,6 +214,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner }}
       image: ${{ needs.config.outputs.image }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
@@ -225,6 +230,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner }}
       image: ${{ needs.config.outputs.image }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       test_type: build-acceptance
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
