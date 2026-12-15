@@ -6,9 +6,9 @@ Validates the oneAPI DPC++/SYCL compiler (`icpx`), SYCL runtime (`libsycl`), and
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 106 files / ~30,372 cases | 99.7 min (1.66 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 107 files / ~30,382 cases | 99.7 min (1.66 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 33 inf + 27 trn = 120 tasks | 107.5 min (1.79 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 106 UT files + 120 E2E tasks | **207.1 min (3.45 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 120 E2E tasks | **207.2 min (3.45 h)** |
 
 ## How to Test
 
@@ -34,7 +34,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
 python .ci/benchmarks/run_scope.py --test-scope compiler --dry-run --pytorch-root /path/to/pytorch
 ```
 
-Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
+Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
 
 ## Unit Test Cases (`ut.yml`)
 
@@ -43,7 +43,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `compiler-sycl-aot` | 6 | 470 | 36.6 min |
-| `compiler-sycl-kernels` | 100 | 29,902 | 63.1 min |
+| `compiler-sycl-kernels` | 101 | 29,912 | 63.1 min |
 
 ### Included UT Files & Case Selectors
 
@@ -106,6 +106,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_foreach_scalarlist.py` | full XPU file | 1 |
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_grid_sample.py` | full XPU file | 10 |
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_group_norm.py` | full XPU file | 10 |
+| `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_im2col.py` | full XPU file | 10 |
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_index_add_fp64.py` | full XPU file | 4 |
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_index_and_index_put.py` | full XPU file | 10 |
 | `compiler-sycl-kernels` | `xpu_ops` | `test/regressions/test_int4pack.py` | full XPU file | 10 |
