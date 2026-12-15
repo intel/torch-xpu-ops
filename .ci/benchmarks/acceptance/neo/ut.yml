@@ -4,6 +4,11 @@
 # NEO (Compute Runtime UMD) acceptance UT scope: command-queue/command-list batching & recycling, BCS/CCS copy-engine & host-pointer alignment, USM virtual-mem, expandable_segments & IPC multiprocessing residency, event/timestamp synchronization, and kernel dispatch.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope neo
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   neo-umd:
     env:

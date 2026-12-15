@@ -4,6 +4,11 @@
 # SYCLTLA acceptance UT scope: CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward & backward (hdim 32..256, causal, GQA, nestedtensor, dropout, LSC 2D block loads), full XPU SDPA backend dispatch (test/test_transformers.py -k xpu), Dynamo/Inductor/AOTInductor FlashAttention compilation, and TorchInductor CUTLASS/SYCL-TLA backend & EVT suites.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope sycltla
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   sycltla-flash-attn:
     env:
@@ -77,6 +82,7 @@ groups:
         filter: "sdpa or attention"
         skip:
           - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent 2.15 release-wheel P0 failures; independent causes)
           - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
     xpu_ops:
       test/xpu/dynamo/test_ctx_manager_xpu.py:

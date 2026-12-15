@@ -1,55 +1,43 @@
 # XPU Component Acceptance Test Scopes
 
-This directory holds single-tier component acceptance scopes (`ut.yml`, `e2e.yaml`, and `README.md` per component) for qualifying Intel XPU software stack upgrades within a **6-hour wall-clock budget on 1x Intel Arc Pro B60 GPU** (`ZE_AFFINITY_MASK=0`).
+This directory holds per-component acceptance test scopes under `.ci/benchmarks/acceptance/<component>/` for qualifying Intel XPU software stack upgrades via [run_scope.py](../run_scope.py) and [acceptance_ondemand.yml](../../../.github/workflows/acceptance_ondemand.yml).
 
-## Component Hierarchy
+## Directory Convention
 
-1. **Framework Operator & Compiler Libraries (`3` scopes)**
-   - `onednn/`: Eager & Inductor convolutions, GEMM/GroupedMM, FP8 `scaled_mm`, INT8/INT4 WoQ, LSTM, oneDNN SDPA, freezing, and `mkldnn` post-op fusions.
-   - `sycltla/`: CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward/backward, XPU SDPA backend dispatch, and Dynamo/Inductor/AOT compilation.
-   - `triton-xpu/`: `@triton.jit` kernels/heuristics/codegen, FP8 dots, `grouped_mm` autotune, FlexAttention/FlexDecoding, combo/cooperative reductions, and OpInfo properties.
-2. **Driver Sub-Components & Overall Union (`4` scopes)**
-   - `neo/`: Compute Runtime UMD command batching, BCS/CCS copy engine & alignment, and USM residency.
-   - `igc/`: Intel Graphics Compiler SPIR-V to vISA/Xe2 codegen, GRF register allocation, SWSB scheduling, DPAS/Triton/SYCL JIT, and ZEBIN AOT loading.
-   - `l0/`: Level Zero command lists, XPU Command Graphs, expandable `MemPool`, multi-stream sync, DLPack, and Sysman queries.
-   - `driver/`: Exact deduplicated union of `neo ∪ igc ∪ l0`.
-3. **OMIX Sub-Components & Overall Union (`5` scopes)**
-   - `driver/`: Overall Driver scope above (`neo ∪ igc ∪ l0`).
-   - `compiler/`: oneAPI DPC++/SYCL compiler (`icpx`), `libsycl`/`libur`, AOTInductor packaging/custom ops, C++ JIT/AOT extensions, and native SYCL ATen kernels.
-   - `onemkl/`: oneMKL GPU DFT/FFT, LAPACK (`lu_factor`/`lu_solve`, `solve_triangular`, `orgqr`), complex/vector BLAS, and SPBLAS CSR/BSR sparse ops.
-   - `oneccl/`: oneCCL / XCCL v2 collectives, communicator split/coalescing, XPU Graph IPC cache, `XPUSymmetricMemory`, and distributed FSDP/DTensor/TP/Pipelining.
-   - `pti/`: Profiling Tools Interface (`libpti_view`, `ze_tracer`) & XPUPTI Kineto tracing, SYCL Graph correlation IDs, memory/execution trace, and distributed XCCL profiling.
-   - `omix/`: Exact deduplicated union of `driver ∪ compiler ∪ onemkl ∪ oneccl ∪ pti`.
+Each populated component directory `<component>/` (canonical names in [scope_defs.py](../scope_defs.py): `onednn`, `sycltla`, `triton-xpu`, `neo`, `igc`, `l0`, `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, `omix`) may contain:
 
-## Design & Invariant Rules
+- `ut.yml`: Unit-test scope executed by `.ci/benchmarks/p0/run_ut.py --test-scope acceptance/<component>`.
+- `e2e.yaml`: Optional E2E Inductor benchmark scope executed by `run_e2e --test-scope acceptance/<component>` (omitted for UT-only components).
+- `README.md`: Scope rationale, case inventory, and wall-clock budget.
 
-1. **Zero pure-CPU leakage**: Only XPU/GPU classes (`*XPU`, `*Gpu*`) are selected; pure-CPU test files and `*CPU*` classes are excluded.
-2. **Hierarchical deduplication**: `driver` is the exact deduplicated union of `neo`, `igc`, and `l0`; `omix` is the exact deduplicated union of `driver`, `compiler`, `onemkl`, `oneccl`, and `pti`.
-3. **Contained in PyTorch `p0`**: Every UT case and E2E model across all 12 component acceptance scopes is included in `.ci/benchmarks/p0/`.
+When a component directory is not yet populated on the checked-out ref, `acceptance_ondemand.yml` resolves through `scope_defs.py acceptance` and falls back to `xpu_p0` (UT) and `p0` (E2E).
+
+## `ut.yml` Schema
+
+All test file paths in `ut.yml` are relative to the repository root (`pytorch` or `xpu_ops`) under `test/`, and `run_ut.py` runs pytest from `<repo_root>/test`:
+
+- `{}`: run the entire file with no extra filters or deselections.
+- `select`: list of `ClassName` or `ClassName::test_name` targets appended to the file path (`file.py::ClassName`).
+- `filter`: pytest `-k` keyword/substring expression narrowing the selected targets.
+- `exclude`: list of pytest `-k` `not <pattern>` substring expressions combined with `filter`.
+- `skip`: list of exact pytest `--deselect=test/.../file.py::<Class::test_name>` node IDs.
+- `env`: per-group or per-file environment variables exported for the test subprocess.
+- `allow_empty`: boolean (`false` by default); unless `true`, a file that executes zero tests (all skipped or deselected) is recorded as failed.
 
 ## How to Run
 
 ```bash
-# Run both UT and E2E for any component on 1 GPU (generates scope_summary.md + scope_report.html)
-ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
-  --test-scope <component> \
-  --pytorch-root /path/to/pytorch
+# List populated scopes on the current checkout
+python .ci/benchmarks/run_scope.py --list-scopes
 
-# Run UT only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
-  --test-scope <component> \
-  --target ut \
-  --pytorch-root /path/to/pytorch
-
-# Run E2E only (accuracy + performance)
-ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
-  --test-scope <component> \
-  --target e2e \
-  --pytorch-root /path/to/pytorch
-
-# Preview resolved UT files and E2E task counts without executing
+# Preview the resolved UT and E2E plan for a populated component scope
 python .ci/benchmarks/run_scope.py \
   --test-scope <component> \
   --dry-run \
+  --pytorch-root /path/to/pytorch
+
+# Execute UT + E2E on 1 GPU (generates scope_summary.md + scope_report.html)
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
+  --test-scope <component> \
   --pytorch-root /path/to/pytorch
 ```
