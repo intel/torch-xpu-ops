@@ -6,9 +6,9 @@ Validates Intel Graphics Compiler (IGC) SPIR-V to vISA/Xe2 machine-code generati
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 86 files / ~1,818 cases | 72.5 min (1.21 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 87 files / ~1,828 cases | 72.6 min (1.21 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 31 inf + 24 trn = 110 tasks | 92.5 min (1.54 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 86 UT files + 110 E2E tasks | **165.1 min (2.75 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 87 UT files + 110 E2E tasks | **165.1 min (2.75 h)** |
 
 ## How to Test
 
@@ -34,7 +34,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
 python .ci/benchmarks/run_scope.py --test-scope igc --dry-run --pytorch-root /path/to/pytorch
 ```
 
-Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
+Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
 
 ## Unit Test Cases (`ut.yml`)
 
@@ -42,7 +42,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `igc-codegen` | 86 | 1,818 | 72.5 min |
+| `igc-codegen` | 87 | 1,828 | 72.6 min |
 
 ### Included UT Files & Case Selectors
 
@@ -89,6 +89,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_foreach_scalarlist.py` | full XPU file | 1 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_grid_sample.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_group_norm.py` | full XPU file | 10 |
+| `igc-codegen` | `xpu_ops` | `test/regressions/test_im2col.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_index_add_fp64.py` | full XPU file | 4 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_index_and_index_put.py` | full XPU file | 10 |
 | `igc-codegen` | `xpu_ops` | `test/regressions/test_int4pack.py` | full XPU file | 10 |
