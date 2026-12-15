@@ -79,6 +79,11 @@ SCOPE_ALIASES = {
 MAIN_MODULE_TESTS = {
     ("pytorch", "test/test_xpu_expandable_segments.py"),
 }
+# Suites from upstream RUN_PARALLEL_BLOCKLIST that spawn/fork child processes and must not inherit xdist.
+NO_XDIST_TESTS = {
+    ("pytorch", "test/test_multiprocessing.py"),
+    ("pytorch", "test/test_multiprocessing_spawn.py"),
+}
 _XDIST_VAL_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
 _XDIST_FLAG_OPTS = (
     "-d",
@@ -266,7 +271,8 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                     ]
                 else:
                     targets = [f"{target}::{node}" for node in nodes] if nodes else [target]
-                    command = pytest_command() + targets + [f"--rootdir={root}", f"--junit-xml={junit}"]
+                    extra_pytest = ["-p", "no:xdist"] if (repo, posix_path) in NO_XDIST_TESTS else []
+                    command = pytest_command() + extra_pytest + targets + [f"--rootdir={root}", f"--junit-xml={junit}"]
                 if keyword is not None:
                     k_parts.append(f"({keyword})" if (excludes or len(k_parts) > 0) else keyword)
                 if excludes:
@@ -275,8 +281,12 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                     command += ["-k", " and ".join(k_parts)]
                 command += [f"--deselect={posix_path}::{case}" for case in cases]
                 merged_env = {**group_env, **file_env}
-                if use_main:
+                if use_main or (repo, posix_path) in NO_XDIST_TESTS:
                     merged_env.setdefault("__STRIP_XDIST__", "1")
+                if repo == "pytorch" and posix_path.startswith("test/inductor/test_cutlass"):
+                    sycl_tla_dir = roots["pytorch"] / "third_party" / "sycl-tla"
+                    if "TORCHINDUCTOR_CUTLASS_DIR" not in os.environ and (sycl_tla_dir / "python").is_dir():
+                        merged_env.setdefault("TORCHINDUCTOR_CUTLASS_DIR", str(sycl_tla_dir.resolve()))
                 if "distributed" in group or "distributed/" in posix_path:
                     pipelining = str((roots["pytorch"] / "test/distributed/pipelining").resolve())
                     merged_env.setdefault("__DISTRIBUTED_PIPELINING__", pipelining)
