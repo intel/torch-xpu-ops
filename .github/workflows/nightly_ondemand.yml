@@ -94,11 +94,15 @@ jobs:
       image_accuracy: ${{ steps.ci-config.outputs.accuracy_image }}
       runner_performance: ${{ steps.ci-config.outputs.performance }}
       image_performance: ${{ steps.ci-config.outputs.performance_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
+      container_options_sysfs: ${{ steps.ci-config.outputs.container_options_sysfs }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
         with:
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            .ci/benchmarks
       - name: Select runners
         id: ci-config
         uses: ./.github/actions/ci-config
@@ -113,6 +117,7 @@ jobs:
           IN_PYTORCH: ${{ inputs.pytorch }}
           IN_TORCH_XPU_OPS: ${{ inputs.torch_xpu_ops }}
           IN_TRITON: ${{ inputs.triton }}
+          IN_PYTHON: ${{ inputs.python }}
           IN_TEST_SCOPE: ${{ inputs.test_scope }}
           IN_UT: ${{ inputs.ut }}
           IN_SUITE: ${{ inputs.suite }}
@@ -121,7 +126,7 @@ jobs:
           # comma list -> JSON array, dropping empty and the given non-matrix entries
           to_json() { tr ',' '\n' <<< "$1" | { grep -vxE "${2:-}|" || true; } | jq -Rnc '[inputs]'; }
           has() { tr ',' '\n' <<< "$1" | grep -qx "$2" && echo true || echo false; }
-          test_scope=""
+          e2e_scope=""
           if [ "${EVENT}" == "schedule" ]; then
             case "${SCHEDULE}" in
               "10 13 * * 0-4") test_type="build-nightly" ;;
@@ -149,30 +154,25 @@ jobs:
             pytorch="${IN_PYTORCH}"
             torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
             [[ "${pytorch}" == *_wheel ]] && test_type="wheel-ondemand" || test_type="build-ondemand"
-            test_scope="${IN_TEST_SCOPE}"
-            if [ -n "${test_scope}" ] && [ -z "${IN_UT}" ]; then
-              if [[ "${test_scope}" == acceptance/* || "${test_scope}" == acceptance_* ]]; then
-                comp="${test_scope#acceptance/}"; comp="${comp#acceptance_}"
-                ut="$(to_json "acceptance_${comp}")"
-              elif [[ "${test_scope}" =~ ^(p0|p1|p2|p0,p1|full)$ ]]; then
-                ut="$(to_json "scope_${test_scope}:distributed,scope_${test_scope}:op_ut,scope_${test_scope}:basic,scope_${test_scope}:upstream_distributed,scope_${test_scope}:upstream_inductor,scope_${test_scope}:upstream_default")"
-              else
-                ut="$(to_json "acceptance_${test_scope}")"
-              fi
-            elif [ -n "${test_scope}" ] && [ -n "${IN_UT}" ]; then
-              scoped_uts=""
-              for item in $(tr ',' ' ' <<< "${IN_UT}"); do
-                [[ "${item}" == "microbench" || "${item}" == "windows" ]] && continue
-                scoped_uts="${scoped_uts:+${scoped_uts},}scope_${test_scope}:${item}"
-              done
-              ut="$(to_json "${scoped_uts}")"
-            else
-              ut="$(to_json "${IN_UT}" 'microbench|windows')"
+            if [ -n "${IN_TEST_SCOPE}" ]; then
+              resolved="$(python3 .ci/benchmarks/scope_defs.py nightly --test-scope "${IN_TEST_SCOPE}")"
+              ut_from_scope="$(grep '^ut_json=' <<< "${resolved}" | cut -d= -f2-)"
+              suite_from_scope="$(grep '^suite_json=' <<< "${resolved}" | cut -d= -f2-)"
+              e2e_scope="$(grep '^e2e_scope=' <<< "${resolved}" | cut -d= -f2-)"
             fi
-            if [ -n "${test_scope}" ] && [ -z "${IN_SUITE}" ]; then
-              suite="$(to_json huggingface,timm_models,torchbench)"
+            if [ -n "${IN_UT}" ]; then
+              ut="$(to_json "${IN_UT}" 'microbench|windows')"
+            elif [ -n "${IN_TEST_SCOPE}" ]; then
+              ut="${ut_from_scope}"
             else
+              ut="[]"
+            fi
+            if [ -n "${IN_SUITE}" ]; then
               suite="$(to_json "${IN_SUITE}")"
+            elif [ -n "${IN_TEST_SCOPE}" ]; then
+              suite="${suite_from_scope}"
+            else
+              suite="[]"
             fi
             scenario="$(to_json "${IN_SCENARIO:-accuracy,performance}")"
             triton="${IN_TRITON}"; python="${IN_PYTHON}"
@@ -185,8 +185,7 @@ jobs:
             echo "torch_xpu_ops=${torch_xpu_ops}"
             echo "triton=${triton}"
             echo "python=${python}"
-            echo "test_scope=${test_scope}"
-            echo "python=${python}"
+            echo "test_scope=${e2e_scope}"
             echo "ut=${ut}"
             echo "suite=${suite}"
             echo "scenario=${scenario}"
@@ -234,6 +233,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
@@ -253,6 +253,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs[format('runner_{0}', matrix.scenario)] }}
       image: ${{ needs.config.outputs[format('image_{0}', matrix.scenario)] }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       test_type: ${{ needs.config.outputs.test_type }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
@@ -278,6 +279,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_performance }}
       image: ${{ needs.config.outputs.image_performance }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}

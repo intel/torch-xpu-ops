@@ -168,12 +168,12 @@ def issue_platform(platform: str, runner: str) -> str:
 
 def is_scoped_ut_job(ut_job: str) -> bool:
     """True when `ut_job` runs a curated YAML scope via `run_ut.py` rather than a full legacy suite."""
-    base = ut_job.split(":", 1)[0]
+    base = ut_job.split("__", 1)[0].split(":", 1)[0]
     return (
         ut_job == "scoped_ut"
         or ut_job.startswith(("scoped_ut_", "scope:"))
         or base.startswith(("xpu_p0", "acceptance_", "scope_"))
-        or base in ("p0", "p1", "p2", "p0,p1", "full")
+        or base in ("p0", "p1", "p2", "p0,p1", "p0.p1", "full")
     )
 
 
@@ -650,7 +650,7 @@ class Checker:
         if self.scoped:
             summaries = sorted(self.work_dir.glob("summary_*.json"))
             if not summaries:
-                return True
+                return None
             planned = completed = 0
             for sf in summaries:
                 try:
@@ -660,7 +660,7 @@ class Checker:
                 planned += int(data.get("planned") or 0)
                 completed += int(data.get("completed") or 0)
             if not planned:
-                return True
+                return None
             healthy = completed >= planned
             self.record_health(
                 category,
