@@ -6,9 +6,9 @@ Validates CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward/backward templates (h
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 12 files / ~50,380 cases | 15.8 min (0.26 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 12 files / ~50,454 cases | 18.2 min (0.30 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 32 inf + 23 trn = 110 tasks | 105.3 min (1.76 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 12 UT files + 110 E2E tasks | **121.1 min (2.02 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 12 UT files + 110 E2E tasks | **123.6 min (2.06 h)** |
 
 ## How to Test
 
@@ -19,7 +19,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --pytorch-root /path/to/pytorch
 
 # Run Unit Tests only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --test-scope sycltla \
   --target ut \
   --pytorch-root /path/to/pytorch
@@ -42,22 +42,22 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `sycltla-flash-attn` | 6 | 50,336 | 15.0 min |
-| `sycltla-compile` | 6 | 44 | 0.8 min |
+| `sycltla-flash-attn` | 6 | 50,350 | 15.2 min |
+| `sycltla-compile` | 6 | 104 | 3.1 min |
 
 ### Included UT Files & Case Selectors
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
 | `sycltla-flash-attn` | `pytorch` | `test/test_transformers.py` | `-k "xpu"` | 45,538 |
-| `sycltla-flash-attn` | `pytorch` | `test/xpu/test_transformers.py` | full XPU file | 12 |
+| `sycltla-flash-attn` | `pytorch` | `test/xpu/test_transformers.py` | full file | 12 |
 | `sycltla-flash-attn` | `pytorch` | `test/nn/test_multihead_attention.py` | classes: `TestMultiheadAttentionNNDeviceTypeXPU` | 12 |
 | `sycltla-flash-attn` | `pytorch` | `test/functorch/test_vmap.py` | classes: `TestVmapBatchedGradientDeviceXPU`; `-k "sdpa"` | 5 |
-| `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full XPU file | 10 |
+| `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full file | 24 |
 | `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACudaOnlyXPU`, `TestSDPAXPU`, `TestTransformersXPU`; `-k "flash or sdpa"` | 4,759 |
 | `sycltla-compile` | `pytorch` | `test/dynamo/test_sdpa.py` | classes: `TestSDPA` | 7 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_backend.py` | full XPU file | 10 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_evt.py` | full XPU file | 10 |
+| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_backend.py` | full file | 69 |
+| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_evt.py` | full file | 11 |
 | `sycltla-compile` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`; `-k "sdpa or flash or attention"` | 7 |
 | `sycltla-compile` | `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorTestABICompatibleGpu`; `-k "sdpa or attention"` | 3 |
 | `sycltla-compile` | `xpu_ops` | `test/xpu/dynamo/test_ctx_manager_xpu.py` | `-k "sdpa or flash"` | 7 |

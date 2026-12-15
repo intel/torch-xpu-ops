@@ -69,7 +69,7 @@ groups:
       test/inductor/test_flex_decoding.py:
         select:
           - "TestFlexDecodingXPU"
-        filter: "test_built_in_score_mods or test_GQA_score_mod0 or test_gqa_block_m_fits_sparse_q_block"
+        filter: "(test_builtin_score_mods and float16) or test_padded_dense_causal or test_gqa_block_m_fits_sparse_q_block"
       test/inductor/test_max_autotune.py:
         select:
           - "TestPrologueFusion"
