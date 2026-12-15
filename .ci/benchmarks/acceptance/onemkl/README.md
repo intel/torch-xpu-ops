@@ -1,14 +1,14 @@
 # `onemkl` — oneMKL Acceptance Test Scope
 
-Validates Intel oneAPI Math Kernel Library (oneMKL) GPU domains: DFT/FFT (`_fft_c2c`/`_fft_r2c`/`_fft_c2r`, STFT), LAPACK (`lu_factor`/`lu_solve`, `solve_triangular`, `orgqr`/`householder_product`), complex/vector BLAS (`complex64`/`complex128` GEMM, `dot`/`vdot`), and SPBLAS CSR/BSR/CSC sparse linear algebra.
+Validates Intel oneAPI Math Kernel Library (oneMKL) GPU domains: DFT/FFT (`_fft_c2c`/`_fft_r2c`/`_fft_c2r`, STFT/iSTFT), LAPACK (`lu_factor`/`lu_solve`, `solve_triangular`, `orgqr`/`householder_product`), complex/vector BLAS (`complex64`/`complex128` GEMM, `dot`/`vdot`), and SPBLAS CSR/BSR/CSC sparse linear algebra.
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 11 files / ~3,922 cases | 20.6 min (0.34 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 11 files / ~3,423 cases | 19.2 min (0.32 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 20 inf + 15 trn = 70 tasks | 52.7 min (0.88 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 11 UT files + 70 E2E tasks | **73.3 min (1.22 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 11 UT files + 70 E2E tasks | **71.8 min (1.20 h)** |
 
 ## How to Test
 
@@ -19,7 +19,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --pytorch-root /path/to/pytorch
 
 # Run Unit Tests only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --test-scope onemkl \
   --target ut \
   --pytorch-root /path/to/pytorch
@@ -42,7 +42,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `onemkl-dft-lapack-spblas` | 11 | 3,922 | 20.6 min |
+| `onemkl-dft-lapack-spblas` | 11 | 3,423 | 19.2 min |
 
 ### Included UT Files & Case Selectors
 
@@ -50,15 +50,15 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---|---|---|---:|
 | `onemkl-dft-lapack-spblas` | `pytorch` | `test/test_sparse_csr.py` | classes: `TestSparseCSRDeviceXPU`, `TestSparseCompressedDeviceXPU`; `-k "float32 or float16 or bfloat16"` | 1,268 |
 | `onemkl-dft-lapack-spblas` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`; `-k "fft or linalg_lu or solve_triangular or householder or vdot or dot"` | 147 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | full XPU file | 311 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | full file | 311 |
 | `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | classes: `TestSparseCSRDeviceXPU`, `TestSparseCompressedDeviceXPU`; `-k "float32 or float16 or bfloat16"` | 1,271 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 755 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "fft or stft or istft or linalg_lu or solve_triangular or householder ..."` | 120 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full XPU file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_out.py` | full XPU file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full XPU file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_linalg.py` | full XPU file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full XPU file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 256 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or ..."` | 120 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_linalg.py` | full file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 10 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
