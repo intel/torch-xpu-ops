@@ -23,7 +23,8 @@ def _cache(name: str, applies=lambda kwargs: True, materialize: bool = False) ->
     @functools.wraps(original)
     def cached(self, *args, **kwargs):
         try:
-            key = (args, tuple(sorted(kwargs.items())))
+            key = (getattr(self, "endpoint", None), getattr(self, "token", None),
+                   args, tuple(sorted(kwargs.items())))
             hash(key)
         except TypeError:
             return original(self, *args, **kwargs)

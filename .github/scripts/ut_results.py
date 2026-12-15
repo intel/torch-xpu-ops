@@ -1253,7 +1253,8 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
 
     One category per junit file (its stem). Baseline lines are
     `class::test [flaky] [link]`. A `flaky` baseline case is known when it fails
-    and no news when it passes. Writes `out_dir/<ut_job>/` as `check_run` does,
+    and no news when it passes; when it is skipped it is a new pass, as in
+    check-transformers.py. Writes `out_dir/<ut_job>/` as `check_run` does,
     so `summary` renders it.
     """
     known: dict[str, bool] = {}
@@ -1281,9 +1282,10 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         failures = [c for c in cases if c.status not in ("passed", "skipped")]
         new = [c for c in failures if f"{c.classname}::{c.name}" not in known]
         was_known = [c for c in failures if f"{c.classname}::{c.name}" in known]
-        # Like check-transformers.py: a non-flaky known case that is skipped also counts as a new pass
-        passes = [c for c in cases if c.status in ("passed", "skipped")
-                  and known.get(f"{c.classname}::{c.name}") is False]
+        # Like check-transformers.py: a skipped known case (flaky or not) or a passing
+        # non-flaky known case means the baseline needs an update.
+        passes = [c for c in cases if (c.status == "skipped" and f"{c.classname}::{c.name}" in known)
+                  or (c.status == "passed" and known.get(f"{c.classname}::{c.name}") is False)]
         new_rows += [md_row(row) for row in report.failure_rows(new)]
         known_rows += [f"{md_row(row)} {links[f'{c.classname}::{c.name}']} |"
                        for c, row in zip(was_known, report.failure_rows(was_known))]

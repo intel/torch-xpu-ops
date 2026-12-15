@@ -888,8 +888,8 @@ failing_cases = {
         'test_save_and_load_config_with_custom_generation': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.generation.test_continuous_batching.ContinuousBatchingWithAcceleratorTest': {
-        # Hub gated repo: needs a token with access
-        'test_block_sharing_with_hybrid_model': { 'flaky': True },
+        # Hub gated repo: fails without a Hub token that has access
+        'test_block_sharing_with_hybrid_model': {},
         # continuous batching on XPU returns truncated generations
         'test_release_memory_during_generation_1_cuda_graphs': {},
         'test_release_memory_during_generation_2_async': {},
@@ -919,8 +919,8 @@ failing_cases = {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.auto.test_tokenization_auto.AutoTokenizerTest': {
-        # Hub gated repo: needs a token with access
-        'test_byte_level_llama_tokenizer_class_uses_tokenizers_backend_08_facebook_chameleon_7b': { 'flaky': True },
+        # Hub gated repo: fails without a Hub token that has access
+        'test_byte_level_llama_tokenizer_class_uses_tokenizers_backend_08_facebook_chameleon_7b': {},
     },
     'tests.models.axk1.test_modeling_axk1.AXK1ModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
@@ -1316,13 +1316,13 @@ failing_cases = {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
     },
     'tests.models.llama.test_tokenization_llama.LlamaTokenizationTest': {
-        # Hub gated repo: needs a token with access
-        'test_added_tokens_serialization': { 'flaky': True },
-        'test_chat_template_return_assistant_tokens_mask': { 'flaky': True },
-        'test_chat_template_return_assistant_tokens_mask_truncated': { 'flaky': True },
-        'test_local_files_only': { 'flaky': True },
-        'test_padding_side_in_kwargs': { 'flaky': True },
-        'test_truncation_side_in_kwargs': { 'flaky': True },
+        # Hub gated repo: fails without a Hub token that has access
+        'test_added_tokens_serialization': {},
+        'test_chat_template_return_assistant_tokens_mask': {},
+        'test_chat_template_return_assistant_tokens_mask_truncated': {},
+        'test_local_files_only': {},
+        'test_padding_side_in_kwargs': {},
+        'test_truncation_side_in_kwargs': {},
     },
     'tests.models.llava.test_modeling_llava.LlavaForConditionalGenerationModelTest': {
         'test_torch_save_load': { 'link': 'https://github.com/pytorch/pytorch/pull/204437' },
