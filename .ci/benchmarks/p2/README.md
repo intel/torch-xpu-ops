@@ -25,21 +25,18 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | Category | Repo | Files | Est. Cases | Est. 8x B60 Wall Time |
 |---|---|---:|---:|---:|
 | `distributed` | `xpu_ops` | 0 | 0 | ~0.0 min (0.00 h) |
-| `op_ut` | `xpu_ops` | 9 | 50 | ~0.1 min (0.00 h) |
+| `op_ut` | `xpu_ops` | 6 | 50 | ~0.1 min (0.00 h) |
 | `basic` | `xpu_ops` | 0 | 0 | ~0.0 min (0.00 h) |
 | `upstream_distributed` | `pytorch` | 89 | 770 | ~6.2 min (0.10 h) |
 | `upstream_inductor` | `pytorch` | 21 | 100 | ~0.1 min (0.00 h) |
 | `upstream_default` | `pytorch` | 287 | 2,780 | ~4.1 min (0.07 h) |
-| **Total** | — | **406** | **3,700** | — |
+| **Total** | — | **403** | **3,700** | — |
 
-### `op_ut` (9 files)
+### `op_ut` (6 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
 | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACpuOnlyCPU` | 0 |
-| `xpu_ops` | `test/xpu/test_sparse_xpu.py` | classes: `TestSparseAnyCPU`, `TestSparseCPU`, `TestSparseMaskedReductionsCPU` (+1) | 0 |
-| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestNNDeviceTypeCPU` | 0 |
-| `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestAsArrayCpuOnlyCPU`, `TestBufferProtocolCPU`, `TestFromBlobCPU` (+1) | 0 |
 | `xpu_ops` | `test/xpu/test_cuda_primary_ctx_xpu.py` | full XPU file | 10 |
 | `xpu_ops` | `test/xpu/test_cuda_sanitizer_xpu.py` | full XPU file | 10 |
 | `xpu_ops` | `test/xpu/test_distributions_xpu.py` | full XPU file | 10 |

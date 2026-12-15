@@ -5,6 +5,11 @@
 # Categories: torch-xpu-ops (op_ut, basic) + pytorch (upstream_distributed, upstream_inductor, upstream_default).
 # Remaining generic/host suites and isolated CPU test classes (strictly disjoint from p0 and p1).
 # Run with: python .ci/benchmarks/run_scope.py --test-scope p2 --target ut
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   upstream_default:
     pytorch:
@@ -398,35 +403,6 @@ groups:
           - "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_False_xpu"
           - "test_fused_kernels_seq_len_1_inputs_fused_kernel0_xpu"
           - "test_mem_eff_attention_large_seq_len_uniform_attention_xpu"
-      test/xpu/test_sparse_xpu.py:
-        select:
-          - "TestSparseAnyCPU"
-          - "TestSparseCPU"
-          - "TestSparseMaskedReductionsCPU"
-          - "TestSparseUnaryUfuncsCPU"
-        exclude:
-          - "test_index_select_empty_and_non_contiguous_index_xpu_float64"
-          - "test_index_select_exhaustive_index_large_xpu_float64"
-          - "test_to_sparse_xpu_complex128"
-          - "test_to_sparse_xpu_float64"
-          - "test_binary_operation_mul_SparseBSC_xpu_complex128"
-          - "test_binary_operation_mul_SparseBSC_xpu_float64"
-          - "test_binary_operation_mul_SparseBSR_xpu_complex128"
-          - "test_binary_operation_mul_SparseCSC_xpu_complex128"
-          - "test_binary_operation_mul_SparseCSC_xpu_float64"
-          - "test_binary_operation_mul_SparseCSR_xpu_complex128"
-          - "test_binary_operation_mul_SparseCSR_xpu_float64"
-      test/xpu/test_nn_xpu.py:
-        select:
-          - "TestNNDeviceTypeCPU"
-        exclude:
-          - "test_cross_entropy_loss_2d_out_of_bounds_class_index"
-      test/xpu/test_tensor_creation_ops_xpu.py:
-        select:
-          - "TestAsArrayCpuOnlyCPU"
-          - "TestBufferProtocolCPU"
-          - "TestFromBlobCPU"
-          - "TestRandomTensorCreationCpuOnlyCPU"
       test/xpu/test_cuda_primary_ctx_xpu.py:
         allow_empty: true
       test/xpu/test_cuda_sanitizer_xpu.py:
@@ -464,17 +440,17 @@ groups:
         allow_empty: true
       test/xpu/test_scaled_matmul_cuda_xpu.py:
         exclude:
-          - "test_scaled_addmm_inplace_tunableop"
-          - "test_scaled_addmm_wgrad_accumulation"
-          - "test_scaled_addmm_fullgraph"
-          - "test_scaled_addmm_empty"
-          - "test_scaled_addmm_tensorwise"
-          - "test_scaled_addmm_cudagraph"
-          - "test_scaled_addmm_mxfp8"
+          - "test_scaled_addmm_nvfp4"
           - "test_scaled_addmm_validation"
           - "test_scaled_addmm_contraction_dim"
-          - "test_scaled_addmm_nvfp4"
+          - "test_scaled_addmm_mxfp8"
+          - "test_scaled_addmm_tensorwise"
+          - "test_scaled_addmm_inplace_tunableop"
+          - "test_scaled_addmm_empty"
           - "test_scaled_addmm_scalar_semantics"
+          - "test_scaled_addmm_cudagraph"
+          - "test_scaled_addmm_fullgraph"
+          - "test_scaled_addmm_wgrad_accumulation"
         allow_empty: true
   upstream_distributed:
     pytorch:
