@@ -10,8 +10,9 @@ torchbenchmark/: S3 tarballs (*.tar.gz), what they unpack to (.data/<name>),
 pickles and tensors (*.pkl, *.pt) and per-model .data/ downloads, and skips
 anything already present. ``restore`` links every cached item into the clean
 checkout before install.py runs; ``store`` copies the items install.py fetched
-into the cache afterwards. Cached items are never changed once stored, so jobs
-sharing the cache only add items; the runner infra evicts unused ones.
+into the cache afterwards, then drops cached items of models the checkout no
+longer has. Cached items are never changed once stored; the runner infra
+evicts the ones no job used for a while.
 """
 
 import argparse
@@ -19,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 TREE = "torchbenchmark"
@@ -121,6 +123,38 @@ def store(root, cache):
         except OSError as err:
             print(f"warning: could not cache {rel}: {err}", file=sys.stderr)
     print(f"stored {stored} new torchbench items in {cache}")
+    prune(root, cache)
+
+
+def owner_of(rel):
+    """The source directory an item belongs to (the model or dataset dir)."""
+    parts = rel.parts
+    if DATA_DIR in parts[:-1]:
+        return Path(*parts[: parts.index(DATA_DIR)])
+    return rel.parent
+
+
+def prune(root, cache, min_idle=24 * 3600):
+    """Drop cached items of directories the checkout no longer has.
+
+    Items another job touched within ``min_idle`` seconds are kept, since jobs
+    on an older torchbench pin may still use them.
+    """
+    if not (cache / TREE).is_dir():
+        return
+    now, dropped = time.time(), 0
+    for rel in list(cached_items(cache)):
+        if (root / owner_of(rel)).is_dir():
+            continue
+        st = os.lstat(cache / rel)
+        if now - max(st.st_atime, st.st_mtime) < min_idle:
+            continue
+        try:
+            remove(cache / rel)
+            dropped += 1
+        except OSError as err:
+            print(f"warning: could not drop {rel}: {err}", file=sys.stderr)
+    print(f"dropped {dropped} torchbench items of removed models from {cache}")
 
 
 def main():

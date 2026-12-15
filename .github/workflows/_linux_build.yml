@@ -85,6 +85,8 @@ jobs:
           which python && python -V
           which pip && pip list
           pip install -U pip wheel "setuptools<81"
+      - name: Tidy torch-xpu-ops checkout
+        run: python torch-xpu-ops/.github/scripts/git_tidy.py torch-xpu-ops
       - name: Snapshot open skipped issues at build start
         run: |
           touch known_issue_static.log issues_snapshot.log issues_snapshot_bmg.log issues_snapshot_dpclang.log
@@ -148,10 +150,11 @@ jobs:
       # prepare_pytorch.py syncs the submodules already in the tree
       - name: Checkout Pytorch
         if: ${{ steps.pytorch.outputs.repo != '' }}
-        uses: ./torch-xpu-ops/.github/actions/checkout-pytorch
+        uses: ./torch-xpu-ops/.github/actions/checkout-cached
         with:
           repository: ${{ steps.pytorch.outputs.repo }}
           ref: ${{ steps.pytorch.outputs.ref }}
+          path: pytorch
       - name: Prepare Pytorch Source
         run: |
           if [[ "${{ inputs.torch_xpu_ops }}" == *"https://"* ]];then
@@ -196,19 +199,17 @@ jobs:
           echo "vision=$(cat pytorch/.github/ci_commit_pins/vision.txt)" >> "${GITHUB_OUTPUT}"
           echo "audio=$(cat pytorch/.github/ci_commit_pins/audio.txt)" >> "${GITHUB_OUTPUT}"
       - name: Checkout Torchvision
-        uses: actions/checkout@v7
+        uses: ./torch-xpu-ops/.github/actions/checkout-cached
         with:
           repository: pytorch/vision
           ref: ${{ steps.pins.outputs.vision }}
           path: xpu-vision
-          persist-credentials: false
       - name: Checkout Torchaudio
-        uses: actions/checkout@v7
+        uses: ./torch-xpu-ops/.github/actions/checkout-cached
         with:
           repository: pytorch/audio
           ref: ${{ steps.pins.outputs.audio }}
           path: xpu-audio
-          persist-credentials: false
       - name: Build Torchvision and Torchaudio
         run: |
           source /opt/rh/gcc-toolset-${GCC_VERSION}/enable

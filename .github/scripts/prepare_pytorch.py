@@ -18,6 +18,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import git_tidy
 from checkout_torch_xpu_ops import force_remove_readonly, prepare_checkout
 
 
@@ -109,6 +110,8 @@ def main():
     git("submodule", "update", "--init", "--recursive", "--force")
     git("submodule", "foreach", "--recursive", "git clean -ffdxq")
     git("submodule", "status", "--recursive")
+    if args.use_existing:
+        git_tidy.tidy(pytorch_dir, max_history=5, submodules=True)
 
     # Optional oneDNN override
     onednn = args.onednn_commit
