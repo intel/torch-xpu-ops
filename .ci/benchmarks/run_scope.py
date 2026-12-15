@@ -6,9 +6,9 @@
 Examples:
   python .ci/benchmarks/run_scope.py --list-scopes
   python .ci/benchmarks/run_scope.py --test-scope onednn --pytorch-root ./pytorch
-  python .ci/benchmarks/run_scope.py --test-scope p0 --target ut --ut-groups op_ut --pytorch-root ./pytorch
+  python .ci/benchmarks/run_scope.py --test-scope p0 --target ut --ut-groups inductor --pytorch-root ./pytorch
   python .ci/benchmarks/run_scope.py --test-scope p0,p1 --target e2e --suite huggingface --scenario accuracy
-  python .ci/benchmarks/run_scope.py --test-scope omix --dry-run --pytorch-root ./pytorch
+  python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root ./pytorch
 """
 
 from __future__ import annotations
@@ -27,40 +27,28 @@ sys.path.insert(0, str(BENCHMARKS_DIR))
 sys.path.insert(0, str(BENCHMARKS_DIR / "p0"))
 
 import run_ut  # noqa: E402
+from scope_defs import (  # noqa: E402
+    ACCEPTANCE_COMPONENTS,
+    PRIORITY_TIERS,
+    expand_scope_tokens,
+    resolve_group_name,
+)
 import scope_report  # noqa: E402
 
 
 def resolve_scope_dirs(scope_spec: str, benchmarks_dir: Path = BENCHMARKS_DIR) -> list[tuple[str, Path]]:
-    """Resolve comma-separated scope names (`p0`, `full`, `onednn`, `acceptance/onednn`) to `(label, dir)`."""
+    """Resolve comma-, space-, or dot-separated scope names to existing `(label, dir)` pairs."""
     resolved: list[tuple[str, Path]] = []
-    seen: set[str] = set()
-    for raw in scope_spec.replace(",", " ").split():
-        tokens = ("p0", "p1", "p2") if raw.lower() == "full" else (raw,)
-        for tok in tokens:
-            low = tok.lower()
-            is_acc = low.startswith(("acceptance/", "acceptance_"))
-            clean = low.removeprefix("acceptance/").removeprefix("acceptance_")
-            clean = run_ut.SCOPE_ALIASES.get(clean, clean)
-            if not is_acc and clean in ("p0", "p1", "p2"):
-                label, sdir = clean, benchmarks_dir / clean
-            elif clean in run_ut.ACCEPTANCE_COMPONENTS or (benchmarks_dir / "acceptance" / clean).is_dir():
-                label, sdir = f"acceptance/{clean}", benchmarks_dir / "acceptance" / clean
-            else:
-                valid = ", ".join(("p0", "p1", "p2", "full", *run_ut.ACCEPTANCE_COMPONENTS))
-                raise ValueError(f"Unknown --test-scope {tok!r}; expected one of: {valid}")
-            if not sdir.is_dir():
-                raise FileNotFoundError(f"Scope directory does not exist for {tok!r}: {sdir}")
-            if label not in seen:
-                seen.add(label)
-                resolved.append((label, sdir))
-    if not resolved:
-        raise ValueError("--test-scope requires at least one scope")
+    for _, label, sdir in expand_scope_tokens(scope_spec, benchmarks_dir):
+        if not sdir.is_dir():
+            raise FileNotFoundError(f"Scope directory does not exist for {label!r}: {sdir}")
+        resolved.append((label, sdir))
     return resolved
 
 
 def list_available_scopes(benchmarks_dir: Path = BENCHMARKS_DIR) -> list[dict]:
     entries: list[dict] = []
-    for tier in ("p0", "p1", "p2"):
+    for tier in PRIORITY_TIERS:
         sdir = benchmarks_dir / tier
         if sdir.is_dir():
             entries.append(
@@ -69,12 +57,12 @@ def list_available_scopes(benchmarks_dir: Path = BENCHMARKS_DIR) -> list[dict]:
                     "kind": "tier",
                     "dir": str(sdir.relative_to(REPO_ROOT)),
                     "ut": (sdir / "ut.yml").is_file(),
-                    "e2e": (sdir / "e2e.yaml").is_file(),
+                    "e2e": (sdir / "e2e.yaml").is_file() or (sdir / "config.yaml").is_file(),
                 }
             )
     acc_root = benchmarks_dir / "acceptance"
     if acc_root.is_dir():
-        for comp in run_ut.ACCEPTANCE_COMPONENTS:
+        for comp in ACCEPTANCE_COMPONENTS:
             sdir = acc_root / comp
             if sdir.is_dir():
                 entries.append(
@@ -84,7 +72,7 @@ def list_available_scopes(benchmarks_dir: Path = BENCHMARKS_DIR) -> list[dict]:
                         "kind": "acceptance",
                         "dir": str(sdir.relative_to(REPO_ROOT)),
                         "ut": (sdir / "ut.yml").is_file(),
-                        "e2e": (sdir / "e2e.yaml").is_file(),
+                        "e2e": (sdir / "e2e.yaml").is_file() or (sdir / "config.yaml").is_file(),
                     }
                 )
     return entries
@@ -103,10 +91,6 @@ def stage_e2e_runner(pytorch_root: Path, repo_root: Path = REPO_ROOT) -> None:
     dynamo_dst = pytorch_root / "benchmarks/dynamo"
     dynamo_dst.mkdir(parents=True, exist_ok=True)
     shutil.copytree(repo_root / ".ci/benchmarks", dynamo_dst, dirs_exist_ok=True)
-
-    shadow_torch = pytorch_root / "torch"
-    if shadow_torch.is_dir() and not (shadow_torch / "_C.abi3.so").exists() and not list(shadow_torch.glob("_C*.so")):
-        pass
 
 
 def parse_csv_groups(value: str) -> list[str]:
@@ -129,13 +113,23 @@ def dry_run_plan(
     }
     if target in ("all", "ut"):
         ut_scopes = [(lbl, sdir / "ut.yml") for lbl, sdir in scopes if (sdir / "ut.yml").is_file()]
+        if target == "ut" and not ut_scopes:
+            raise FileNotFoundError(f"No ut.yml defined for scopes: {[lbl for lbl, _ in scopes]}")
         roots = {"pytorch": pytorch_root, "xpu_ops": xpu_ops_root}
-        ut_tasks = []
+        known_groups: set[str] = set()
+        loaded: list[tuple[str, dict]] = []
         for lbl, cfg_path in ut_scopes:
-            cfg = run_ut.yaml.load(cfg_path.read_text(encoding="utf-8"), Loader=run_ut.ConfigLoader)
-            avail = set(cfg.get("groups", {}))
+            _, cfg = run_ut._load_validated_config(cfg_path)
+            known_groups.update(cfg["groups"].keys())
+            loaded.append((lbl, cfg))
+        for g in ut_groups:
+            if resolve_group_name(g, known_groups) is None:
+                raise ValueError(f"Select distinct groups from: {', '.join(sorted(known_groups))}")
+        ut_tasks = []
+        for lbl, cfg in loaded:
+            avail = cfg["groups"].keys()
             if ut_groups:
-                sub = [g for g in ut_groups if g in avail or run_ut.LEGACY_GROUP_ALIASES.get(g) in avail]
+                sub = [g for g in ut_groups if resolve_group_name(g, avail) is not None]
                 if not sub:
                     continue
             else:
@@ -167,7 +161,7 @@ def dry_run_plan(
             e2e_summary = []
             total_tasks = 0
             for lbl, sdir in scopes:
-                e2e_file = sdir / "e2e.yaml"
+                e2e_file = sdir / "e2e.yaml" if (sdir / "e2e.yaml").is_file() else (sdir / "config.yaml")
                 if not e2e_file.is_file():
                     continue
                 tasks = load_tasks_from_scope(
@@ -191,6 +185,8 @@ def dry_run_plan(
                         "dtypes": sorted({t.dt for t in tasks}),
                     }
                 )
+            if target == "e2e" and not e2e_summary:
+                raise FileNotFoundError(f"No e2e.yaml defined for scopes: {[lbl for lbl, _ in scopes]}")
             plan["e2e"] = {"total_tasks": total_tasks, "scopes": e2e_summary}
         finally:
             os.chdir(old_cwd)
@@ -343,7 +339,11 @@ def main(argv: list[str] | None = None) -> int:
                 return ut_rc
 
     if args.target in ("all", "e2e"):
-        e2e_scopes = [lbl for lbl, sdir in scopes if (sdir / "e2e.yaml").is_file()]
+        e2e_scopes = [
+            lbl
+            for lbl, sdir in scopes
+            if (sdir / "e2e.yaml").is_file() or (sdir / "config.yaml").is_file()
+        ]
         if not e2e_scopes:
             if args.target == "e2e":
                 parser.error(f"No e2e.yaml defined for --test-scope {args.test_scope!r}")
@@ -377,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.task_timeout is not None:
                 cmd += ["--task-timeout", str(args.task_timeout)]
             e2e_rc = subprocess.run(cmd, cwd=pytorch_root, check=False).returncode
+            if e2e_rc > 1:
+                return e2e_rc
 
     if not args.no_report and (ran_ut or ran_e2e):
         rep = scope_report.write_scope_reports(
