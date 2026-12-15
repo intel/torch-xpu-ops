@@ -24,9 +24,13 @@ endif()
 add_library(sycl_simple_kernel_test STATIC)
 torch_xpu_ops_add_sycl_sources(sycl_simple_kernel_test ${TEST_SYCL_SYCL_SRCS})
 
-# The archive carries its linked device code (SYCL_RESOLVE_DEVICE_SYMBOLS), so
-# the host C++ linker links it. Without LINKER_LANGUAGE CXX CMake would select
-# the SYCL driver, which links the device code again.
+# CMake workaround: the archive carries its linked device code
+# (SYCL_RESOLVE_DEVICE_SYMBOLS), so the executable must be linked by the host
+# C++ linker. CMake still selects the SYCL driver, because the SYCL linker
+# preference propagates from static libraries, and the driver would link the
+# device code again. Reported in
+# https://gitlab.kitware.com/cmake/cmake/-/work_items/28156#note_1889919.
+# Remove once CMake links C++ consumers of such archives with the host linker.
 add_executable(
   test_sycl_build_archive
   ${TEST_SYCL_CXX_SRCS})
