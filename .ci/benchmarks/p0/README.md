@@ -27,11 +27,11 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 |---|---|---:|---:|---:|
 | `distributed` | `xpu_ops` | 2 | 97 | ~8.4 min (0.14 h) |
 | `op_ut` | `xpu_ops` | 39 | 68,578 | ~22.8 min (0.38 h) |
-| `basic` | `xpu_ops` | 80 | 703 | ~2.2 min (0.04 h) |
+| `basic` | `xpu_ops` | 82 | 723 | ~2.2 min (0.04 h) |
 | `upstream_distributed` | `pytorch` | 58 | 1,634 | ~76.0 min (1.27 h) |
-| `upstream_inductor` | `pytorch` | 50 | 8,092 | ~51.6 min (0.86 h) |
+| `upstream_inductor` | `pytorch` | 52 | 8,112 | ~51.6 min (0.86 h) |
 | `upstream_default` | `pytorch` | 132 | 101,323 | ~38.0 min (0.63 h) |
-| **Total** | — | **361** | **180,427** | — |
+| **Total** | — | **365** | **180,467** | — |
 
 ### `distributed` (2 files)
 
@@ -84,7 +84,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_cuda_nvml_based_avail_xpu.py` | full XPU file | 3 |
 | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full XPU file | 10 |
 
-### `basic` (80 files)
+### `basic` (82 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -168,6 +168,8 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/regressions/test_batch_norm_gather_stats.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_roll.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_scan_dispatch.py` | full XPU file | 10 |
+| `xpu_ops` | `test/regressions/test_override_warning.py` | full XPU file | 10 |
+| `xpu_ops` | `test/regressions/test_xpu_ops_header.py` | full XPU file | 10 |
 
 ### `upstream_distributed` (58 files)
 
@@ -232,7 +234,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/tensor/parallel/test_micro_pipeline_tp.py` | full XPU file | 47 |
 | `pytorch` | `test/distributed/_tools/test_fake_collectives.py` | full XPU file | 1 |
 
-### `upstream_inductor` (50 files)
+### `upstream_inductor` (52 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -268,6 +270,8 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/inductor/test_coordinate_descent_tuner.py` | full XPU file | 41 |
 | `pytorch` | `test/inductor/test_cpp_wrapper_custom_ops.py` | full XPU file | 14 |
 | `pytorch` | `test/inductor/test_cudacodecache.py` | full XPU file | 2 |
+| `pytorch` | `test/inductor/test_cutlass_backend.py` | full XPU file | 10 |
+| `pytorch` | `test/inductor/test_cutlass_evt.py` | full XPU file | 10 |
 | `pytorch` | `test/inductor/test_decompose_mem_bound_mm.py` | classes: `TestDecomposeMemMM`, `TestDecomposeAddmmScalarsXPU` | 41 |
 | `pytorch` | `test/inductor/test_device_assert.py` | classes: `TestTorchDeviceAssertTriggerAcceleratorXPU` | 2 |
 | `pytorch` | `test/inductor/test_efficient_conv_bn_eval.py` | classes: `EfficientConvBNEvalGpuTests` | 6 |
