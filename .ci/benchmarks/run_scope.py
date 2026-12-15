@@ -335,8 +335,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd += ["--reproduce-log", str(args.reproduce_log.resolve())]
             cmd += ut_groups
             ut_rc = subprocess.run(cmd, check=False).returncode
-            if ut_rc > 1:
-                return ut_rc
+            if ut_rc not in (0, 1):
+                return ut_rc if ut_rc > 0 else 128 + (-ut_rc)
 
     if args.target in ("all", "e2e"):
         e2e_scopes = [
@@ -377,8 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.task_timeout is not None:
                 cmd += ["--task-timeout", str(args.task_timeout)]
             e2e_rc = subprocess.run(cmd, cwd=pytorch_root, check=False).returncode
-            if e2e_rc > 1:
-                return e2e_rc
+            if e2e_rc not in (0, 1):
+                return e2e_rc if e2e_rc > 0 else 128 + (-e2e_rc)
 
     if not args.no_report and (ran_ut or ran_e2e):
         rep = scope_report.write_scope_reports(
