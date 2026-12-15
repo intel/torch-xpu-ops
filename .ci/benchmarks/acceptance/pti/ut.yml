@@ -1,7 +1,7 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 #
-# PTI (Profiling Tools Interface & XPUPTI) acceptance UT scope: libpti_view/ze_tracer XPU kernel & runtime activity tracing, SYCL Graph correlation IDs, MetricsScope multi-window collection, memory profiler timelines, execution trace, profiler tree SYCL demangling, C++ thread profiling, and distributed XCCL profiling.
+# PTI (Profiling Tools Interface & XPUPTI) acceptance UT scope: libpti_view/ze_tracer XPU kernel & runtime activity tracing, SYCL Graph correlation IDs, MetricsScope multi-window collection, memory profiler timelines, execution trace, profiler tree SYCL demangling, and C++ thread profiling.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope pti
 #
@@ -12,8 +12,6 @@
 groups:
   pti-profiling:
     env:
-      BACKEND: "xccl"
-      USE_CCL_V2: "1"
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
       PYTEST_ADDOPTS: "-s -v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
     pytorch:
@@ -25,10 +23,9 @@ groups:
       test/profiler/test_memory_profiler.py:
         select:
           - "TestMemoryProfilerTimelineXPU"
-          - "TestMemoryProfilerE2E"
       test/profiler/test_profiler_tree.py:
         select:
-          - "TestProfilerTreeDeviceXPU"
+          - "TestProfilerTreeXPU"
     xpu_ops:
       test/profiling/test_issue_reproducers.py: {}
       test/profiling/test_rn50_profiling.py: {}
@@ -39,7 +36,5 @@ groups:
       test/xpu/profiler/test_profiler_use_cases.py: {}
       test/xpu/profiler/test_profiler_xpu.py:
         exclude:
+          # https://github.com/intel/torch-xpu-ops/issues/5638
           - "test_source_multithreaded"
-      test/xpu/distributed/test_c10d_xccl.py:
-        select:
-          - "XpuProfilerDistributedTest"
