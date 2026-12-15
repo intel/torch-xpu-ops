@@ -39,8 +39,6 @@ runs:
         dpkg -l |grep -E 'libigc-dev|libze-dev|level-zero-dev|intel-opencl-icd' || true
         rm -rf ~/.triton /tmp/*inductor* /tmp/tmp*
         rm -rf Torch-XPU-Wheel-*
-        # sources are checked out per job at the exact pin; never reuse them
-        rm -rf pytorch benchmark pt2e-accuracy pt2e-performance
     - name: Setup python
       uses: ./.github/actions/setup-python
       with:
@@ -98,30 +96,20 @@ runs:
           echo "repo=${PYTORCH_REPO%.git}" >> "${GITHUB_OUTPUT}"
         else
           # actions/checkout only serves GitHub
+          rm -rf pytorch
           git clone "${PYTORCH_REPO}" pytorch
           git -C pytorch checkout "${TORCH_COMMIT_ID}"
+          test "$(git -C pytorch rev-parse HEAD)" = "${TORCH_COMMIT_ID}"
         fi
         echo "commit=${TORCH_COMMIT_ID}" >> "${GITHUB_OUTPUT}"
         echo "TORCH_COMMIT_ID=${TORCH_COMMIT_ID}" >> "${GITHUB_ENV}"
+    # the source tree must match the installed wheel
     - name: Checkout Pytorch
       if: ${{ steps.torch.outputs.repo != '' }}
-      uses: actions/checkout@v7
+      uses: ./.github/actions/checkout-pytorch
       with:
         repository: ${{ steps.torch.outputs.repo }}
         ref: ${{ steps.torch.outputs.commit }}
-        path: pytorch
-        persist-credentials: false
-    - name: Verify Pytorch source
-      shell: bash -xe {0}
-      working-directory: pytorch
-      run: |
-        # actions/checkout trusts the repo only for its own steps; later git
-        # calls run as a different user in containers/baremetal.
-        git config --global --add safe.directory '*'
-        # the source tree must match the installed wheel
-        test "$(git rev-parse HEAD)" = "${TORCH_COMMIT_ID}"
-        # Extra PyTorch cherry-picks via apply_torch_pr.py are disabled.
-        git status && git show -s
     - name: Prepare Torch-xpu-ops
       shell: bash -xe {0}
       run: |
@@ -222,12 +210,16 @@ runs:
           uv pip install -U "pip" "setuptools<81" "wheel"
           # Follow with standard installation path
           uv pip install -r requirements.txt
+          # model data downloaded by earlier jobs is linked in, new downloads are kept for later ones
+          TORCHBENCH_CACHE="${{ github.workspace }}/torch-xpu-ops/.github/scripts/torchbench_cache.py"
+          python "${TORCHBENCH_CACHE}" restore --root .
           if [ "${{ github.event_name }}" == "pull_request" ];then
             models=$(python -c "import yaml; cfg=yaml.safe_load(open('${{ github.workspace }}/torch-xpu-ops/.ci/benchmarks/p0/config.yaml')); print(' '.join(dict.fromkeys(m for mode in ('inference', 'training') for m in (cfg['models']['torchbench'].get(mode) or []))))")
             python install.py ${models}
           else
             python install.py --continue_on_fail $(echo "${MODEL_ONLY_NAME}" |sed 's/,/ /g')
           fi
+          python "${TORCHBENCH_CACHE}" store --root .
           # newer PyTorch drops torch.jit.script; patch module-level uses in torchbench model deps
           mapfile -t JIT_PATCH_DIRS < <(python -c 'import importlib.util, os, pathlib; os.chdir("/tmp"); [print(pathlib.Path(s.origin).parent) for p in ("detectron2", "fvcore", "effdet", "diffusers") if (s := importlib.util.find_spec(p)) and s.origin]')
           if [ "${#JIT_PATCH_DIRS[@]}" -gt 0 ];then

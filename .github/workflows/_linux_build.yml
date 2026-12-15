@@ -144,28 +144,16 @@ jobs:
             echo "repo=${PYTORCH_REPO}" >> "${GITHUB_OUTPUT}"
             echo "ref=${PYTORCH_SHA}" >> "${GITHUB_OUTPUT}"
           fi
-      # the build workspace persists, so checkout only fetches new commits and keeps submodules
-      - name: Limit reused Pytorch checkout
-        if: ${{ steps.pytorch.outputs.repo != '' }}
-        run: |
-          # every fetch and submodule bump adds history; start fresh once it passes the cap
-          GIT_MAX_GB=50
-          if [ -d pytorch/.git ] && [ "$(du -s --block-size=1G pytorch/.git | cut -f1)" -gt "${GIT_MAX_GB}" ];then
-            rm -rf pytorch
-          fi
+      # the build workspace persists, so checkout only fetches new commits and
+      # prepare_pytorch.py syncs the submodules already in the tree
       - name: Checkout Pytorch
         if: ${{ steps.pytorch.outputs.repo != '' }}
-        uses: actions/checkout@v7
+        uses: ./torch-xpu-ops/.github/actions/checkout-pytorch
         with:
           repository: ${{ steps.pytorch.outputs.repo }}
           ref: ${{ steps.pytorch.outputs.ref }}
-          path: pytorch
-          persist-credentials: false
       - name: Prepare Pytorch Source
         run: |
-          # The reused tree is chowned to 1000 by cleanup while this container runs
-          # as root; actions/checkout only trusts it for its own steps.
-          git config --global --add safe.directory '*'
           if [[ "${{ inputs.torch_xpu_ops }}" == *"https://"* ]];then
             TORCH_XPU_OPS_REPO="$(echo ${{ inputs.torch_xpu_ops }} |sed 's/@.*//')"
             TORCH_XPU_OPS_COMMIT="$(echo ${{ inputs.torch_xpu_ops }} |sed 's/.*@//')"
@@ -212,19 +200,19 @@ jobs:
         with:
           repository: pytorch/vision
           ref: ${{ steps.pins.outputs.vision }}
-          path: pytorch/xpu-vision
+          path: xpu-vision
           persist-credentials: false
       - name: Checkout Torchaudio
         uses: actions/checkout@v7
         with:
           repository: pytorch/audio
           ref: ${{ steps.pins.outputs.audio }}
-          path: pytorch/xpu-audio
+          path: xpu-audio
           persist-credentials: false
       - name: Build Torchvision and Torchaudio
         run: |
           source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
-          cd ./pytorch/xpu-vision
+          cd ./xpu-vision
           python setup.py bdist_wheel 2>&1 |tee ${{ github.workspace }}/build_vision_${TRITON_COMMIT_ID}.log
           if [ $(ls dist/ |grep -c "torchvision-.*.whl") -eq 0 ];then
             echo "Build torchvision got failed"

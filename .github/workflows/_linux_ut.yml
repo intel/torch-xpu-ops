@@ -63,7 +63,7 @@ jobs:
       image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-        - /opt/xpu-test/_cache:/github/home/.cache/:rw
+        - /localdisk/xpu-test/_cache:/github/home/.cache/:rw
       options: ${{ inputs.container_options }}
     steps:
       - name: Checkout torch-xpu-ops

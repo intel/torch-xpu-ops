@@ -19,14 +19,20 @@ runs:
         script: |
           const { resolve } = require(`${process.env.ACTION_PATH}/../../ci-config/resolve.js`);
           resolve({ core, overrides: { python: process.env.OVERRIDE_PYTHON } });
+    # Self-hosted Linux jobs mount the host's shared cache at ~/.cache; the runner
+    # infra prunes it, so jobs only point uv at it.
+    - name: Use shared uv cache
+      if: ${{ runner.environment == 'self-hosted' && runner.os == 'Linux' }}
+      shell: bash -xe {0}
+      run: |
+        echo "UV_CACHE_DIR=${HOME}/.cache/uv" >> "${GITHUB_ENV}"
+        # the cache is a bind mount on another filesystem, hardlinks never work
+        echo "UV_LINK_MODE=copy" >> "${GITHUB_ENV}"
     - name: Setup python-${{ steps.config.outputs.python }}
       uses: astral-sh/setup-uv@v9.0.0
       with:
         python-version: ${{ steps.config.outputs.python }}
         activate-environment: true
-    - name: Setup caches
-      shell: bash -xe {0}
-      run: $(command -v python3 || command -v python) ${{ github.action_path }}/../../scripts/ci_cache.py
     - name: Clear venv
       shell: bash -xe {0}
       run: |

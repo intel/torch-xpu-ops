@@ -1,0 +1,54 @@
+name: Checkout Pytorch
+description: Check out a GitHub hosted Pytorch at an exact ref, reusing the tree left by earlier jobs in the persistent workspace
+
+inputs:
+  repository:
+    default: pytorch/pytorch
+    description: GitHub repository (owner/name)
+  ref:
+    required: true
+    description: Branch, tag or full commit SHA. A full SHA is verified after checkout
+  path:
+    default: pytorch
+    description: Checkout path relative to the workspace
+  max-git-gb:
+    default: '50'
+    description: Start from a fresh clone once the reused .git grows past this size (GB)
+
+runs:
+  using: composite
+  steps:
+    - name: Limit reused Pytorch checkout
+      shell: bash -xe {0}
+      env:
+        SRC_DIR: ${{ inputs.path }}
+        MAX_GB: ${{ inputs.max-git-gb }}
+      run: |
+        # every fetch adds history; start fresh once it passes the cap
+        if [ -d "${SRC_DIR}/.git" ] && [ "$(du -s --block-size=1G "${SRC_DIR}/.git" | cut -f1)" -gt "${MAX_GB}" ];then
+          rm -rf "${SRC_DIR}"
+        fi
+    # Reusing the tree only fetches the new commit; checkout resets it and
+    # cleans every untracked or ignored file, so the result is pristine.
+    - name: Checkout ${{ inputs.repository }}
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.ref }}
+        path: ${{ inputs.path }}
+        persist-credentials: false
+    - name: Verify Pytorch source
+      shell: bash -xe {0}
+      env:
+        SRC_DIR: ${{ inputs.path }}
+        EXPECTED_REF: ${{ inputs.ref }}
+      run: |
+        # actions/checkout trusts the tree only for its own steps; later git calls
+        # may run as another user than the one owning the reused tree.
+        git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' \
+          || git config --global --add safe.directory '*'
+        if [[ "${EXPECTED_REF}" =~ ^[0-9a-f]{40}$ ]];then
+          test "$(git -C "${SRC_DIR}" rev-parse HEAD)" = "${EXPECTED_REF}"
+        fi
+        git -C "${SRC_DIR}" status --short | head -n 20
+        git -C "${SRC_DIR}" show -s
