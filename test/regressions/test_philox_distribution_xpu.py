@@ -14,7 +14,6 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 from torch.utils.cpp_extension import load_inline
 
-
 # Call the XPU kernels directly until PyTorch registers their XPU dispatch.
 _PHILOX_BINDINGS = r"""
 #include <ATen/native/xpu/sycl/PhiloxDistributionKernels.h>
