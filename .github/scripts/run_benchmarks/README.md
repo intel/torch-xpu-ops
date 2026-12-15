@@ -127,7 +127,7 @@ python -m run_e2e --device cpu --cores-per-instance 8 --test-scope p0
 | --- | --- |
 | `--test-scope` | Named scope(s): `p0`, `p1`, `p2`, `full`, `<component>`, or `acceptance/<component>`. |
 | `--suite`, `--dt`/`--dtype`, `--mode`, `--scenario` | Comma/space-separated filters. Empty means all. With `--test-scope`/`--task-file` they filter the scope. |
-| `--task-file` | Comma-separated `e2e.yaml` or CSV/TXT sources, run one after another. |
+| `--task-file` | Comma-separated `e2e.yaml` (legacy `config.yaml` paths fall back automatically) or CSV/TXT sources, run one after another. |
 | `--model-only` | Model names, a CSV with a `<suite> <mode>` column, or tier YAML files. |
 | `--backend` | Inductor backend for CSV/TXT sources and filter runs. |
 | `--device` | `xpu` (default), `cuda`, or `cpu`. |
@@ -154,7 +154,7 @@ python -m run_e2e --device cpu --cores-per-instance 8 --test-scope p0
 - Its `suite`, `dt`, `mode`, and `scenario` inputs are passed as filters.
 - `MODEL_ONLY_NAME`, when set, is passed as `--model-only` and filters the test scope to those models.
 
-The step pipes output through `tee` with `|| true`, so the job does not fail on benchmark failures. Consumers should check the summary CSVs and the log instead.
+The runner exits `0` when all tasks pass, `1` when one or more benchmark tasks fail (allowing CI to upload logs and evaluate `e2e_summary.sh`), and `2` on invalid scopes, missing configuration files, or setup errors (which fail the CI step immediately).
 
 ## Troubleshooting
 
