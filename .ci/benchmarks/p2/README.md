@@ -26,11 +26,11 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 |---|---|---:|---:|---:|
 | `distributed` | `xpu_ops` | 0 | 0 | ~0.0 min (0.00 h) |
 | `op_ut` | `xpu_ops` | 9 | 50 | ~0.1 min (0.00 h) |
-| `basic` | `xpu_ops` | 2 | 20 | ~0.0 min (0.00 h) |
+| `basic` | `xpu_ops` | 0 | 0 | ~0.0 min (0.00 h) |
 | `upstream_distributed` | `pytorch` | 89 | 770 | ~6.2 min (0.10 h) |
 | `upstream_inductor` | `pytorch` | 21 | 100 | ~0.1 min (0.00 h) |
 | `upstream_default` | `pytorch` | 287 | 2,780 | ~4.1 min (0.07 h) |
-| **Total** | — | **408** | **3,720** | — |
+| **Total** | — | **406** | **3,700** | — |
 
 ### `op_ut` (9 files)
 
@@ -45,13 +45,6 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_distributions_xpu.py` | full XPU file | 10 |
 | `xpu_ops` | `test/xpu/test_linalg_xpu.py` | full XPU file | 10 |
 | `xpu_ops` | `test/xpu/test_scaled_matmul_cuda_xpu.py` | full XPU file | 10 |
-
-### `basic` (2 files)
-
-| Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---:|
-| `xpu_ops` | `test/regressions/test_override_warning.py` | full XPU file | 10 |
-| `xpu_ops` | `test/regressions/test_xpu_ops_header.py` | full XPU file | 10 |
 
 ### `upstream_distributed` (89 files)
 
