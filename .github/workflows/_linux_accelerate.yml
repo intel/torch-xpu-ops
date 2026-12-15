@@ -52,6 +52,8 @@ defaults:
     shell: bash {0}
 env:
   GH_TOKEN: ${{ github.token }}
+  # Hub kernel loads in the example scripts hit the per-IP anonymous API rate limit (429).
+  HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
 
 jobs:
