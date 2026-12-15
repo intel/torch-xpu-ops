@@ -247,6 +247,15 @@ runs:
             command -v etcd >/dev/null 2>&1 && (nohup etcd --data-dir /tmp/etcd-ut >/tmp/etcd-ut.log 2>&1 & sleep 1) || true
           fi
         fi
+        if [[ "${ut_name}" == *sycltla* || "${scope}" == "p0" || "${scope}" == "full" || "${ut_groups}" == *inductor* ]]; then
+          sycl_pin="${GITHUB_WORKSPACE}/pytorch/.github/ci_commit_pins/sycl-tla.txt"
+          sycl_dir="${GITHUB_WORKSPACE}/pytorch/third_party/sycl-tla"
+          if [ -f "${sycl_pin}" ] && [ ! -d "${sycl_dir}/python" ]; then
+            rm -rf "${sycl_dir}" && git init -q "${sycl_dir}"
+            git -C "${sycl_dir}" fetch -q --depth 1 https://github.com/intel/sycl-tla.git "$(tr -d '[:space:]' < "${sycl_pin}")" || true
+            git -C "${sycl_dir}" checkout -q FETCH_HEAD || true
+          fi
+        fi
         safe_name="${ut_name//:/_}"
         rc=0
         group_args=()
