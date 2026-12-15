@@ -34,7 +34,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
 python .ci/benchmarks/run_scope.py --test-scope onemkl --dry-run --pytorch-root /path/to/pytorch
 ```
 
-Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
+Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_summary.md`, and interactive `scope_report.html`).
 
 ## Unit Test Cases (`ut.yml`)
 

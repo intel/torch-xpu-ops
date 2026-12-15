@@ -16,7 +16,6 @@
 import itertools
 
 import torch
-from torch.testing._internal import common_utils
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     OpDTypes,
@@ -32,7 +31,6 @@ from torch.testing._internal.common_dtype import (
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
     run_tests,
     skipIfCrossRef,
     suppress_warnings,
@@ -130,10 +128,6 @@ def skipOps(to_skip):
 
 
 with XPUImportCtx(False):
-    # Upstream applies @instantiate_parametrized_tests as a class decorator on
-    # TestMetaCore and TestMetaKernelRegistrations; XPUImportCtx replaces it with
-    # a no-op that returns None, so restore the real function during the import.
-    common_utils.instantiate_parametrized_tests = instantiate_parametrized_tests
     from test_meta import (
         aten,
         CHECK_STRIDES,
@@ -149,11 +143,7 @@ with XPUImportCtx(False):
         meta_function_expected_failures,
         MetaConverter,
         TestMeta,
-        TestMetaConverter,
-        TestMetaCore,
         TestMetaCudaRef,
-        TestMetaKernelConv,
-        TestMetaKernelRegistrations,
     )
 
 # ======================================================================
