@@ -19,7 +19,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --pytorch-root /path/to/pytorch
 
 # Run Unit Tests only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --test-scope neo \
   --target ut \
   --pytorch-root /path/to/pytorch
@@ -48,22 +48,22 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `neo-umd` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
-| `neo-umd` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
+| `neo-umd` | `pytorch` | `test/test_xpu.py` | full file | 174 |
+| `neo-umd` | `pytorch` | `test/test_xpu_expandable_segments.py` | full file | 100 |
 | `neo-umd` | `pytorch` | `test/test_multiprocessing.py` | `-k "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or ..."` | 7 |
-| `neo-umd` | `pytorch` | `test/inductor/test_memory_planning.py` | full XPU file | 23 |
-| `neo-umd` | `pytorch` | `test/inductor/test_move_constructors_to_gpu.py` | full XPU file | 10 |
+| `neo-umd` | `pytorch` | `test/inductor/test_memory_planning.py` | full file | 23 |
+| `neo-umd` | `pytorch` | `test/inductor/test_move_constructors_to_gpu.py` | full file | 10 |
 | `neo-umd` | `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestTensorCreationXPU`, `TestLikeTensorCreationXPU`, `TestAsArrayXPU` | 429 |
 | `neo-umd` | `xpu_ops` | `test/xpu/test_utils_xpu.py` | classes: `TestDeviceUtilsXPU`, `TestDeviceLazyInitXPU`, `TestCheckpointDeviceTypeXPU` | 10 |
-| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full XPU file | 25 |
-| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full XPU file | 3 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_record_stream.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_copy.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_copy_downcast_fp8.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_transpose_alignment.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full XPU file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_sleep.py` | full XPU file | 10 |
+| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full file | 25 |
+| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full file | 3 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_copy.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_copy_downcast_fp8.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_transpose_alignment.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 10 |
+| `neo-umd` | `xpu_ops` | `test/regressions/test_sleep.py` | full file | 10 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
