@@ -30,7 +30,7 @@ groups:
         filter: "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"
       test/test_linalg.py:
         select:
-          - "TestGroupedMMXPU"
+          - "TestGroupedMMDeviceXPU"
       test/inductor/test_max_autotune.py:
         select:
           - "TestMaxAutotune"
@@ -58,11 +58,11 @@ groups:
       test/inductor/test_flex_attention.py:
         select:
           - "TestFlexAttentionXPU"
-        filter: "(test_built_in_score_mods or test_GQA_score_mod0 or test_causal_mask or test_non_sparse) and float16"
+        filter: "(test_builtin_score_mods or test_GQA or test_kv_batch_broadcast_causal_mask) and float16"
       test/inductor/test_flex_decoding.py:
         select:
           - "TestFlexDecodingXPU"
-        filter: "test_built_in_score_mods or test_GQA_score_mod0 or test_gqa_block_m_fits_sparse_q_block"
+        filter: "(test_builtin_score_mods and float16) or test_padded_dense_causal or test_gqa_block_m_fits_sparse_q_block"
       test/inductor/test_online_softmax.py: {}
       test/inductor/test_nested_reduction.py:
         filter: "float16 or bfloat16 or Persistent"
@@ -92,10 +92,6 @@ groups:
         filter: "(float16 or nextafter) and not conv and not linalg and not masked_norm and not max_pool3d and not grid_sampler and not interpolate and not index_put and not scatter and not nn_functional"
         skip:
           - "TestInductorOpInfoXPU::test_comprehensive_combinations_xpu_float16"
-          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float32"
-          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
-          # https://github.com/intel/torch-xpu-ops/issues/5860
-          - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_interpolate_bicubic_xpu_float16"
           # https://github.com/intel/torch-xpu-ops/issues/6011
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_False_xpu_float32"
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_False_xpu_float64"

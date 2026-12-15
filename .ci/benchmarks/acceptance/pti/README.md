@@ -1,14 +1,14 @@
 # `pti` — PTI (Profiling Tools Interface) Acceptance Test Scope
 
-Validates Intel oneAPI Profiling Tools Interface (`libpti_view` / `ze_tracer`) and PyTorch XPUPTI/Kineto integration: kernel & runtime activity tracing, SYCL Graph correlation IDs, `MetricsScope` collection, memory profiler timelines, execution trace, SYCL kernel demangling in profiler trees, C++ thread profiling, and distributed XCCL profiling.
+Validates Intel oneAPI Profiling Tools Interface (`libpti_view` / `ze_tracer`) and PyTorch XPUPTI/Kineto integration on 1x Intel Arc Pro B60 GPU: kernel & runtime activity tracing, SYCL Graph correlation IDs, `MetricsScope` collection, memory profiler timelines, execution trace, SYCL kernel demangling in profiler trees, and C++ thread profiling (multi-GPU distributed XCCL profiling runs in the multi-GPU `omix` and `p0` scopes), plus E2E Inductor integration sanity.
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 12 files / ~127 cases | 3.4 min (0.06 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 11 files / ~121 cases | 3.3 min (0.05 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 19 inf + 15 trn = 68 tasks | 53.1 min (0.89 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 12 UT files + 68 E2E tasks | **56.5 min (0.94 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 11 UT files + 68 E2E tasks | **56.4 min (0.94 h)** |
 
 ## How to Test
 
@@ -19,7 +19,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --pytorch-root /path/to/pytorch
 
 # Run Unit Tests only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --test-scope pti \
   --target ut \
   --pytorch-root /path/to/pytorch
@@ -42,24 +42,23 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `pti-profiling` | 12 | 127 | 3.4 min |
+| `pti-profiling` | 11 | 121 | 3.3 min |
 
 ### Included UT Files & Case Selectors
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_profiler.py` | full XPU file | 8 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full XPU file | 1 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_profiler.py` | full file | 8 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full file | 1 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_execution_trace.py` | classes: `TestExecutionTraceXPU` | 9 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_memory_profiler.py` | classes: `TestMemoryProfilerTimelineXPU`, `TestMemoryProfilerE2E` | 10 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeDeviceXPU` | 2 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | full XPU file | 5 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_rn50_profiling.py` | full XPU file | 3 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_profiler_correctness.py` | full XPU file | 14 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_memory_profiler.py` | classes: `TestMemoryProfilerTimelineXPU` | 1 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeXPU` | 6 |
+| `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | full file | 5 |
+| `pti-profiling` | `xpu_ops` | `test/profiling/test_rn50_profiling.py` | full file | 3 |
+| `pti-profiling` | `xpu_ops` | `test/profiling/test_profiler_correctness.py` | full file | 14 |
 | `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_cpp_thread_xpu.py` | classes: `CppThreadTestXPU` | 3 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_use_cases.py` | full XPU file | 4 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_xpu.py` | full XPU file | 67 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/distributed/test_c10d_xccl.py` | classes: `XpuProfilerDistributedTest` | 1 |
+| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_use_cases.py` | full file | 4 |
+| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_xpu.py` | excludes `test_source_multithreaded` | 67 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
