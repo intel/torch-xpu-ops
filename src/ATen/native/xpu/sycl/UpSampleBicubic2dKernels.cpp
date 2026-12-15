@@ -16,6 +16,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
 #include <ATen/TensorUtils.h>
 #include <ATen/ceil_div.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
@@ -37,6 +38,52 @@ constexpr int kBicubicMaxBatchPartitions = 8;
 
 static inline int bicubic_source_center(float coordinate) {
   return static_cast<int>(sycl::floor(coordinate));
+}
+
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
+void upsample_bicubic2d_fp64_kernel(
+    PackedTensorAccessor64<double, 4> output,
+    PackedTensorAccessor64<const double, 4> input,
+    bool align_corners,
+    double height_scale,
+    double width_scale) {
+  const int64_t pixel = sycl::ext::oneapi::this_work_item::get_nd_item<1>()
+                            .get_global_linear_id();
+  if (pixel >= output.size(2) * output.size(3)) {
+    return;
+  }
+  const int output_y = pixel / output.size(3);
+  const int output_x = pixel % output.size(3);
+  const double real_x = area_pixel_compute_source_index(
+      width_scale, output_x, align_corners, true);
+  const double real_y = area_pixel_compute_source_index(
+      height_scale, output_y, align_corners, true);
+  const int input_x = bicubic_source_center(real_x);
+  const int input_y = bicubic_source_center(real_y);
+  const double tx = real_x - input_x;
+  const double ty = real_y - input_y;
+  for (int batch = 0; batch < input.size(0); ++batch) {
+    for (int channel = 0; channel < input.size(1); ++channel) {
+      double horizontal[kBicubicInterpolationTaps];
+      for (int tap = 0; tap < kBicubicInterpolationTaps; ++tap) {
+        const int row = input_y - 1 + tap;
+        const auto value_at = [&](int column) {
+          return upsample_get_value_bounded<double>(
+              input, batch, channel, input.size(3), input.size(2), column, row);
+        };
+        horizontal[tap] = cubic_interp1d<double, double>(
+            value_at(input_x - 1),
+            value_at(input_x),
+            value_at(input_x + 1),
+            value_at(input_x + 2),
+            tx);
+      }
+      output[batch][channel][output_y][output_x] =
+          cubic_interp1d<double, double>(
+              horizontal[0], horizontal[1], horizontal[2], horizontal[3], ty);
+    }
+  }
 }
 
 template <typename accscalar_t>
@@ -230,12 +277,29 @@ void upsample_bicubic2d_kernel(
     return;
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::ScalarType::Half,
-      at::ScalarType::BFloat16,
+  if (input.scalar_type() == kDouble) {
+    const int64_t pixels = int64_t(output_height) * output_width;
+    const int64_t group_size =
+        at::xpu::getKernelMaxWorkGroupSize<upsample_bicubic2d_fp64_kernel>();
+    sycl_kernel_submit<upsample_bicubic2d_fp64_kernel>(
+        at::ceil_div(pixels, group_size) * group_size,
+        group_size,
+        getCurrentXPUStream(),
+        0,
+        output.packed_accessor64<double, 4>(),
+        input.packed_accessor64<const double, 4>(),
+        align_corners,
+        area_pixel_compute_scale<double>(
+            input_height, output_height, align_corners, scales_h),
+        area_pixel_compute_scale<double>(
+            input_width, output_width, align_corners, scales_w));
+    return;
+  }
+
+  AT_DISPATCH_V2(
       input.scalar_type(),
       "upsample_bicubic2d_xpu",
-      [&] {
+      AT_WRAP([&] {
         // Get scaling factors
         using accscalar_t = at::acc_type_device<scalar_t, kXPU>;
         const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
@@ -267,7 +331,10 @@ void upsample_bicubic2d_kernel(
                   rheight,
                   rwidth);
             });
-      });
+      }),
+      kFloat,
+      kHalf,
+      kBFloat16);
 }
 
 template <typename scalar_t, typename accscalar_t>
