@@ -1,11 +1,12 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Run P0 UT groups from ut.yml in an already prepared environment.
+"""Run UT groups from ut.yml in an already prepared environment.
 
 Example: python run_ut.py --pytorch-root /work/pytorch inductor non-inductor
 Use --dry-run to inspect commands. Child output is written directly to per-file
-logs; follow a log with tail -f. PYTEST_ADDOPTS is inherited without modification.
+logs; follow a log with tail -f. PYTEST_ADDOPTS is inherited, with xdist flags
+stripped automatically for single-process or multi-GPU distributed tasks.
 Each file is killed after --file-timeout seconds and the run moves on.
 Exit codes: 0 all passed, 1 test failures, 2 usage/config error, 3 runner
 error, 130 interrupted. A file that fails without a failing case in its JUnit
@@ -67,7 +68,7 @@ NO_XDIST_TESTS = {
     ("pytorch", "test/test_multiprocessing.py"),
     ("pytorch", "test/test_multiprocessing_spawn.py"),
 }
-_XDIST_VAL_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+_XDIST_VAL_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--max-worker-restart", "--tx", "--dist")
 _XDIST_FLAG_OPTS = (
     "-d",
     "--distload",
@@ -223,7 +224,11 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                 k_parts = []
                 if use_main:
                     if nodes:
-                        k_parts.append("(" + " or ".join(nodes) + ")")
+                        node_exprs = [
+                            f"({' and '.join(n.split('::'))})" if "::" in n else n
+                            for n in nodes
+                        ]
+                        k_parts.append("(" + " or ".join(node_exprs) + ")")
                     command = [
                         sys.executable,
                         target,
@@ -242,7 +247,7 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                 if keyword is not None:
                     k_parts.append(f"({keyword})" if (excludes or len(k_parts) > 0) else keyword)
                 if excludes:
-                    k_parts.extend(f"not {pat}" for pat in excludes)
+                    k_parts.extend(f"not ({pat})" for pat in excludes)
                 if k_parts:
                     command += ["-k", " and ".join(k_parts)]
                 command += [f"--deselect={posix_path}::{case}" for case in cases]
@@ -338,7 +343,11 @@ def _strip_xdist_addopts(raw: str) -> str:
         if tok in _XDIST_VAL_OPTS:
             idx += 2
             continue
-        if tok in _XDIST_FLAG_OPTS or tok.startswith(eq_prefixes):
+        if (
+            tok in _XDIST_FLAG_OPTS
+            or tok.startswith(eq_prefixes)
+            or (tok.startswith("-n") and len(tok) > 2 and (tok[2:].isdigit() or tok[2:] == "auto"))
+        ):
             idx += 1
             continue
         kept.append(tok)
@@ -492,15 +501,21 @@ def write_reproduce(path, tasks, results):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _atomic_write_text(dest: Path, content: str) -> None:
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, dest)
+
+
 def write_summary(path, results, total):
-    path.with_suffix(".json").write_text(
+    _atomic_write_text(
+        path.with_suffix(".json"),
         json.dumps(
             {"planned": total, "completed": len(results), "results": results},
             indent=2,
             default=str,
         )
         + "\n",
-        encoding="utf-8",
     )
     tot_ran = tot_pass = tot_fail = tot_err = tot_skip = 0
     tot_sec = 0.0
