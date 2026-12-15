@@ -58,7 +58,9 @@ def _override_cmake_dep(
         ["git", "-C", str(clone_dir), "fetch", "--no-tags", "origin", ref],
         check=False,
     )
-    if fetched.returncode != 0:
+    if fetched.returncode == 0:
+        git("-C", str(clone_dir), "checkout", "-B", "acceptance", "FETCH_HEAD")
+    else:
         git(
             "-C",
             str(clone_dir),
@@ -68,7 +70,7 @@ def _override_cmake_dep(
             "+refs/pull/*/head:refs/pull/*/head",
             "+refs/pull/*/merge:refs/pull/*/merge",
         )
-    git("-C", str(clone_dir), "checkout", "-B", "acceptance", ref)
+        git("-C", str(clone_dir), "checkout", "-B", "acceptance", ref)
     git("-C", str(clone_dir), "show", "-s")
     resolved_sha = subprocess.check_output(
         ["git", "-C", str(clone_dir), "rev-parse", "HEAD"], text=True
@@ -79,7 +81,7 @@ def _override_cmake_dep(
         f"GIT_REPOSITORY {clone_dir.as_posix()}",
         content,
     )
-    content = re.sub(r"(GIT_TAG\s+)\S+", rf"\g<1>{ref}", content)
+    content = re.sub(r"(GIT_TAG\s+)\S+", rf"\g<1>{resolved_sha}", content)
     cmake_file.write_text(content, encoding="utf-8")
     if pin_file is not None and pin_file.is_file():
         pin_file.write_text(resolved_sha + "\n", encoding="utf-8")
