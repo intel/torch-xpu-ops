@@ -19,7 +19,7 @@ ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --pytorch-root /path/to/pytorch
 
 # Run Unit Tests only
-ZE_AFFINITY_MASK=0 python .ci/benchmarks/run_scope.py \
+ZE_AFFINITY_MASK=0 NUM_GPUS=1 python .ci/benchmarks/run_scope.py \
   --test-scope l0 \
   --target ut \
   --pytorch-root /path/to/pytorch
@@ -48,21 +48,21 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `l0-runtime` | `pytorch` | `test/test_xpu.py` | full XPU file | 174 |
-| `l0-runtime` | `pytorch` | `test/test_xpu_expandable_segments.py` | full XPU file | 100 |
+| `l0-runtime` | `pytorch` | `test/test_xpu.py` | full file | 174 |
+| `l0-runtime` | `pytorch` | `test/test_xpu_expandable_segments.py` | full file | 100 |
 | `l0-runtime` | `pytorch` | `test/test_multiprocessing.py` | `-k "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or ..."` | 7 |
 | `l0-runtime` | `pytorch` | `test/test_dlpack.py` | classes: `TestTorchDlPackDeviceXPU` | 115 |
 | `l0-runtime` | `pytorch` | `test/test_gpu_trace.py` | classes: `TestGpuTraceDeviceXPU` | 11 |
 | `l0-runtime` | `pytorch` | `test/inductor/test_user_streams.py` | classes: `TestUserStreamCompile`, `TestAOTIUserStreams` | 43 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_cudagraphs_xpu.py` | full XPU file | 8 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full XPU file | 25 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full XPU file | 3 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/test_cuda_nvml_based_avail_xpu.py` | full XPU file | 3 |
+| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_cudagraphs_xpu.py` | full file | 8 |
+| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full file | 25 |
+| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full file | 3 |
+| `l0-runtime` | `xpu_ops` | `test/xpu/test_cuda_nvml_based_avail_xpu.py` | full file | 3 |
 | `l0-runtime` | `xpu_ops` | `test/xpu/test_utils_xpu.py` | classes: `TestDeviceUtilsXPU`, `TestDeviceLazyInitXPU`, `TestCheckpointDeviceTypeXPU` | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full XPU file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_record_stream.py` | full XPU file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_copy.py` | full XPU file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full XPU file | 10 |
+| `l0-runtime` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 10 |
+| `l0-runtime` | `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 10 |
+| `l0-runtime` | `xpu_ops` | `test/regressions/test_copy.py` | full file | 10 |
+| `l0-runtime` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 10 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 

@@ -17,7 +17,7 @@ This directory holds single-tier component acceptance scopes (`ut.yml`, `e2e.yam
    - `driver/`: Overall Driver scope above (`neo ∪ igc ∪ l0`).
    - `compiler/`: oneAPI DPC++/SYCL compiler (`icpx`), `libsycl`/`libur`, AOTInductor packaging/custom ops, C++ JIT/AOT extensions, and native SYCL ATen kernels.
    - `onemkl/`: oneMKL GPU DFT/FFT, LAPACK (`lu_factor`/`lu_solve`, `solve_triangular`, `orgqr`), complex/vector BLAS, and SPBLAS CSR/BSR sparse ops.
-   - `oneccl/`: oneCCL / XCCL v2 collectives, communicator split/coalescing, XPU Graph IPC cache, `XPUSymmetricMemory`, and distributed FSDP/DTensor/TP/Pipelining.
+   - `oneccl/`: oneCCL / XCCL v2 collectives, communicator split/coalescing, multi-stream event dependencies, and distributed FSDP/DTensor/TP/Pipelining (`>= 2` GPUs).
    - `pti/`: Profiling Tools Interface (`libpti_view`, `ze_tracer`) & XPUPTI Kineto tracing, SYCL Graph correlation IDs, memory/execution trace, and distributed XCCL profiling.
    - `omix/`: Exact deduplicated union of `driver ∪ compiler ∪ onemkl ∪ oneccl ∪ pti`.
 
