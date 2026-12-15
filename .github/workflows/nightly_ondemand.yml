@@ -30,6 +30,10 @@ on:
         type: string
         default: ''
         description: Linux test runner label for UT, E2E and microbench. Empty uses the `runner` entries of .github/ci-config/defaults.yaml (BMG)
+      test_scope:
+        type: string
+        default: ''
+        description: "Optional named test scope ('p0', 'p1', 'p2', 'p0,p1', 'full', or 'acceptance/<component>'). Applies to UT and E2E."
       ut:
         type: string
         default: ''
@@ -76,6 +80,7 @@ jobs:
       torch_xpu_ops: ${{ steps.scope.outputs.torch_xpu_ops }}
       triton: ${{ steps.scope.outputs.triton }}
       python: ${{ steps.scope.outputs.python }}
+      test_scope: ${{ steps.scope.outputs.test_scope }}
       ut: ${{ steps.scope.outputs.ut }}
       suite: ${{ steps.scope.outputs.suite }}
       scenario: ${{ steps.scope.outputs.scenario }}
@@ -95,7 +100,9 @@ jobs:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
         with:
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            .ci/benchmarks
       - name: Select runners
         id: ci-config
         uses: ./.github/actions/ci-config
@@ -111,6 +118,7 @@ jobs:
           IN_TORCH_XPU_OPS: ${{ inputs.torch_xpu_ops }}
           IN_TRITON: ${{ inputs.triton }}
           IN_PYTHON: ${{ inputs.python }}
+          IN_TEST_SCOPE: ${{ inputs.test_scope }}
           IN_UT: ${{ inputs.ut }}
           IN_SUITE: ${{ inputs.suite }}
           IN_SCENARIO: ${{ inputs.scenario }}
@@ -118,6 +126,7 @@ jobs:
           # comma list -> JSON array, dropping empty and the given non-matrix entries
           to_json() { tr ',' '\n' <<< "$1" | { grep -vxE "${2:-}|" || true; } | jq -Rnc '[inputs]'; }
           has() { tr ',' '\n' <<< "$1" | grep -qx "$2" && echo true || echo false; }
+          e2e_scope=""
           if [ "${EVENT}" == "schedule" ]; then
             case "${SCHEDULE}" in
               "10 13 * * 0-4") test_type="build-nightly" ;;
@@ -145,8 +154,26 @@ jobs:
             pytorch="${IN_PYTORCH}"
             torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
             [[ "${pytorch}" == *_wheel ]] && test_type="wheel-ondemand" || test_type="build-ondemand"
-            ut="$(to_json "${IN_UT}" 'microbench|windows')"
-            suite="$(to_json "${IN_SUITE}")"
+            if [ -n "${IN_TEST_SCOPE}" ]; then
+              resolved="$(python3 .ci/benchmarks/scope_defs.py nightly --test-scope "${IN_TEST_SCOPE}")"
+              ut_from_scope="$(grep '^ut_json=' <<< "${resolved}" | cut -d= -f2-)"
+              suite_from_scope="$(grep '^suite_json=' <<< "${resolved}" | cut -d= -f2-)"
+              e2e_scope="$(grep '^e2e_scope=' <<< "${resolved}" | cut -d= -f2-)"
+            fi
+            if [ -n "${IN_UT}" ]; then
+              ut="$(to_json "${IN_UT}" 'microbench|windows')"
+            elif [ -n "${IN_TEST_SCOPE}" ]; then
+              ut="${ut_from_scope}"
+            else
+              ut="[]"
+            fi
+            if [ -n "${IN_SUITE}" ]; then
+              suite="$(to_json "${IN_SUITE}")"
+            elif [ -n "${IN_TEST_SCOPE}" ]; then
+              suite="${suite_from_scope}"
+            else
+              suite="[]"
+            fi
             scenario="$(to_json "${IN_SCENARIO:-accuracy,performance}")"
             triton="${IN_TRITON}"; python="${IN_PYTHON}"
             run_microbench="$(has "${IN_UT}" microbench)"
@@ -158,6 +185,7 @@ jobs:
             echo "torch_xpu_ops=${torch_xpu_ops}"
             echo "triton=${triton}"
             echo "python=${python}"
+            echo "test_scope=${e2e_scope}"
             echo "ut=${ut}"
             echo "suite=${suite}"
             echo "scenario=${scenario}"
@@ -232,6 +260,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ matrix.suite }}
       scenario: ${{ matrix.scenario }}
+      test_scope: ${{ needs.config.outputs.test_scope }}
       dt: ${{ inputs.dt }}
       mode: ${{ inputs.mode }}
       model: ${{ inputs.model }}

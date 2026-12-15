@@ -30,7 +30,7 @@ on:
       ut:
         required: true
         type: string
-        description: UT scope. one of `op_regression,op_extended,op_ut,skipped_ut,torch_xpu,op_regression_dev1,xpu_distributed,upstream_distributed,upstream_inductor,upstream_default`
+        description: UT scope (`op_regression,op_extended,op_ut,skipped_ut,torch_xpu,op_regression_dev1,xpu_distributed,upstream_distributed,upstream_inductor,upstream_default`, `xpu_p0`, `acceptance_<component>`, or `scope_<scopes>[__<group>]`)
       category:
         type: string
         default: ''
@@ -54,10 +54,10 @@ jobs:
       fail-fast: false
       matrix:
         ut: ${{ fromJSON(inputs.ut == 'xpu_p0' && '["xpu_p0","xpu_p0_distributed"]' || format('[{0}]', toJSON(inputs.ut))) }}
-    timeout-minutes: ${{ contains(matrix.ut, 'distributed') && 600 || 2880 }}
+    timeout-minutes: ${{ (contains(matrix.ut, 'distributed') || matrix.ut == 'acceptance_oneccl') && 600 || 2880 }}
     env:
       TORCH_SERIALIZATION_DEBUG: '1'
-      PYTEST_ADDOPTS: ${{ contains(matrix.ut, 'distributed') && '-v --timeout 1800 --timeout_method=thread -n 1 --max-worker-restart 1000000' || '' }}
+      PYTEST_ADDOPTS: ${{ (contains(matrix.ut, 'distributed') || matrix.ut == 'acceptance_oneccl') && '-v --timeout 1800 --timeout_method=thread -n 1 --max-worker-restart 1000000' || '' }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}

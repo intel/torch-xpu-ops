@@ -1,6 +1,27 @@
-# Benchmark Test Scope
+# XPU Test Scopes (UT & E2E)
 
-This directory defines the models, backends, and precisions executed by the E2E benchmark on XPU. Scope is specified in YAML, with one file per priority tier (p0, p1, p2).
+This directory defines named **Unit Test (`ut.yml`)** and **E2E Benchmark (`e2e.yaml`)** scopes for Intel XPU CI and component acceptance qualification, together with the unified launcher ([run_scope.py](run_scope.py)), shared scope definitions ([scope_defs.py](scope_defs.py)), and scope report generator ([scope_report.py](scope_report.py)).
+
+## Unified Launch Script (`--test-scope`)
+
+Run any configured tier (`p0`, `p1`, `p2`, `full`) or populated component acceptance scope (`.ci/benchmarks/acceptance/<component>/`) with [run_scope.py](run_scope.py):
+
+```bash
+# List all available scopes on disk
+python .ci/benchmarks/run_scope.py --list-scopes
+
+# Run both UT and E2E for a scope (writes scope_summary.md and scope_report.html)
+python .ci/benchmarks/run_scope.py --test-scope p0 --pytorch-root /path/to/pytorch
+
+# Run UT only (optionally filtered by UT group)
+python .ci/benchmarks/run_scope.py --test-scope p0 --target ut --ut-groups inductor --pytorch-root /path/to/pytorch
+
+# Run E2E only (optionally filtered by suite, scenario, dtype, mode, or model)
+python .ci/benchmarks/run_scope.py --test-scope p0,p1 --target e2e --suite huggingface --scenario accuracy --pytorch-root /path/to/pytorch
+
+# Validate and inspect the resolved execution plan without running tests
+python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /path/to/pytorch
+```
 
 ## Purpose
 
@@ -81,11 +102,12 @@ where $|\text{models}_{\text{mode}}|$ is the sum of model-list lengths across su
 3. Update the case table whenever backends, precisions, or model counts change.
 4. Before adding a model to a tier, confirm that the same suite and mode is not already listed in another tier, so that each tier remains distinct.
 
-## Runner selection
+## Scope selection & reporting
 
-The E2E workflow selects scope through the `test_scope` input:
+Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`:
 
-- `p0`, `p1`, `p2`: read `./benchmarks/dynamo/<tier>/config.yaml`.
-- `full`: the union of the p0, p1, and p2 selections. This directory has no root `config.yaml`.
+- `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E; legacy `--task-file .../config.yaml` paths fall back to `e2e.yaml`).
+- `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}` when populated (see [acceptance/README.md](acceptance/README.md)).
+- `full`: the union of `p0`, `p1`, and `p2` in order (`p0,p1,p2`).
 
-The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
+The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before E2E runs. After execution, `scope_report.py` validates completion and generates `scope_summary.json`, `scope_summary.md`, and `scope_report.html`.
