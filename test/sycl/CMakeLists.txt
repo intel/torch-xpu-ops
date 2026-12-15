@@ -34,6 +34,12 @@ torch_xpu_ops_add_sycl_sources(sycl_simple_kernel_test ${TEST_SYCL_SYCL_SRCS})
 add_executable(
   test_sycl_build_archive
   ${TEST_SYCL_CXX_SRCS})
+# DPC++ workaround: the linked device code is in an archive member that no host
+# object references, so the linker would drop it without whole-archive linking,
+# https://github.com/intel/llvm/issues/23194. CMake 4.5 links SYCL archives with
+# whole-archive on its own; this keeps it explicit. Fixed for the new offload
+# model; the fix for the old model, which CMake uses, is pending in
+# https://github.com/intel/llvm/pull/24051.
 target_link_libraries(test_sycl_build_archive
   $<LINK_LIBRARY:WHOLE_ARCHIVE,sycl_simple_kernel_test>
   ${SYCL_LIBRARY})
