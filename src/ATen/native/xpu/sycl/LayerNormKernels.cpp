@@ -1019,8 +1019,6 @@ void gamma_beta_reduce_kernel_impl(
           dg_data[tile_id_m * N + col] = out_gamma;
         }
       }
-      // SLM must be fully read before the next tile overwrites it.
-      sycl::group_barrier(item.get_group());
     }
     // SLM must be fully read before the next tile overwrites it.
     sycl::group_barrier(item.get_group());
