@@ -1,14 +1,14 @@
 # `sycltla` — SYCLTLA Acceptance Test Scope
 
-Validates CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward/backward templates (head dims 32..256, causal/custom masks, GQA, variable-length sequences, dropout), XPU SDPA backend dispatch (`test/test_transformers.py -k xpu`), and Dynamo/Inductor/AOTInductor compilation.
+Validates CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward/backward templates (head dims 32..256, causal/custom masks, GQA, variable-length sequences, dropout), XPU SDPA backend dispatch (`test/test_transformers.py -k xpu`), Dynamo/Inductor/AOTInductor compilation, and TorchInductor CUTLASS/SYCL-TLA backend & EVT suites (`test_cutlass_backend.py`, `test_cutlass_evt.py`).
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 10 files / ~50,360 cases | 15.6 min (0.26 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 12 files / ~50,380 cases | 15.8 min (0.26 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 32 inf + 23 trn = 110 tasks | 105.3 min (1.76 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 UT files + 110 E2E tasks | **121.0 min (2.02 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 12 UT files + 110 E2E tasks | **121.1 min (2.02 h)** |
 
 ## How to Test
 
@@ -43,7 +43,7 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `sycltla-flash-attn` | 6 | 50,336 | 15.0 min |
-| `sycltla-compile` | 4 | 24 | 0.6 min |
+| `sycltla-compile` | 6 | 44 | 0.8 min |
 
 ### Included UT Files & Case Selectors
 
@@ -56,6 +56,8 @@ Outputs are written to `scope_logs/<scope>/` (`scope_summary.json`, `scope_summa
 | `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full XPU file | 10 |
 | `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACudaOnlyXPU`, `TestSDPAXPU`, `TestTransformersXPU`; `-k "flash or sdpa"` | 4,759 |
 | `sycltla-compile` | `pytorch` | `test/dynamo/test_sdpa.py` | classes: `TestSDPA` | 7 |
+| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_backend.py` | full XPU file | 10 |
+| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_evt.py` | full XPU file | 10 |
 | `sycltla-compile` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`; `-k "sdpa or flash or attention"` | 7 |
 | `sycltla-compile` | `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorTestABICompatibleGpu`; `-k "sdpa or attention"` | 3 |
 | `sycltla-compile` | `xpu_ops` | `test/xpu/dynamo/test_ctx_manager_xpu.py` | `-k "sdpa or flash"` | 7 |
