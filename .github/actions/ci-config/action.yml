@@ -1,5 +1,5 @@
 name: CI Config
-description: Resolve the shared CI defaults from .github/ci-config/defaults.yaml (python, gcc, runner labels, container image), export PYTHON_VERSION and GCC_VERSION, and optionally install that gcc
+description: Resolve the shared CI defaults from .github/ci-config/defaults.yaml (python, gcc, runner labels, container image and options), export PYTHON_VERSION and GCC_VERSION, and optionally install that gcc
 
 inputs:
   python:
@@ -43,6 +43,12 @@ outputs:
   performance_image:
     description: Container image for the performance runner
     value: ${{ steps.resolve.outputs.performance_image }}
+  container_options:
+    description: docker options of the Linux GPU test containers
+    value: ${{ steps.resolve.outputs.container_options }}
+  container_options_sysfs:
+    description: container_options plus host device sysfs write access, for jobs that pin the GPU frequency
+    value: ${{ steps.resolve.outputs.container_options_sysfs }}
 
 runs:
   using: composite
