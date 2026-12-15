@@ -34,12 +34,17 @@ if(NOT CMAKE_SYCL_COMPILER_ID MATCHES "^(IntelLLVM|DPClang)$")
     "found ${CMAKE_SYCL_COMPILER_ID} (${CMAKE_SYCL_COMPILER}).")
 endif()
 
-# CMake workaround: the default device link rules append <LINK_LIBRARIES>
-# (including the SYCL runtime libraries CMake adds implicitly) to the
-# "icpx -fsycl-link" command. icpx rejects any library input in this mode with
-# "cannot specify -o when generating multiple output files". Device code of
+# Workaround for a compiler driver bug,
+# https://github.com/intel/llvm/issues/23445: with the default (old) offload
+# driver, "icpx/dpclang++ -fsycl-link" fails with "cannot specify -o when
+# generating multiple output files" if any library is among its inputs. The
+# CMake device link rules append <LINK_LIBRARIES>, which always holds at least
+# the SYCL runtime library, so every device link fails (CMake hits the same
+# bug in https://gitlab.kitware.com/cmake/cmake/-/issues/28156). Device code of
 # torch-xpu-ops comes only from the target's own objects, so drop the libraries
-# from the rules CMake defined.
+# from the rules CMake defined. Remove this once the minimum supported
+# compilers include the fix, https://github.com/intel/llvm/pull/23421 (not in
+# icpx 2026.2.1 or dpclang++ 7.2.1; expected in Intel DPC++ 2026.3).
 foreach(_sycl_device_link_rule
     CMAKE_SYCL_DEVICE_LINK_LIBRARY CMAKE_SYCL_DEVICE_LINK_EXECUTABLE)
   if(NOT ${_sycl_device_link_rule} MATCHES "-fsycl-link")
