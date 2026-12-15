@@ -119,10 +119,24 @@ def collect_ut_summary(ut_dir: Path | None) -> dict | None:
     planned_files = 0
 
     if summary_files:
+        corrupt_summaries = 0
         for sf in summary_files:
             try:
                 data = json.loads(sf.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                corrupt_summaries += 1
+                planned_files += 1
+                failed_cases.append(
+                    {
+                        "group": "runner",
+                        "repo": "",
+                        "path": sf.name,
+                        "classname": "",
+                        "name": sf.name,
+                        "status": "error",
+                        "message": f"Corrupt summary JSON: {exc}",
+                    }
+                )
                 continue
             planned_files += int(data.get("planned") or 0)
             for item in data.get("results") or []:
@@ -271,7 +285,12 @@ def collect_ut_summary(ut_dir: Path | None) -> dict | None:
         "skipped": tot_skipped,
         "pass_rate": _pct(tot_passed, tot_ran),
         "seconds": tot_sec,
-        "healthy": (len(file_rows) >= (planned_files or len(file_rows))) and failed_file_cnt == 0,
+        "healthy": (
+            bool(file_rows)
+            and len(file_rows) >= (planned_files or len(file_rows))
+            and failed_file_cnt == 0
+            and not failed_cases
+        ),
         "groups": groups_out,
         "files": file_rows,
         "failed_cases": failed_cases,

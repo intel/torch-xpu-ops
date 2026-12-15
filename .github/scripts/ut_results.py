@@ -250,17 +250,19 @@ CATEGORY_HEADER = ["Category", *COUNT_KEYS]
 FAILURE_HEADER = ["Category", "Class name", "Test name", "Status", "Message", "Source"]
 
 
-_RUN_UT_STEM_RX = re.compile(
-    r"^(?:.+?__)?([A-Za-z0-9_-]+)__(pytorch|xpu_ops)__(.+?)(?:_\d{8}T\d+Z(?:_runner)?)?$"
+_RUN_UT_REPO_RX = re.compile(
+    r"^(.+?)__(pytorch|xpu_ops)__(.+?)(?:_\d{8}T\d+Z(?:_runner)?)?$"
 )
 
 
 def _determine_run_ut_category(stem: str) -> str | None:
     """Map a `run_ut.py` XML stem (`*__<group>__<repo>__<path>_<ts>`) to its canonical issue category."""
-    m = _RUN_UT_STEM_RX.match(stem)
+    m = _RUN_UT_REPO_RX.match(stem)
     if not m:
         return None
-    group, repo, enc_path = m.group(1), m.group(2), m.group(3)
+    prefix_part, repo, enc_path = m.group(1), m.group(2), m.group(3)
+    after_with = prefix_part.rsplit("_with_", 1)[-1]
+    group = after_with.rsplit("__", 1)[-1]
     rel = enc_path.replace("__", "/").removesuffix(".py") + ".py"
     if repo == "xpu_ops":
         if rel.startswith("test/xpu/distributed/"):
@@ -276,7 +278,7 @@ def _determine_run_ut_category(stem: str) -> str | None:
         return "op_ut"
     if rel.startswith("test/distributed/"):
         return "upstream_distributed"
-    if rel.startswith("test/inductor/") or "inductor" in group:
+    if rel.startswith("test/inductor/") or group in ("inductor", "upstream_inductor"):
         return "upstream_inductor"
     if rel.startswith("test/profiler/"):
         return "xpu_profiling"
@@ -655,8 +657,9 @@ class Checker:
             for sf in summaries:
                 try:
                     data = json.loads(sf.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
+                except (OSError, ValueError) as exc:
+                    self.record_health(category, 1, 0, False, f"corrupt summary {sf.name}: {exc}")
+                    return False
                 planned += int(data.get("planned") or 0)
                 completed += int(data.get("completed") or 0)
             if not planned:
@@ -904,6 +907,11 @@ class Checker:
         self.banner("xpu_profiling")
         reports = sorted(set(self.work_dir.rglob("*.xml"))
                          | set(self.work_dir.parent.glob("*.xml")))
+        if self.scoped:
+            reports = [
+                p for p in reports
+                if determine_category(p.name.split(".")[0], "", p.stem) == "xpu_profiling"
+            ]
         if not reports:
             print("❌ TEST FAILED: xpu_profiling - no pytest junit xml report found")
             return CheckResult(category="xpu_profiling", passed=False)
@@ -1267,11 +1275,14 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         known_lines: list[tuple[str, str]] = []
         pass_lines: list[tuple[str, str]] = []
         links: dict[tuple[str, str], str] = {}
-        active_categories = (
-            tuple(sorted(c for c in built.totals() if c != "unknown"))
-            if (scoped and built is not None)
-            else categories_of(meta.ut_job, platform)
-        )
+        if scoped:
+            active_categories = (
+                tuple(sorted(c for c in built.totals() if c != "unknown"))
+                if built is not None
+                else ()
+            )
+        else:
+            active_categories = categories_of(meta.ut_job, platform)
         if scoped and not active_categories:
             failed = True
         for category in active_categories:
