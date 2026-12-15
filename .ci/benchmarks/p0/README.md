@@ -1,7 +1,7 @@
 # `p0` — PyTorch XPU p0 Priority Test Scope (containing all 12 component scopes)
 
 - **Target Cadence & Budget:** < 2.0 h per category/job on 8x Intel Arc Pro B60 GPUs
-- **Disjoint Partition Invariant:** `p0`, `p1`, and `p2` are pairwise disjoint across both UT cases and E2E `(suite, mode, dtype, model)` tasks (`full = p0 + p1 + p2`).
+- **Tier Partition:** `p0`, `p1`, and `p2` are pairwise disjoint across E2E `(suite, mode, dtype, model)` tasks (`full = p0 + p1 + p2`), and `p0/ut.yml` defines the fast-gate XPU UT tier.
 - **100% Component Containment:** `p0` strictly contains 100% of the Unit Test cases and E2E models from all 12 component acceptance scopes (`onednn`, `sycltla`, `triton-xpu`, `neo`, `igc`, `l0`, `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, `omix`).
 
 ## How to Test
@@ -26,12 +26,12 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | Category | Repo | Files | Est. Cases | Est. 8x B60 Wall Time |
 |---|---|---:|---:|---:|
 | `distributed` | `xpu_ops` | 2 | 97 | ~8.4 min (0.14 h) |
-| `op_ut` | `xpu_ops` | 39 | 68,578 | ~22.8 min (0.38 h) |
-| `basic` | `xpu_ops` | 82 | 723 | ~2.2 min (0.04 h) |
+| `op_ut` | `xpu_ops` | 39 | 68,566 | ~22.8 min (0.38 h) |
+| `basic` | `xpu_ops` | 83 | 733 | ~2.3 min (0.04 h) |
 | `upstream_distributed` | `pytorch` | 58 | 1,634 | ~76.0 min (1.27 h) |
 | `upstream_inductor` | `pytorch` | 52 | 8,112 | ~51.6 min (0.86 h) |
 | `upstream_default` | `pytorch` | 132 | 101,323 | ~38.0 min (0.63 h) |
-| **Total** | — | **365** | **180,467** | — |
+| **Total** | — | **366** | **180,465** | — |
 
 ### `distributed` (2 files)
 
@@ -48,8 +48,8 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestAttnBiasXPU`, `TestSDPACudaOnlyXPU`, `TestSDPAFailureModesXPU` (+3); `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 45,402 |
 | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 3,469 |
 | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test..."` | 4,764 |
-| `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "(not float64 and not complex64 and not complex128) or ((mm or bmm or ..."` | 1,549 |
-| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestAddRelu`, `TestConstantPadNd`, `TestFunctionalPickle` (+5); `-k "(not float64 and not complex64 and not complex128 and not __refs_) or..."` | 11 |
+| `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "(not float64 and not complex64 and not complex128) or ((mm or bmm or ..."` | 1,548 |
+| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestConstantPadNd`, `TestNN`, `TestNNDeviceTypeXPU`; `-k "(not float64 and not complex64 and not complex128 and not __refs_) or..."` | 11 |
 | `xpu_ops` | `test/xpu/dynamo/test_aot_autograd_cache_xpu.py` | full XPU file | 108 |
 | `xpu_ops` | `test/xpu/test_binary_ufuncs_xpu.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 6,819 |
 | `xpu_ops` | `test/xpu/test_optim_xpu.py` | full XPU file | 872 |
@@ -61,7 +61,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_autograd_xpu.py` | full XPU file | 766 |
 | `xpu_ops` | `test/xpu/dynamo/test_compiler_bisector_xpu.py` | full XPU file | 10 |
 | `xpu_ops` | `test/xpu/test_nestedtensor_xpu.py` | full XPU file | 809 |
-| `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestAsArrayXPU`, `TestLikeTensorCreationXPU`, `TestRandomTensorCreationXPU` (+2) | 462 |
+| `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestAsArrayXPU`, `TestLikeTensorCreationXPU`, `TestRandomTensorCreationXPU` (+1) | 451 |
 | `xpu_ops` | `test/xpu/dynamo/test_wrap_inductor_compiled_regions_xpu.py` | full XPU file | 20 |
 | `xpu_ops` | `test/xpu/test_fx_experimental_xpu.py` | full XPU file | 594 |
 | `xpu_ops` | `test/xpu/test_custom_ops_xpu.py` | full XPU file | 350 |
@@ -84,7 +84,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/xpu/test_cuda_nvml_based_avail_xpu.py` | full XPU file | 3 |
 | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full XPU file | 10 |
 
-### `basic` (82 files)
+### `basic` (83 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -166,6 +166,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py` | full XPU file | 10 |
 | `xpu_ops` | `test/repro/test_layer_norm_group_norm_align.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_batch_norm_gather_stats.py` | full XPU file | 10 |
+| `xpu_ops` | `test/regressions/test_im2col.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_roll.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_scan_dispatch.py` | full XPU file | 10 |
 | `xpu_ops` | `test/regressions/test_override_warning.py` | full XPU file | 10 |

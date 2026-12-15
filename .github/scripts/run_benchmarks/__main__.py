@@ -14,6 +14,7 @@ from .tasks import (
     load_tasks_from_scope,
     parse_string_list,
     resolve_e2e_scope_files,
+    resolve_legacy_task_file,
 )
 from .workers import (
     generate_cpu_workers,
@@ -22,6 +23,10 @@ from .workers import (
     parse_numactl_args,
 )
 
+
+def _die(message: str):
+    print(message, file=sys.stderr)
+    sys.exit(2)
 
 
 def _explicit(value: str) -> set[str] | None:
@@ -100,30 +105,33 @@ def main() -> None:
     if not Path("benchmarks/dynamo").is_dir() and not args.task_file and not args.test_scope:
         requested = parse_string_list(args.suite)
         if not requested or set(requested) != {"pt2e"}:
-            sys.exit("ERROR: benchmarks/dynamo directory not found. Are you in the pytorch directory?")
+            _die("ERROR: benchmarks/dynamo directory not found. Are you in the pytorch directory?")
 
     task_files: list[str] = []
     if args.test_scope:
         try:
             task_files.extend(resolve_e2e_scope_files(args.test_scope))
         except (ValueError, FileNotFoundError) as exc:
-            sys.exit(f"ERROR: {exc}")
+            _die(f"ERROR: {exc}")
     if args.task_file:
-        task_files.extend(p.strip() for p in args.task_file.split(",") if p.strip())
+        task_files.extend(resolve_legacy_task_file(p.strip()) for p in args.task_file.split(",") if p.strip())
 
     if task_files:
         runs = []
         for path in task_files:
-            if path.endswith((".yaml", ".yml")):
-                tasks = load_tasks_from_scope(
-                    path, _explicit(args.suite), _explicit(args.dt), _explicit(args.mode), _explicit(args.scenario))
-            else:
-                tasks = load_tasks_from_file(path, args.backend)
+            try:
+                if path.endswith((".yaml", ".yml")):
+                    tasks = load_tasks_from_scope(
+                        path, _explicit(args.suite), _explicit(args.dt), _explicit(args.mode), _explicit(args.scenario))
+                else:
+                    tasks = load_tasks_from_file(path, args.backend)
+            except (ValueError, FileNotFoundError) as exc:
+                _die(f"ERROR: {exc}")
             if args.model_only:
                 names = set(parse_string_list(args.model_only))
                 tasks = [t for t in tasks if t.model in names]
             if not tasks:
-                sys.exit(f"No valid tasks found in {path}.")
+                _die(f"No valid tasks found in {path}.")
             label = None
             if len(task_files) > 1:
                 label = Path(path).parent.name if Path(path).stem in ("e2e", "config") else Path(path).stem
@@ -145,11 +153,11 @@ def main() -> None:
             parse_string_list(args.scenario) or list(config.VALID_SCENARIOS), config.VALID_SCENARIOS, "scenario")
 
         if not all([suites, dts, modes, scenarios]):
-            sys.exit("ERROR: No valid combinations left after filtering.")
+            _die("ERROR: No valid combinations left after filtering.")
 
         tasks = generate_tasks(suites, dts, modes, scenarios, args.model_only)
         if not tasks:
-            sys.exit("No valid tasks generated.")
+            _die("No valid tasks generated.")
         for t in tasks:
             t.backend = args.backend
         runs = [(None, tasks)]
@@ -172,14 +180,14 @@ def main() -> None:
     banner("Worker Setup")
     if args.numactl_args and args.numactl_args.strip():
         if num_gpus is None:
-            sys.exit("ERROR: --numactl-args requires NUM_GPUS to be set.")
+            _die("ERROR: --numactl-args requires NUM_GPUS to be set.")
         workers = parse_numactl_args(args.numactl_args, num_gpus)
     elif is_cpu:
         workers = generate_cpu_workers(args.cores_per_instance)
         log(f"Auto-generated {len(workers)} CPU worker(s)")
     else:
         if num_gpus is None:
-            sys.exit("ERROR: NUM_GPUS must be set for GPU devices.")
+            _die("ERROR: NUM_GPUS must be set for GPU devices.")
         workers = generate_gpu_workers(num_gpus)
         log(f"Auto-generated {len(workers)} GPU worker(s)")
 

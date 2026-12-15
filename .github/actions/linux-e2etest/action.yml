@@ -27,12 +27,19 @@ runs:
   using: composite
   steps:
     - name: Check Python
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
+        id
         which python && python -V
         uv pip list
     - name: E2E Test (${{ inputs.suite }} ${{ inputs.dt }} ${{ inputs.mode }} ${{ inputs.scenario }})
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
+      env:
+        IN_TEST_SCOPE: ${{ inputs.test_scope }}
+        IN_SUITE: ${{ inputs.suite }}
+        IN_DT: ${{ inputs.dt }}
+        IN_MODE: ${{ inputs.mode }}
+        IN_SCENARIO: ${{ inputs.scenario }}
       run: |
         set -o pipefail
         rm -rf ./pytorch/torch && mkdir -p ./pytorch/inductor_log
@@ -42,18 +49,25 @@ runs:
           model_args+=(--model-only "${MODEL_ONLY_NAME}")
         fi
 
+        # Exit code 1 means model benchmark failures (reported by E2E summary);
+        # exit codes >= 2 indicate invalid scope, missing config, or runner errors.
+        rc=0
         python "${GITHUB_WORKSPACE}/.ci/benchmarks/run_scope.py" \
-            --test-scope "${{ inputs.test_scope }}" \
+            --test-scope "${IN_TEST_SCOPE}" \
             --target e2e \
             --pytorch-root "${GITHUB_WORKSPACE}/pytorch" \
             --output-dir "${GITHUB_WORKSPACE}/pytorch/inductor_log" \
             --e2e-output-dir "${GITHUB_WORKSPACE}/pytorch/inductor_log" \
-            --suite "${{ inputs.suite }}" \
-            --dtype "${{ inputs.dt }}" \
-            --mode "${{ inputs.mode }}" \
-            --scenario "${{ inputs.scenario }}" \
+            --suite "${IN_SUITE}" \
+            --dtype "${IN_DT}" \
+            --mode "${IN_MODE}" \
+            --scenario "${IN_SCENARIO}" \
             "${model_args[@]}" \
-            2>&1 | tee ./pytorch/inductor_log/run_e2e.log || true
+            2>&1 | tee ./pytorch/inductor_log/run_e2e.log || rc=$?
         if [ -f ./pytorch/inductor_log/xpu_events.md ]; then
           cat ./pytorch/inductor_log/xpu_events.md >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        if [ "${rc}" -gt 1 ]; then
+          echo "E2E scope runner error (exit ${rc})" >&2
+          exit "${rc}"
         fi
