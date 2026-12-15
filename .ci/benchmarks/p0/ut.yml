@@ -745,6 +745,8 @@ groups:
       test/regressions/test_batch_norm_gather_stats.py: {}
       test/regressions/test_roll.py: {}
       test/regressions/test_scan_dispatch.py: {}
+      test/regressions/test_override_warning.py: {}
+      test/regressions/test_xpu_ops_header.py: {}
   upstream_distributed:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
@@ -1002,6 +1004,10 @@ groups:
       test/inductor/test_coordinate_descent_tuner.py: {}
       test/inductor/test_cpp_wrapper_custom_ops.py: {}
       test/inductor/test_cudacodecache.py: {}
+      test/inductor/test_cutlass_backend.py:
+        allow_empty: true
+      test/inductor/test_cutlass_evt.py:
+        allow_empty: true
       test/inductor/test_decompose_mem_bound_mm.py:
         select:
           - "TestDecomposeMemMM"
