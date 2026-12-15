@@ -1,7 +1,7 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 #
-# Level Zero (L0) acceptance UT scope: libze_loader & runtime APIs, immediate/regular command lists, SYCL/XPU Command Graphs capture & replay, zeVirtualMem/zePhysicalMem expandable_segments & MemPool, multi-stream/event sync, DLPack zero-copy, GPU trace hooks, and Sysman device queries.
+# Level Zero (L0) acceptance UT scope: libze_loader & runtime APIs, immediate/regular command lists, SYCL/XPU Command Graphs capture & replay, zeVirtualMem/zePhysicalMem expandable_segments, IPC multiprocessing & MemPool, multi-stream/event sync, DLPack zero-copy, GPU trace hooks, and Sysman device queries.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope l0
 groups:
@@ -11,6 +11,8 @@ groups:
     pytorch:
       test/test_xpu.py: {}
       test/test_xpu_expandable_segments.py: {}
+      test/test_multiprocessing.py:
+        filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
       test/test_dlpack.py:
         select:
           - "TestTorchDlPackDeviceXPU"
