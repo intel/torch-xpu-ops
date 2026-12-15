@@ -4,6 +4,11 @@
 # Level Zero (L0) acceptance UT scope: libze_loader & runtime APIs, immediate/regular command lists, SYCL/XPU Command Graphs capture & replay, zeVirtualMem/zePhysicalMem expandable_segments, IPC multiprocessing & MemPool, multi-stream/event sync, DLPack zero-copy, GPU trace hooks, and Sysman device queries.
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope l0
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
 groups:
   l0-runtime:
     env:
