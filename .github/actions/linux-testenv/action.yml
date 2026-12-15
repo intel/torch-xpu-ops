@@ -21,6 +21,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # Callers check out the workspace root with `clean: false` so that the
+    # source trees below survive between jobs; everything else goes here.
+    - name: Clean workspace
+      shell: bash -xe {0}
+      run: |
+        git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' \
+          || git config --global --add safe.directory '*'
+        git clean -ffdxq -e /torch-xpu-ops -e /pytorch -e /benchmark -e /pt2e-accuracy -e /pt2e-performance
     - name: Setup CI config and gcc
       uses: ./.github/actions/ci-config
       with:
@@ -47,6 +55,11 @@ runs:
       uses: actions/checkout@v7
       with:
         path: torch-xpu-ops
+    - name: Tidy torch-xpu-ops checkouts
+      shell: bash -xe {0}
+      run: |
+        python .github/scripts/git_tidy.py .
+        python .github/scripts/git_tidy.py torch-xpu-ops
     - name: Download dpclang
       if: ${{ inputs.category == 'dpclang' }}
       uses: actions/download-artifact@v8
@@ -106,10 +119,11 @@ runs:
     # the source tree must match the installed wheel
     - name: Checkout Pytorch
       if: ${{ steps.torch.outputs.repo != '' }}
-      uses: ./.github/actions/checkout-pytorch
+      uses: ./.github/actions/checkout-cached
       with:
         repository: ${{ steps.torch.outputs.repo }}
         ref: ${{ steps.torch.outputs.commit }}
+        path: pytorch
     - name: Prepare Torch-xpu-ops
       shell: bash -xe {0}
       run: |
@@ -142,28 +156,25 @@ runs:
       run: echo "commit=$(cat pytorch/.ci/docker/ci_commit_pins/torchbench.txt)" >> "${GITHUB_OUTPUT}"
     - name: Checkout Torchbench
       if: ${{ contains(inputs.suite, 'torchbench') }}
-      uses: actions/checkout@v7
+      uses: ./.github/actions/checkout-cached
       with:
         repository: pytorch/benchmark
         ref: ${{ steps.torchbench.outputs.commit }}
         path: benchmark
-        persist-credentials: false
     - name: Checkout PT2E accuracy tools
       if: ${{ contains(inputs.suite, 'pt2e') && !contains(inputs.suite, 'torchbench') }}
-      uses: actions/checkout@v7
+      uses: ./.github/actions/checkout-cached
       with:
         repository: chuanqi129/inductor-tools
         ref: main
         path: pt2e-accuracy
-        persist-credentials: false
     - name: Checkout PT2E benchmark
       if: ${{ contains(inputs.suite, 'pt2e') && !contains(inputs.suite, 'torchbench') }}
-      uses: actions/checkout@v7
+      uses: ./.github/actions/checkout-cached
       with:
         repository: zxd1997066/benchmark
         ref: yifeng/pt2e_xpu
         path: pt2e-performance
-        persist-credentials: false
     - name: Install E2E Requirements
       shell: bash -xe {0}
       run: |
