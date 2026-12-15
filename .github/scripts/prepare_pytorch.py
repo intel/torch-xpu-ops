@@ -144,7 +144,12 @@ def main():
         )
         content = re.sub(r"GIT_TAG\s+\S+", f"GIT_TAG {ref}", content)
         find_mkldnn.write_text(content)
-    # Optional SYCLTLA override (mirrors oneDNN override on SYCLTLA.cmake)
+        print(f"oneDNN override: {onednn}")
+        for line in content.splitlines():
+            if "GIT_REPOSITORY" in line or "GIT_TAG" in line:
+                print(f"  {line.strip()}")
+
+    # Optional SYCLTLA override (mirrors oneDNN override on SYCLTLA.cmake + ci_commit_pins/sycl-tla.txt)
     sycltla = args.sycltla_commit
     if sycltla and sycltla.lower() != "pinned":
         sycltla_cmake = pytorch_dir / "third_party" / "torch-xpu-ops" / "cmake" / "SYCLTLA.cmake"
@@ -171,6 +176,9 @@ def main():
             )
         git("-C", str(sycltla_dir), "checkout", "-B", "acceptance", ref)
         git("-C", str(sycltla_dir), "show", "-s")
+        resolved_sycltla = subprocess.check_output(
+            ["git", "-C", str(sycltla_dir), "rev-parse", "HEAD"], text=True
+        ).strip()
 
         content = re.sub(
             r"GIT_REPOSITORY\s+\S+",
@@ -179,12 +187,10 @@ def main():
         )
         content = re.sub(r"GIT_TAG\s+\S+", f"GIT_TAG        {ref}", content)
         sycltla_cmake.write_text(content)
-        print(f"SYCLTLA override: {sycltla}")
-        for line in content.splitlines():
-            if "GIT_REPOSITORY" in line or "GIT_TAG" in line:
-                print(f"  {line.strip()}")
-
-        print(f"oneDNN override: {onednn}")
+        sycltla_pin = pytorch_dir / ".github" / "ci_commit_pins" / "sycl-tla.txt"
+        if sycltla_pin.is_file():
+            sycltla_pin.write_text(resolved_sycltla + "\n", encoding="utf-8")
+        print(f"SYCLTLA override: {sycltla} ({resolved_sycltla})")
         for line in content.splitlines():
             if "GIT_REPOSITORY" in line or "GIT_TAG" in line:
                 print(f"  {line.strip()}")
