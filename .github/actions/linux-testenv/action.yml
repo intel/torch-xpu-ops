@@ -136,6 +136,7 @@ runs:
           uv pip install accelerate
           uv pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt
           TIMM_COMMIT_ID="$(cat .ci/docker/ci_commit_pins/timm.txt)"
+          git config --global --add safe.directory '*'
           uv pip install git+https://github.com/huggingface/pytorch-image-models@${TIMM_COMMIT_ID}
           # chdir avoids importing the checkout instead of the installed package
           PINNED_VERSIONS="$(python -c 'import os; os.chdir("/tmp"); import transformers, timm; print(transformers.__version__, timm.__version__)')"
