@@ -29,6 +29,9 @@ import xml.etree.ElementTree as ET
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scope_defs import expand_scope_tokens, resolve_group_name  # noqa: E402
+
 
 class ConfigLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
@@ -55,26 +58,6 @@ class Task:
     allow_empty: bool = False
 
 
-ACCEPTANCE_COMPONENTS = (
-    "onednn",
-    "sycltla",
-    "triton-xpu",
-    "neo",
-    "igc",
-    "l0",
-    "driver",
-    "compiler",
-    "onemkl",
-    "oneccl",
-    "pti",
-    "omix",
-)
-SCOPE_ALIASES = {
-    "triton": "triton-xpu",
-    "sycl-tla": "sycltla",
-    "level-zero": "l0",
-    "umd": "neo",
-}
 # PyTorch wrapper suites whose allocator/mode setup lives inside `if __name__ == "__main__":`.
 MAIN_MODULE_TESTS = {
     ("pytorch", "test/test_xpu_expandable_segments.py"),
@@ -95,13 +78,6 @@ _XDIST_FLAG_OPTS = (
     "--loadgroup",
     "--worksteal",
 )
-LEGACY_GROUP_ALIASES = {
-    "inductor": "upstream_inductor",
-    "non-inductor": "op_ut",
-    "profiling": "basic",
-    "xpu_profiling": "basic",
-    "xpu_distributed": "distributed",
-}
 
 
 def require_mapping(value, label):
@@ -124,29 +100,19 @@ def require_env_mapping(value, label):
 
 def resolve_scope_configs(scope_spec: str, benchmarks_dir: Path) -> list[tuple[str, Path]]:
     """Resolve `--test-scope` tokens (`p0`, `p0,p1`, `full`, `<comp>`, `acceptance/<comp>`) to `(label, ut.yml)`."""
+    expanded = expand_scope_tokens(scope_spec, benchmarks_dir)
+    is_full = scope_spec.strip().lower() == "full"
     configs: list[tuple[str, Path]] = []
-    seen: set[str] = set()
-    for raw in scope_spec.replace(",", " ").split():
-        tokens = ("p0", "p1", "p2") if raw.lower() == "full" else (raw,)
-        for tok in tokens:
-            low = tok.lower()
-            is_acc = low.startswith(("acceptance/", "acceptance_"))
-            clean = low.removeprefix("acceptance/").removeprefix("acceptance_")
-            clean = SCOPE_ALIASES.get(clean, clean)
-            if not is_acc and clean in ("p0", "p1", "p2"):
-                label, cfg_path = clean, benchmarks_dir / clean / "ut.yml"
-            elif clean in ACCEPTANCE_COMPONENTS or (benchmarks_dir / "acceptance" / clean).is_dir():
-                label, cfg_path = clean, benchmarks_dir / "acceptance" / clean / "ut.yml"
-            else:
-                valid = ", ".join(("p0", "p1", "p2", "full", *ACCEPTANCE_COMPONENTS))
-                raise ValueError(f"Unknown test scope {tok!r}; expected one of: {valid}")
-            if not cfg_path.is_file():
-                raise FileNotFoundError(f"UT scope file not found for {tok!r}: {cfg_path}")
-            if label not in seen:
-                seen.add(label)
-                configs.append((label, cfg_path))
+    for _, label, sdir in expanded:
+        cfg_path = sdir / "ut.yml"
+        if not cfg_path.is_file():
+            if is_full:
+                continue
+            raise FileNotFoundError(f"UT scope file not found for {label!r}: {cfg_path}")
+        short_label = label.removeprefix("acceptance/")
+        configs.append((short_label, cfg_path))
     if not configs:
-        raise ValueError("--test-scope requires at least one scope name")
+        raise FileNotFoundError(f"No ut.yml files found for --test-scope {scope_spec!r}")
     return configs
 
 
@@ -170,11 +136,11 @@ def resolve_selected_groups(selected, groups):
         return list(groups)
     resolved = []
     for name in selected:
-        target = name if name in groups else LEGACY_GROUP_ALIASES.get(name, name)
+        target = resolve_group_name(name, groups)
+        if target is None:
+            raise ValueError(f"Select distinct groups from: {', '.join(map(str, groups))}")
         if target not in resolved:
             resolved.append(target)
-    if any(group not in groups for group in resolved):
-        raise ValueError(f"Select distinct groups from: {', '.join(map(str, groups))}")
     return resolved
 
 
@@ -290,6 +256,7 @@ def build_plan(config, selected, roots, output, prefix, run_id, scope_tag=""):
                 if "distributed" in group or "distributed/" in posix_path:
                     pipelining = str((roots["pytorch"] / "test/distributed/pipelining").resolve())
                     merged_env.setdefault("__DISTRIBUTED_PIPELINING__", pipelining)
+                    merged_env.setdefault("__DISTRIBUTED_SERIAL__", "1")
                 if repo == "xpu_ops" and "dynamo/" in posix_path:
                     merged_env.setdefault("__PYTORCH_DYNAMO_TEST__", str((roots["pytorch"] / "test/dynamo").resolve()))
                 tasks.append(
@@ -382,8 +349,15 @@ def _strip_xdist_addopts(raw: str) -> str:
 def run_process(task, log, result, file_timeout):
     # No `with Popen`: its exit waits forever on a child stuck in the GPU driver.
     proc_env = {**os.environ, "PYTHONUNBUFFERED": "1", **(task.env or {})}
-    if proc_env.pop("__STRIP_XDIST__", None) and proc_env.get("PYTEST_ADDOPTS"):
+    strip_xdist = bool(proc_env.pop("__STRIP_XDIST__", None))
+    dist_serial = bool(proc_env.pop("__DISTRIBUTED_SERIAL__", None))
+    if strip_xdist and proc_env.get("PYTEST_ADDOPTS"):
         proc_env["PYTEST_ADDOPTS"] = _strip_xdist_addopts(proc_env["PYTEST_ADDOPTS"])
+    elif dist_serial and proc_env.get("PYTEST_ADDOPTS") and "--tx" in proc_env["PYTEST_ADDOPTS"]:
+        # detect-devices.sh pins each xdist worker to a single GPU via --tx ...//env:ZE_AFFINITY_MASK=<id>;
+        # multi-GPU distributed tests must run serially (-n 1) with all visible GPUs.
+        cleaned = _strip_xdist_addopts(proc_env["PYTEST_ADDOPTS"]).replace("--timeout 600", "--timeout 1800")
+        proc_env["PYTEST_ADDOPTS"] = f"{cleaned} -n 1".strip()
     pipelining = proc_env.pop("__DISTRIBUTED_PIPELINING__", None)
     if pipelining:
         proc_env["PYTHONPATH"] = os.pathsep.join(p for p in (proc_env.get("PYTHONPATH"), pipelining) if p)
@@ -605,6 +579,13 @@ def write_summary(path, results, total):
     path.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _load_validated_config(cfg_path: Path) -> tuple[str, dict]:
+    text = cfg_path.read_text(encoding="utf-8")
+    cfg = require_mapping(yaml.load(text, Loader=ConfigLoader), str(cfg_path))
+    require_mapping(cfg.get("groups"), f"{cfg_path}:groups")
+    return text, cfg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", help="Groups to run; default: all groups in YAML order")
@@ -660,29 +641,25 @@ def main():
     try:
         if args.test_scope:
             scope_configs = resolve_scope_configs(args.test_scope, benchmarks_dir)
+            loaded = [(lbl, p, *_load_validated_config(p)) for lbl, p in scope_configs]
             known_groups = set()
-            for _, p in scope_configs:
-                known_groups.update((yaml.load(p.read_text(encoding="utf-8"), Loader=ConfigLoader) or {}).get("groups", {}))
-            if {lbl for lbl, _ in scope_configs} <= {"p0", "p1", "p2"}:
+            for _, _, _, cfg in loaded:
+                known_groups.update(cfg["groups"].keys())
+            if {lbl for lbl, _, _, _ in loaded} <= {"p0", "p1", "p2"}:
                 for p in (benchmarks_dir / t / "ut.yml" for t in ("p0", "p1", "p2")):
                     if p.is_file():
-                        known_groups.update(
-                            (yaml.load(p.read_text(encoding="utf-8"), Loader=ConfigLoader) or {}).get("groups", {})
-                        )
+                        known_groups.update(_load_validated_config(p)[1]["groups"].keys())
             for g in args.groups:
-                target = g if g in known_groups else LEGACY_GROUP_ALIASES.get(g, g)
-                if target not in known_groups:
+                if resolve_group_name(g, known_groups) is None:
                     raise ValueError(f"Select distinct groups from: {', '.join(sorted(known_groups))}")
-            multi = len(scope_configs) > 1
+            multi = len(loaded) > 1
             tasks = []
             config_texts = {}
-            for label, cfg_path in scope_configs:
-                text = cfg_path.read_text(encoding="utf-8")
+            for label, _, text, cfg in loaded:
                 config_texts[label] = text
-                cfg = yaml.load(text, Loader=ConfigLoader)
                 if args.groups:
-                    avail = set(cfg.get("groups", {}))
-                    active = [g for g in args.groups if g in avail or LEGACY_GROUP_ALIASES.get(g) in avail]
+                    avail = cfg["groups"].keys()
+                    active = [g for g in args.groups if resolve_group_name(g, avail) is not None]
                     if not active:
                         continue
                     sub_groups = active
@@ -691,10 +668,11 @@ def main():
                 tasks.extend(
                     build_plan(cfg, sub_groups, roots, output, args.xml_prefix, run_id, scope_tag=label if multi else "")
                 )
+            if not tasks:
+                raise ValueError("Selected groups contain no tests")
             config_text = config_texts
         else:
-            config_text = args.config.read_text(encoding="utf-8")
-            config = yaml.load(config_text, Loader=ConfigLoader)
+            config_text, config = _load_validated_config(args.config)
             tasks = build_plan(config, args.groups, roots, output, args.xml_prefix, run_id)
     except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
         parser.error(str(error))
