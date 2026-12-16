@@ -454,7 +454,7 @@ static inline void launch_vectorized_kernel(
   constexpr auto max_scalar_bytes = max_scalar_size<func_t>();
   TORCH_INTERNAL_ASSERT(N > 0 && N <= std::numeric_limits<int32_t>::max());
   using traits = function_traits<func_t>;
-  const int64_t max_wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
+  int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
 
   // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
@@ -462,38 +462,38 @@ static inline void launch_vectorized_kernel(
   // Target 256 for 16-byte accesses and 64 for narrower vectors to reduce
   // wave-tail imbalance on small tensors. This applies to all vectorized
   // callers, including larger tensors with alignment-limited vector widths.
-#define VEC_KER(vec_size)                                                 \
-  {                                                                       \
-    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                        \
-    if constexpr (max_scalar_bytes * vec_size <= 16) {                    \
-      constexpr int specialized_wg_size =                                 \
-          (max_scalar_bytes * vec_size < 16) ? 64 : 256;                  \
-      int64_t cur_wg = std::min<int64_t>(max_wg_sz, specialized_wg_size); \
-      auto submit = [&](auto group_size) {                                \
-        auto launch = [&](auto full_tile) {                               \
-          auto ker = VectorizedElementwiseKernel<                         \
-              vec_size,                                                   \
-              func_t,                                                     \
-              array_t,                                                    \
-              in_calc_t,                                                  \
-              decltype(full_tile)::value,                                 \
-              decltype(group_size)::value>(N, f, data, input_calc);       \
-          int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);       \
-          sycl_kernel_submit(                                             \
-              cur_wg* num_wg, cur_wg, getCurrentXPUStream(), ker);        \
-        };                                                                \
-        if (N % (cur_wg * vec_size) == 0) {                               \
-          launch(std::true_type{});                                       \
-        } else {                                                          \
-          launch(std::false_type{});                                      \
-        }                                                                 \
-      };                                                                  \
-      if (cur_wg == specialized_wg_size) {                                \
-        submit(std::integral_constant<int, specialized_wg_size>{});       \
-      } else {                                                            \
-        submit(std::integral_constant<int, 0>{});                         \
-      }                                                                   \
-    }                                                                     \
+#define VEC_KER(vec_size)                                             \
+  {                                                                   \
+    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                    \
+    if constexpr (max_scalar_bytes * vec_size <= 16) {                \
+      constexpr int specialized_wg_size =                             \
+          (max_scalar_bytes * vec_size < 16) ? 64 : 256;              \
+      int64_t cur_wg = std::min<int64_t>(wg_sz, specialized_wg_size); \
+      auto submit = [&](auto group_size) {                            \
+        auto launch = [&](auto full_tile) {                           \
+          auto ker = VectorizedElementwiseKernel<                     \
+              vec_size,                                               \
+              func_t,                                                 \
+              array_t,                                                \
+              in_calc_t,                                              \
+              decltype(full_tile)::value,                             \
+              decltype(group_size)::value>(N, f, data, input_calc);   \
+          int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);   \
+          sycl_kernel_submit(                                         \
+              cur_wg* num_wg, cur_wg, getCurrentXPUStream(), ker);    \
+        };                                                            \
+        if (N % (cur_wg * vec_size) == 0) {                           \
+          launch(std::true_type{});                                   \
+        } else {                                                      \
+          launch(std::false_type{});                                  \
+        }                                                             \
+      };                                                              \
+      if (cur_wg == specialized_wg_size) {                            \
+        submit(std::integral_constant<int, specialized_wg_size>{});   \
+      } else {                                                        \
+        submit(std::integral_constant<int, 0>{});                     \
+      }                                                               \
+    }                                                                 \
   }
 
   switch (vec_size) {
@@ -519,9 +519,8 @@ static inline void launch_vectorized_kernel(
           N, f, data, input_calc, output_calc, loader, storer);
       using ker_t = decltype(ker);
 
-      int64_t num_wg = ceil_div<int64_t>(N, max_wg_sz * ker_t::item_work_size);
-      sycl_kernel_submit(
-          max_wg_sz * num_wg, max_wg_sz, getCurrentXPUStream(), ker);
+      int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
+      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
       break;
     }
     default:
