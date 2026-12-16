@@ -43,12 +43,23 @@ class TestLoopsKernel(TestCase):
         self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
 
     def test_small_occupancy_vec_and_tails(self):
-        # On the benchmark device (wave=65536), 180224 and 524288 are the
-        # 2.75-wave and 8-wave thresholds. Test full tiles and partial tails.
+        # On the benchmark device (wave=65536), 180224 and 360448 are the
+        # 2.75-wave and 5.5-wave (11/16 occupancy) thresholds. Test full tiles
+        # and partial tails across both boundaries.
         torch.manual_seed(0)
         scalar = torch.tensor(1.5)
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
-            for numel in (128, 1000, 65535, 180224, 180225, 262145, 524288, 524289):
+            for numel in (
+                128,
+                1000,
+                65535,
+                180224,
+                180225,
+                262145,
+                360448,
+                360449,
+                524289,
+            ):
                 with self.subTest(dtype=dtype, numel=numel):
                     a = torch.randn(numel, device="xpu", dtype=dtype)
                     b = torch.randn(numel, device="xpu", dtype=dtype)
