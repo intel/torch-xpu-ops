@@ -459,9 +459,14 @@ static inline void launch_vectorized_kernel(
 
   // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
   // (e.g., 32 * 8 = 256 on PVC/BMG), specialized for compile-time offset math.
-  // Target 256 for 16-byte accesses and 64 for narrower vectors to reduce
-  // wave-tail imbalance on small tensors. This applies to all vectorized
-  // callers, including larger tensors with alignment-limited vector widths.
+  // Target 256 for 16-byte accesses and 64 for narrower vectors to lower the
+  // full-tile divisibility granularity (cur_wg * vec_size, e.g., 1024 -> 256
+  // for FP16 vec=4 and 512 -> 128 for vec=2). On small tensors, hitting the
+  // full-tile path avoids the per-thread overhead of partial-tile execution
+  // (extra numel_ argument that can exceed the 32-byte inline payload limit,
+  // scalar tail code bloat, and bounds-check control flow). This applies to
+  // all vectorized callers, including larger tensors with alignment-limited
+  // vector widths.
 #define VEC_KER(vec_size)                                             \
   {                                                                   \
     TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                    \
