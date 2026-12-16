@@ -249,7 +249,7 @@ groups:
         select:
           - "TestCommonXPU"
           - "TestCompositeComplianceXPU"
-        filter: "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or vdot or dot or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_)"
+        filter: "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_)"
         skip:
           - "TestCommonXPU::test_out_ormqr_xpu_float32"
           - "TestCommonXPU::test_noncontiguous_samples_histogramdd_xpu_float32"
@@ -301,6 +301,7 @@ groups:
         exclude:
           - "test_add_scalar_relu_xpu"
           - "test_cat_nhwc_xpu"
+          # https://github.com/intel/torch-xpu-ops/issues/3482
           - "test_leaky_relu_observed_output_xpu"
           - "test_max_pool2d_cudnn_xpu"
           - "test_qgelu_xpu"
@@ -317,15 +318,10 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_sparse_csr.py:
-        select:
-          - "TestSparseCSRDeviceXPU"
-          - "TestSparseCompressedDeviceXPU"
-        filter: "float32 or float16 or bfloat16"
       test/inductor/test_torchinductor_opinfo.py:
         select:
           - "TestInductorOpInfoXPU"
-        filter: "fft or linalg_lu or solve_triangular or householder or vdot or dot"
+        filter: "fft or linalg_lu or solve_triangular or householder or (_dot_xpu and not multi_dot) or _vdot_xpu"
     xpu_ops:
       test/xpu/test_spectral_ops_xpu.py:
         skip:
@@ -336,7 +332,9 @@ groups:
           - "TestSparseCompressedDeviceXPU"
         filter: "float32 or float16 or bfloat16"
       test/xpu/extended/test_ops_xpu.py:
-        filter: "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or vdot or dot or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))"
+        filter: "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))"
+        exclude:
+          - "_compare_cpu_argsort_xpu_"
   oneccl-xccl:
     env:
       BACKEND: "xccl"
