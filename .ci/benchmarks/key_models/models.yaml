@@ -9,6 +9,9 @@
 #   compile_module:  (optional) submodule compiled in place when the policy
 #                    config has no `compile_model` switch
 #   compile_fn:      (optional) bound method replaced by its torch.compile wrapper
+#   observations:    (optional) .npz of real frames, relative to this file, used
+#                    instead of the synthetic observation: one array per input
+#                    feature (uint8 NHWC images, float state) plus `task`
 models:
   molmoact2:
     name: MolmoAct2
@@ -22,6 +25,9 @@ models:
     name: Pi0.5
     repo: lerobot/pi05_libero_finetuned_v044
     task: pick up the red mug
+    # 4 frames of HuggingFaceVLA/libero (Apache-2.0): episode/frame 2/225, 309/194
+    # (2 frames before a gripper change), 939/120, 1591/66
+    observations: observations/pi05_libero.npz
   smolvla:
     name: SmolVLA
     repo: lerobot/smolvla_base
