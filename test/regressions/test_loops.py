@@ -43,9 +43,9 @@ class TestLoopsKernel(TestCase):
         self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
 
     def test_small_occupancy_vec_and_tails(self):
-        # On the benchmark device (wave=65536), 180224 and 360448 are the
-        # 2.75-wave and 5.5-wave (11/16 occupancy) thresholds. Test full tiles
-        # and partial tails across both boundaries.
+        # On the benchmark device (wave=65536), 180224 (2.75 * wave, 11/16
+        # occupancy for vec=4) and 524288 (8 * wave, 1.0 occupancy for vec=8)
+        # are the width-narrowing thresholds. Test full tiles and partial tails.
         torch.manual_seed(0)
         scalar = torch.tensor(1.5)
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
@@ -56,8 +56,8 @@ class TestLoopsKernel(TestCase):
                 180224,
                 180225,
                 262145,
-                360448,
-                360449,
+                524287,
+                524288,
                 524289,
             ):
                 with self.subTest(dtype=dtype, numel=numel):
