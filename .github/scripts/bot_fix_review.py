@@ -66,12 +66,17 @@ def converse(model, payload):
         return json.load(response)
 
 
-def replay(model, rounds):
+def replay(model, rounds, *, history=(), limit=3):
     if not isinstance(rounds, list) or not 1 <= len(rounds) <= 3:
         raise ValueError("expected one to three handoffs")
     pending = {}
     closed = set()
-    for number, handoff in enumerate(rounds, 1):
+    for previous in history:
+        pending = previous["open"].copy()
+        closed.update(previous["review"]["resolved"])
+    for number, handoff in enumerate(rounds, len(history) + 1):
+        if not 1 <= number <= limit <= 3:
+            raise ValueError("review limit exceeded")
         if not isinstance(handoff, dict) or not all(
             isinstance(handoff.get(k), str) and handoff[k].strip() for k in FIELDS
         ):
@@ -115,7 +120,7 @@ def replay(model, rounds):
             raise ValueError("retry without a finding")
         # An approval that omits an earlier blocker is not a resolution.
         route = "NEED_EVIDENCE" if verdict == "APPROVED" and pending else verdict
-        if number == 3 and route in RETRY:
+        if number == limit and route in RETRY:
             route = "NEEDS_HUMAN"
         yield {
             "round": number,

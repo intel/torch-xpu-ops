@@ -107,14 +107,28 @@ def export(agent_space, out, root_dir):
     if not results:
         return made, salvaged, errors
 
+    review = os.environ.get("FIX_REVIEW_ENABLED", "false") != "false"
+    if review:
+        from bot_fix_gate import approvals, load_records
+
+        records = load_records(agent_space)
+        approved = approvals(records)
+
     for fr in results:
+        name = os.path.basename(fr)
         try:
-            d = json.load(open(fr))
+            d = records[name] if review else json.load(open(fr))
         except Exception as e:
             errors.append(f"{fr}: unparseable ({e})")
             continue
 
         verdict = str(d.get("verdict", "")).upper()
+        if review and verdict in ("PASSED", "PENDING_REVIEW") and name not in approved:
+            errors.append(f"{fr}: missing or stale independent approval; needs human review")
+            verdict = "NEEDS_HUMAN"
+            d["verdict"] = verdict
+            with open(fr, "w") as result:
+                json.dump(d, result)
         # A non-PASSED unit carries no verified fix, but it may still point at
         # a real commit -- PENDING_VERIFY means the fix was committed and
         # verification never finished. That branch is local and dies with the
@@ -175,7 +189,8 @@ def export(agent_space, out, root_dir):
                           f"target_repo")
             continue
         os.makedirs(dest)
-        git(repo, "format-patch", f"--base={base}", f"{base}..{branch}", "-o", dest)
+        head = approved[name] if review else branch
+        git(repo, "format-patch", f"--base={base}", f"{base}..{head}", "-o", dest)
         if any(f.endswith(".patch") for f in os.listdir(dest)):
             made += 1
             print(f"{fr}: exported {branch} ({base[:12]}..)")

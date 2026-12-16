@@ -56,6 +56,7 @@ jobs:
       fixes: ${{ steps.parse.outputs.fixes }}
       fix_runner: ${{ steps.parse.outputs.fix_runner }}
       fix_image: ${{ steps.parse.outputs.fix_image }}
+      fix_review: ${{ steps.parse.outputs.fix_review }}
       container_options: ${{ steps.ci-config.outputs.container_options }}
       omix_note: ${{ steps.parse.outputs.omix_note }}
       dry_run: ${{ steps.parse.outputs.dry_run }}
@@ -91,6 +92,9 @@ jobs:
       - name: Parse Command
         id: parse
         uses: actions/github-script@v9
+        env:
+          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}
+          FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
         with:
           script: |
             const body = context.payload.comment.body;
@@ -244,6 +248,18 @@ jobs:
                 dryRun = 'true';
               }
             } else if (command === 'fix') {
+              const words = args.toLowerCase().split(/\s+/);
+              const flags = words.filter(w => /^--review\b/.test(w));
+              const review = flags.length ? words[words.indexOf('--review') + 1] : process.env.FIX_REVIEW_DEFAULT.toLowerCase();
+              if (flags.length > 1 || (flags.length && flags[0] !== '--review') || !['true', 'false'].includes(review)) {
+                reject('Use `--review true` or `--review false` once, or configure FIX_REVIEW_ENABLED as true or false.');
+                return;
+              }
+              if (review === 'true' && !/^[123]$/.test(process.env.FIX_REVIEW_LIMIT)) {
+                reject('FIX_REVIEW_MAX_ROUNDS must be 1, 2 or 3.');
+                return;
+              }
+              core.setOutput('fix_review', review);
               // Images are the ones OMIX publishes on Docker Hub. PVC hosts run
               // the LTS kernel driver, which the rolling 24.04 image still drives.
               const platforms = {
@@ -410,6 +426,7 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot fix\` | Reproduce this issue on an XPU host and attempt a fix (OWNER/MEMBER only) |
             | \`@torchxpubot fix --on pvc --with omix 0.4.0\` | Same, on a PVC runner (default \`bmg\`) and/or a pinned \`intel/omix\` version (default \`latest\`) |
+            | \`@torchxpubot fix --review true\` | Enable independent review for this run; \`--review false\` skips it. Omit to use the repo default (off). Works with \`--on\` and \`--with\`. |
             | \`@torchxpubot triage\` | Shallow text-only triage: classify, detect reproducer, apply agent labels |
             | \`@torchxpubot label\` | Derive and apply this issue's labels, type, and priority |
             | \`@torchxpubot label --dry-run\` | Same, but only report what it would apply |
@@ -1529,6 +1546,9 @@ jobs:
       ISSUE_NUMBER: ${{ needs.parse-command.outputs.issue_number }}
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
       FIX_IMAGE: ${{ needs.parse-command.outputs.fix_image }}
+      FIX_REVIEW_ENABLED: ${{ needs.parse-command.outputs.fix_review }}
+      FIX_REVIEW_MODEL: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
+      FIX_REVIEW_MAX_ROUNDS: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
       GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
       HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
@@ -1567,7 +1587,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: Number(process.env.ISSUE_NUMBER),
-              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\``
+              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\`\n> **Independent review:** ${process.env.FIX_REVIEW_ENABLED === 'true' ? `${process.env.FIX_REVIEW_MODEL}, max ${process.env.FIX_REVIEW_MAX_ROUNDS} rounds` : 'skipped'}`
             });
             // Handed to the agent as SESSION_COMMENT_ID: the pipeline edits this
             // same comment at every stage, so a run leaves exactly one comment.
@@ -1633,6 +1653,16 @@ jobs:
           # burning a 300min job on a box where every reproduce/verify fails.
           python -c "import torch; print('torch', torch.__version__); assert torch.xpu.is_available(), 'torch.xpu.is_available() is False -- no working XPU runtime in this container'"
 
+      - name: Start independent fix reviewer
+        if: needs.parse-command.outputs.fix_review == 'true'
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
+        run: |
+          python3 .github/scripts/bot_fix_gate.py serve </dev/null >/dev/null 2>&1 &
+          python3 .github/scripts/bot_fix_gate.py ready
+
       - name: Run AI fix
         id: ai-fix
         uses: anthropics/claude-code-action@v1
@@ -1656,6 +1686,10 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
+
+            Independent fix review: ${{ needs.parse-command.outputs.fix_review }}.
+            When true, follow Stage 5 independent review before reporting any
+            unit verified. The workflow checks approval again at export.
 
             Scope, by issue number:
 
@@ -1738,6 +1772,7 @@ jobs:
       # here: before the reclaim wipes $AGENT_SPACE, and before redaction so
       # the patches it writes are scrubbed too.
       - name: Export fix patch
+        id: fix-export
         if: always()
         env:
           OUT: ${{ runner.temp }}/fixpatch
@@ -1847,6 +1882,7 @@ jobs:
         continue-on-error: true
         env:
           ID: ${{ steps.start-comment.outputs.comment_id }}
+          EXPORT_OUTCOME: ${{ steps.fix-export.outcome }}
         run: |
           [ -n "$ID" ] || exit 0
           C="/repos/${{ github.repository }}/issues/comments/$ID"
@@ -1854,6 +1890,11 @@ jobs:
           grep -q '<!-- agent:review -->' body.md && exit 0
           # Stage 1 replaces the starting text, so restate the environment here.
           printf '\n\n> **Environment:** %s · `%s`\n' "$OMIX_NOTE" "$FIX_IMAGE" >> body.md
+          if [ "$FIX_REVIEW_ENABLED" = true ]; then
+            printf '> **Independent review:** `%s` (limit %s). Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$EXPORT_OUTCOME" >> body.md
+          else
+            printf '> **Independent review:** skipped.\n' >> body.md
+          fi
           cat >> body.md <<'EOF'
 
           <!-- agent:review -->
