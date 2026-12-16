@@ -15,21 +15,17 @@ on:
         type: choice
         required: true
         default: 'lts2'
-        description: 'Driver version, lts, lts2 or rolling'
+        description: 'Driver, lts2 (PVC, Ubuntu 24.04) or rolling (client GPU, Ubuntu 24.04/26.04)'
         options:
-          - lts
           - lts2
           - rolling
-          - rolling-client
       ubuntu:
         type: choice
         required: true
         default: '24.04'
-        description: 'Ubuntu version, 22.04 or 24.04'
+        description: 'Ubuntu version, 24.04 or 26.04'
         options:
-          - '22.04'
           - '24.04'
-          - '25.10'
           - '26.04'
       tag:
         type: string
