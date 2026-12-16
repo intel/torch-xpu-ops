@@ -277,11 +277,17 @@ struct KernelLaunch<void (*)(Params...)> {
     static_assert(
         (std::is_convertible_v<Args&&, Params> && ...),
         "Kernel arguments must be implicitly convertible to its parameters");
-    syclexp::nd_launch(
-        queue,
-        config,
-        kernel,
-        static_cast<Params>(std::forward<Args>(args))...);
+    // Eventless queue launches get a UR internal event that the legacy Level
+    // Zero adapter signals without a cache flush, so a following D2H copy on
+    // the copy engine can read stale data (intel/llvm#24155). Submit with an
+    // event until the fixed runtime is the minimum supported one.
+    queue.submit([&](sycl::handler& cgh) {
+      syclexp::nd_launch(
+          cgh,
+          config,
+          kernel,
+          static_cast<Params>(std::forward<Args>(args))...);
+    });
   }
 };
 
