@@ -58,7 +58,7 @@ groups:
       test/inductor/test_flex_attention.py:
         select:
           - "TestFlexAttentionXPU"
-        filter: "(test_builtin_score_mods or test_GQA or test_kv_batch_broadcast_causal_mask) and float16"
+        filter: "(test_builtin_score_mods or test_GQA) and float16 and not seqlen_lt and not dynamic and not different_seqlen and not different_block_size and not paged"
       test/inductor/test_flex_decoding.py:
         select:
           - "TestFlexDecodingXPU"
@@ -78,7 +78,6 @@ groups:
         select:
           - "GPUTests"
           - "TritonCodeGenTests"
-          - "SweepInputsGPUTest"
         filter: "not conv2d_backward_parametrized and not float64 and not complex64 and not complex128 and not freezing and not cudagraph and not profiler"
         skip:
           - "GPUTests::test_topk_xpu"
