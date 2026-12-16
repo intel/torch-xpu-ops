@@ -120,6 +120,23 @@ void syncStream(
   xcclEvent.block(xcclStream);
 }
 
+void recordStreamOnTensor(
+    const at::Tensor& tensor,
+    const at::xpu::XPUStream& stream) {
+  if (tensor.defined() && tensor.has_storage()) {
+    c10::xpu::XPUCachingAllocator::recordStream(
+        tensor.storage().data_ptr(), stream);
+  }
+}
+
+void recordStreamOnTensors(
+    const std::vector<at::Tensor>& tensors,
+    const at::xpu::XPUStream& stream) {
+  for (const auto& tensor : tensors) {
+    recordStreamOnTensor(tensor, stream);
+  }
+}
+
 inline void errorIfCapturingNonCapturableXCCL(c10::xpu::CaptureStatus status) {
   // oneCCL graph capture support requires version >= 2022.0.0
   static const bool is_capturable = []() -> bool {
@@ -1153,6 +1170,11 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
   work->outputs_ = std::make_shared<std::vector<at::Tensor>>(outputs);
 
   if (asyncOp) {
+    // Record the XCCL stream with the caching allocator so that if the caller
+    // drops the Work handle without wait(), the memory is not reused while the
+    // collective is still running on the XCCL stream.
+    recordStreamOnTensors(inputs, stream);
+    recordStreamOnTensors(outputs, stream);
     if (coalescing_state_) {
       coalescedTensors_.stash(inputs);
       coalescedTensors_.stash(outputs);
@@ -1615,12 +1637,6 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::scatter(
           at::Tensor& /* unused */,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        if (getRank() == root) {
-          for (const auto& input : inputs) {
-            c10::xpu::XPUCachingAllocator::recordStream(
-                input.storage().data_ptr(), stream);
-          }
-        }
         xccl::onecclScatter(inputs, outputTensor, comm, root, stream);
       },
       OpType::SCATTER,
@@ -1928,6 +1944,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allgather(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            recordStreamOnTensors(outputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(outputTensors_);
           }
           // Copy the flattened output tensors to the outputs.
@@ -2091,6 +2108,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            recordStreamOnTensors(inputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(inputTensors_);
           }
           // Copy the input tensors to the flattened inputs.
@@ -2336,8 +2354,6 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::all_to_all_single(
             inputSplitSizes, input, &send_lengths, &send_offsets);
         c10d::computeLengthsAndOffsets(
             outputSplitSizes, output, &recv_lengths, &recv_offsets);
-        c10::xpu::XPUCachingAllocator::recordStream(
-            output.storage().data_ptr(), stream);
         xccl::onecclAllToAll(
             input.data_ptr(),
             send_lengths.data(),
@@ -2410,6 +2426,10 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::alltoall(
                c10::irange(static_cast<int>(outputTensors.size()))) {
             at::Tensor& input = inputTensors[r];
             at::Tensor& output = outputTensors[r];
+            if (opts.asyncOp) {
+              recordStreamOnTensor(input, stream);
+              recordStreamOnTensor(output, stream);
+            }
             if (input.numel() != 0) {
               xccl::onecclSend(input, comm, r, stream);
             }
