@@ -9,7 +9,6 @@
  */
 
 #include <ATen/Dispatch.h>
-#include <ATen/NumericUtils.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/util/BFloat16-math.h>
 
@@ -58,9 +57,6 @@ struct NextafterFunctor<double> {
 template <typename scalar_t>
 struct HeavisideFunctor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
-    if (at::_isnan(a)) {
-      return a;
-    }
     return a == 0 ? b : static_cast<scalar_t>(a > 0);
   }
 };
