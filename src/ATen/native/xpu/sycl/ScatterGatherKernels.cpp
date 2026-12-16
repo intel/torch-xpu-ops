@@ -567,6 +567,8 @@ struct ScatterFillInternalKernelLoopFunctor {
   void operator()(int i) const {
     auto offsets = offset_calc_.get(i);
     int64_t idx_dim = *(index_t*)(index_ptr_ + offsets[1]);
+    XPU_KERNEL_ASSERT_WORKAROUND(
+        idx_dim >= 0 && idx_dim < index_size_, "index out of bounds");
     char* self_data = self_ptr_ + offsets[0];
     f_((scalar_t*)self_data + idx_dim * index_stride_, (scalar_t*)&src_val_);
   }
@@ -574,12 +576,14 @@ struct ScatterFillInternalKernelLoopFunctor {
       char* self_ptr,
       char* index_ptr,
       offset_calc_t offset_calc,
+      int64_t index_size,
       int64_t index_stride,
       func_t f,
       scalar_t src_val)
       : self_ptr_(self_ptr),
         index_ptr_(index_ptr),
         offset_calc_(offset_calc),
+        index_size_(index_size),
         index_stride_(index_stride),
         f_(f),
         src_val_(src_val) {}
@@ -588,6 +592,7 @@ struct ScatterFillInternalKernelLoopFunctor {
   char* self_ptr_;
   char* index_ptr_;
   offset_calc_t offset_calc_;
+  int64_t index_size_;
   int64_t index_stride_;
   func_t f_;
   scalar_t src_val_;
@@ -620,7 +625,8 @@ struct ScatterFillInternalKernel {
         scalar_t,
         decltype(offset_calc),
         func_t,
-        index_t>(self_ptr, index_ptr, offset_calc, index_stride, f, src_val);
+        index_t>(
+        self_ptr, index_ptr, offset_calc, index_size, index_stride, f, src_val);
 
     launch_scatter_gather_kernel(iter.numel(), loop);
   }
