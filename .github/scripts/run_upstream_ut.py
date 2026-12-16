@@ -37,7 +37,8 @@ Exit code: 0 all passed, 1 some tests failed, 2 setup error.
 """
 
 import argparse
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+import importlib.util
 import json
 import os
 import re
@@ -77,8 +78,8 @@ AOT_CPP_EXT_TARGETS = {
     "test/test_cpp_extensions_aot_no_ninja.py": "0",
 }
 
-# Files that build C++ extensions in-place or share build/cache directories and
-# fail with build races under multi-worker pytest-xdist.
+# Specific files that build C++ extensions in-place or share build/cache
+# directories and fail with build races under multi-worker pytest-xdist.
 SINGLE_WORKER_FILES = {
     "test/cpp_extensions/test_libtorch_agnostic.py",
     "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py",
@@ -87,22 +88,31 @@ SINGLE_WORKER_FILES = {
     *AOT_CPP_EXT_TARGETS,
 }
 
-# Files that invoke oneAPI/SYCL compilers or headers (e.g. icpx) and require
-# /opt/intel/oneapi/setvars.sh when the container entrypoint is bypassed in CI.
+# Specific files that invoke oneAPI/SYCL compilers or headers (e.g. icpx) and
+# require /opt/intel/oneapi/setvars.sh when the container entrypoint is bypassed.
 ONEAPI_ENV_FILES = {
     "test/test_cpp_extensions_jit.py",
     "test/cpp_extensions/test_libtorch_agnostic.py",
     "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py",
     "test/inductor/test_aot_inductor_package.py",
+    "test/inductor/test_cudacodecache.py",
     AOT_CPP_EXT_SOURCE,
     *AOT_CPP_EXT_TARGETS,
 }
 
-# Distributed test files that require TEMP_DIR with barrier/ and test_dir/
-# subdirectories (matching PyTorch test/run_test.py's test_distributed handler).
-DISTRIBUTED_TEMP_DIR_FILES = {
-    "test/distributed/test_distributed_spawn.py",
-    "test/distributed/algorithms/quantization/test_quantization.py",
+# Specific files that invoke `python -m build --wheel --no-isolation`.
+PYTHON_BUILD_FILES = {
+    "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py",
+    AOT_CPP_EXT_SOURCE,
+    *AOT_CPP_EXT_TARGETS,
+}
+
+# Specific distributed files that require TEMP_DIR (with barrier/ and test_dir/)
+# and run across multiple backends, matching PyTorch test/run_test.py's
+# test_distributed handler.
+DISTRIBUTED_MULTI_BACKEND_FILES = {
+    "test/distributed/test_distributed_spawn.py": ("xccl", "gloo"),
+    "test/distributed/algorithms/quantization/test_quantization.py": ("xccl", "gloo"),
 }
 
 COMMON_ENV = {
@@ -128,7 +138,14 @@ XDIST_ARGS = [
 
 # xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS.
 # Keep XDIST_* and strip_xdist synchronized with test/xpu/run_distributed.py.
-XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+XDIST_VALUE_OPTS = (
+    "-n",
+    "--numprocesses",
+    "--maxprocesses",
+    "--max-worker-restart",
+    "--tx",
+    "--dist",
+)
 XDIST_FLAG_OPTS = (
     "-d",
     "--distload",
@@ -273,28 +290,56 @@ def strip_xdist(addopts):
     return rest
 
 
+def _pop_pytest_addopts(env):
+    """Return a copy of env without PYTEST_ADDOPTS and the original value.
+
+    Passing caller options on the outer pytest CLI instead of via PYTEST_ADDOPTS
+    keeps nested pytest subprocesses (e.g. test_testing.py, spincli/test_spin.py)
+    from inheriting xdist/numactl options.
+    """
+    clean = dict(env)
+    return clean, clean.pop("PYTEST_ADDOPTS", "")
+
+
 def single_worker(env, gpus=None, timeout=600):
     """(env, pytest args) for one xdist worker that sees all of gpus.
 
     `gpus=None` keeps the caller's ZE_AFFINITY_MASK, so a single-card run uses
     the default device instead of pinning one.
     """
-    addopts = shlex.join(strip_xdist(env.get("PYTEST_ADDOPTS")))
-    env = {**env, "PYTEST_ADDOPTS": addopts}
+    env, addopts = _pop_pytest_addopts(env)
+    rest = strip_xdist(addopts)
     if gpus is not None:
         env["ZE_AFFINITY_MASK"] = ",".join(gpus)
-    return env, ["-n", "1", f"--timeout={timeout}", *XDIST_ARGS]
+    return env, [*rest, "-n", "1", f"--timeout={timeout}", *XDIST_ARGS]
 
 
 def worker_per_card(args, env, gpus):
     """(env, pytest args) for one xdist worker per GPU."""
-    env = {**env, "ZE_AFFINITY_MASK": ",".join(gpus)}
-    caller = shlex.split(env.get("PYTEST_ADDOPTS") or "")
+    env, addopts = _pop_pytest_addopts(env)
+    env["ZE_AFFINITY_MASK"] = ",".join(gpus)
+    caller = shlex.split(addopts)
     if not args.gpus_given and has_xdist_workers(caller):
-        return env, []
-    env["PYTEST_ADDOPTS"] = shlex.join(strip_xdist(env.get("PYTEST_ADDOPTS")))
+        return env, caller
+    rest = strip_xdist(addopts)
     tx = [f"--tx=popen//env:ZE_AFFINITY_MASK={g}" for g in gpus]
-    return env, ["--timeout=600", *XDIST_ARGS, "--dist=worksteal", *tx]
+    return env, [*rest, "--timeout=600", *XDIST_ARGS, "--dist=worksteal", *tx]
+
+
+def _ensure_localhost_no_proxy(env):
+    """Ensure localhost/127.0.0.1 bypass HTTP proxies for local rendezvous/servers."""
+    if not any(
+        env.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+    ):
+        return env
+    env = dict(env)
+    for key in ("no_proxy", "NO_PROXY"):
+        items = [x.strip() for x in env.get(key, "").split(",") if x.strip()]
+        for host in ("localhost", "127.0.0.1"):
+            if host not in items:
+                items.append(host)
+        env[key] = ",".join(items)
+    return env
 
 
 _ONEAPI_ENV_CACHE: dict[str, str] | None = None
@@ -349,6 +394,47 @@ def _load_oneapi_env(env):
 @contextmanager
 def _noop_setup(env, _err):
     yield env
+
+
+def _compose_setups(setups):
+    """Chain multiple per-job setup context managers in order."""
+    if not setups:
+        return None
+    if len(setups) == 1:
+        return setups[0]
+
+    @contextmanager
+    def _setup(env, err):
+        with ExitStack() as stack:
+            cur_env = env
+            for item in setups:
+                cur_env = stack.enter_context(item(cur_env, err))
+            yield cur_env
+
+    return _setup
+
+
+def _python_build_setup():
+    """Ensure the `build` Python module is installed for wheel-building tests."""
+
+    @contextmanager
+    def _setup(env, err):
+        if importlib.util.find_spec("build") is None:
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "build"],
+                env=env,
+                stdout=err,
+                stderr=err,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to install Python 'build' package (rc={res.returncode})"
+                )
+        yield env
+
+    return _setup
 
 
 def _distributed_temp_dir_setup():
@@ -848,6 +934,8 @@ def inductor_jobs(args, env, files):
         part = 1 if test_file in INDUCTOR_PART1 else 2
         rel = test_file.removeprefix("test/")
         file_env = {**env, "PYTORCH_TEST_WITH_INDUCTOR": "1"} if part == 1 else env
+        if test_file in ONEAPI_ENV_FILES and not args.dry_run:
+            file_env = _load_oneapi_env(file_env)
         for marker in ("serial", "not serial"):
             name = f"part{part}_{rel.replace('/', '_')}"
             label = f"part{part} {test_file} -m '{marker}'"
@@ -924,7 +1012,9 @@ def distributed_jobs(args, env, files):
     )
     # Each test spawns WORLD_SIZE ranks over all GPUs
     env, extra = single_worker(
-        {**env, **DISTRIBUTED_ENV, "WORLD_SIZE": str(len(gpus))},
+        _ensure_localhost_no_proxy(
+            {**env, **DISTRIBUTED_ENV, "WORLD_SIZE": str(len(gpus))}
+        ),
         gpus,
         DISTRIBUTED_TIMEOUT,
     )
@@ -949,15 +1039,38 @@ def distributed_jobs(args, env, files):
         if out.lower() in ("false", "0"):
             raise RuntimeError("XCCL is not enabled")
 
-    def _dist_override(test_file, base_env, base_extra):
-        setup = (
-            _distributed_temp_dir_setup()
-            if test_file in DISTRIBUTED_TEMP_DIR_FILES
-            else None
-        )
-        return base_env, base_extra, setup
-
-    return file_jobs(args, env, files, extra, job_overrides=_dist_override)
+    jobs = []
+    for test_file in files:
+        backends = DISTRIBUTED_MULTI_BACKEND_FILES.get(test_file)
+        if not backends:
+            jobs.extend(file_jobs(args, env, [test_file], extra))
+            continue
+        base_name = test_file.replace("/", "_")
+        for idx, backend in enumerate(backends):
+            name = base_name if idx == 0 else f"{base_name}_{backend}"
+            label = f"{test_file} (BACKEND={backend})"
+            xml = args.xml_dir / f"{args.ut_name}_{name}.xml"
+            job_env = {**env, "BACKEND": backend}
+            cmd = [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-v",
+                str(args.pytorch_dir / test_file),
+                *extra,
+                f"--junit-xml={xml}",
+            ]
+            jobs.append(
+                Job(
+                    name,
+                    label,
+                    cmd,
+                    job_env,
+                    xml=xml,
+                    setup=_distributed_temp_dir_setup(),
+                )
+            )
+    return jobs
 
 
 # ---------------------------------------------------------------- default
@@ -980,14 +1093,18 @@ def default_jobs(args, env, files):
             job_env, job_extra = multi_env, multi_extra
         if test_file in ONEAPI_ENV_FILES and not args.dry_run:
             job_env = _load_oneapi_env(job_env)
-        setup = None
+        setups = []
+        if test_file in PYTHON_BUILD_FILES:
+            setups.append(_python_build_setup())
         if test_file in AOT_CPP_EXT_TARGETS or test_file == AOT_CPP_EXT_SOURCE:
             use_ninja = AOT_CPP_EXT_TARGETS.get(test_file, "1")
             job_env = {**job_env, "USE_NINJA": use_ninja}
-            setup = _aot_cpp_ext_setup(args.pytorch_dir, test_file, use_ninja)
-        return job_env, job_extra, setup
+            setups.append(_aot_cpp_ext_setup(args.pytorch_dir, test_file, use_ninja))
+        return job_env, job_extra, _compose_setups(setups)
 
-    return file_jobs(args, multi_env, files, multi_extra, job_overrides=_default_override)
+    return file_jobs(
+        args, multi_env, files, multi_extra, job_overrides=_default_override
+    )
 
 
 # ---------------------------------------------------------------- main
