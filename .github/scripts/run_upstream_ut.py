@@ -37,6 +37,7 @@ Exit code: 0 all passed, 1 some tests failed, 2 setup error.
 """
 
 import argparse
+from contextlib import AbstractContextManager, contextmanager
 import json
 import os
 import re
@@ -50,13 +51,59 @@ import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 # ---------------------------------------------------------------- common
 
 ISSUE_API = "https://api.github.com/repos/{repo}/issues/{number}"
 DISTRIBUTED_PREFIX = "test/distributed/"
+ONEAPI_SETVARS = Path("/opt/intel/oneapi/setvars.sh")
+
+# Test paths emitted by upstream CUDA XMLs whose actual source lives elsewhere.
+TEST_FILE_ALIASES = {
+    "test/test_python_agnostic.py": (
+        "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py"
+    ),
+}
+
+# Virtual test targets synthesized by PyTorch's test/run_test.py from
+# test/test_cpp_extensions_aot.py after pre-building the AOT C++ extensions.
+AOT_CPP_EXT_SOURCE = "test/test_cpp_extensions_aot.py"
+AOT_CPP_EXT_TARGETS = {
+    "test/test_cpp_extensions_aot_ninja.py": "1",
+    "test/test_cpp_extensions_aot_no_ninja.py": "0",
+}
+
+# Files that build C++ extensions in-place or share build/cache directories and
+# fail with build races under multi-worker pytest-xdist.
+SINGLE_WORKER_FILES = {
+    "test/cpp_extensions/test_libtorch_agnostic.py",
+    "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py",
+    "test/test_cpp_extensions_jit.py",
+    AOT_CPP_EXT_SOURCE,
+    *AOT_CPP_EXT_TARGETS,
+}
+
+# Files that invoke oneAPI/SYCL compilers or headers (e.g. icpx) and require
+# /opt/intel/oneapi/setvars.sh when the container entrypoint is bypassed in CI.
+ONEAPI_ENV_FILES = {
+    "test/test_cpp_extensions_jit.py",
+    "test/cpp_extensions/test_libtorch_agnostic.py",
+    "test/cpp_extensions/python_agnostic_extension/test/test_python_agnostic.py",
+    "test/inductor/test_aot_inductor_package.py",
+    AOT_CPP_EXT_SOURCE,
+    *AOT_CPP_EXT_TARGETS,
+}
+
+# Distributed test files that require TEMP_DIR with barrier/ and test_dir/
+# subdirectories (matching PyTorch test/run_test.py's test_distributed handler).
+DISTRIBUTED_TEMP_DIR_FILES = {
+    "test/distributed/test_distributed_spawn.py",
+    "test/distributed/algorithms/quantization/test_quantization.py",
+}
 
 COMMON_ENV = {
     "PYTHONUNBUFFERED": "1",
@@ -150,16 +197,28 @@ def split_category(files, category):
     return [f for f in files if not f.startswith(DISTRIBUTED_PREFIX)]
 
 
+def _resolve_test_file(path):
+    """Normalize a test path to `test/...` and apply known CUDA-to-source aliases."""
+    norm = path if path.startswith("test/") else f"test/{path}"
+    return TEST_FILE_ALIASES.get(norm, norm)
+
+
+def _test_file_exists(pytorch_dir, test_file):
+    if test_file in AOT_CPP_EXT_TARGETS:
+        return (pytorch_dir / AOT_CPP_EXT_SOURCE).is_file()
+    return (pytorch_dir / test_file).is_file()
+
+
 def get_list_files(args, category):
     """*.py paths from --files-from, one per line, relative to pytorch/ or pytorch/test/."""
     lines = (line.strip() for line in args.files_from.read_text().splitlines())
     files = [
-        line if line.startswith("test/") else f"test/{line}"
+        _resolve_test_file(line)
         for line in lines
         if line and not line.startswith("#") and line.endswith(".py")
     ]
     files = split_category(list(dict.fromkeys(files)), category)
-    missing = [f for f in files if not (args.pytorch_dir / f).is_file()]
+    missing = [f for f in files if not _test_file_exists(args.pytorch_dir, f)]
     for f in missing:
         print(f"[WARN] skip missing test file: {f}", file=sys.stderr)
     return [f for f in files if f not in missing]
@@ -167,7 +226,7 @@ def get_list_files(args, category):
 
 def select_files(args, category):
     if args.files:
-        return args.files
+        return list(dict.fromkeys(_resolve_test_file(f) for f in args.files))
     if args.files_from:
         return get_list_files(args, category)
     return get_issue_files(args, category)
@@ -182,6 +241,7 @@ class Job:
     cwd: Path | None = None
     allow_empty: bool = False  # pytest exit code 5: nothing selected
     xml: Path | None = None
+    setup: Callable[[dict, Any], AbstractContextManager[dict]] | None = None
 
 
 def has_xdist_workers(tokens):
@@ -237,10 +297,169 @@ def worker_per_card(args, env, gpus):
     return env, ["--timeout=600", *XDIST_ARGS, "--dist=worksteal", *tx]
 
 
-def file_jobs(args, env, files, extra):
+_ONEAPI_ENV_CACHE: dict[str, str] | None = None
+
+
+def _load_oneapi_env(env):
+    """Source /opt/intel/oneapi/setvars.sh when icpx is missing from PATH."""
+    global _ONEAPI_ENV_CACHE
+    if (
+        os.name == "nt"
+        or shutil.which("icpx", path=env.get("PATH"))
+        or not ONEAPI_SETVARS.is_file()
+    ):
+        return env
+    if _ONEAPI_ENV_CACHE is None:
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{ONEAPI_SETVARS}" --force >/dev/null 2>&1 && env -0',
+            ],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            _ONEAPI_ENV_CACHE = {}
+        else:
+            parsed = {}
+            for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+                if "=" in entry:
+                    k, v = entry.split("=", 1)
+                    parsed[k] = v
+            _ONEAPI_ENV_CACHE = parsed
+    if not _ONEAPI_ENV_CACHE:
+        return env
+    # Keep job-specific overrides (e.g. ZE_AFFINITY_MASK, PYTEST_ADDOPTS,
+    # PYTHONPATH) while adopting oneAPI toolchain PATH/LD_LIBRARY_PATH/etc.
+    merged = {**_ONEAPI_ENV_CACHE, **env}
+    for path_var in ("PATH", "LD_LIBRARY_PATH", "CMAKE_PREFIX_PATH", "CPATH"):
+        if oneapi_val := _ONEAPI_ENV_CACHE.get(path_var):
+            cur_val = env.get(path_var, "")
+            parts = [p for p in cur_val.split(os.pathsep) if p]
+            seen = set(parts)
+            extra_parts = [
+                p for p in oneapi_val.split(os.pathsep) if p and p not in seen
+            ]
+            merged[path_var] = os.pathsep.join([*parts, *extra_parts])
+    return merged
+
+
+@contextmanager
+def _noop_setup(env, _err):
+    yield env
+
+
+def _distributed_temp_dir_setup():
+    """Provide TEMP_DIR with barrier/ and test_dir/ for distributed spawn tests."""
+
+    @contextmanager
+    def _setup(env, _err):
+        existing = env.get("TEMP_DIR")
+        if existing and (Path(existing) / "barrier").is_dir():
+            yield env
+            return
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dist_spawn_"))
+        (tmp_dir / "barrier").mkdir()
+        (tmp_dir / "test_dir").mkdir()
+        try:
+            yield {**env, "TEMP_DIR": str(tmp_dir)}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return _setup
+
+
+def _aot_cpp_ext_setup(pytorch_dir, test_file, use_ninja):
+    """Build AOT C++ test extensions and synthesize test_cpp_extensions_aot_*.py."""
+
+    @contextmanager
+    def _setup(env, err):
+        cpp_ext_dir = (pytorch_dir / "test" / "cpp_extensions").resolve()
+        build_dir = cpp_ext_dir / "build"
+        if build_dir.exists():
+            shutil.rmtree(build_dir)
+
+        build_env = {**env, "USE_NINJA": use_ninja}
+        install_cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-build-isolation",
+            ".",
+            "--root",
+            "./install",
+        ]
+        build_targets = [
+            (install_cmd, cpp_ext_dir),
+            (install_cmd, cpp_ext_dir / "no_python_abi_suffix_test"),
+        ]
+        py_agn_dir = cpp_ext_dir / "python_agnostic_extension"
+        if py_agn_dir.is_dir():
+            wheel_cmd = [sys.executable, "-m", "build", "--wheel", "--no-isolation"]
+            build_targets.append((wheel_cmd, py_agn_dir))
+
+        for cmd, cwd in build_targets:
+            if not cwd.is_dir():
+                continue
+            res = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=build_env,
+                stdout=err,
+                stderr=err,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                if cwd == py_agn_dir:
+                    err.write(
+                        f"\n[WARN] optional build failed in {cwd} (rc={res.returncode})\n"
+                    )
+                    continue
+                raise RuntimeError(
+                    f"AOT cpp_extensions build failed in {cwd} (rc={res.returncode})"
+                )
+
+        install_dirs = []
+        for base in (cpp_ext_dir / "install", cpp_ext_dir / "no_python_abi_suffix_test" / "install"):
+            if not base.is_dir():
+                continue
+            for root, dirs, _ in os.walk(base):
+                for d in dirs:
+                    if "-packages" in d:
+                        install_dirs.append(os.path.join(root, d))
+        if install_dirs:
+            prev_pp = build_env.get("PYTHONPATH")
+            build_env["PYTHONPATH"] = os.pathsep.join(
+                [*install_dirs, *([prev_pp] if prev_pp else [])]
+            )
+
+        target_path = pytorch_dir / test_file
+        copied = False
+        if test_file != AOT_CPP_EXT_SOURCE:
+            shutil.copyfile(pytorch_dir / AOT_CPP_EXT_SOURCE, target_path)
+            copied = True
+        try:
+            yield build_env
+        finally:
+            if copied:
+                target_path.unlink(missing_ok=True)
+
+    return _setup
+
+
+def file_jobs(args, env, files, extra, job_overrides=None):
     """One plain pytest run per file, from the current directory."""
     jobs = []
     for test_file in files:
+        job_env, job_extra, setup = (
+            job_overrides(test_file, env, extra)
+            if job_overrides is not None
+            else (env, extra, None)
+        )
         name = test_file.replace("/", "_")
         xml = args.xml_dir / f"{args.ut_name}_{name}.xml"
         cmd = [
@@ -249,10 +468,10 @@ def file_jobs(args, env, files, extra):
             "pytest",
             "-v",
             str(args.pytorch_dir / test_file),
-            *extra,
+            *job_extra,
             f"--junit-xml={xml}",
         ]
-        jobs.append(Job(name, test_file, cmd, env, xml=xml))
+        jobs.append(Job(name, test_file, cmd, job_env, xml=xml, setup=setup))
     return jobs
 
 
@@ -494,67 +713,74 @@ def run_jobs(args, jobs):
                     ) as out,
                     open(err_log, "w") as err,
                 ):
-                    # Avoid `with Popen` and read stdout on a daemon thread so a
-                    # child stuck in the GPU driver or holding stdout open never
-                    # hangs the suite.
-                    proc = subprocess.Popen(
-                        job.cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=err,
-                        env=job_env,
-                        cwd=job.cwd,
-                        text=True,
-                        start_new_session=(os.name != "nt"),
-                    )
-                    reader = threading.Thread(
-                        target=tee_stdout, args=(proc.stdout, out), daemon=True
-                    )
-                    reader.start()
+                    rc = 1
+                    setup_cm = job.setup(job_env, err) if job.setup else _noop_setup(job_env, err)
                     try:
-                        try:
-                            rc = proc.wait(timeout=job_timeout)
-                        except subprocess.TimeoutExpired:
-                            timed_out = True
-                            # Ask workers to dump current Python stacks to *.diag
-                            # and collect them before SIGINT unlinks active diags.
-                            dump_worker_stacks(proc)
-                            hung_cases = collect_hung_diags(diag_dir)
-                            # Send SIGINT first so pytest can flush partial JUnit XML.
-                            interrupt_process_group(proc)
+                        with setup_cm as run_env:
+                            # Avoid `with Popen` and read stdout on a daemon thread so a
+                            # child stuck in the GPU driver or holding stdout open never
+                            # hangs the suite.
+                            proc = subprocess.Popen(
+                                job.cmd,
+                                stdout=subprocess.PIPE,
+                                stderr=err,
+                                env=run_env,
+                                cwd=job.cwd,
+                                text=True,
+                                start_new_session=(os.name != "nt"),
+                            )
+                            reader = threading.Thread(
+                                target=tee_stdout, args=(proc.stdout, out), daemon=True
+                            )
+                            reader.start()
                             try:
-                                rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
-                            except subprocess.TimeoutExpired:
+                                try:
+                                    rc = proc.wait(timeout=job_timeout)
+                                except subprocess.TimeoutExpired:
+                                    timed_out = True
+                                    # Ask workers to dump current Python stacks to *.diag
+                                    # and collect them before SIGINT unlinks active diags.
+                                    dump_worker_stacks(proc)
+                                    hung_cases = collect_hung_diags(diag_dir)
+                                    # Send SIGINT first so pytest can flush partial JUnit XML.
+                                    interrupt_process_group(proc)
+                                    try:
+                                        rc = proc.wait(timeout=SIGINT_GRACE_SECONDS)
+                                    except subprocess.TimeoutExpired:
+                                        kill_process_group(proc)
+                                        kill_diag_processes(diag_dir)
+                                        try:
+                                            rc = proc.wait(timeout=60)
+                                        except subprocess.TimeoutExpired:
+                                            err.write(
+                                                f"\nERROR: pid {proc.pid} did not exit after "
+                                                "SIGKILL (uninterruptible); abandoned\n"
+                                            )
+                                            rc = -getattr(signal, "SIGKILL", 9)
+                                    for item in hung_cases:
+                                        err.write(
+                                            f"\nHUNG CASE ({item['worker']}, "
+                                            f"{item['elapsed']:.0f}s): {item['nodeid']} "
+                                            f"at {item['location']}\n"
+                                            f"{item['trace']}\n"
+                                        )
+                                    err.write(
+                                        "\nERROR: killed after --job-timeout "
+                                        f"{args.job_timeout}s\n"
+                                    )
+                            finally:
                                 kill_process_group(proc)
                                 kill_diag_processes(diag_dir)
                                 try:
-                                    rc = proc.wait(timeout=60)
+                                    proc.wait(timeout=5)
                                 except subprocess.TimeoutExpired:
-                                    err.write(
-                                        f"\nERROR: pid {proc.pid} did not exit after "
-                                        "SIGKILL (uninterruptible); abandoned\n"
-                                    )
-                                    rc = -getattr(signal, "SIGKILL", 9)
-                            for item in hung_cases:
-                                err.write(
-                                    f"\nHUNG CASE ({item['worker']}, "
-                                    f"{item['elapsed']:.0f}s): {item['nodeid']} "
-                                    f"at {item['location']}\n"
-                                    f"{item['trace']}\n"
-                                )
-                            err.write(
-                                "\nERROR: killed after --job-timeout "
-                                f"{args.job_timeout}s\n"
-                            )
-                    finally:
-                        kill_process_group(proc)
-                        kill_diag_processes(diag_dir)
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    reader.join(timeout=5)
-                    if proc.stdout is not None:
-                        proc.stdout.close()
+                                    pass
+                            reader.join(timeout=5)
+                            if proc.stdout is not None:
+                                proc.stdout.close()
+                    except Exception as exc:  # noqa: BLE001
+                        err.write(f"\nERROR: job setup failed: {exc}\n")
+                        rc = 2
                     if rc == 5 and job.allow_empty and not timed_out:
                         rc = 0
                     if timed_out or rc != 0:
@@ -722,7 +948,16 @@ def distributed_jobs(args, env, files):
         ).stdout.strip()
         if out.lower() in ("false", "0"):
             raise RuntimeError("XCCL is not enabled")
-    return file_jobs(args, env, files, extra)
+
+    def _dist_override(test_file, base_env, base_extra):
+        setup = (
+            _distributed_temp_dir_setup()
+            if test_file in DISTRIBUTED_TEMP_DIR_FILES
+            else None
+        )
+        return base_env, base_extra, setup
+
+    return file_jobs(args, env, files, extra, job_overrides=_dist_override)
 
 
 # ---------------------------------------------------------------- default
@@ -733,8 +968,26 @@ def default_files(args):
 
 
 def default_jobs(args, env, files):
-    env, extra = worker_per_card(args, env, args.gpus)
-    return file_jobs(args, env, files, extra)
+    multi_env, multi_extra = worker_per_card(args, env, args.gpus)
+    single_env, single_extra = single_worker(
+        env, [args.gpus[0]] if args.gpus_given else None
+    )
+
+    def _default_override(test_file, _base_env, _base_extra):
+        if test_file in SINGLE_WORKER_FILES:
+            job_env, job_extra = single_env, single_extra
+        else:
+            job_env, job_extra = multi_env, multi_extra
+        if test_file in ONEAPI_ENV_FILES and not args.dry_run:
+            job_env = _load_oneapi_env(job_env)
+        setup = None
+        if test_file in AOT_CPP_EXT_TARGETS or test_file == AOT_CPP_EXT_SOURCE:
+            use_ninja = AOT_CPP_EXT_TARGETS.get(test_file, "1")
+            job_env = {**job_env, "USE_NINJA": use_ninja}
+            setup = _aot_cpp_ext_setup(args.pytorch_dir, test_file, use_ninja)
+        return job_env, job_extra, setup
+
+    return file_jobs(args, multi_env, files, multi_extra, job_overrides=_default_override)
 
 
 # ---------------------------------------------------------------- main
