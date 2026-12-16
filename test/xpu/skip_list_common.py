@@ -10,13 +10,6 @@ PYTORCH_TEST_DIR = "../../../../test"
 
 skip_dict = {
     # torch-xpu-ops tests, not upstreamed yet, must be sorted alphabetically
-    "dynamo/test_aot_autograd_cache_xpu.py": (
-        # CPU-only parametrizations of test_cache_hot_load: not XPU target.
-        # XPU-side hot_load failures: https://github.com/intel/torch-xpu-ops/issues/3539
-        "test_cache_hot_load_device_cpu",
-        # CPU test: https://github.com/intel/torch-xpu-ops/issues/3540
-        "test_cache_lazy_backward_for_compiled_autograd",
-    ),
     "dynamo/test_compiler_bisector_xpu.py": None,
     "dynamo/test_ctx_manager_xpu.py": (
         # Autocast to float64 is CUDA-specific and not supported on XPU.
@@ -221,6 +214,7 @@ skip_dict = {
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_aot_autograd_cache.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_cudagraphs.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
