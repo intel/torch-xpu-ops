@@ -42,6 +42,55 @@ class TestLoopsKernel(TestCase):
         row = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
         self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
 
+    def test_small_occupancy_vec_and_tails(self):
+        # On the benchmark device (max_work_items=65536), 0.7 first-wave
+        # occupancy puts the vec=4->2 and vec=8->4 cutoffs at 183500/183501 and
+        # 367001/367002. Test full tiles and partial tails across both.
+        torch.manual_seed(0)
+        scalar = torch.tensor(1.5)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for numel in (
+                128,
+                1000,
+                65535,
+                183500,
+                183501,
+                262145,
+                367001,
+                367002,
+                524289,
+            ):
+                with self.subTest(dtype=dtype, numel=numel):
+                    a = torch.randn(numel, device="xpu", dtype=dtype)
+                    b = torch.randn(numel, device="xpu", dtype=dtype)
+                    af, bf = a.cpu().float(), b.cpu().float()
+
+                    out = torch.full((numel + 1,), 2.0, device="xpu", dtype=dtype)
+                    torch.add(a, b, out=out[:numel])
+                    self.assertEqual(
+                        out[:numel].cpu(), (af + bf).to(dtype), atol=0, rtol=0
+                    )
+                    self.assertEqual(out[numel].item(), 2.0)
+
+                    self.assertEqual(
+                        torch.add(a, scalar, alpha=2).cpu(),
+                        torch.add(af, scalar, alpha=2).to(dtype),
+                        atol=0,
+                        rtol=0,
+                    )
+                    self.assertEqual((a * b).cpu(), (af * bf).to(dtype), atol=0, rtol=0)
+                    self.assertEqual(
+                        a.relu().cpu(), af.relu().to(dtype), atol=0, rtol=0
+                    )
+                    self.assertEqual(
+                        torch.nan_to_num(a).cpu(),
+                        torch.nan_to_num(af).to(dtype),
+                        atol=0,
+                        rtol=0,
+                    )
+                    # CPU and XPU exp implementations can round differently.
+                    self.assertEqual(a.sigmoid().cpu(), af.sigmoid().to(dtype))
+
     def _test_loops(self, dtype=torch.float):
         for shape in test_shapes:
             if len(shape) == 2:
