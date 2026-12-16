@@ -53,6 +53,7 @@ class TestLoopsKernel(TestCase):
                 128,
                 1000,
                 65535,
+                180223,
                 180224,
                 180225,
                 262145,

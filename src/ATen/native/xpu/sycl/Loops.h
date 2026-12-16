@@ -875,14 +875,18 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       const int64_t wave = static_cast<int64_t>(
           at::xpu::getDeviceMaxWorkItems(iter.device(0).index()));
       // Prioritize wider vectors once first-wave EU occupancy
-      // ((numel / vec_size) / wave) meets the threshold: keep vec=8 when
-      // occupancy >= 1.0 (numel >= 8 * wave), otherwise cap to vec=4 and keep
-      // it when occupancy > 11/16 (numel > 2.75 * wave), else fall back to 2.
-      if (vec_size > 4 && numel < 8 * wave) {
-        vec_size = 4;
-      }
-      if (vec_size > 2 && numel <= 11 * wave / 4) {
-        vec_size = 2;
+      // occ1(vec) = (numel / vec) / wave meets the threshold:
+      // >= 1.0 for vec >= 8 and >= 0.6875 (11/16) for vec == 4; floor at 2.
+      constexpr double kVec8MinOcc = 1.0;
+      constexpr double kVec4MinOcc = 0.6875;
+      while (vec_size > 2) {
+        const double occ1 =
+            static_cast<double>(numel) / (static_cast<double>(vec_size) * wave);
+        const double min_occ = (vec_size >= 8) ? kVec8MinOcc : kVec4MinOcc;
+        if (occ1 >= min_occ) {
+          break;
+        }
+        vec_size /= 2;
       }
     }
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
