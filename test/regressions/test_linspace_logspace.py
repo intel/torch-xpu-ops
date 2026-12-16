@@ -12,27 +12,26 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    subtest,
     TestCase,
 )
 
 _CASES = [
-    ("linspace(0,10,38)", lambda dt, d: torch.linspace(0, 10, 38, dtype=dt, device=d)),
-    (
-        "linspace(-3,7,129)",
-        lambda dt, d: torch.linspace(-3, 7, 129, dtype=dt, device=d),
-    ),
-    ("logspace(0,3,38)", lambda dt, d: torch.logspace(0, 3, 38, dtype=dt, device=d)),
-    ("logspace(-2,2,51)", lambda dt, d: torch.logspace(-2, 2, 51, dtype=dt, device=d)),
+    subtest((torch.linspace, 0, 10, 38), name="linspace_0_10_38"),
+    subtest((torch.linspace, -3, 7, 129), name="linspace_neg3_7_129"),
+    subtest((torch.logspace, 0, 3, 38), name="logspace_0_3_38"),
+    subtest((torch.logspace, -2, 2, 51), name="logspace_neg2_2_51"),
 ]
 
 
 class TestLinSpaceLogSpace(TestCase):
+    @parametrize("case", _CASES)
     @parametrize("dt", [torch.float16, torch.bfloat16])
-    def test_linspace_logspace(self, dt):
-        for name, f in _CASES:
-            with self.subTest(case=name):
-                x, c = f(dt, "xpu").cpu(), f(dt, "cpu")
-                self.assertEqual(x, c, atol=0, rtol=0)
+    def test_linspace_logspace(self, case, dt):
+        fn, start, end, steps = case
+        out = fn(start, end, steps, dtype=dt, device="xpu").cpu()
+        expected = fn(start, end, steps, dtype=dt, device="cpu")
+        self.assertEqual(out, expected, atol=0, rtol=0)
 
     def test_linspace_exact_value(self):
         expected = (
