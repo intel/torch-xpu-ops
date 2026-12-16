@@ -43,9 +43,9 @@ class TestLoopsKernel(TestCase):
         self.assertEqual((x.xpu() + row.xpu()).cpu(), x + row)
 
     def test_small_occupancy_vec_and_tails(self):
-        # On the benchmark device (wave=65536), 0.7 first-wave occupancy puts
-        # the vec=4->2 and vec=8->4 cutoffs at 183500/183501 and 367001/367002.
-        # Test full tiles and partial tails across both boundaries.
+        # On the benchmark device (max_work_items=65536), 0.7 first-wave
+        # occupancy puts the vec=4->2 and vec=8->4 cutoffs at 183500/183501 and
+        # 367001/367002. Test full tiles and partial tails across both.
         torch.manual_seed(0)
         scalar = torch.tensor(1.5)
         for dtype in (torch.float16, torch.bfloat16, torch.float32):

@@ -871,14 +871,15 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     // Keep the alignment-selected width for byte-only kernels. Narrowing
     // these accesses to two or four bytes slowed down uint8 and bool add.
     if constexpr (max_scalar_size<func_t>() > 1) {
-      const int64_t wave = static_cast<int64_t>(
+      const int64_t max_work_items = static_cast<int64_t>(
           at::xpu::getDeviceMaxWorkItems(iter.device(0).index()));
       // Prioritize wider vectors once first-wave EU occupancy
-      // (numel / vec_size) / wave reaches kMinFirstWaveOcc; floor at 2.
+      // (numel / vec_size) / max_work_items reaches kMinFirstWaveOcc;
+      // floor at 2.
       constexpr double kMinFirstWaveOcc = 0.7;
       while (vec_size > 2 &&
              static_cast<double>(numel) /
-                     (static_cast<double>(vec_size) * wave) <
+                     (static_cast<double>(vec_size) * max_work_items) <
                  kMinFirstWaveOcc) {
         vec_size /= 2;
       }
