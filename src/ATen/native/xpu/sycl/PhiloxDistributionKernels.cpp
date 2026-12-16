@@ -14,6 +14,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/PhiloxStatelessRNG.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
@@ -147,6 +148,26 @@ struct PhiloxNormalParam {
  private:
   compute_t mean_;
   compute_t stddev_;
+};
+
+template <typename scalar_t, typename compute_t, typename calc_index_t>
+struct PhiloxNormalTensorParam {
+  scalar_t operator()(compute_t rand, int64_t idx) const {
+    auto offsets = calc_.get(static_cast<calc_index_t>(idx));
+    return static_cast<scalar_t>(
+        rand * sigma_ptr_[offsets[1]] + mu_ptr_[offsets[0]]);
+  }
+
+  PhiloxNormalTensorParam(
+      const compute_t* mu_ptr,
+      const compute_t* sigma_ptr,
+      OffsetCalculator<2, calc_index_t> calc)
+      : mu_ptr_(mu_ptr), sigma_ptr_(sigma_ptr), calc_(calc) {}
+
+ private:
+  const compute_t* mu_ptr_;
+  const compute_t* sigma_ptr_;
+  OffsetCalculator<2, calc_index_t> calc_;
 };
 
 template <typename scalar_t>
@@ -384,6 +405,84 @@ Tensor& _philox_normal_xpu_(
             PhiloxNormalSample<compute_t>(),
             PhiloxNormalParam<scalar_t, compute_t>(
                 static_cast<compute_t>(mean), static_cast<compute_t>(stddev)));
+      });
+  return self;
+}
+
+// Maps a row-major output index to offsets into two bounds broadcast to the
+// output.
+template <typename index_t>
+OffsetCalculator<2, index_t> make_normal_bounds_offset_calculator(
+    const Tensor& a,
+    const Tensor& b) {
+  // Empty outputs launch no kernel, and IntDivider can't take a size of 0.
+  const int64_t ndim = a.numel() == 0 ? 0 : a.dim();
+  TORCH_CHECK(
+      ndim <= MAX_DIMS,
+      "philox: tensor bounds support at most ",
+      MAX_DIMS,
+      " dims, got ",
+      ndim);
+  auto reversed = [](IntArrayRef r) {
+    return c10::SmallVector<int64_t, MAX_DIMS>(r.rbegin(), r.rend());
+  };
+  auto sizes = reversed(a.sizes());
+  auto a_strides = reversed(a.strides());
+  auto b_strides = reversed(b.strides());
+  const int64_t* stride_ptrs[2] = {a_strides.data(), b_strides.data()};
+  return OffsetCalculator<2, index_t>(
+      ndim, sizes.data(), stride_ptrs, /*element_sizes=*/nullptr);
+}
+
+Tensor& _philox_normal_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& mean,
+    const Tensor& std) {
+  TORCH_CHECK(
+      self.is_floating_point(),
+      "_philox_normal_: self must be a floating point tensor, got ",
+      self.scalar_type());
+  TORCH_CHECK(
+      mean.device() == self.device(),
+      "_philox_normal_: mean and self must be on the same device, got ",
+      mean.device(),
+      " and ",
+      self.device());
+  TORCH_CHECK(
+      std.device() == self.device(),
+      "_philox_normal_: std and self must be on the same device, got ",
+      std.device(),
+      " and ",
+      self.device());
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_normal_", [&] {
+        using compute_t =
+            std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+        const auto compute_dtype = c10::CppTypeToScalarType<compute_t>::value;
+        Tensor mu = philox_prepare_bound(
+                        "_philox_normal_", "mean", mean, self, compute_dtype)
+                        .expand(self.sizes());
+        Tensor sigma = philox_prepare_bound(
+                           "_philox_normal_", "std", std, self, compute_dtype)
+                           .expand(self.sizes());
+        const auto* mu_ptr = mu.const_data_ptr<compute_t>();
+        const auto* sigma_ptr = sigma.const_data_ptr<compute_t>();
+        const auto index_type =
+            canUse32BitIndexMath(mu) && canUse32BitIndexMath(sigma) ? kInt
+                                                                    : kLong;
+        AT_DISPATCH_INDEX_TYPES(index_type, "_philox_normal_", [&] {
+          using calc_index_t = std::make_unsigned_t<index_t>;
+          const auto calc =
+              make_normal_bounds_offset_calculator<calc_index_t>(mu, sigma);
+          philox_distribution_kernel<scalar_t>(
+              "_philox_normal_",
+              self,
+              key,
+              PhiloxNormalSample<compute_t>(),
+              PhiloxNormalTensorParam<scalar_t, compute_t, calc_index_t>(
+                  mu_ptr, sigma_ptr, calc));
+        });
       });
   return self;
 }

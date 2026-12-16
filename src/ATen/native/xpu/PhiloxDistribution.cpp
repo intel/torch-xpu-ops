@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/PhiloxDistributionKernels.h>
 
@@ -29,6 +31,14 @@ Tensor& _philox_normal_xpu_(
     double mean,
     double stddev) {
   return xpu::_philox_normal_xpu_(self, key, mean, stddev);
+}
+
+Tensor& _philox_normal_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& mean,
+    const Tensor& std) {
+  return xpu::_philox_normal_tensor_xpu_(self, key, mean, std);
 }
 
 Tensor& _philox_randint_xpu_(
