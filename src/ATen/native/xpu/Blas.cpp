@@ -8,15 +8,20 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/TensorOperators.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/Blas.h>
 #if defined(USE_ONEMKL_XPU)
 #include <ATen/native/xpu/mkl/BlasImpl.h>
-#elif AT_PER_OPERATOR_HEADERS
+#endif
+#ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_efficientzerotensor.h>
+#include <ATen/ops/bmm.h>
 #include <ATen/ops/dot_native.h>
+#include <ATen/ops/mm.h>
 #include <ATen/ops/vdot_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #endif

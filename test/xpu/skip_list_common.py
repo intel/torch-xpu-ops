@@ -31,7 +31,6 @@ skip_dict = {
     "dynamo/test_regional_inductor_xpu.py": None,
     "dynamo/test_streams_xpu.py": None,
     "dynamo/test_wrap_inductor_compiled_regions_xpu.py": None,
-    "export/test_export_opinfo_xpu.py": None,
     "profiler/test_cpp_thread_xpu.py": None,
     "profiler/test_profiler_use_cases.py": None,
     "profiler/test_profiler_xpu.py": (
@@ -118,8 +117,8 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
+    "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_fx_xpu.py": None,
     "test_linalg_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
@@ -201,7 +200,6 @@ skip_dict = {
         "test_scaled_addmm_cudagraph",
     },
     "test_schema_check_xpu.py": None,
-    "test_sort_and_select_xpu.py": None,
     "test_sparse_csr_xpu.py": None,
     "test_sparse_xpu.py": (
         # BMG hang (>10 min) taking down the xdist worker
@@ -265,7 +263,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/3326
         "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
     ),
-    "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
@@ -290,6 +287,7 @@ skip_dict = {
         # Order-dependent, not XPU-specific: https://github.com/intel/torch-xpu-ops/issues/5816
         "(test_non_strict_export_distribution_validation and not xpu)",
     ),
+    f"{PYTORCH_TEST_DIR}/export/test_export_opinfo.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_strict.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_training_ir_to_run_decomp.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_hop.py": None,
@@ -323,13 +321,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_invoke_subgraph.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_with_effects.py": None,
     f"{PYTORCH_TEST_DIR}/lazy/test_reuse_ir.py": None,
-    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": (
-        # CPU-only reference tests. Upstream only exercises the tight
-        # rtol=2e-5/atol=5e-6 tolerance when torch.cuda.is_tf32_supported() is
-        # False, so PyTorch CI (CUDA runners) never hits it.
-        "test_conv3d_vs_scipy_mode_same_cpu_float32",
-        "test_conv3d_vs_scipy_mode_valid_cpu_float32",
-    ),
+    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_dropout.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_embedding.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_init.py": None,
@@ -400,6 +392,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_flop_counter.py": None,
     f"{PYTORCH_TEST_DIR}/test_foreach.py": None,
     f"{PYTORCH_TEST_DIR}/test_functional_autograd_benchmark.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx.py": None,
     f"{PYTORCH_TEST_DIR}/test_gpu_trace.py": None,
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
@@ -429,10 +422,12 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_segment_reductions.py": None,
     f"{PYTORCH_TEST_DIR}/test_serialization.py": None,
     f"{PYTORCH_TEST_DIR}/test_shape_ops.py": None,
+    f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
+    f"{PYTORCH_TEST_DIR}/test_utils.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }

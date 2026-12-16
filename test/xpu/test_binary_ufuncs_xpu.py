@@ -12,9 +12,13 @@
 
 # Owner(s): ["module: intel"]
 
+import unittest
+
 import torch
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_methods_invocations import binary_ufuncs
 from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.opinfo.core import DecorateInfo
 
 try:
     from xpu_test_utils import XPUImportCtx
@@ -26,6 +30,32 @@ with XPUImportCtx(False):
         TestBinaryUfuncsDevice,
         TestChebyshevNanPropagationDevice,
     )
+
+
+# Strip upstream expectedFailure xfails for the 6 max/min elementwise ops fixed
+# in intel/torch-xpu-ops#5900 until the companion PyTorch PR removes them from
+# common_methods_invocations.py.
+_FIXED_TYPE_PROMOTION_OPS = {
+    ("clamp_max", ""),
+    ("clamp_min", ""),
+    ("max", "binary"),
+    ("maximum", ""),
+    ("min", "binary"),
+    ("minimum", ""),
+}
+for _op in binary_ufuncs:
+    if (_op.name, _op.variant_test_name) in _FIXED_TYPE_PROMOTION_OPS:
+        _op.decorators = tuple(
+            d
+            for d in _op.decorators
+            if not (
+                isinstance(d, DecorateInfo)
+                and d.cls_name == "TestBinaryUfuncsDevice"
+                and d.test_name == "test_type_promotion"
+                and d.device_type == "xpu"
+                and unittest.expectedFailure in d.decorators
+            )
+        )
 
 
 instantiate_device_type_tests(
