@@ -25,7 +25,7 @@ This directory holds single-tier component acceptance scopes (`ut.yml`, `e2e.yam
 
 1. **Zero pure-CPU leakage**: Only XPU/GPU classes (`*XPU`, `*Gpu*`) are selected; pure-CPU test files and `*CPU*` classes are excluded.
 2. **Hierarchical deduplication**: `driver` is the exact deduplicated union of `neo`, `igc`, and `l0`; `omix` is the exact deduplicated union of `driver`, `compiler`, `onemkl`, `oneccl`, and `pti`.
-3. **Contained in PyTorch `p0`**: Every UT case and E2E model across all 12 component acceptance scopes is included in `.ci/benchmarks/p0/`.
+3. **Contained in PyTorch `p0`**: Every E2E model and active UT selection across all 12 component acceptance scopes is included in `.ci/benchmarks/p0/` (modulo repository known-failure deselections and CPU-only class exclusions).
 
 ## How to Run
 
