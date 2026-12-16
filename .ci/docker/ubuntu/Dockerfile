@@ -1,5 +1,5 @@
 # Use explicit version for better reproducibility
-ARG UBUNTU_VERSION=24.04
+ARG UBUNTU_VERSION=26.04
 
 FROM ubuntu:${UBUNTU_VERSION} AS builder
 

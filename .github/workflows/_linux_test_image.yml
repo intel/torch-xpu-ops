@@ -14,24 +14,24 @@ on:
       driver:
         type: choice
         required: true
-        default: 'lts2'
-        description: 'Driver, lts2 (PVC, Ubuntu 24.04) or rolling (client GPU, Ubuntu 24.04/26.04)'
+        default: 'rolling'
+        description: 'Driver, rolling (client GPU, Ubuntu 24.04/26.04) or lts2 (PVC, Ubuntu 24.04)'
         options:
-          - lts2
           - rolling
+          - lts2
       ubuntu:
         type: choice
         required: true
-        default: '24.04'
-        description: 'Ubuntu version, 24.04 or 26.04'
+        default: '26.04'
+        description: 'Ubuntu version, 26.04 or 24.04'
         options:
-          - '24.04'
           - '26.04'
+          - '24.04'
       tag:
         type: string
-        required: true
-        default: 'intelgpu/ubuntu-24.04-lts2:2523.40'
-        description: 'Image tag'
+        required: false
+        default: ''
+        description: 'Extra image tag, e.g. intelgpu/ubuntu-24.04-lts2:2523.40 (always tagged intelgpu/ubuntu-<ubuntu>-<driver>:latest)'
       push_to_hub:
         type: boolean
         default: true
@@ -47,9 +47,10 @@ env:
   GH_TOKEN: ${{ github.token }}
   DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
   # Set default values for PR-triggered builds
-  WORKFLOW_DRIVER: ${{ github.event_name == 'workflow_dispatch' && inputs.driver || 'lts2' }}
-  WORKFLOW_UBUNTU: ${{ github.event_name == 'workflow_dispatch' && inputs.ubuntu || '24.04' }}
-  WORKFLOW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || 'intelgpu/ubuntu-24.04-lts2:2523.40' }}
+  WORKFLOW_DRIVER: ${{ github.event_name == 'workflow_dispatch' && inputs.driver || 'rolling' }}
+  WORKFLOW_UBUNTU: ${{ github.event_name == 'workflow_dispatch' && inputs.ubuntu || '26.04' }}
+  WORKFLOW_EXTRA_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+  WORKFLOW_TAG: ${{ format('intelgpu/ubuntu-{0}-{1}:latest', github.event_name == 'workflow_dispatch' && inputs.ubuntu || '26.04', github.event_name == 'workflow_dispatch' && inputs.driver || 'rolling') }}
   WORKFLOW_PUSH_TO_HUB: ${{ github.event_name == 'workflow_dispatch' && inputs.push_to_hub || false }}
 
 jobs:
@@ -95,7 +96,7 @@ jobs:
           push: ${{ env.WORKFLOW_PUSH_TO_HUB == 'true' }}
           tags: |
             ${{ env.WORKFLOW_TAG }}
-            ${{ env.WORKFLOW_TAG != 'intelgpu/ubuntu-24.04-lts2:2523.40' && format('intelgpu/ubuntu-{0}-{1}:latest', env.WORKFLOW_UBUNTU, env.WORKFLOW_DRIVER) || 'intelgpu/ubuntu-24.04-lts2:latest' }}
+            ${{ env.WORKFLOW_EXTRA_TAG }}
           build-args: |
             UBUNTU_VERSION=${{ env.WORKFLOW_UBUNTU }}
             XPU_DRIVER_TYPE=${{ env.WORKFLOW_DRIVER }}
