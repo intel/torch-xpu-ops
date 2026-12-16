@@ -877,12 +877,8 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       // Reduce vector width on small workloads to improve EU occupancy.
       if (vec_size > 2 && numel <= 11 * wave / 4) {
         vec_size = 2;
-      } else if constexpr (!std::is_same_v<arg0_t, at::BFloat16>) {
-        // Skip the width-4 cap for BF16 outputs. In BF16 elementwise kernels
-        // we observed load.ugm.d64 followed by shifts to unpack four values.
-        if (vec_size > 4 && numel <= 8 * wave) {
-          vec_size = 4;
-        }
+      } else if (vec_size > 4 && numel <= 8 * wave) {
+        vec_size = 4;
       }
     }
     launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
