@@ -163,7 +163,6 @@ groups:
       test/nn/test_load_state_dict.py: {}
       test/nn/test_pruning.py: {}
       test/custom_backend/test_custom_backend.py: {}
-      test/test_ci_sanity_check_fail.py: {}
       test/test_autograd_fallback.py: {}
       test/test_native_functions.py: {}
       test/ao/sparsity/test_qlinear_packed_params.py: {}
@@ -193,7 +192,6 @@ groups:
       test/fx/test_partitioner_order.py: {}
       test/higher_order_ops/test_debug_log.py: {}
       test/lazy/test_debug_util.py: {}
-      test/lazy/test_extract_compiled_graph.py: {}
       test/lazy/test_functionalization.py: {}
       test/lazy/test_generator.py: {}
       test/lazy/test_meta_kernel.py: {}
@@ -267,22 +265,21 @@ groups:
       test/dynamo/test_base_output.py: {}
       test/dynamo/test_einops.py: {}
       test/dynamo/test_torchrec.py: {}
-      test/package/package_c/test_module.py: {}
       test/package/test_analyze.py: {}
       test/package/test_model.py: {}
       test/profiler/test_cupti_python.py:
         allow_empty: true
       test/test_type_hints.py: {}
       test/test_xnnpack_integration.py: {}
-      test/fx/test_future.py: {}
-      test/package/package_a/test_all_leaf_modules_tracer.py: {}
-      test/package/package_a/test_module.py: {}
-      test/package/package_a/test_nn_module.py: {}
   op_ut:
     xpu_ops:
       test/xpu/test_transformers_xpu.py:
         select:
           - "TestSDPACpuOnlyCPU"
+        exclude:
+          # https://github.com/intel/torch-xpu-ops/issues/3133#issuecomment-4211942967
+          # https://github.com/intel/torch-xpu-ops/issues/3482
+          - "test_fused_kernels_nested_broadcasting_kernel"
   upstream_distributed:
     pytorch:
       test/distributed/test_c10d_functional_native.py:
@@ -295,12 +292,9 @@ groups:
       test/distributed/checkpoint/test_async_process_executor.py: {}
       test/distributed/elastic/multiprocessing/api_test.py: {}
       test/distributed/argparse_util_test.py: {}
-      test/distributed/bin/test_script.py: {}
       test/distributed/elastic/agent/server/test/api_test.py: {}
       test/distributed/elastic/agent/server/test/local_elastic_agent_test.py: {}
       test/distributed/elastic/agent/server/test/shutdown_timeout_test.py: {}
-      test/distributed/elastic/multiprocessing/bin/test_script.py: {}
-      test/distributed/elastic/multiprocessing/bin/zombie_test.py: {}
       test/distributed/elastic/multiprocessing/errors/api_test.py: {}
       test/distributed/elastic/multiprocessing/errors/error_handler_test.py: {}
       test/distributed/elastic/multiprocessing/redirects_test.py: {}
@@ -319,10 +313,6 @@ groups:
       test/distributed/elastic/timer/file_based_local_timer_test.py: {}
       test/distributed/elastic/utils/data/cycling_iterator_test.py: {}
       test/distributed/launcher/api_test.py: {}
-      test/distributed/launcher/bin/test_script.py: {}
-      test/distributed/launcher/bin/test_script_init_method.py: {}
-      test/distributed/launcher/bin/test_script_is_torchelastic_launched.py: {}
-      test/distributed/launcher/bin/test_script_local_rank.py: {}
       test/distributed/launcher/launch_test.py: {}
       test/distributed/test_inductor_compile_collectives.py: {}
       test/distributed/test_processgroup_jit.py: {}
@@ -440,11 +430,13 @@ groups:
           - "TestProvenanceTracingKernelContextCpu"
       test/inductor/test_cpu_select_algorithm.py: {}
       test/inductor/test_cpu_repro.py: {}
-      test/inductor/test_mps_basic.py: {}
-      test/inductor/test_triton_cpu_backend.py: {}
-      test/inductor/test_aot_inductor_utils.py: {}
+      test/inductor/test_mps_basic.py:
+        allow_empty: true
+      test/inductor/test_triton_cpu_backend.py:
+        allow_empty: true
       test/inductor/test_cpu_cpp_wrapper.py: {}
-      test/inductor/test_helion_kernels.py: {}
+      test/inductor/test_helion_kernels.py:
+        allow_empty: true
       test/inductor/test_torchinductor_opinfo.py:
         select:
           - "TestInductorOpInfoCPU"

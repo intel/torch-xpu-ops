@@ -6,9 +6,9 @@ Validates Intel oneAPI Math Kernel Library (oneMKL) GPU domains: DFT/FFT (`_fft_
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 11 files / ~3,423 cases | 19.2 min (0.32 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 10 files / ~2,204 cases | 17.6 min (0.29 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 20 inf + 15 trn = 70 tasks | 52.7 min (0.88 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 11 UT files + 70 E2E tasks | **71.8 min (1.20 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 UT files + 70 E2E tasks | **70.3 min (1.17 h)** |
 
 ## How to Test
 
@@ -42,23 +42,22 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `onemkl-dft-lapack-spblas` | 11 | 3,423 | 19.2 min |
+| `onemkl-dft-lapack-spblas` | 10 | 2,204 | 17.6 min |
 
 ### Included UT Files & Case Selectors
 
 | Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---|---:|
-| `onemkl-dft-lapack-spblas` | `pytorch` | `test/test_sparse_csr.py` | classes: `TestSparseCSRDeviceXPU`, `TestSparseCompressedDeviceXPU`; `-k "float32 or float16 or bfloat16"` | 1,268 |
-| `onemkl-dft-lapack-spblas` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`; `-k "fft or linalg_lu or solve_triangular or householder or vdot or dot"` | 147 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | full file | 311 |
+| `onemkl-dft-lapack-spblas` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`; `-k "fft or linalg_lu or solve_triangular or householder or (_dot_xpu and ..."` | 138 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | deselects `TestFFTXPU::test_cufft_plan_cache_xpu_float64` | 311 |
 | `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | classes: `TestSparseCSRDeviceXPU`, `TestSparseCompressedDeviceXPU`; `-k "float32 or float16 or bfloat16"` | 1,271 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 256 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or ..."` | 120 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_linalg.py` | full file | 10 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 10 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 233 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or ..."`; excludes `_compare_cpu_argsort_xpu_` | 120 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 8 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 111 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 1 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_linalg.py` | full file | 3 |
+| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 8 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 

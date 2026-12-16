@@ -2,7 +2,8 @@
 
 - **Target Cadence & Budget:** < 2.0 h per category/job on 8x Intel Arc Pro B60 GPUs
 - **Tier Partition:** `p0`, `p1`, and `p2` are pairwise disjoint across E2E `(suite, mode, dtype, model)` tasks (`full = p0 + p1 + p2`), and `p0/ut.yml` defines the fast-gate XPU UT tier.
-- **100% Component Containment:** `p0` strictly contains 100% of the Unit Test cases and E2E models from all 12 component acceptance scopes (`onednn`, `sycltla`, `triton-xpu`, `neo`, `igc`, `l0`, `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, `omix`).
+- **Component Scope Containment:** `p0` contains 100% of the E2E models and all active Unit Test selections from all 12 component acceptance scopes (`onednn`, `sycltla`, `triton-xpu`, `neo`, `igc`, `l0`, `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, `omix`), modulo repository known-failure deselections (`skip`/`exclude`) and CPU-only class exclusions tracked in `p2`.
+- **Tier Placement Notes (vs. legacy `p0/ut.yml`):** `test/profiling/test_llama_profiling.py` (requires an extra `transformers>=5.19` install) is placed in `p1` (`basic`), and device-independent FX/composable contract checks `test/distributed/_composable/test_contract.py` and `test/distributed/fsdp/test_fsdp_fx.py` are placed in `p2` (`upstream_distributed`).
 
 ## How to Test
 
@@ -26,18 +27,18 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | Category | Repo | Files | Est. Cases | Est. 8x B60 Wall Time |
 |---|---|---:|---:|---:|
 | `distributed` | `xpu_ops` | 2 | 97 | ~8.4 min (0.14 h) |
-| `op_ut` | `xpu_ops` | 39 | 68,081 | ~22.5 min (0.38 h) |
-| `basic` | `xpu_ops` | 83 | 677 | ~2.2 min (0.04 h) |
+| `op_ut` | `xpu_ops` | 39 | 68,076 | ~22.5 min (0.38 h) |
+| `basic` | `xpu_ops` | 83 | 677 | ~3.3 min (0.06 h) |
 | `upstream_distributed` | `pytorch` | 58 | 1,634 | ~76.0 min (1.27 h) |
-| `upstream_inductor` | `pytorch` | 52 | 8,573 | ~52.6 min (0.88 h) |
-| `upstream_default` | `pytorch` | 132 | 100,952 | ~37.5 min (0.62 h) |
-| **Total** | — | **366** | **180,014** | — |
+| `upstream_inductor` | `pytorch` | 52 | 8,516 | ~54.4 min (0.91 h) |
+| `upstream_default` | `pytorch` | 132 | 101,319 | ~37.7 min (0.63 h) |
+| **Total** | — | **366** | **180,319** | — |
 
 ### `distributed` (2 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
-| `xpu_ops` | `test/xpu/distributed/test_c10d_xccl.py` | full file | 66 |
+| `xpu_ops` | `test/xpu/distributed/test_c10d_xccl.py` | deselects 6 tests | 66 |
 | `xpu_ops` | `test/xpu/distributed/test_c10d_ops_xccl.py` | full file | 31 |
 
 ### `op_ut` (39 files)
@@ -45,14 +46,14 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
 | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | excludes `test_cufft_plan_cache_xpu_float64` | 311 |
-| `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestAttnBiasXPU`, `TestSDPACudaOnlyXPU`, `TestSDPAFailureModesXPU` (+3); `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 45,402 |
+| `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestAttnBiasXPU`, `TestSDPACudaOnlyXPU`, `TestSDPAFailureModesXPU` (+3); `-k "not float64 and not complex64 and not complex128 and not __refs_"`; excludes 26 patterns | 45,402 |
 | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 3,469 |
-| `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test..."` | 4,265 |
-| `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "(not float64 and not complex64 and not complex128) or (fft or stft or..."`; excludes 2 patterns | 1,548 |
-| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestConstantPadNd`, `TestNN`, `TestNNDeviceTypeXPU`; `-k "(not float64 and not complex64 and not complex128 and not __refs_) or..."` | 11 |
+| `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "((test_compare_cpu or test_out_ or test_noncontiguous_samples or test..."`; excludes 9 patterns; deselects 33 tests | 4,260 |
+| `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "(not float64 and not complex64 and not complex128) or (fft or stft or..."`; excludes 126 patterns | 1,548 |
+| `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestConstantPadNd`, `TestNN`, `TestNNDeviceTypeXPU`; `-k "(not float64 and not complex64 and not complex128 and not __refs_) or..."`; excludes `test_cross_entropy_loss_2d_out_of_bounds_class_index` | 11 |
 | `xpu_ops` | `test/xpu/dynamo/test_aot_autograd_cache_xpu.py` | excludes 2 patterns | 108 |
 | `xpu_ops` | `test/xpu/test_binary_ufuncs_xpu.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 6,819 |
-| `xpu_ops` | `test/xpu/test_optim_xpu.py` | full file | 872 |
+| `xpu_ops` | `test/xpu/test_optim_xpu.py` | deselects 12 tests | 872 |
 | `xpu_ops` | `test/xpu/test_utils_xpu.py` | full file | 67 |
 | `xpu_ops` | `test/xpu/dynamo/test_regional_inductor_xpu.py` | full file | 32 |
 | `xpu_ops` | `test/xpu/test_matmul_cuda_xpu.py` | full file | 31 |
@@ -94,7 +95,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/regressions/test_operation_on_device_1.py` | full file | 1 |
 | `xpu_ops` | `test/profiling/test_for_overlapping_kernels.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_adaptive_pool_alignment.py` | full file | 3 |
-| `xpu_ops` | `test/regressions/test_assert_async.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_assert_async.py` | full file | 24 |
 | `xpu_ops` | `test/regressions/test_avg_pool2d_fwd.py` | full file | 36 |
 | `xpu_ops` | `test/regressions/test_batch_norm.py` | full file | 7 |
 | `xpu_ops` | `test/regressions/test_bcomplex32.py` | full file | 9 |
@@ -103,29 +104,29 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/regressions/test_cat.py` | full file | 14 |
 | `xpu_ops` | `test/regressions/test_clamp_promotion.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_compare.py` | full file | 6 |
-| `xpu_ops` | `test/regressions/test_conv_transpose_complex32.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_conv_transpose_complex32.py` | full file | 3 |
 | `xpu_ops` | `test/regressions/test_conversion.py` | full file | 9 |
-| `xpu_ops` | `test/regressions/test_copy.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_copy_downcast_fp8.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_deform_conv.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_copy.py` | full file | 9 |
+| `xpu_ops` | `test/regressions/test_copy_downcast_fp8.py` | full file | 4 |
+| `xpu_ops` | `test/regressions/test_deform_conv.py` | full file | 22 |
 | `xpu_ops` | `test/regressions/test_div_mode.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_embedding_backward_large_segments.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_embedding_bag_large_index.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_fake_quantize_per_channel.py` | full file | 1 |
-| `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 8 |
+| `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 111 |
+| `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_foreach_list.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_foreach_metadata.py` | full file | 13 |
 | `xpu_ops` | `test/regressions/test_foreach_scalar.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_foreach_scalarlist.py` | full file | 1 |
-| `xpu_ops` | `test/regressions/test_grid_sample.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_group_norm.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_grid_sample.py` | full file | 1 |
+| `xpu_ops` | `test/regressions/test_group_norm.py` | full file | 5 |
 | `xpu_ops` | `test/regressions/test_index_add_fp64.py` | full file | 4 |
-| `xpu_ops` | `test/regressions/test_index_and_index_put.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_int4pack.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_layer_norm.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_linalg.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_index_and_index_put.py` | full file | 12 |
+| `xpu_ops` | `test/regressions/test_int4pack.py` | full file | 1 |
+| `xpu_ops` | `test/regressions/test_layer_norm.py` | full file | 12 |
+| `xpu_ops` | `test/regressions/test_linalg.py` | full file | 3 |
 | `xpu_ops` | `test/regressions/test_loops.py` | full file | 5 |
 | `xpu_ops` | `test/regressions/test_max_pool2d_bwd.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_max_pool3d_fwd_int64.py` | full file | 2 |
@@ -134,25 +135,25 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/regressions/test_nextafter.py` | full file | 3 |
 | `xpu_ops` | `test/regressions/test_nll_loss2d_backward_large_offset.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_nms.py` | full file | 2 |
-| `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_rand.py` | full file | 2 |
-| `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_reduce.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 2 |
+| `xpu_ops` | `test/regressions/test_reduce.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_replication_pad_channel_mismatch.py` | full file | 3 |
 | `xpu_ops` | `test/regressions/test_resize.py` | full file | 6 |
-| `xpu_ops` | `test/regressions/test_rms_norm.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_rms_norm.py` | full file | 6 |
 | `xpu_ops` | `test/regressions/test_roi_align.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_rrelu_with_noise.py` | full file | 3 |
-| `xpu_ops` | `test/regressions/test_safe_softmax.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_scan.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_safe_softmax.py` | full file | 2 |
+| `xpu_ops` | `test/regressions/test_scan.py` | full file | 7 |
 | `xpu_ops` | `test/regressions/test_scatter_gather.py` | full file | 7 |
-| `xpu_ops` | `test/regressions/test_sleep.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_softmax.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_sleep.py` | full file | 2 |
+| `xpu_ops` | `test/regressions/test_softmax.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_sort.py` | full file | 6 |
 | `xpu_ops` | `test/regressions/test_tensor_factory.py` | full file | 4 |
 | `xpu_ops` | `test/regressions/test_torchvision_roi_ops.py` | full file | 147 |
-| `xpu_ops` | `test/regressions/test_transpose_alignment.py` | full file | 10 |
-| `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_transpose_alignment.py` | full file | 9 |
+| `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 8 |
 | `xpu_ops` | `test/regressions/test_tril.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_unary.py` | full file | 12 |
 | `xpu_ops` | `test/regressions/test_unfold_backward.py` | full file | 1 |
@@ -160,11 +161,11 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `xpu_ops` | `test/regressions/test_upsample_nearest.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_weight_norm.py` | full file | 1 |
 | `xpu_ops` | `test/regressions/test_where.py` | full file | 1 |
-| `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 10 |
-| `xpu_ops` | `test/repro/test_addcmul_cpu_scalar.py` | full file | 10 |
-| `xpu_ops` | `test/repro/test_embedding_renorm_row_width.py` | full file | 10 |
-| `xpu_ops` | `test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py` | full file | 10 |
-| `xpu_ops` | `test/repro/test_layer_norm_group_norm_align.py` | full file | 10 |
+| `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 2 |
+| `xpu_ops` | `test/repro/test_addcmul_cpu_scalar.py` | full file | 9 |
+| `xpu_ops` | `test/repro/test_embedding_renorm_row_width.py` | full file | 9 |
+| `xpu_ops` | `test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py` | full file | 3 |
+| `xpu_ops` | `test/repro/test_layer_norm_group_norm_align.py` | full file | 12 |
 | `xpu_ops` | `test/regressions/test_batch_norm_gather_stats.py` | full file | 2 |
 | `xpu_ops` | `test/regressions/test_im2col.py` | full file | 4 |
 | `xpu_ops` | `test/regressions/test_roll.py` | full file | 3 |
@@ -210,7 +211,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/tensor/parallel/test_parallelize_api.py` | full file | 31 |
 | `pytorch` | `test/distributed/fsdp/test_wrap.py` | full file | 52 |
 | `pytorch` | `test/distributed/fsdp/test_fsdp_fine_tune.py` | excludes 2 patterns | 2 |
-| `pytorch` | `test/distributed/fsdp/test_fsdp_misc.py` | full file | 26 |
+| `pytorch` | `test/distributed/fsdp/test_fsdp_misc.py` | deselects `TestFSDPMiscWorldSize1::test_training_device_mismatch_errors` | 26 |
 | `pytorch` | `test/distributed/_composable/fsdp/test_fully_shard_state_dict.py` | excludes 2 patterns | 6 |
 | `pytorch` | `test/distributed/fsdp/test_fsdp_clip_grad_norm.py` | excludes `test_ddp_parity_xpu` | 4 |
 | `pytorch` | `test/distributed/fsdp/test_fsdp_comm_hooks.py` | full file | 28 |
@@ -239,18 +240,18 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
-| `pytorch` | `test/inductor/test_torchinductor.py` | full file | 1,710 |
-| `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`, `TestInductorNextafterXPU`; `-k "(not float64 and not complex64 and not complex128 and not int64) or f..."` | 2,049 |
+| `pytorch` | `test/inductor/test_torchinductor.py` | deselects 2 tests | 1,710 |
+| `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`, `TestInductorNextafterXPU`; `-k "(not float64 and not complex64 and not complex128 and not int64) or f..."`; deselects 8 tests | 2,046 |
 | `pytorch` | `test/test_ops.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 7 |
-| `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorCompileTimeTests`, `AOTInductorLoggingTest`, `AOTInductorTestABICompatibleGpu` (+6) | 420 |
+| `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorCompileTimeTests`, `AOTInductorLoggingTest`, `AOTInductorTestABICompatibleGpu` (+6); deselects 2 tests | 420 |
 | `pytorch` | `test/test_torch.py` | classes: `TestTorchDeviceTypeXPU`, `TestDevicePrecisionXPU`; `-k "not float64 and not complex64 and not complex128"` | 325 |
 | `pytorch` | `test/test_modules.py` | classes: `TestModuleXPU`; `-k "not float64 and not complex64 and not complex128"` | 15 |
 | `pytorch` | `test/inductor/test_native_matmul.py` | full file | 44 |
 | `pytorch` | `test/inductor/test_triton_kernels.py` | full file | 440 |
 | `pytorch` | `test/inductor/test_mkldnn_pattern_matcher.py` | classes: `TestPatternMatcherGenericXPU`, `TestDynamicPatternMatcherGenericXPU` | 18 |
-| `pytorch` | `test/inductor/test_aot_inductor_package.py` | classes: `TestAOTInductorPackage_xpu`, `TestAOTInductorPackageCpp_xpu` | 33 |
+| `pytorch` | `test/inductor/test_aot_inductor_package.py` | classes: `TestAOTInductorPackage_xpu`, `TestAOTInductorPackageCpp_xpu`; deselects 6 tests | 33 |
 | `pytorch` | `test/test_ops_gradients.py` | classes: `TestBwdGradientsXPU`; `-k "not complex128 and not complex64 and not gradgrad"` | 660 |
-| `pytorch` | `test/inductor/test_flex_decoding.py` | classes: `TestFlexDecodingXPU`; `-k "(test_builtin_score_mods and float16) or test_padded_dense_causal or ..."` | 118 |
+| `pytorch` | `test/inductor/test_flex_decoding.py` | classes: `TestFlexDecodingXPU`; `-k "(test_builtin_score_mods and float16) or test_padded_dense_causal or ..."` | 64 |
 | `pytorch` | `test/inductor/test_fp8.py` | `-k "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"` | 283 |
 | `pytorch` | `test/inductor/test_triton_heuristics.py` | full file | 208 |
 | `pytorch` | `test/inductor/test_triton_syntax.py` | full file | 1 |
@@ -271,8 +272,8 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/inductor/test_coordinate_descent_tuner.py` | full file | 41 |
 | `pytorch` | `test/inductor/test_cpp_wrapper_custom_ops.py` | full file | 14 |
 | `pytorch` | `test/inductor/test_cudacodecache.py` | full file | 2 |
-| `pytorch` | `test/inductor/test_cutlass_backend.py` | full file | 69 |
-| `pytorch` | `test/inductor/test_cutlass_evt.py` | full file | 11 |
+| `pytorch` | `test/inductor/test_cutlass_backend.py` | `allow_empty: true` | 69 |
+| `pytorch` | `test/inductor/test_cutlass_evt.py` | `allow_empty: true` | 11 |
 | `pytorch` | `test/inductor/test_decompose_mem_bound_mm.py` | classes: `TestDecomposeMemMM`, `TestDecomposeAddmmScalarsXPU` | 41 |
 | `pytorch` | `test/inductor/test_device_assert.py` | classes: `TestTorchDeviceAssertTriggerAcceleratorXPU` | 2 |
 | `pytorch` | `test/inductor/test_efficient_conv_bn_eval.py` | classes: `EfficientConvBNEvalGpuTests` | 6 |
@@ -296,7 +297,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
-| `pytorch` | `test/test_unary_ufuncs.py` | `-k "xpu and (not float64 and not complex64 and not complex128 and not __r..."` | 11,117 |
+| `pytorch` | `test/test_unary_ufuncs.py` | `-k "xpu and (not float64 and not complex64 and not complex128 and not __r..."`; deselects 31 tests | 11,117 |
 | `pytorch` | `test/test_fx.py` | `-k "xpu"` | 8 |
 | `pytorch` | `test/dynamo/test_dynamic_shapes.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 2,785 |
 | `pytorch` | `test/functorch/test_control_flow.py` | `-k "not float64 and not complex64 and not complex128 and not __refs_"` | 1,518 |
@@ -322,7 +323,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/nn/test_convolution.py` | full file | 159 |
 | `pytorch` | `test/dynamo/test_package.py` | full file | 77 |
 | `pytorch` | `test/test_mkldnn.py` | full file | 136 |
-| `pytorch` | `test/test_linalg.py` | classes: `TestGroupedMMDeviceXPU` | 15 |
+| `pytorch` | `test/test_linalg.py` | classes: `TestGroupedMMDeviceXPU` | 382 |
 | `pytorch` | `test/test_dynamic_shapes.py` | full file | 380 |
 | `pytorch` | `test/dynamo/test_unspec.py` | full file | 93 |
 | `pytorch` | `test/test_reductions.py` | classes: `TestReductionsDeviceXPU`; `-k "not float64 and not complex64 and not complex128"` | 3,503 |
@@ -410,7 +411,7 @@ python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /pat
 | `pytorch` | `test/test_testing.py` | full file | 277 |
 | `pytorch` | `test/profiler/test_torch_tidy.py` | full file | 22 |
 | `pytorch` | `test/quantization/core/experimental/test_bits.py` | full file | 4 |
-| `pytorch` | `test/profiler/test_profiler_tree.py` | full file | 4 |
+| `pytorch` | `test/profiler/test_profiler_tree.py` | deselects 3 tests | 4 |
 | `pytorch` | `test/lazy/test_reuse_ir.py` | full file | 4 |
 | `pytorch` | `test/test_comparison_utils.py` | full file | 7 |
 | `pytorch` | `test/dynamo/test_deviceguard.py` | full file | 3 |

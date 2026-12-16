@@ -25,18 +25,18 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | Category | Repo | Files | Est. Cases | Est. 8x B60 Wall Time |
 |---|---|---:|---:|---:|
 | `op_ut` | `xpu_ops` | 1 | 9 | ~0.0 min (0.00 h) |
-| `upstream_distributed` | `pytorch` | 89 | 991 | ~33.1 min (0.55 h) |
-| `upstream_inductor` | `pytorch` | 21 | 932 | ~4.5 min (0.08 h) |
-| `upstream_default` | `pytorch` | 238 | 6,165 | ~9.8 min (0.16 h) |
-| **Total** | — | **349** | **8,097** | — |
+| `upstream_distributed` | `pytorch` | 82 | 1,049 | ~34.8 min (0.58 h) |
+| `upstream_inductor` | `pytorch` | 20 | 932 | ~4.5 min (0.08 h) |
+| `upstream_default` | `pytorch` | 231 | 6,192 | ~9.9 min (0.17 h) |
+| **Total** | — | **334** | **8,182** | — |
 
 ### `op_ut` (1 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
-| `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACpuOnlyCPU` | 9 |
+| `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACpuOnlyCPU`; excludes `test_fused_kernels_nested_broadcasting_kernel` | 9 |
 
-### `upstream_distributed` (89 files)
+### `upstream_distributed` (82 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -44,14 +44,11 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/launcher/test_run.py` | full file | 26 |
 | `pytorch` | `test/distributed/pipelining/test_microbatch.py` | classes: `MicrobatchTestsDevicesCPU` | 4 |
 | `pytorch` | `test/distributed/checkpoint/test_async_process_executor.py` | full file | 10 |
-| `pytorch` | `test/distributed/elastic/multiprocessing/api_test.py` | full file | 7 |
+| `pytorch` | `test/distributed/elastic/multiprocessing/api_test.py` | full file | 36 |
 | `pytorch` | `test/distributed/argparse_util_test.py` | full file | 14 |
-| `pytorch` | `test/distributed/bin/test_script.py` | full file | 0 |
 | `pytorch` | `test/distributed/elastic/agent/server/test/api_test.py` | full file | 39 |
 | `pytorch` | `test/distributed/elastic/agent/server/test/local_elastic_agent_test.py` | full file | 83 |
 | `pytorch` | `test/distributed/elastic/agent/server/test/shutdown_timeout_test.py` | full file | 12 |
-| `pytorch` | `test/distributed/elastic/multiprocessing/bin/test_script.py` | full file | 0 |
-| `pytorch` | `test/distributed/elastic/multiprocessing/bin/zombie_test.py` | full file | 0 |
 | `pytorch` | `test/distributed/elastic/multiprocessing/errors/api_test.py` | full file | 24 |
 | `pytorch` | `test/distributed/elastic/multiprocessing/errors/error_handler_test.py` | full file | 11 |
 | `pytorch` | `test/distributed/elastic/multiprocessing/redirects_test.py` | full file | 6 |
@@ -67,13 +64,9 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/elastic/rendezvous/static_rendezvous_test.py` | full file | 6 |
 | `pytorch` | `test/distributed/elastic/rendezvous/utils_test.py` | full file | 26 |
 | `pytorch` | `test/distributed/elastic/test_control_plane.py` | full file | 13 |
-| `pytorch` | `test/distributed/elastic/timer/file_based_local_timer_test.py` | full file | 0 |
+| `pytorch` | `test/distributed/elastic/timer/file_based_local_timer_test.py` | full file | 15 |
 | `pytorch` | `test/distributed/elastic/utils/data/cycling_iterator_test.py` | full file | 2 |
 | `pytorch` | `test/distributed/launcher/api_test.py` | full file | 13 |
-| `pytorch` | `test/distributed/launcher/bin/test_script.py` | full file | 0 |
-| `pytorch` | `test/distributed/launcher/bin/test_script_init_method.py` | full file | 0 |
-| `pytorch` | `test/distributed/launcher/bin/test_script_is_torchelastic_launched.py` | full file | 0 |
-| `pytorch` | `test/distributed/launcher/bin/test_script_local_rank.py` | full file | 0 |
 | `pytorch` | `test/distributed/launcher/launch_test.py` | full file | 2 |
 | `pytorch` | `test/distributed/test_inductor_compile_collectives.py` | full file | 5 |
 | `pytorch` | `test/distributed/test_processgroup_jit.py` | full file | 1 |
@@ -85,7 +78,7 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/elastic/utils/distributed_test.py` | full file | 9 |
 | `pytorch` | `test/distributed/checkpoint/test_pg_transport.py` | classes: `PgTransportCPU` | 3 |
 | `pytorch` | `test/distributed/checkpoint/test_planner.py` | full file | 23 |
-| `pytorch` | `test/distributed/elastic/timer/local_timer_test.py` | full file | 0 |
+| `pytorch` | `test/distributed/elastic/timer/local_timer_test.py` | full file | 14 |
 | `pytorch` | `test/distributed/test_c10d_hooks.py` | full file | 6 |
 | `pytorch` | `test/distributed/pipelining/test_pipe.py` | full file | 2 |
 | `pytorch` | `test/distributed/_composable/fsdp/test_fully_shard_comm.py` | classes: `TestFullyShardChunkCatMixedDtypeCPU`, `TestFullyShardCustomAllocationCPU`, `TestFullyShardDefaultAllGatherOutputFnCPU` (+2) | 12 |
@@ -130,7 +123,7 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/distributed/test_c10d_nccl.py` | full file | 210 |
 | `pytorch` | `test/distributed/test_c10d_ops_nccl.py` | full file | 32 |
 
-### `upstream_inductor` (21 files)
+### `upstream_inductor` (20 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -146,17 +139,16 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/inductor/test_provenance_tracing.py` | classes: `TestProvenanceTracingKernelContextCpu` | 17 |
 | `pytorch` | `test/inductor/test_cpu_select_algorithm.py` | full file | 65 |
 | `pytorch` | `test/inductor/test_cpu_repro.py` | full file | 316 |
-| `pytorch` | `test/inductor/test_mps_basic.py` | full file | 58 |
-| `pytorch` | `test/inductor/test_triton_cpu_backend.py` | full file | 0 |
-| `pytorch` | `test/inductor/test_aot_inductor_utils.py` | full file | 0 |
+| `pytorch` | `test/inductor/test_mps_basic.py` | `allow_empty: true` | 58 |
+| `pytorch` | `test/inductor/test_triton_cpu_backend.py` | `allow_empty: true` | 0 |
 | `pytorch` | `test/inductor/test_cpu_cpp_wrapper.py` | full file | 3 |
-| `pytorch` | `test/inductor/test_helion_kernels.py` | full file | 2 |
+| `pytorch` | `test/inductor/test_helion_kernels.py` | `allow_empty: true` | 2 |
 | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoCPU` | 1 |
 | `pytorch` | `test/inductor/test_mkldnn_pattern_matcher.py` | classes: `TestPatternMatcherGenericCPU`, `TestDynamicPatternMatcherGenericCPU` | 14 |
 | `pytorch` | `test/inductor/test_aot_inductor_arrayref.py` | full file | 8 |
 | `pytorch` | `test/inductor/test_timm_emulate_precision_casts.py` | full file | 2 |
 
-### `upstream_default` (238 files)
+### `upstream_default` (231 files)
 
 | Repo | Test File | Selected Classes / Filter | Est. Cases |
 |---|---|---|---:|
@@ -181,10 +173,10 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/dynamo/test_complex.py` | full file | 19 |
 | `pytorch` | `test/dynamo/test_comptime.py` | full file | 13 |
 | `pytorch` | `test/nn/test_pooling.py` | classes: `TestAvgPoolDeviceCPU`, `TestPoolingNNDeviceCPU` | 76 |
-| `pytorch` | `test/export/test_unflatten_training_ir.py` | full file | 0 |
+| `pytorch` | `test/export/test_unflatten_training_ir.py` | full file | 12 |
 | `pytorch` | `test/dynamo/test_install_free_tensors.py` | full file | 25 |
 | `pytorch` | `test/test_datapipe.py` | full file | 92 |
-| `pytorch` | `test/dynamo/test_inline_and_install.py` | full file | 0 |
+| `pytorch` | `test/dynamo/test_inline_and_install.py` | full file | 12 |
 | `pytorch` | `test/fx/test_lazy_graph_module.py` | full file | 16 |
 | `pytorch` | `test/lazy/test_step_closures.py` | full file | 4 |
 | `pytorch` | `test/dynamo/test_exc.py` | full file | 30 |
@@ -213,7 +205,7 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/functorch/test_codegen_debug_assert.py` | full file | 3 |
 | `pytorch` | `test/functorch/test_codegen_mutation_epilogue.py` | full file | 6 |
 | `pytorch` | `test/functorch/test_codegen_output_alias.py` | full file | 20 |
-| `pytorch` | `test/test_logging.py` | full file | 9 |
+| `pytorch` | `test/test_logging.py` | full file | 10 |
 | `pytorch` | `test/test_openmp.py` | full file | 2 |
 | `pytorch` | `test/nn/test_embedding.py` | classes: `TestEmbeddingNNDeviceTypeCPU` | 32 |
 | `pytorch` | `test/dynamo/test_base_hop.py` | full file | 11 |
@@ -292,7 +284,6 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/nn/test_load_state_dict.py` | full file | 14 |
 | `pytorch` | `test/nn/test_pruning.py` | full file | 34 |
 | `pytorch` | `test/custom_backend/test_custom_backend.py` | full file | 2 |
-| `pytorch` | `test/test_ci_sanity_check_fail.py` | full file | 2 |
 | `pytorch` | `test/test_autograd_fallback.py` | full file | 14 |
 | `pytorch` | `test/test_native_functions.py` | full file | 11 |
 | `pytorch` | `test/ao/sparsity/test_qlinear_packed_params.py` | full file | 3 |
@@ -316,13 +307,12 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/functorch/test_rearrange.py` | full file | 12 |
 | `pytorch` | `test/fx/test_dynamism.py` | full file | 5 |
 | `pytorch` | `test/fx/test_fx_node_hook.py` | full file | 1 |
-| `pytorch` | `test/fx/test_fx_split_node_finder.py` | full file | 0 |
+| `pytorch` | `test/fx/test_fx_split_node_finder.py` | full file | 4 |
 | `pytorch` | `test/fx/test_fx_xform_observer.py` | full file | 4 |
 | `pytorch` | `test/fx/test_net_min_base.py` | full file | 7 |
 | `pytorch` | `test/fx/test_partitioner_order.py` | full file | 2 |
 | `pytorch` | `test/higher_order_ops/test_debug_log.py` | full file | 5 |
 | `pytorch` | `test/lazy/test_debug_util.py` | full file | 1 |
-| `pytorch` | `test/lazy/test_extract_compiled_graph.py` | full file | 0 |
 | `pytorch` | `test/lazy/test_functionalization.py` | full file | 2 |
 | `pytorch` | `test/lazy/test_generator.py` | full file | 2 |
 | `pytorch` | `test/lazy/test_meta_kernel.py` | full file | 3 |
@@ -376,9 +366,9 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/custom_operator/test_custom_ops.py` | full file | 11 |
 | `pytorch` | `test/test_bundled_images.py` | full file | 1 |
 | `pytorch` | `test/dynamo/test_nb_int.py` | full file | 32 |
-| `pytorch` | `test/nn/attention/test_fa3.py` | full file | 13 |
-| `pytorch` | `test/profiler/test_cupti_pm_sampling.py` | full file | 15 |
-| `pytorch` | `test/python_native/test_cutedsl_smoketest.py` | full file | 7 |
+| `pytorch` | `test/nn/attention/test_fa3.py` | `allow_empty: true` | 13 |
+| `pytorch` | `test/profiler/test_cupti_pm_sampling.py` | `allow_empty: true` | 15 |
+| `pytorch` | `test/python_native/test_cutedsl_smoketest.py` | `allow_empty: true` | 7 |
 | `pytorch` | `test/quantization/core/experimental/test_adaround_eager.py` | full file | 2 |
 | `pytorch` | `test/quantization/core/experimental/test_linear.py` | full file | 2 |
 | `pytorch` | `test/quantization/core/experimental/test_nonuniform_observer.py` | full file | 6 |
@@ -388,16 +378,11 @@ python .ci/benchmarks/run_scope.py --test-scope p2 --dry-run --pytorch-root /pat
 | `pytorch` | `test/dynamo/test_base_output.py` | full file | 6 |
 | `pytorch` | `test/dynamo/test_einops.py` | full file | 6 |
 | `pytorch` | `test/dynamo/test_torchrec.py` | full file | 3 |
-| `pytorch` | `test/package/package_c/test_module.py` | full file | 0 |
 | `pytorch` | `test/package/test_analyze.py` | full file | 1 |
 | `pytorch` | `test/package/test_model.py` | full file | 2 |
-| `pytorch` | `test/profiler/test_cupti_python.py` | full file | 9 |
+| `pytorch` | `test/profiler/test_cupti_python.py` | `allow_empty: true` | 9 |
 | `pytorch` | `test/test_type_hints.py` | full file | 1 |
 | `pytorch` | `test/test_xnnpack_integration.py` | full file | 4 |
-| `pytorch` | `test/fx/test_future.py` | full file | 0 |
-| `pytorch` | `test/package/package_a/test_all_leaf_modules_tracer.py` | full file | 0 |
-| `pytorch` | `test/package/package_a/test_module.py` | full file | 0 |
-| `pytorch` | `test/package/package_a/test_nn_module.py` | full file | 0 |
 
 ## E2E Benchmark Scope (`e2e.yaml`)
 

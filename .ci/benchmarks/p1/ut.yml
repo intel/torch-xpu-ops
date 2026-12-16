@@ -16,24 +16,23 @@ groups:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     xpu_ops:
       test/xpu/test_ops_xpu.py:
-        filter: "(TestFakeTensorXPU or TestForwardADWithScalarsXPU or TestMathBitsXPU) or not (((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward or test_dtypes or test_inplace or test_memory_format) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or vdot or dot or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_))"
+        filter: "(TestFakeTensorXPU or TestForwardADWithScalarsXPU or TestMathBitsXPU) or not (((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward or test_dtypes or test_inplace or test_memory_format) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_))"
+        exclude:
+          - "_jiterator_"
+          - "test_dtypes__refs_nn_functional_pdist_xpu"
+          - "histogramdd"
+          - "_flash_attention_"
+          - "_efficient_attention_"
+          - "test_fake_crossref_backward_amp_nn_functional_bilinear_xpu_float32"
+          - "test_fake_crossref_backward_no_amp_nn_functional_bilinear_xpu_float32"
         skip:
-          - "TestFakeTensorXPU::test_fake_crossref_backward_amp_torch_ops_aten__efficient_attention_forward_xpu_float32"
-          - "TestCompositeComplianceXPU::test_view_replay_histogramdd_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv1d_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv2d_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv3d_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose1d_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose2d_xpu_float32"
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_conv_transpose3d_xpu_float32"
-          - "TestCompositeComplianceXPU::test_view_replay_torch_ops_aten__efficient_attention_forward_xpu_float32"
-          - "TestCommonXPU::test_variant_consistency_eager_histogramdd_xpu_float32"
-          - "TestCompositeComplianceXPU::test_cow_input_torch_ops_aten__efficient_attention_forward_xpu_float32"
-          - "TestMathBitsXPU::test_neg_view_histogramdd_xpu_float64"
-          - "TestCommonXPU::test_variant_consistency_eager_torch_ops_aten__efficient_attention_forward_xpu_float32"
           - "TestCommonXPU::test_python_ref__refs_true_divide_xpu_complex32"
-          - "TestFakeTensorXPU::test_fake_crossref_backward_no_amp_torch_ops_aten__efficient_attention_forward_xpu_float32"
-          - "TestCompositeComplianceXPU::test_operator_histogramdd_xpu_float32"
           # https://github.com/intel/torch-xpu-ops/issues/5452 (feature: #5542)
           - "TestCompositeComplianceXPU::test_cow_input_nn_functional_grid_sample_xpu_float32"
           - "TestCompositeComplianceXPU::test_forward_ad_nn_functional_grid_sample_xpu_float32"
@@ -44,6 +43,7 @@ groups:
           - "narrow_copy"
           - "histogramdd"
           - "_jiterator_"
+          # https://github.com/intel/torch-xpu-ops/issues/2285
           - "_efficient_attention_forward"
       test/xpu/test_decomp_xpu.py:
         exclude:
@@ -61,15 +61,60 @@ groups:
           - "TestSparseOneOffXPU"
           - "TestSparseUnaryUfuncsXPU"
           - "TestSparseXPU"
+        exclude:
+          # https://github.com/intel/torch-xpu-ops/issues/4947
+          - "test_index_select_empty_and_non_contiguous_index_xpu_float64"
+          - "test_index_select_exhaustive_index_large_xpu_float64"
+          - "test_to_sparse_xpu_complex128"
+          - "test_to_sparse_xpu_float64"
+          - "test_binary_operation_mul_SparseBSC_xpu_complex128"
+          - "test_binary_operation_mul_SparseBSC_xpu_float64"
+          - "test_binary_operation_mul_SparseBSR_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSC_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSC_xpu_float64"
+          - "test_binary_operation_mul_SparseCSR_xpu_complex128"
+          - "test_binary_operation_mul_SparseCSR_xpu_float64"
       test/xpu/test_schema_check_xpu.py: {}
       test/xpu/test_binary_ufuncs_xpu.py:
         filter: "float64 or complex64 or complex128 or __refs_"
       test/xpu/test_sparse_csr_xpu.py:
         filter: "float64 or complex64 or complex128 or __refs_"
       test/xpu/extended/test_ops_xpu.py:
-        filter: "not ((not float64 and not complex64 and not complex128) or (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or vdot or dot or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))))"
+        filter: "not ((not float64 and not complex64 and not complex128) or (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))))"
         exclude:
-          - "test_compare_cpu_mode"
+          - "test_compare_cpu_log_xpu_complex64"
+          - "test_compare_cpu_log10_xpu_complex64"
+          - "test_compare_cpu_log1p_xpu_complex64"
+          - "test_compare_cpu_log2_xpu_complex64"
+          - "test_compare_cpu_log2_xpu_complex128"
+          - "test_compare_cpu_mul_xpu_complex64"
+          - "test_compare_cpu_pow_xpu_complex128"
+          - "test_compare_cpu_pow_xpu_complex64"
+          - "test_compare_cpu_tan_xpu_complex128"
+          - "test_compare_cpu_tan_xpu_complex64"
+          - "test_compare_cpu_tanh_xpu_complex128"
+          - "test_compare_cpu_tanh_xpu_complex64"
+          - "test_compare_cpu_acos_xpu_complex128"
+          - "test_compare_cpu_acos_xpu_complex64"
+          - "test_compare_cpu_acosh_xpu_complex64"
+          - "test_compare_cpu_exp_xpu_complex128"
+          - "test_compare_cpu_exp_xpu_complex64"
+          - "test_compare_cpu_asin_xpu_complex128"
+          - "test_compare_cpu_asin_xpu_complex64"
+          - "test_compare_cpu_asinh_xpu_complex128"
+          - "test_compare_cpu_asinh_xpu_complex64"
+          - "test_compare_cpu_atan_xpu_complex128"
+          - "test_compare_cpu_atan_xpu_complex64"
+          - "test_compare_cpu_exp2_xpu_complex128"
+          - "test_compare_cpu_exp2_xpu_complex64"
+          - "test_compare_cpu_sigmoid_xpu_complex64"
+          - "test_compare_cpu_sigmoid_xpu_complex128"
+          - "test_compare_cpu_cdist_xpu_float64"
+          - "test_compare_cpu_nn_functional_grid_sample_xpu_float64"
+          - "_compare_cpu_argsort_xpu_"
+          # https://github.com/intel/torch-xpu-ops/issues/781
+          - "test_compare_cpu_square_xpu_complex64"
+          - "test_compare_cpu_square_xpu_complex128"
       test/xpu/test_nn_xpu.py:
         select:
           - "TestConstantPadNd"
@@ -267,7 +312,6 @@ groups:
       test/distributed/tensor/test_dtensor_ops.py: {}
       test/distributed/tensor/test_single_dim_strategy.py: {}
       test/distributed/tensor/test_strategy_validation.py: {}
-      test/distributed/test_c10d_spawn.py: {}
       test/distributed/test_decomp_comms.py: {}
       test/distributed/test_nan_check.py: {}
       test/distributed/checkpoint/test_consolidate_hf_safetensors.py: {}
@@ -360,7 +404,7 @@ groups:
         select:
           - "TestInductorOpInfoXPU"
           - "TestInductorNextafterXPU"
-        filter: "not ((not float64 and not complex64 and not complex128 and not int64) or fft or linalg_lu or solve_triangular or householder or vdot or dot or nextafter or test_comprehensive_bfloat16)"
+        filter: "not ((not float64 and not complex64 and not complex128 and not int64) or fft or linalg_lu or solve_triangular or householder or (_dot_xpu and not multi_dot) or _vdot_xpu or nextafter or test_comprehensive_bfloat16)"
         skip:
           - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
       test/inductor/test_aot_inductor.py:

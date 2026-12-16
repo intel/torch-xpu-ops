@@ -1,15 +1,15 @@
 # XPU Test Scopes (UT & E2E)
 
-This directory defines named **Unit Test (`ut.yml`)** and **E2E Benchmark (`e2e.yaml`)** scopes for Intel XPU CI and component acceptance qualification, together with the unified launcher (`run_scope.py`) and scope report generator (`scope_report.py`).
+This directory defines named **Unit Test (`ut.yml`)** and **E2E Benchmark (`e2e.yaml`)** scopes for Intel XPU CI and component acceptance qualification, together with the unified launcher ([run_scope.py](run_scope.py)), shared scope definitions ([scope_defs.py](scope_defs.py)), and scope report generator ([scope_report.py](scope_report.py)).
 
 ## Scope Layout
 
 - **PyTorch XPU CI Priority Tiers (`p0/`, `p1/`, `p2/`)**:
-  - `p0`: Fast regression gate (`< 2.0h` per UT category and `< 2.0h` per E2E job on 8x Intel Arc Pro B60 GPUs), containing primary PyTorch XPU tests, HUD parity E2E models (`inference: bfloat16`, `training: amp_fp16`), and the full union of all 12 component acceptance scopes.
+  - `p0`: Fast regression gate (`< 2.0h` per UT category and `< 2.0h` per E2E job on 8x Intel Arc Pro B60 GPUs), containing primary PyTorch XPU tests, HUD parity E2E models (`inference: bfloat16`, `training: amp_fp16`), and the union of all 12 component acceptance scopes (modulo repository known-failure deselections and CPU-only class exclusions).
   - `p1`: Nightly coverage (`< 12.0h` per UT category on 8x B60 GPUs), extending `p0` models across the remaining 4 precisions per mode and covering all remaining XPU and core GPU UT suites.
   - `p2`: Weekly broad coverage (`full = p0 + p1 + p2`), covering legacy/extended E2E models across all 5 precisions and isolating generic/host/pure-CPU UT suites.
 - **Component Acceptance Scopes (`acceptance/<component>/`)**:
-  - Single-tier UT + E2E scopes (`<= 6.0h` on 1x Intel Arc Pro B60 GPU) for qualifying individual stack upgrades:
+  - Single-tier UT + E2E scopes (`<= 6.0h` on 1x Intel Arc Pro B60 GPU, or 4x B60 GPUs for `oneccl`) for qualifying individual stack upgrades:
     - Framework operator & compiler libraries: `onednn`, `sycltla`, `triton-xpu`
     - Driver components & overall union: `neo`, `igc`, `l0`, and `driver` (`neo ∪ igc ∪ l0`)
     - OMIX components & overall union: `driver`, `compiler`, `onemkl`, `oneccl`, `pti`, and `omix` (`driver ∪ compiler ∪ onemkl ∪ oneccl ∪ pti`)
@@ -84,7 +84,7 @@ $$
 
 where $\bar{t}_{\text{case}}$ is the mean time per case, including model load and compilation, and varies by suite and dtype.
 
-| Tier | Cases (configured / active) | Relative cost | Measured wall time (8x B60, sum of 6 jobs) |
+| Tier | Cases (configured / active) | Relative wall time | Measured wall time (8x B60, sum of 6 jobs) |
 |---|---|---|---|
 | p0 | 388 / 384 | 1× (baseline) | **54.7 min (0.91 h)** |
 | p1 | 1552 / 1536 | 2.85× p0 | **155.9 min (2.60 h)** |
@@ -119,10 +119,10 @@ where $|\text{models}_{\text{mode}}|$ is the sum of model-list lengths across su
 
 ## Scope selection & reporting
 
-Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`:
+The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` inside the PyTorch checkout before E2E runs. Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`:
 
-- `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E).
-- `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}`.
+- `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E; legacy `--task-file .../config.yaml` paths fall back to `e2e.yaml`).
+- `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}` (see [acceptance/README.md](acceptance/README.md)).
 - `full`: the union of `p0`, `p1`, and `p2` in order (`p0,p1,p2`).
 
 After execution, `scope_report.py` validates completion and generates `scope_summary.json`, `scope_summary.md`, and an interactive `scope_report.html`. In CI, `ut_results.py` maps scoped JUnit XMLs to canonical issue categories for known-failure filtering, and `.github/scripts/acceptance-report/gen_report.py` renders Target vs Baseline comparison gates.
