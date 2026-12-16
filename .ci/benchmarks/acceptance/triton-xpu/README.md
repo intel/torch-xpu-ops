@@ -6,9 +6,9 @@ Validates Intel XPU Backend for Triton codegen and TorchInductor lowering, inclu
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 32 files / ~4,844 cases | 213.3 min (3.56 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 32 files / ~5,093 cases | 195.7 min (3.26 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 47 inf + 36 trn = 166 tasks | 141.4 min (2.36 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 32 UT files + 166 E2E tasks | **354.8 min (5.91 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 32 UT files + 166 E2E tasks | **337.1 min (5.62 h)** |
 
 ## How to Test
 
@@ -42,8 +42,8 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `triton-core` | 17 | 1,450 | 71.1 min |
-| `triton-inductor` | 15 | 3,394 | 142.2 min |
+| `triton-core` | 17 | 1,817 | 72.3 min |
+| `triton-inductor` | 15 | 3,276 | 123.4 min |
 
 ### Included UT Files & Case Selectors
 
@@ -59,15 +59,15 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `triton-core` | `pytorch` | `test/inductor/test_kernel_benchmark.py` | full file | 20 |
 | `triton-core` | `pytorch` | `test/inductor/test_native_matmul.py` | full file | 44 |
 | `triton-core` | `pytorch` | `test/inductor/test_fp8.py` | `-k "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"` | 283 |
-| `triton-core` | `pytorch` | `test/test_linalg.py` | classes: `TestGroupedMMDeviceXPU` | 15 |
+| `triton-core` | `pytorch` | `test/test_linalg.py` | classes: `TestGroupedMMDeviceXPU` | 382 |
 | `triton-core` | `pytorch` | `test/inductor/test_max_autotune.py` | classes: `TestMaxAutotune`, `TestPrologueFusion`; `-k "triton or prologue or broadcast or flex or dynamic"` | 141 |
 | `triton-core` | `pytorch` | `test/inductor/test_benchmark_fusion.py` | classes: `BenchmarkFusionGpuTest`, `MultiTemplateFusionDecisionGpuTest`, `BenchmarkMultiTemplateFusionGpuTest` | 18 |
 | `triton-core` | `pytorch` | `test/inductor/test_combo_kernels.py` | classes: `ComboKernelTests`, `ComboKernelDynamicShapesTests` | 41 |
 | `triton-core` | `pytorch` | `test/inductor/test_cooperative_reductions.py` | classes: `CooperativeReductionTests`; `-k "float16"` | 10 |
 | `triton-core` | `pytorch` | `test/inductor/test_coordinate_descent_tuner.py` | full file | 41 |
 | `triton-core` | `pytorch` | `test/inductor/test_block_ptr_store_dtype.py` | full file | 5 |
-| `triton-inductor` | `pytorch` | `test/inductor/test_flex_attention.py` | classes: `TestFlexAttentionXPU`; `-k "(test_builtin_score_mods or test_GQA or test_kv_batch_broadcast_causa..."` | 1 |
-| `triton-inductor` | `pytorch` | `test/inductor/test_flex_decoding.py` | classes: `TestFlexDecodingXPU`; `-k "(test_builtin_score_mods and float16) or test_padded_dense_causal or ..."` | 118 |
+| `triton-inductor` | `pytorch` | `test/inductor/test_flex_attention.py` | classes: `TestFlexAttentionXPU`; `-k "(test_builtin_score_mods or test_GQA) and float16 and not seqlen_lt a..."` | 16 |
+| `triton-inductor` | `pytorch` | `test/inductor/test_flex_decoding.py` | classes: `TestFlexDecodingXPU`; `-k "(test_builtin_score_mods and float16) or test_padded_dense_causal or ..."` | 64 |
 | `triton-inductor` | `pytorch` | `test/inductor/test_online_softmax.py` | full file | 39 |
 | `triton-inductor` | `pytorch` | `test/inductor/test_nested_reduction.py` | `-k "float16 or bfloat16 or Persistent"` | 231 |
 | `triton-inductor` | `pytorch` | `test/inductor/test_loop_ordering.py` | full file | 130 |
@@ -75,8 +75,8 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `triton-inductor` | `pytorch` | `test/inductor/test_multi_kernel.py` | full file | 21 |
 | `triton-inductor` | `pytorch` | `test/inductor/test_alignment.py` | full file | 21 |
 | `triton-inductor` | `pytorch` | `test/inductor/test_torchinductor_opinfo_properties.py` | classes: `TestOpInfoPropertiesXPU`; `-k "float16"` | 756 |
-| `triton-inductor` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`, `TritonCodeGenTests`, `SweepInputsGPUTest`; `-k "not conv2d_backward_parametrized and not float64 and not complex64 an..."` | 1,469 |
-| `triton-inductor` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`, `TestInductorNextafterXPU`; `-k "(float16 or nextafter) and not conv and not linalg and not masked_nor..."` | 443 |
+| `triton-inductor` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`, `TritonCodeGenTests`; `-k "not conv2d_backward_parametrized and not float64 and not complex64 an..."`; deselects 2 tests | 1,390 |
+| `triton-inductor` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`, `TestInductorNextafterXPU`; `-k "(float16 or nextafter) and not conv and not linalg and not masked_nor..."`; deselects 5 tests | 443 |
 | `triton-inductor` | `pytorch` | `test/dynamo/test_fx_graph_runnable.py` | classes: `FxGraphRunnableTritonTestXPU` | 5 |
 | `triton-inductor` | `xpu_ops` | `test/xpu/dynamo/test_regional_inductor_xpu.py` | full file | 32 |
 | `triton-inductor` | `xpu_ops` | `test/xpu/dynamo/test_wrap_inductor_compiled_regions_xpu.py` | full file | 20 |
