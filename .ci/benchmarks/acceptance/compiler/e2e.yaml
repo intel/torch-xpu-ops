@@ -1,0 +1,103 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: compiler (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 120
+# Run with: python .ci/benchmarks/run_scope.py --test-scope compiler --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 60 (33 inference, 27 training).
+models:
+  torchbench:
+    inference:  # 16 models
+    - BERT_pytorch
+    - dlrm
+    - doctr_det_predictor
+    - doctr_reco_predictor
+    - functorch_dp_cifar10
+    - LearningToPaint
+    - llama
+    - moondream
+    - nanogpt
+    - opacus_cifar10
+    - pytorch_unet
+    - resnet50
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+    - yolov3
+    training:  # 13 models
+    - BERT_pytorch
+    - dlrm
+    - functorch_dp_cifar10
+    - LearningToPaint
+    - mobilenet_v2_quantized_qat
+    - nanogpt
+    - pytorch_unet
+    - resnet50
+    - resnet50_quantized_qat
+    - speech_transformer
+    - Super_SloMo
+    - torch_multimodal_clip
+    - yolov3
+  timm_models:
+    inference:  # 8 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilenetv3_large_100
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - tf_efficientnet_b0
+    - vit_base_patch16_siglip_256
+    training:  # 8 models
+    - beit_base_patch16_224
+    - convnextv2_nano.fcmae_ft_in22k_in1k
+    - dm_nfnet_f0
+    - mobilenetv3_large_100
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - tf_efficientnet_b0
+    - vit_base_patch16_siglip_256
+  huggingface:
+    inference:  # 9 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - meta-llama/Llama-3.2-1B
+    - openai/whisper-tiny
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel
+    training:  # 6 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - T5ForConditionalGeneration
+    - XLNetLMHeadModel
