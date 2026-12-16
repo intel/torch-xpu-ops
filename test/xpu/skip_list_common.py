@@ -385,11 +385,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
-    f"{PYTORCH_TEST_DIR}/test_transformers.py": (
-        # Sporadic worker crash on BMG
-        # https://github.com/intel/torch-xpu-ops/issues/3326
-        "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
-    ),
+    f"{PYTORCH_TEST_DIR}/test_transformers.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
     f"{PYTORCH_TEST_DIR}/test_utils.py": None,
