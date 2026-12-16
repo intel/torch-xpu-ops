@@ -433,6 +433,7 @@ void onecclAllToAll(
     const size_t* recvcounts,
     const size_t* recvdispls,
     size_t size,
+    bool hasSplitSizes,
     at::ScalarType dataType,
     onecclComm_t& comm,
     at::xpu::XPUStream& stream);
