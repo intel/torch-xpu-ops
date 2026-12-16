@@ -2,15 +2,21 @@
 """Benchmark the key models (LeRobot VLA policies) on XPU, like the dynamo E2E suites.
 
 Every case runs in its own process so a crash, hang or recompile storm only
-costs that case. The input is a synthetic observation built from the
-checkpoint's declared input features, at batch size 1.
+costs that case. Inputs are at batch size 1: the real observations listed as
+``observations`` in models.yaml, else a synthetic observation built from the
+checkpoint's declared input features. Synthetic inputs are out of
+distribution, and a policy can turn bf16-level differences on them into a
+different discrete command (e.g. Pi0.5 flips its gripper).
 
 performance: one timed iteration is one fresh ``policy.predict_action_chunk``
-  call. eager_latency / abs_latency are the eager / compiled median latency in
-  ms per action chunk, speedup is their ratio.
-accuracy: the compiled output is compared with the eager output under the
-  same seed (Inductor ``fallback_random``), after checking that two eager runs
-  agree.
+  call on the first observation. eager_latency / abs_latency are the eager /
+  compiled median latency in ms per action chunk, speedup is their ratio.
+accuracy: eager (``compile_model`` off) and compiled outputs are both compared
+  with a float32 eager golden under the same seeds (Inductor ``fallback_random``),
+  after checking that two eager runs agree. The check follows the PyTorch
+  dynamo benchmark ``same()``: ``allclose`` first, else the compiled RMSE to
+  the golden must stay within a multiplier of the eager RMSE to the golden.
+  Every observation and seed must pass.
 
 dtypes follow the E2E suites: bfloat16 and float16 cast the policy and its
 inputs, amp_bf16 and amp_fp16 keep float32 weights. Both run under
@@ -54,6 +60,8 @@ RESULT_COLS = {
 TOLERANCE = {"float32": 1e-3, "bfloat16": 4e-2, "float16": 1e-2, "amp_bf16": 4e-2, "amp_fp16": 1e-2}
 COSINE_PASS = 0.99
 SEED = 1337
+# Accuracy runs one flow-matching noise per seed: SEED, SEED + 1, ...; every seed must pass
+NUM_SEEDS = 5
 
 
 def load_models() -> dict[str, dict]:
@@ -149,8 +157,31 @@ def synthetic_batch(config, task: str) -> dict:
     return batch
 
 
+def recorded_batches(path: Path) -> list[dict]:
+    """One batch per recorded frame: uint8 HWC images, float state and the task string.
+
+    Image features missing from the file are left out; the policy pads them as empty cameras.
+    """
+    import numpy as np
+    import torch
+
+    data = np.load(path)
+    batches = []
+    for i in range(len(data["task"])):
+        batch = {"task": [str(data["task"][i])]}
+        for key in data.files:
+            if key == "task":
+                continue
+            value = torch.from_numpy(data[key][i])[None]
+            if value.dtype == torch.uint8:
+                value = value.permute(0, 3, 1, 2).float() / 255.0
+            batch[key] = value.float()
+        batches.append(batch)
+    return batches
+
+
 def build(spec: dict, dtype: str, compiled: bool):
-    """Return (policy, infer) for one model, dtype and eager/compiled setup."""
+    """Return (policy, infer, num_observations); infer(i) runs observation i."""
     import contextlib
 
     import torch
@@ -166,10 +197,11 @@ def build(spec: dict, dtype: str, compiled: bool):
     # policy keeps float32 islands that a blanket cast would break
     if hasattr(config, "dtype"):
         set_config(config, "dtype", dtype if native else "float32")
-    if compiled and hasattr(config, "compile_model"):
-        config.compile_model = True
+    if hasattr(config, "compile_model"):
+        # Checkpoints may ship compile_model=true; eager must really be eager
+        config.compile_model = compiled
         # Same Inductor mode for every model (some policies default to max-autotune)
-        if hasattr(config, "compile_mode"):
+        if compiled and hasattr(config, "compile_mode"):
             config.compile_mode = "default"
     policy = get_policy_class(config.type).from_pretrained(repo, config=config)
     policy.to("xpu").eval()
@@ -192,29 +224,34 @@ def build(spec: dict, dtype: str, compiled: bool):
         preprocessor_overrides={"device_processor": {"device": "xpu"}},
         postprocessor_overrides={"device_processor": {"device": "cpu"}},
     )
-    batch = preprocessor(synthetic_batch(config, spec["task"]))
+    if "observations" in spec:
+        raw = recorded_batches(HERE / spec["observations"])
+    else:
+        raw = [synthetic_batch(config, spec["task"])]
+    batches = [preprocessor(batch) for batch in raw]
     if dtype not in AMP and not native:
-        batch = {
-            k: v.to(getattr(torch, dtype)) if torch.is_tensor(v) and v.is_floating_point() else v
-            for k, v in batch.items()
-        }
+        batches = [
+            {k: v.to(getattr(torch, dtype)) if torch.is_tensor(v) and v.is_floating_point() else v
+             for k, v in batch.items()}
+            for batch in batches
+        ]
     autocast = (
         contextlib.nullcontext() if compute_dtype == "float32"
         else torch.autocast("xpu", dtype=getattr(torch, compute_dtype))
     )
 
-    def infer():
+    def infer(observation: int = 0):
         policy.reset()
         with autocast:
-            return policy.predict_action_chunk(batch)
+            return policy.predict_action_chunk(batches[observation])
 
-    return policy, infer
+    return policy, infer, len(batches)
 
 
 def worker_performance(spec: dict, args: argparse.Namespace) -> dict:
     import torch
 
-    policy, infer = build(spec, args.dtype, args.mode == "compile")
+    policy, infer, _ = build(spec, args.dtype, args.mode == "compile")
     latencies = []
     # no_grad rather than inference_mode: Inductor rejects inference tensors captured as constants
     with torch.no_grad():
@@ -263,36 +300,79 @@ def compare_outputs(res, ref, dtype: str) -> tuple[bool, float, float]:
     return ok, max_diff, cosine
 
 
+def rmse(a, b) -> float:
+    import torch
+
+    return torch.sqrt(torch.mean((a.double() - b.double()) ** 2)).item()
+
+
+def check_against_golden(res, eager, golden, dtype: str) -> tuple[bool, dict]:
+    """Accuracy check modeled on torch._dynamo.utils.same() with a float32 golden."""
+    import torch
+
+    tol = TOLERANCE[dtype]
+    if torch.allclose(res, eager, rtol=tol, atol=tol):
+        return True, {}
+    # same(): 3.0 for half precision (and for small tensors), else 2.0
+    multiplier = 3.0 if dtype != "float32" or golden.numel() < 1000 else 2.0
+    res_error, eager_error = rmse(golden, res), rmse(golden, eager)
+    return res_error <= multiplier * eager_error + tol / 10.0, {"res_error": res_error, "eager_error": eager_error}
+
+
 def worker_accuracy(spec: dict, args: argparse.Namespace) -> dict:
     import torch
     import torch._inductor.config as inductor_config
 
     # Compiled graphs draw random numbers like eager, so a seed fixes the flow-matching noise
     inductor_config.fallback_random = True
+    seeds = [SEED + i for i in range(NUM_SEEDS)]
 
-    def run(infer):
-        torch.manual_seed(SEED)
+    def run_all(dtype: str, compiled: bool) -> tuple[list, list]:
+        """Outputs for every (observation, seed), plus a repeat of the first one."""
+        policy, infer, num_obs = build(spec, dtype, compiled)
+        cases = [(obs, seed) for obs in range(num_obs) for seed in seeds]
+        outs = []
         with torch.no_grad():
-            return infer().clone()
+            if compiled:
+                torch.manual_seed(seeds[0])
+                infer(0)
+            for obs, seed in cases:
+                torch.manual_seed(seed)
+                outs.append(infer(obs).detach().float().cpu().clone())
+            if not compiled:
+                torch.manual_seed(seeds[0])
+                outs.append(infer(0).detach().float().cpu().clone())
+        # infer holds the policy too; free both before loading the next copy
+        del policy, infer
+        gc.collect()
+        torch.xpu.empty_cache()
+        return cases, outs
 
-    policy, infer = build(spec, args.dtype, compiled=False)
-    ref, ref2 = run(infer), run(infer)
-    # infer holds the policy too; free both before loading the compiled copy
-    del policy, infer
-    gc.collect()
-    torch.xpu.empty_cache()
-    ok, max_diff, cosine = compare_outputs(ref2, ref, args.dtype)
+    cases, eager = run_all(args.dtype, compiled=False)
+    eager, repeat = eager[:-1], eager[-1]
+    ok, max_diff, cosine = compare_outputs(repeat, eager[0], args.dtype)
     if not ok:
         print(f"{spec['name']} {args.dtype}: eager runs differ (max diff {max_diff}, cosine {cosine})")
         return {"accuracy": "eager_two_runs_differ", "max_abs_diff": max_diff, "cosine_similarity": cosine}
 
-    policy, infer = build(spec, args.dtype, compiled=True)
-    run(infer)
-    res = run(infer)
-    ok, max_diff, cosine = compare_outputs(res, ref, args.dtype)
-    accuracy = "pass" if ok else "fail_accuracy"
-    print(f"{spec['name']} {args.dtype}: {accuracy} (max diff {max_diff}, cosine {cosine})")
-    return {"accuracy": accuracy, "max_abs_diff": max_diff, "cosine_similarity": cosine}
+    # float32 eager is the golden; for a float32 run the eager output is its own golden
+    golden = eager if args.dtype == "float32" else run_all("float32", compiled=False)[1][:-1]
+    _, compiled = run_all(args.dtype, compiled=True)
+
+    passed, max_diff, cosine, details = True, 0.0, 1.0, []
+    for (obs, seed), res, ref, gold in zip(cases, compiled, eager, golden):
+        case_ok, stats = check_against_golden(res, ref, gold, args.dtype)
+        _, diff, cos = compare_outputs(res, ref, args.dtype)
+        max_diff, cosine = max(max_diff, diff), min(cosine, cos)
+        passed = passed and case_ok
+        details.append({"observation": obs, "seed": seed, "pass": case_ok,
+                        "max_abs_diff": diff, "cosine_similarity": cos, **stats})
+        print(f"{spec['name']} {args.dtype} observation {obs} seed {seed}: {'pass' if case_ok else 'fail'} "
+              f"(max diff {diff:.4g}, cosine {cos:.6f}, {stats})")
+    accuracy = "pass" if passed else "fail_accuracy"
+    print(f"{spec['name']} {args.dtype}: {accuracy} over {len(cases)} cases "
+          f"(worst max diff {max_diff}, worst cosine {cosine})")
+    return {"accuracy": accuracy, "max_abs_diff": max_diff, "cosine_similarity": cosine, "cases": details}
 
 
 def run_worker(args: argparse.Namespace) -> None:
