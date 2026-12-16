@@ -94,6 +94,8 @@ jobs:
           context: .ci/docker
           file: .ci/docker/ubuntu/Dockerfile
           push: ${{ env.WORKFLOW_PUSH_TO_HUB == 'true' }}
+          # Load into the local daemon so the test step runs the image just built
+          load: true
           tags: |
             ${{ env.WORKFLOW_TAG }}
             ${{ env.WORKFLOW_EXTRA_TAG }}
