@@ -104,6 +104,12 @@ stage completes, and never creates a second one:
 - Stage 6 **appends** the closing summary: verdict, branch, caveats. Its
   `**Outcome:**` line goes at the top instead, with the reason:
   `SKIPPED(no_longer_reproduces)`, never bare `SKIPPED`.
+- **Same-run platform fallback (`PLATFORM_FALLBACK=true`):** the prior
+  BMG attempt already folded its record under `<!-- agent:bmg-attempt -->`
+  inside `$SESSION_COMMENT_ID`. Keep that `<details>` block intact,
+  replace the top `**Status:**` line with the final authoritative
+  `**Outcome:**` line, append the PVC stage blocks and ONE final
+  `<!-- agent:summary -->`, and never create a second comment.
 
 Edit in place by id — read the current body, append, PATCH it back:
 
