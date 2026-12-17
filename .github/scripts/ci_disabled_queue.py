@@ -30,8 +30,13 @@ import urllib.request
 # Rerun"), #5272 is the bot's work queue.
 SOURCE_REPO, SOURCE_ISSUE = "intel/torch-xpu-ops", 5490
 TARGET_REPO, TARGET_ISSUE = "intel/torch-xpu-ops", 5272
-# bot.yml serves every @torchxpubot command; only its `fix` job is exclusive.
-BOT_WORKFLOW, FIX_JOB = "bot.yml", "fix"
+# bot.yml serves every @torchxpubot command; only its `fix` / `fix-pvc` jobs are exclusive.
+BOT_WORKFLOW = "bot.yml"
+
+
+def is_fix_job(name):
+    """Match `fix` and `fix-pvc` jobs, including reusable-workflow prefixes (`fix / fix`)."""
+    return name in ("fix", "fix-pvc") or name.startswith(("fix / ", "fix-pvc / "))
 # The day SOURCE moved into this repo. Earlier batches are the hand-triaged
 # backlog: whether one of those already has a PR lives in a spreadsheet, not in
 # anything GitHub can be asked. Move START back only to hand over more history.
@@ -117,7 +122,7 @@ def fix_in_flight():
         # A run whose jobs are not enumerated yet could still turn into a `fix`;
         # wait for the next invocation rather than race it.
         if not jobs or any(
-            j["name"] == FIX_JOB and j["status"] != "completed" for j in jobs
+            is_fix_job(j["name"]) and j["status"] != "completed" for j in jobs
         ):
             return run["html_url"]
     return None
@@ -263,6 +268,13 @@ def self_test():
     assert pending(dict(new, body=batch), mirrored) == ["197334"], (
         "reopened since its trigger is queued again; still-open is deduped"
     )
+
+    assert is_fix_job("fix")
+    assert is_fix_job("fix / fix")
+    assert is_fix_job("fix-pvc")
+    assert is_fix_job("fix-pvc / fix")
+    assert not is_fix_job("parse-command")
+    assert not is_fix_job("review")
 
     print("self-test ok")
 
