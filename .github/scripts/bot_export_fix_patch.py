@@ -27,8 +27,13 @@ import sys
 
 
 def git(repo, *args):
-    """Run a git command in `repo` and return the CompletedProcess."""
-    return subprocess.run(["git", "-C", repo, *args],
+    """Run a git command in `repo` and return the CompletedProcess.
+
+    `repo` is trusted explicitly: the checkout is owned by the runner uid while
+    this step runs as root in the container, so git would otherwise refuse it
+    ("dubious ownership") and every lookup below would look like a missing ref.
+    """
+    return subprocess.run(["git", "-c", f"safe.directory={os.path.abspath(repo)}", "-C", repo, *args],
                           capture_output=True, text=True)
 
 
@@ -172,11 +177,13 @@ def export(agent_space, out, root_dir):
         if not os.path.isdir(repo):
             errors.append(f"{fr}: fix_repo_dir does not exist: {repo}")
             continue
-        if git(repo, "rev-parse", "--verify", branch).returncode != 0:
-            errors.append(f"{fr}: branch not found in {repo}: {branch}")
+        r = git(repo, "rev-parse", "--verify", branch)
+        if r.returncode != 0:
+            errors.append(f"{fr}: branch not found in {repo}: {branch}: {r.stderr.strip()}")
             continue
-        if git(repo, "rev-parse", "--verify", base).returncode != 0:
-            errors.append(f"{fr}: base_sha not found in {repo}: {base}")
+        r = git(repo, "rev-parse", "--verify", base)
+        if r.returncode != 0:
+            errors.append(f"{fr}: base_sha not found in {repo}: {base}: {r.stderr.strip()}")
             continue
 
         dest = os.path.join(out, dest_name(branch, fr, d.get("target_repo")))
