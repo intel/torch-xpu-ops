@@ -144,6 +144,18 @@ class TestSimpleBinary(TestCase):
             torch.le(dense.to(xpu_device), row.to(xpu_device)).cpu(), dense <= row
         )
 
+    def test_le_outer_broadcast_int64(self):
+        limits = torch.iinfo(torch.int64)
+        for rows, cols in [(1024, 1024), (2048, 2048), (1032, 1280), (1025, 1024)]:
+            with self.subTest(rows=rows, cols=cols):
+                lhs = torch.arange(cols) * (1 << 32)
+                rhs = torch.arange(rows).flip(0) * (1 << 32)
+                lhs[:3] = rhs[:3] = torch.tensor([limits.min, -1, limits.max])
+                lhs = lhs.view(1, 1, 1, cols)
+                rhs = rhs.view(1, 1, rows, 1)
+                actual = torch.le(lhs.to(xpu_device), rhs.to(xpu_device))
+                self.assertEqual(actual.cpu(), lhs <= rhs)
+
     def test_sub_broadcast_overlapping_bounds(self):
         dense = torch.arange(2048, dtype=torch.float32).view(2, -1)
         row_stride = 4 + dense.numel()

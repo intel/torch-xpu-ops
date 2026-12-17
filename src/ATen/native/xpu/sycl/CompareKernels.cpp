@@ -148,7 +148,71 @@ void gt_kernel(TensorIteratorBase& iter) {
   compare_kernel_with_scalars(iter, OpType::GT);
 }
 
+template <int rows>
+struct LeOuterGridKernel {
+  const int64_t* lhs;
+  const int64_t* rhs;
+  bool* output;
+  uint32_t width;
+
+  void operator()(sycl::nd_item<2> item) const {
+    // Each workgroup shares the same rows and writes 256 adjacent columns.
+    const uint32_t row = item.get_group(0) * rows;
+    const uint32_t col = item.get_global_id(1) * 4;
+    const auto values = memory::load_vector<4>(lhs + col, 0);
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      memory::aligned_vector<bool, 4> result;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        result.val[j] = values.val[j] <= rhs[row + r];
+      }
+      reinterpret_cast<memory::aligned_vector<bool, 4>*>(
+          output + (row + r) * width + col)[0] = result;
+    }
+  }
+};
+
+template <int rows>
+static void launch_le_outer(TensorIteratorBase& iter) {
+  sycl_kernel_submit(
+      sycl::range<2>(iter.shape()[1] / rows, iter.shape()[0] / 4),
+      sycl::range<2>(1, 64),
+      getCurrentXPUStream(),
+      LeOuterGridKernel<rows>{
+          static_cast<const int64_t*>(iter.data_ptr(1)),
+          static_cast<const int64_t*>(iter.data_ptr(2)),
+          static_cast<bool*>(iter.data_ptr(0)),
+          static_cast<uint32_t>(iter.shape()[0])});
+}
+
+static bool try_le_outer(TensorIteratorBase& iter) {
+  // Reuse four columns across rows only for a dense outer comparison.
+  if (iter.ndim() != 2 || iter.dtype(0) != kBool || iter.dtype(1) != kLong ||
+      iter.dtype(2) != kLong || !iter.can_use_32bit_indexing() ||
+      iter.numel() < (1 << 20) || iter.shape()[0] % 256 != 0 ||
+      iter.shape()[1] % 8 != 0 || !has_dense_output(iter, sizeof(bool)) ||
+      iter.strides(1)[0] != sizeof(int64_t) || iter.strides(1)[1] != 0 ||
+      iter.strides(2)[0] != 0 || iter.strides(2)[1] != sizeof(int64_t) ||
+      reinterpret_cast<uintptr_t>(iter.data_ptr(1)) % (4 * sizeof(int64_t)) ||
+      reinterpret_cast<uintptr_t>(iter.data_ptr(0)) % 4 ||
+      broadcast_overlaps_output(iter, iter.data_ptr(0), 1) ||
+      broadcast_overlaps_output(iter, iter.data_ptr(0), 2)) {
+    return false;
+  }
+  // Taller tiles reduce loads but need enough work to fill the device.
+  if (iter.numel() >= (1 << 22) && iter.shape()[1] % 16 == 0) {
+    launch_le_outer<16>(iter);
+  } else {
+    launch_le_outer<8>(iter);
+  }
+  return true;
+}
+
 void le_kernel(TensorIteratorBase& iter) {
+  if (try_le_outer(iter)) {
+    return;
+  }
   compare_kernel_with_scalars(iter, OpType::LE);
 }
 
