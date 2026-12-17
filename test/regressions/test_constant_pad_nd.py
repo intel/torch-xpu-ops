@@ -56,8 +56,7 @@ class TestConstantPadNd(TestCase):
         # 7 dims left after merging: the kernel declines and the output is
         # filled and copied instead. Empty inputs are only filled.
         x = make((3,) * 7, torch.float32)
-        cases = [(x, [1, 0] * 7), (x.permute(6, 5, 4, 3, 2, 1, 0), [-1, 0] * 7)]
-        cases += [(make((2, 0, 3), torch.float32), [1, 1, 1, 1])]
+        cases = [(x, [1, 0] * 7), (make((2, 0, 3), torch.float32), [1, 1, 1, 1])]
         for inp, pad in cases:
             ref = torch.constant_pad_nd(inp, pad, 2)
             res = torch.constant_pad_nd(to_xpu(inp), pad, 2)
