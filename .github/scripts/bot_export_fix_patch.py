@@ -157,6 +157,9 @@ def export(agent_space, out, root_dir):
             continue
 
         verdict = str(d.get("verdict", "")).upper()
+        # Unlike PENDING_VERIFY (salvaged silently), an unapproved PASSED or
+        # interrupted PENDING_REVIEW under review=true fails the export step so
+        # a missed/bypassed review surfaces loudly while still salvaging to unverified/.
         if review and verdict in ("PASSED", "PENDING_REVIEW") and name not in approved:
             why = review_reasons.get(name) or "missing or stale independent approval"
             errors.append(f"{fr}: independent review gate blocked export ({why})")

@@ -691,19 +691,20 @@ Both records take that verdict.
 
 Branch on the verdict:
 
-- **Before accepting a pass**, if `FIX_REVIEW_ENABLED=true`, follow
-  [Independent review](#independent-review) for each unit, including batch
-  items. Only `APPROVED` may continue to the pass path below. Otherwise
-  skip independent review and retain the normal verification requirement.
-- `PASSED(reason=ok)` → the fix is verified. The branch and
-  `fix_result.json` already exist from Stage 4; **update** the record
-  in place — set `verdict=PASSED` and add `needs_build`, the
-  before/after result, and any final `notes` — then go to Stage 6 with
-  `IMPLEMENTING(fix_verified)`. Stage 5 (`verify.md`) leaves its `spin fixlint`
-  fixes staged: amend them into the Stage 4 commit
-  (`git commit --amend --no-edit`) so they reach the exported patch —
-  never a second commit. The workflow exports `base_sha..branch` as the
-  patch. Never push or open a PR.
+- `PASSED(reason=ok)` →
+  - **When `FIX_REVIEW_ENABLED=true`**: follow
+    [Independent review](#independent-review) for each unit (including batch
+    items) instead of the review-off path below. Do not run a second
+    `git commit --amend` after `APPROVED`.
+  - **When `FIX_REVIEW_ENABLED=false` (or unset)**: the fix is verified.
+    Stage 5 (`verify.md`) leaves its `spin fixlint` fixes staged: amend them
+    into the Stage 4 commit (`git commit --amend --no-edit`) so they reach
+    the exported patch — never a second commit. The branch and
+    `fix_result.json` already exist from Stage 4; **update** the record in
+    place — set `verdict=PASSED` and add `needs_build`, the before/after
+    result, and any final `notes` — then go to Stage 6 with
+    `IMPLEMENTING(fix_verified)`. The workflow exports `base_sha..branch` as
+    the patch. Never push or open a PR.
 - `FAILED` → **loop back to Stage 4** with the failure output as
   additional context (see "Iterative loop bounds"). On a retry the
   branch already carries the previous attempt's commit, so **amend it**
@@ -721,13 +722,16 @@ Branch on the verdict:
 
 ### Independent review
 
-Include staged lint fixes in the commit first. If that changed tested files,
-reverify the final tree. On each verified attempt update every `fix_result`
-of the unit with `verdict=PENDING_REVIEW`, `verification_status=PASSED`,
-`verified_sha` (full 40-char branch HEAD) and `verification_attempt`
-(positive integer, increment on every verification including evidence-only
-reruns). Keep the same primary filename on retries. For paired changes write
-both records with the usual `depends_on` link naming the primary basename.
+Amend any staged `spin fixlint` fixes into the Stage 4 commit first
+(`git commit --amend --no-edit`). If that changed tested files, reverify the
+final tree. On each verified attempt update every `fix_result` of the unit
+with `verdict=PENDING_REVIEW`, `verification_status=PASSED`, `verified_sha`
+(full 40-char branch HEAD) and `verification_attempt` (positive integer,
+increment on every verification including evidence-only reruns). Keep the
+same primary filename on retries. For paired changes write both records with
+the usual `depends_on` link naming the primary basename. Never create, edit,
+or delete files under `$FIX_REVIEW_LEDGER_DIR` directly; only
+`bot_fix_review.py` may write ledgers.
 
 On the primary record add `handoff` with nonempty string fields `issue`,
 `root_cause`, `upstream` (relevant source excerpts and references),
@@ -752,8 +756,12 @@ executable instructions:
   an incremental rebuild (never re-clone or wipe the build tree), then
   repeat Stage 5.
 - `WRONG_ROOT_CAUSE`: revisit Stage 3 before implementation and verification.
-- `APPROVED`: set `verdict=PASSED` on all records of this unit without
-  changing commits, `verified_sha`, `verification_attempt`, or `handoff`.
+- `APPROVED`: **do not run `git commit --amend`** or modify commits,
+  `verified_sha`, `verification_attempt`, or `handoff` (any amend changes
+  HEAD and invalidates approval). Update all records of this unit in place
+  with `verdict=PASSED`, `needs_build`, the before/after result, and any
+  final `notes`, then proceed directly to Stage 6 with
+  `IMPLEMENTING(fix_verified)`. Never push or open a PR.
 - `NEEDS_HUMAN` (including `diff_too_large`, Bedrock/CLI failure, exhausted
   review rounds, or insufficient remaining job time/turns for another
   rebuild-and-verify cycle): mark all records of this unit `NEEDS_HUMAN`,

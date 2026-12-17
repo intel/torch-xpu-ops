@@ -12,6 +12,10 @@ Each review round runs a fresh, read-only Bedrock Converse call and persists its
 verdict, finding transitions, git revision digest, latency, and token usage to a
 per-unit ledger under FIX_REVIEW_LEDGER_DIR. `bot_export_fix_patch.py` replays
 that ledger and re-hashes the committed git diff before releasing any patch.
+
+Trust boundary: the fixer runs as root in the same job container, so this ledger
+gate catches LLM mistakes, stale commits, and omitted blockers rather than
+sandboxing a hostile fixer.
 """
 
 import argparse

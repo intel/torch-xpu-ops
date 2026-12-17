@@ -472,6 +472,32 @@ def test_pair_gate_tamper_and_batch_isolation(review_env, change):
     assert sum(not p.startswith("unverified" + os.sep) for p in patches(out)) == made
 
 
+def test_post_approval_noop_amend_invalidates_export(review_env):
+    # Even a no-op `git commit --amend --no-edit` after APPROVED changes HEAD
+    # (new committer timestamp) and must be rejected by the export gate.
+    space, _ = review_env
+    path = make_unit(space, "one")
+    repo = space / "one"
+    with patch.object(bot, "converse", return_value=response()):
+        assert run_review(path.name)["route"] == "APPROVED"
+    update_json(path, verdict="PASSED")
+    env = {
+        **os.environ,
+        "GIT_COMMITTER_DATE": "2030-01-01T00:00:00Z",
+        "GIT_AUTHOR_DATE": "2030-01-01T00:00:00Z",
+    }
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "--amend", "--no-edit"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    made, salvaged, errors = exporter.export(str(space), str(space / "out"), str(space))
+    assert (made, salvaged, len(errors)) == (0, 1, 1)
+    assert json.loads(path.read_text(encoding="utf-8"))["verdict"] == "NEEDS_HUMAN"
+
+
 def test_dubious_ownership_review_and_export(review_env, monkeypatch):
     # Reproduces #6649 container ownership mismatch during both review and export.
     space, _ = review_env

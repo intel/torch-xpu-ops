@@ -1915,7 +1915,7 @@ jobs:
             review_summary="$(python3 .github/scripts/bot_fix_review.py summary --markdown 2>/dev/null || echo 'summary unavailable')"
             printf '> **Independent review:** `%s` (limit %s) -- %s. Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$review_summary" "$EXPORT_OUTCOME" >> body.md
             if [ "$EXPORT_OUTCOME" != success ]; then
-              printf '> **Export gate:** `NEEDS_HUMAN` -- independent review gate blocked patch export; candidate preserved under `unverified/`.\n' >> body.md
+              printf '> **Export gate:** `NEEDS_HUMAN` -- patch export failed (schema gate, lost fix, or independent review gate); see job logs and `unverified/`.\n' >> body.md
             fi
           else
             printf '> **Independent review:** skipped.\n' >> body.md
@@ -2132,7 +2132,16 @@ jobs:
           path: |
             ${{ env.AGENT_SPACE }}/fix_result*.json
             ${{ env.AGENT_SPACE }}/batch_summary.json
-            ${{ runner.temp }}/fix-review/fix_review*.json
+          if-no-files-found: ignore
+
+      # Persist independent review ledgers separately so the `-result` artifact keeps
+      # its flat root layout (`fix_result*.json` at top level) for downstream consumers.
+      - name: Upload fix review ledgers
+        if: always() && steps.redact.outcome == 'success' && needs.parse-command.outputs.fix_review == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-issue-${{ needs.parse-command.outputs.issue_number }}-review
+          path: ${{ runner.temp }}/fix-review/fix_review*.json
           if-no-files-found: ignore
 
       # Persist the fix itself as a downloadable patch (it is never pushed).
