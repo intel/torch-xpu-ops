@@ -6,9 +6,9 @@ Overall OMIX bundle acceptance scope formed as the exact deduplicated union of `
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 164 files / ~34,625 cases | 216.0 min (3.60 h) |
+| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 166 files / ~34,602 cases | 215.7 min (3.60 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 45 inf + 37 trn = 164 tasks | 132.7 min (2.21 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 164 UT files + 164 E2E tasks | **348.8 min (5.81 h)** |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 166 UT files + 164 E2E tasks | **348.5 min (5.81 h)** |
 
 ## How to Test
 
@@ -49,7 +49,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `compiler-sycl-kernels` | 23 | 29,009 | 51.8 min |
 | `onemkl-dft-lapack-spblas` | 4 | 1,840 | 14.4 min |
 | `oneccl-xccl` | 20 | 788 | 31.7 min |
-| `pti-profiling` | 11 | 121 | 3.3 min |
+| `pti-profiling` | 13 | 98 | 3.0 min |
 
 ### Included UT Files & Case Selectors
 
@@ -209,16 +209,18 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `oneccl-xccl` | `xpu_ops` | `test/xpu/distributed/test_c10d_ops_xccl.py` | full file | 31 |
 | `oneccl-xccl` | `xpu_ops` | `test/xpu/distributed/test_c10d_xccl.py` | deselects 6 tests | 66 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_xpu_profiler.py` | full file | 8 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full file | 1 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_execution_trace.py` | classes: `TestExecutionTraceXPU` | 9 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_memory_profiler.py` | classes: `TestMemoryProfilerTimelineXPU` | 1 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeXPU` | 6 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | full file | 5 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full file (requires `observation_paranoid=0` / `perf_stream_paranoid=0` for hardware metrics) | 2 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_execution_trace.py` | classes: `TestExecutionTraceXPU` | 11 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeXPU` | 2 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_cpp_thread.py` | classes: `CppThreadTestXPU` | 3 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_kineto.py` | classes: `SimpleKinetoInitializationTestXPU` | 1 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_trace_validator.py` | classes: `TestTraceValidatorE2EAgnosticDeviceXPU` | 1 |
+| `pti-profiling` | `pytorch` | `test/profiler/test_profiler.py` | classes: `TestProfilerDeviceXPU`, `TestProfilerDeviceStoppedXPU`, `TestProfilerEventsParityDeviceXPU`, `TestPythonChromeTraceExportXPU`, `TestExperimentalUtilsDeviceXPU` | 46 |
+| `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | methods: `TestProfilingIssueReproducers::test_missing_gpu_kernel_time`, `TestProfilingIssueReproducers::test_time_precision` | 2 |
+| `pti-profiling` | `xpu_ops` | `test/profiling/test_for_overlapping_kernels.py` | full file | 1 |
 | `pti-profiling` | `xpu_ops` | `test/profiling/test_rn50_profiling.py` | full file | 3 |
 | `pti-profiling` | `xpu_ops` | `test/profiling/test_profiler_correctness.py` | full file | 14 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_cpp_thread_xpu.py` | classes: `CppThreadTestXPU` | 3 |
 | `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_use_cases.py` | full file | 4 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_xpu.py` | excludes `test_source_multithreaded` | 67 |
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 

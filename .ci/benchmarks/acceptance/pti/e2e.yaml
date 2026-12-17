@@ -2,6 +2,9 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: pti (selected from p0, deduplicated).
+# Defines the representative Inductor/Triton inference & training workload set for PTI acceptance:
+# - Intended PTI E2E mode: run with TorchBench/Dynamo `--export-profiler-trace` (`ProfilerActivity.XPU`) once runner flag pass-through is enabled (estimated ~2.0-2.5h with profiler overhead, well within the <= 6.0h cap).
+# - Current runner mode: executes as baseline Inductor/Triton integration sanity (~0.89h unprofiled) until `--export-profiler-trace` is wired into `run_benchmarks`.
 # Cases = backends x scenario x (mode, dtype) x models. Total cases: 68
 # Run with: python .ci/benchmarks/run_scope.py --test-scope pti --target e2e
 configs:
