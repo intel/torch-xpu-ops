@@ -29,8 +29,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
 
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/DilatedMaxPool2d.h>
 
@@ -537,7 +536,6 @@ void launch_max_pool2d_kernel(
     int padW,
     int dilationH,
     int dilationW) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t outputSize = static_cast<int64_t>(numBatch) *
       static_cast<int64_t>(numPlane) * static_cast<int64_t>(outputSizeH) *
       static_cast<int64_t>(outputSizeW);
@@ -571,7 +569,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -598,7 +596,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -625,7 +623,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -658,7 +656,7 @@ void launch_max_pool2d_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       output,
       indices,
@@ -759,7 +757,6 @@ void launch_max_pool2d_backward_kernel(
     int pad_w,
     int dilation_h,
     int dilation_w) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t gradInputSize = numBatch * numPlane * gradInputSizeH * gradInputSizeW;
   auto out_cf_c_stride = gradOutputSizeH * gradOutputSizeW;
   auto in_cf_c_stride = gradInputSizeH * gradInputSizeW;
@@ -807,7 +804,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -834,7 +831,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -861,7 +858,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -897,7 +894,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,
@@ -931,7 +928,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,

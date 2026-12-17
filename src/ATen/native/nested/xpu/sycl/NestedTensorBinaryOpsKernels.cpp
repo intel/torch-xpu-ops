@@ -8,14 +8,20 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/NestedTensorImpl.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/nested/xpu/sycl/NestedTensorBinaryOpsKernels.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/cat.h>
+#include <ATen/ops/tensor.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -106,7 +112,7 @@ void op_dense_vectorized_kernel(
     sycl_kernel_submit<kernel>(                                    \
         total_groups * GROUP_DIM,                                  \
         GROUP_DIM,                                                 \
-        at::xpu::getCurrentSYCLQueue(),                            \
+        at::xpu::getCurrentXPUStream(),                            \
         0,                                                         \
         reinterpret_cast<const VEC_T*>(input),                     \
         reinterpret_cast<const VEC_T*>(dense),                     \

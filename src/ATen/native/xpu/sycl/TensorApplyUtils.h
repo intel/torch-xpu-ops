@@ -328,7 +328,7 @@ inline bool tensor_apply2(
     sycl_kernel_submit<fn>(
         group_count * threads_per_group,
         threads_per_group,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         aInfo,
         bInfo,
@@ -348,7 +348,7 @@ inline bool tensor_apply2(
     sycl_kernel_submit<fn>(
         group_count * threads_per_group,
         threads_per_group,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         aInfo,
         bInfo,

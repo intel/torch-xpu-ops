@@ -8,8 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/ForeachUtils.h>
 
 #include <ATen/native/xpu/sycl/FusedAdamKernels.h>

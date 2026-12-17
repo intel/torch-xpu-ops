@@ -8,12 +8,12 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
 #include <ATen/OpMathType.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/core/TensorAccessor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/xpu/XPUContext.h>
@@ -21,8 +21,12 @@
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
-#include <ATen/NativeFunctions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#endif
 
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/RNNKernels.h>
@@ -452,7 +456,7 @@ void lstm_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -474,7 +478,7 @@ void lstm_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -526,7 +530,7 @@ void lstm_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         workspaceI,
         grad_gatesI,
@@ -547,7 +551,7 @@ void lstm_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         workspaceI,
         grad_gatesI,
@@ -610,7 +614,7 @@ void gru_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -631,7 +635,7 @@ void gru_forward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         input_gatesI,
         hidden_gatesI,
@@ -680,7 +684,7 @@ void gru_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         grad_input_gatesI,
         grad_hidden_gatesI,
@@ -699,7 +703,7 @@ void gru_backward_impl(
     sycl_kernel_submit<kptr>(
         nwg * local_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         grad_input_gatesI,
         grad_hidden_gatesI,

@@ -2,7 +2,6 @@
 
 #include <xccl/Signal.hpp>
 
-#include <ATen/ATen.h>
 #include <sycl/sycl.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>

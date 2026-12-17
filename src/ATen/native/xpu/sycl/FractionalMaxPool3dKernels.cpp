@@ -13,10 +13,10 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
-#include <ATen/NativeFunctions.h>
+#include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/core/TensorAccessor.h>
 #include <ATen/native/FractionalMaxPooling.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
@@ -173,7 +173,7 @@ void fractional_max_pool3d_kernel(
             fractional_max_pool3d_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             input_.packed_accessor64<const scalar_t, 5>(),
             output_.packed_accessor64<scalar_t, 5>(),
@@ -301,7 +301,7 @@ void fractional_max_pool3d_backward_kernel(
             fractional_max_pool3d_backward_out_frame_kernel_impl<scalar_t>>(
             global_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             gradInput_.packed_accessor64<scalar_t, 5>(),
             gradOutput_.packed_accessor64<const scalar_t, 5>(),

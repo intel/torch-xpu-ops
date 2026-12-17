@@ -1,5 +1,6 @@
 """CPU topology detection and worker (GPU/CPU) generation."""
 
+import glob
 import os
 import re
 import subprocess
@@ -117,19 +118,67 @@ def _parse_ze_affinity_mask(num_gpus: int) -> list[int]:
     return gpu_list
 
 
+def _gpu_numa_node_map() -> list[int]:
+    """Return NUMA node IDs ordered by Intel discrete renderD* index."""
+    if IS_WINDOWS:
+        return []
+    nodes: list[int] = []
+    render_paths = sorted(
+        glob.glob("/sys/class/drm/renderD*"),
+        key=lambda p: int(p.rsplit("renderD", 1)[1]),
+    )
+    for rpath in render_paths:
+        try:
+            with open(os.path.join(rpath, "device", "vendor"), encoding="utf-8") as vf:
+                if vf.read().strip() != "0x8086":
+                    continue
+        except OSError:
+            continue
+        try:
+            with open(os.path.join(rpath, "device", "numa_node"), encoding="utf-8") as nf:
+                nodes.append(int(nf.read().strip()))
+        except (OSError, ValueError):
+            nodes.append(-1)
+    return nodes
+
+
 def generate_gpu_workers(num_gpus: int) -> list[tuple[int, str, dict]]:
-    """Return (card, cmd_prefix, env_vars) per GPU with numactl CPU binding.
+    """Return (card, cmd_prefix, env_vars) per GPU with NUMA-local CPU binding.
 
     GPU list comes from ZE_AFFINITY_MASK (if set) or 0..num_gpus-1.
-    CPU cores are distributed evenly across the active GPUs, binding each by its
-    position in the active list (not its absolute GPU id) so non-contiguous masks
-    such as ``4,5`` still get valid in-range core ranges.
+    When PCIe sysfs NUMA affinity is available, each GPU worker is pinned to
+    physical CPU cores on its local NUMA node; otherwise cores are sliced evenly.
     """
     gpu_list = _parse_ze_affinity_mask(num_gpus)
     physical_cores = get_cpu_topology()
     cores_per_gpu = max(physical_cores // len(gpu_list), 1)
 
-    workers: list[tuple[int, str, dict]] = []
+    if not IS_WINDOWS:
+        numa_list = _get_numa_nodes()
+        render_numa = _gpu_numa_node_map()
+        if (
+            len(numa_list) > 1
+            and len(render_numa) > max(gpu_list)
+            and all(0 <= render_numa[g] < len(numa_list) for g in gpu_list)
+        ):
+            by_numa: dict[int, list[int]] = {}
+            for g in gpu_list:
+                by_numa.setdefault(render_numa[g], []).append(g)
+            assigned: dict[int, tuple[int, str, int]] = {}
+            for n_id, g_on_node in by_numa.items():
+                pool = numa_list[n_id]
+                per = max(len(pool) // len(g_on_node), 1)
+                for i, g in enumerate(g_on_node):
+                    chunk = pool[i * per : (i + 1) * per] or pool[-1:]
+                    assigned[g] = (n_id, _cores_to_range_str(chunk), len(chunk))
+            workers = []
+            for g in gpu_list:
+                n_id, core_range, cnt = assigned[g]
+                log(f"  GPU {g} (NUMA {n_id}): cores {core_range}, OMP_NUM_THREADS={cnt}")
+                workers.append((g, f"numactl -l -C {core_range}", {"OMP_NUM_THREADS": str(cnt)}))
+            return workers
+
+    workers = []
     for idx, gpu in enumerate(gpu_list):
         start = idx * cores_per_gpu
         end = min(start + cores_per_gpu - 1, physical_cores - 1)
