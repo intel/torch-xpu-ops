@@ -1495,6 +1495,330 @@ void launch_gamma_beta_reduce_kernel(
   }
 }
 
+constexpr int kLayerNormBwdFusedMaxN = 1024;
+
+// dX and per-work-group dgamma / dbeta partials from a single read of x and dY.
+// Each lane holds one vector of a row in registers; a row spans kLanesInSg
+// lanes, or lanes_per_row / SIMD whole sub-groups when it is wider than SIMD.
+// Work-groups are persistent and stride over rows; the [num_wg, N] partials
+// are summed by gamma_beta_finalize_kernel.
+template <
+    typename scalar_t,
+    typename mean_t,
+    typename weight_t,
+    typename accscalar_t,
+    int kLanesInSg,
+    bool rms_norm>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+void layer_norm_bwd_fused_kernel(
+    const scalar_t* X,
+    const scalar_t* dY,
+    const mean_t* mean,
+    const mean_t* rstd,
+    const weight_t* gamma,
+    scalar_t* dX,
+    accscalar_t* dg_partials,
+    accscalar_t* db_partials,
+    int64_t M,
+    int N,
+    int lanes_per_row) {
+  constexpr int kVec = vec_size<scalar_t>;
+  using vec_t = aligned_vector<scalar_t, kVec>;
+  using weight_vec_t = aligned_vector<weight_t, kVec>;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int wg_size = item.get_local_range(0);
+  const int lid = item.get_local_id(0);
+  const int lane_in_row = lid % lanes_per_row;
+  const int rows_per_wg = wg_size / lanes_per_row;
+  const int sgs_per_row = lanes_per_row / kLanesInSg;
+  const int sg_per_wg = wg_size / SIMD;
+  const int sg_id = lid / SIMD;
+  const int n_vec = N / kVec;
+  const bool col_valid = lane_in_row < n_vec;
+  const accscalar_t inv_n = accscalar_t(1) / N;
+
+  // [kVec][wg_size] dgamma then dbeta slots; the row loop borrows the front
+  // for double-buffered per-sub-group row sums when sgs_per_row > 1.
+  auto* local_dg =
+      static_cast<accscalar_t*>(syclexp::get_work_group_scratch_memory());
+  auto* local_db = local_dg + kVec * wg_size;
+
+  accscalar_t gamma_val[kVec];
+  weight_vec_t gamma_vec{};
+  if (gamma != nullptr && col_valid) {
+    gamma_vec = reinterpret_cast<const weight_vec_t*>(gamma)[lane_in_row];
+  }
+#pragma unroll
+  for (int v = 0; v < kVec; ++v) {
+    gamma_val[v] = gamma != nullptr ? static_cast<accscalar_t>(gamma_vec[v])
+                                    : accscalar_t(1);
+  }
+
+  accscalar_t dg_sum[kVec] = {};
+  accscalar_t db_sum[kVec] = {};
+  struct RowData {
+    vec_t x;
+    vec_t dy;
+    accscalar_t mean;
+    accscalar_t rstd;
+  };
+  const int row_in_wg = lid / lanes_per_row;
+  auto load_row = [&](int64_t row_base) {
+    RowData d{};
+    const int64_t row = row_base + row_in_wg;
+    if (row < M && col_valid) {
+      const int64_t offset = row * n_vec + lane_in_row;
+      d.x = reinterpret_cast<const vec_t*>(X)[offset];
+      d.dy = reinterpret_cast<const vec_t*>(dY)[offset];
+      if constexpr (!rms_norm) {
+        d.mean = static_cast<accscalar_t>(mean[row]);
+      }
+      d.rstd = static_cast<accscalar_t>(rstd[row]);
+    }
+    return d;
+  };
+
+  const int64_t row_stride = int64_t(item.get_group_range(0)) * rows_per_wg;
+  int64_t row_base = int64_t(item.get_group(0)) * rows_per_wg;
+  RowData next = load_row(row_base);
+  int parity = 0;
+  // row_base is uniform per work-group, so every lane reaches the shuffles and
+  // barriers.
+  for (; row_base < M; row_base += row_stride, parity ^= 1) {
+    const RowData cur = next;
+    if (row_base + row_stride < M) {
+      next = load_row(row_base + row_stride);
+    }
+    const int64_t row = row_base + row_in_wg;
+    const bool valid = row < M && col_valid;
+    const int64_t offset = row * n_vec + lane_in_row;
+    const accscalar_t mean_val = cur.mean;
+    const accscalar_t rstd_val = cur.rstd;
+
+    accscalar_t x_hat[kVec];
+    accscalar_t g_dy[kVec];
+    accscalar_t sum1 = accscalar_t(0);
+    accscalar_t sum2 = accscalar_t(0);
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+      const accscalar_t dy = static_cast<accscalar_t>(cur.dy[v]);
+      x_hat[v] = (static_cast<accscalar_t>(cur.x[v]) - mean_val) * rstd_val;
+      g_dy[v] = dy * gamma_val[v];
+      sum1 += g_dy[v];
+      sum2 += g_dy[v] * x_hat[v];
+      dg_sum[v] += dy * x_hat[v];
+      db_sum[v] += dy;
+    }
+#pragma unroll
+    for (int mask = 1; mask < kLanesInSg; mask <<= 1) {
+      sum1 += sycl::permute_group_by_xor(sg, sum1, mask);
+      sum2 += sycl::permute_group_by_xor(sg, sum2, mask);
+    }
+    if (sgs_per_row > 1) {
+      accscalar_t* row_sums = local_dg + parity * 2 * sg_per_wg;
+      if (sg.get_local_linear_id() == 0) {
+        row_sums[sg_id] = sum1;
+        row_sums[sg_per_wg + sg_id] = sum2;
+      }
+      sycl::group_barrier(item.get_group());
+      const int first_sg = sg_id / sgs_per_row * sgs_per_row;
+      sum1 = accscalar_t(0);
+      sum2 = accscalar_t(0);
+      for (int s = first_sg; s < first_sg + sgs_per_row; ++s) {
+        sum1 += row_sums[s];
+        sum2 += row_sums[sg_per_wg + s];
+      }
+    }
+
+    if (valid) {
+      const accscalar_t mean_g_dy = rms_norm ? accscalar_t(0) : sum1 * inv_n;
+      const accscalar_t mean_g_dy_x_hat = sum2 * inv_n;
+      vec_t dx_vec;
+#pragma unroll
+      for (int v = 0; v < kVec; ++v) {
+        dx_vec[v] = static_cast<scalar_t>(
+            (g_dy[v] - mean_g_dy - x_hat[v] * mean_g_dy_x_hat) * rstd_val);
+      }
+      reinterpret_cast<vec_t*>(dX)[offset] = dx_vec;
+    }
+  }
+
+  // Rows are summed through SLM: cross-lane shuffles of kVec values lower to
+  // slow indirect register moves.
+  if (sgs_per_row > 1) {
+    sycl::group_barrier(item.get_group());
+  }
+#pragma unroll
+  for (int v = 0; v < kVec; ++v) {
+    local_dg[v * wg_size + lid] = dg_sum[v];
+    local_db[v * wg_size + lid] = db_sum[v];
+  }
+  sycl::group_barrier(item.get_group());
+
+  // Column slot c = v * lanes_per_row + lane holds output column
+  // lane * kVec + v; slot (v, row, lane) is at v * wg_size + row *
+  // lanes_per_row + lane.
+  const int num_cols = lanes_per_row * kVec;
+  const int64_t out_row = int64_t(item.get_group(0)) * N;
+  if (num_cols >= wg_size) {
+    for (int c = lid; c < num_cols; c += wg_size) {
+      const int lane = c % lanes_per_row;
+      const int base = c / lanes_per_row * wg_size + lane;
+      accscalar_t dg = accscalar_t(0);
+      accscalar_t db = accscalar_t(0);
+      for (int r = 0; r < rows_per_wg; ++r) {
+        dg += local_dg[base + r * lanes_per_row];
+        db += local_db[base + r * lanes_per_row];
+      }
+      const int n = lane * kVec + c / lanes_per_row;
+      if (n < N) {
+        if (dg_partials != nullptr) {
+          dg_partials[out_row + n] = dg;
+        }
+        if (db_partials != nullptr) {
+          db_partials[out_row + n] = db;
+        }
+      }
+    }
+  } else {
+    // threads_per_col threads split the rows of each slot, then one sums them.
+    const int threads_per_col = wg_size / num_cols;
+    const int c = lid % num_cols;
+    const int base = c / lanes_per_row * wg_size + c % lanes_per_row;
+    accscalar_t dg = accscalar_t(0);
+    accscalar_t db = accscalar_t(0);
+    for (int r = lid / num_cols; r < rows_per_wg; r += threads_per_col) {
+      dg += local_dg[base + r * lanes_per_row];
+      db += local_db[base + r * lanes_per_row];
+    }
+    sycl::group_barrier(item.get_group());
+    local_dg[lid] = dg;
+    local_db[lid] = db;
+    sycl::group_barrier(item.get_group());
+    if (lid < N) {
+      const int slot = lid % kVec * lanes_per_row + lid / kVec;
+      dg = accscalar_t(0);
+      db = accscalar_t(0);
+      for (int s = 0; s < threads_per_col; ++s) {
+        dg += local_dg[s * num_cols + slot];
+        db += local_db[s * num_cols + slot];
+      }
+      if (dg_partials != nullptr) {
+        dg_partials[out_row + lid] = dg;
+      }
+      if (db_partials != nullptr) {
+        db_partials[out_row + lid] = db;
+      }
+    }
+  }
+}
+
+template <typename scalar_t, typename mean_t, typename weight_t, bool rms_norm>
+void launch_layer_norm_bwd_fused_kernel(
+    const scalar_t* X_data,
+    const scalar_t* dY_data,
+    const mean_t* mean_data,
+    const mean_t* var_data,
+    const weight_t* gamma_data,
+    scalar_t* dX_data,
+    Tensor* dgamma,
+    Tensor* dbeta,
+    int wg_size,
+    int lanes_per_row,
+    int64_t M,
+    int N) {
+  using accscalar_t = acc_type_device<scalar_t, kXPU>;
+  const int64_t rows_per_wg = wg_size / lanes_per_row;
+  const size_t slm_bytes =
+      2 * wg_size * vec_size<scalar_t> * sizeof(accscalar_t);
+  const int64_t slm_wg_per_xe_core =
+      at::xpu::getDeviceLocalMemSize() / slm_bytes;
+  // IGC auto-selects 256 GRF for the 2-byte instances, halving resident
+  // threads; HW thread slots are reported for 128-GRF threads.
+  const int64_t thread_slots =
+      at::xpu::getDeviceHWThreads() / (sizeof(scalar_t) <= 2 ? 2 : 1);
+  const int64_t max_num_wg = std::max<int64_t>(
+      std::min<int64_t>(
+          thread_slots / (wg_size / SIMD),
+          at::xpu::getDeviceXeCoreCount() * slm_wg_per_xe_core),
+      1);
+  const int64_t num_wg =
+      std::min((M + rows_per_wg - 1) / rows_per_wg, max_num_wg);
+
+  constexpr auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
+  Tensor dg_partials;
+  Tensor db_partials;
+  accscalar_t* dg_partials_ptr = nullptr;
+  accscalar_t* db_partials_ptr = nullptr;
+  if (dgamma->defined()) {
+    dg_partials = at::empty({num_wg, N}, dgamma->options().dtype(acc_dtype));
+    dg_partials_ptr = dg_partials.data_ptr<accscalar_t>();
+  }
+  if constexpr (!rms_norm) {
+    if (dbeta->defined()) {
+      db_partials = at::empty({num_wg, N}, dbeta->options().dtype(acc_dtype));
+      db_partials_ptr = db_partials.data_ptr<accscalar_t>();
+    }
+  }
+
+#define LAUNCH_BWD_FUSED(LANES)                     \
+  case LANES:                                       \
+    sycl_kernel_submit<layer_norm_bwd_fused_kernel< \
+        scalar_t,                                   \
+        mean_t,                                     \
+        weight_t,                                   \
+        accscalar_t,                                \
+        LANES,                                      \
+        rms_norm>>(                                 \
+        num_wg * wg_size,                           \
+        wg_size,                                    \
+        getCurrentXPUStream(),                      \
+        slm_bytes,                                  \
+        X_data,                                     \
+        dY_data,                                    \
+        mean_data,                                  \
+        var_data,                                   \
+        gamma_data,                                 \
+        dX_data,                                    \
+        dg_partials_ptr,                            \
+        db_partials_ptr,                            \
+        M,                                          \
+        N,                                          \
+        lanes_per_row);                             \
+    break;
+
+  switch (std::min(lanes_per_row, SIMD)) {
+    LAUNCH_BWD_FUSED(1)
+    LAUNCH_BWD_FUSED(2)
+    LAUNCH_BWD_FUSED(4)
+    LAUNCH_BWD_FUSED(8)
+    LAUNCH_BWD_FUSED(16)
+    LAUNCH_BWD_FUSED(32)
+    default:
+      TORCH_INTERNAL_ASSERT(false, "unexpected lanes_per_row ", lanes_per_row);
+  }
+#undef LAUNCH_BWD_FUSED
+
+  if (dg_partials_ptr == nullptr && db_partials_ptr == nullptr) {
+    return;
+  }
+  const size_t finalize_cols = (N + kGammaBetaFinalizeCols - 1) /
+      kGammaBetaFinalizeCols * kGammaBetaFinalizeCols;
+  sycl_kernel_submit<gamma_beta_finalize_kernel<accscalar_t, weight_t>>(
+      sycl::range<2>(kGammaBetaFinalizeRows, finalize_cols),
+      sycl::range<2>(kGammaBetaFinalizeRows, kGammaBetaFinalizeCols),
+      getCurrentXPUStream(),
+      0,
+      dg_partials_ptr,
+      db_partials_ptr,
+      dg_partials_ptr ? dgamma->data_ptr<weight_t>() : nullptr,
+      db_partials_ptr ? dbeta->data_ptr<weight_t>() : nullptr,
+      num_wg,
+      int64_t(N));
+}
+
 template <
     typename scalar_t,
     typename mean_t,
@@ -1522,12 +1846,53 @@ void do_layer_norm_backward_kernel(
   const mean_t* var_data = rstd.const_data_ptr<mean_t>();
   const weight_t* gamma_data =
       gamma.defined() ? gamma.const_data_ptr<weight_t>() : nullptr;
+  // One sub-group per XVE of an Xe-core; a multiple of SIMD, so any
+  // power-of-two lane count <= SIMD divides it.
+  const int wg_size = std::min<int>(
+      at::xpu::getDeviceEUCountPerXeCore() * SIMD,
+      last_pow2(at::xpu::getDeviceMaxWorkGroupSize()));
 
   if (dX->defined()) {
     // backward data
     const scalar_t* X_data = X.const_data_ptr<scalar_t>();
     const scalar_t* dY_data = dY.const_data_ptr<scalar_t>();
     scalar_t* dX_data = dX->data_ptr<scalar_t>();
+
+    constexpr int kVec = vec_size<scalar_t>;
+    int lanes_per_row = 1;
+    while (lanes_per_row < N / kVec && lanes_per_row < kLayerNormBwdFusedMaxN) {
+      lanes_per_row <<= 1;
+    }
+    const bool need_dg_db =
+        dgamma->defined() || (!rms_norm && dbeta->defined());
+    // Only pays off once x and dY overflow the LLC, so that a separate
+    // dgamma / dbeta pass would re-read them from DRAM.
+    const bool overflows_llc = M * N * 2 * sizeof(scalar_t) >=
+        at::xpu::getCurrentDeviceProperties()->global_mem_cache_size;
+    const bool use_fused = need_dg_db && overflows_llc &&
+        N <= kLayerNormBwdFusedMaxN && N % kVec == 0 &&
+        wg_size % lanes_per_row == 0 &&
+        can_vectorize(X_data, kVec * sizeof(scalar_t)) &&
+        can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
+        can_vectorize(dX_data, kVec * sizeof(scalar_t)) &&
+        (gamma_data == nullptr ||
+         can_vectorize(gamma_data, kVec * sizeof(weight_t)));
+    if (use_fused) {
+      launch_layer_norm_bwd_fused_kernel<scalar_t, mean_t, weight_t, rms_norm>(
+          X_data,
+          dY_data,
+          mean_data,
+          var_data,
+          gamma_data,
+          dX_data,
+          dgamma,
+          dbeta,
+          wg_size,
+          lanes_per_row,
+          M,
+          static_cast<int>(N));
+      return;
+    }
 
     auto config = NormConfig(M, N, 1, sizeof(scalar_t));
     bool can_use_32bit_index = canUse32BitIndexMath(X) &&
@@ -1601,19 +1966,8 @@ void do_layer_norm_backward_kernel(
       can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
       can_vectorize(X_data, kVec * sizeof(scalar_t));
   const int vec = vec_cols ? kVec : 1;
-  // One sub-group per XVE of an Xe-core; a multiple of SIMD, so any
-  // power-of-two lanes_n <= SIMD divides it.
-  const int reduce_wg_size = std::min<int>(
-      at::xpu::getDeviceEUCountPerXeCore() * SIMD,
-      last_pow2(at::xpu::getDeviceMaxWorkGroupSize()));
   const auto tile_config = layer_norm_bwd_tile_config_select(
-      M,
-      N,
-      vec,
-      reduce_wg_size,
-      thread_slots,
-      xe_core_count,
-      sizeof(accscalar_t));
+      M, N, vec, wg_size, thread_slots, xe_core_count, sizeof(accscalar_t));
   const int num_tile_m = tile_config.num_tile_m;
 
   // Compare effective occupancy (useful vectors over vector capacity across
