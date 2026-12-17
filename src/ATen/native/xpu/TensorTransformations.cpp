@@ -77,25 +77,26 @@ Tensor constant_pad_nd_xpu(
       input = input.narrow(d, 0, input.size(d) + r);
     }
   }
+  Tensor output;
   if (crop_only) {
     // The composite returns input.clone(); a strided crop is gathered here.
     if (input.is_non_overlapping_and_dense() || input.numel() == 0) {
       return input.clone();
     }
-    auto output = at::empty_like(input);
-    if (!xpu::constant_pad_nd_kernel(input, output, lo, value)) {
-      output.copy_(input);
+    output = at::empty_like(input);
+  } else {
+    // Same layout as the composite.
+    output = at::empty(
+        out_sizes, self.options().memory_format(self.suggest_memory_format()));
+    if (output.numel() == 0) {
+      return output;
     }
-    return output;
   }
-  // Same layout as the composite.
-  auto output = at::empty(
-      out_sizes, self.options().memory_format(self.suggest_memory_format()));
-  if (output.numel() > 0 &&
-      (input.numel() == 0 ||
-       !xpu::constant_pad_nd_kernel(input, output, lo, value))) {
+  if (!xpu::constant_pad_nd_kernel(input, output, lo, value)) {
     // As the composite: fill, then copy the input into its window.
-    output.fill_(value);
+    if (!crop_only) {
+      output.fill_(value);
+    }
     auto window = output;
     for (const auto d : c10::irange(ndim)) {
       window = window.narrow(d, lo[d], input.size(d));
