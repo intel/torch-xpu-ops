@@ -567,6 +567,11 @@ INDUCTOR_PART2 = [
     "test/inductor/test_torchinductor_opinfo.py",
     "test/inductor/test_aot_inductor.py",
     "test/inductor/test_cpu_select_algorithm.py",
+    "test/inductor/test_compile_subprocess.py",
+    "test/inductor/test_cpu_repro.py",
+    "test/inductor/test_flex_attention.py",
+    "test/inductor/test_torchinductor_dynamic_shapes.py",
+    "test/inductor/test_torchinductor_strided_blocks.py",
 ]
 
 INDUCTOR_ENV = {
