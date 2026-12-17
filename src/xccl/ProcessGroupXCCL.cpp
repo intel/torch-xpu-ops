@@ -120,6 +120,31 @@ void syncStream(
   xcclEvent.block(xcclStream);
 }
 
+// Note [XCCL async collective recordStream]
+// ProcessGroupXCCL has no watchdog thread and PendingWorks holds only
+// XPUEvent objects, not the WorkXCCL or its stashed_for_allocator_safety_
+// TensorShelf (see Note [XCCL flight recorder retirement]). If a caller runs an
+// async collective on the internal XCCL stream and drops the returned Work
+// handle without calling wait(), the WorkXCCL and its stashed tensors are
+// destroyed immediately while the collective is still executing on the XCCL
+// stream. Without XPUCachingAllocator::recordStream(), the caching allocator
+// is unaware of the XCCL stream's use and may reuse those storage blocks for
+// subsequent allocations on the caller's stream, causing data corruption.
+//
+// Performance & efficiency: Calling recordStream() on every async
+// collective tensor adds allocator event-tracking overhead and can delay block
+// reuse (increasing peak memory pressure) compared to TensorShelf-only
+// lifetime tracking when callers properly call wait(). We intentionally keep
+// this simple fix for now and will only consider a more sophisticated solution
+// here if we encounter performance or memory issues before migrating to xccl2.
+//
+// Long-term solution (enqueueWork) & when to remove: The better long-term
+// design is an enqueueWork-based pending queue + watchdog (mirroring
+// ProcessGroupNCCL::workEnqueue()) that keeps in-flight tensor references alive
+// until the end XPUEvent completes and releases them on the user thread.
+// PyTorch's xccl2 backend already implements this via
+// WorkXCCLQueue::enqueueWork() and its watchdog thread, so no further rework is
+// needed here and this workaround can be removed once we migrate to xccl2.
 void recordStreamOnTensor(
     const at::Tensor& tensor,
     const at::xpu::XPUStream& stream) {
@@ -167,9 +192,12 @@ inline void errorIfCapturingNonCapturableXCCL(c10::xpu::CaptureStatus status) {
 // event recorded ahead of a oneCCL collective that waits for its peer blocks
 // until the collective completes. In-flight works therefore show as scheduled,
 // never as started. The events are held here, not the Work, so the outputs and
-// stashed tensors go as soon as the caller drops them. A timed work's duration
-// is read once its end event has completed: the start event is on the same
-// in-order stream, so it has completed too.
+// stashed tensors are released as soon as the caller drops the Work; allocator
+// safety for in-flight async collectives therefore relies on
+// XPUCachingAllocator::recordStream() (see Note [XCCL async collective
+// recordStream]). A timed work's duration is read once its end event has
+// completed: the start event is on the same in-order stream, so it has
+// completed too.
 struct PendingWorks {
   struct FrEntry {
     uint64_t order;
@@ -1170,9 +1198,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
   work->outputs_ = std::make_shared<std::vector<at::Tensor>>(outputs);
 
   if (asyncOp) {
-    // Record the XCCL stream with the caching allocator so that if the caller
-    // drops the Work handle without wait(), the memory is not reused while the
-    // collective is still running on the XCCL stream.
+    // See Note [XCCL async collective recordStream].
     recordStreamOnTensors(inputs, stream);
     recordStreamOnTensors(outputs, stream);
     if (coalescing_state_) {
@@ -1944,6 +1970,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allgather(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            // See Note [XCCL async collective recordStream].
             recordStreamOnTensors(outputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(outputTensors_);
           }
@@ -2108,6 +2135,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            // See Note [XCCL async collective recordStream].
             recordStreamOnTensors(inputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(inputTensors_);
           }
@@ -2427,6 +2455,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::alltoall(
             at::Tensor& input = inputTensors[r];
             at::Tensor& output = outputTensors[r];
             if (opts.asyncOp) {
+              // See Note [XCCL async collective recordStream].
               recordStreamOnTensor(input, stream);
               recordStreamOnTensor(output, stream);
             }
