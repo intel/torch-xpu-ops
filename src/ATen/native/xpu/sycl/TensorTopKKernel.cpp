@@ -8,13 +8,20 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/MemoryOverlap.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Sorting.h>
 #include <ATen/native/xpu/sycl/SortingKernels.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/sort.h>
+#endif
 
 #include <ATen/native/xpu/sycl/TensorTopKKernel.h>
 #include <ATen/native/xpu/sycl/TensorTopKSbtopkKernel.h>

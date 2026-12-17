@@ -1,18 +1,9 @@
----
-name: fix-verify
-description: >
-  Use when asked to verify a fix works, confirm a staged patch resolves a
-  failure, or produce a before/after summary of a fix.
-  Runs the test command against a source build with the fix applied and
-  reports PASSED / FAILED / CANNOT_VERIFY. Called by both issue-handler
-  orchestrator after fix-implement.
----
-
 # Verify — Confirm the Fix Works
 
-Runs the test with the fix applied and reports whether the fix is
-effective. A fix that has to be compiled in is verified against a source
-build — never a nightly wheel, which cannot see local code.
+Stage 5 reference for `issue-handler`. Runs the test with the fix applied and
+reports whether the fix is effective. A fix that has to be compiled in is
+verified against a source build — never a nightly wheel, which cannot see
+local code.
 
 ## Contents
 
@@ -26,22 +17,22 @@ build — never a nightly wheel, which cannot see local code.
 
 ## Inputs
 
-- `refined_command` — the exact test command from `fix-reproduce`'s
+- `refined_command` — the exact test command from Stage 2 ([reproduce.md](reproduce.md))'s
   output.
 - `PYTORCH_DIR` — path to local PyTorch checkout (default
   `agent_space_xpu/pytorch`).
 - `target_repo_dir` — path to the checkout that holds the staged fix
-  (same derivation rule as in `fix-implement`: equals
+  (same derivation rule as in Stage 4 ([implement.md](implement.md)): equals
   `PYTORCH_DIR` for `target_repo=pytorch`,
   `<PYTORCH_DIR>/third_party/torch-xpu-ops` for `target_repo=torch-xpu-ops`).
   All git operations run against `target_repo_dir`. The rebuild (Step 2)
   still runs from `PYTORCH_DIR` because `pip install -e .` builds pytorch
   and pulls its submodule pin.
-- `changed_files` — list of changed files from `fix-implement`'s
+- `changed_files` — list of changed files from Stage 4 (`implement.md`)'s
   output; if any are C++/SYCL (`.cpp`, `.h`, `.cu`, `.sycl`) or CMake
   (`CMakeLists.txt`, `*.cmake`), a rebuild is required before running.
 
-This skill always rebuilds if needed (Step 2) and runs the test with the
+This stage always rebuilds if needed (Step 2) and runs the test with the
 fix applied (Step 3), then lints a passing result (Step 4); there are no
 flags to toggle any of these off.
 
@@ -55,7 +46,7 @@ the orchestrators do:
 abort() { echo "ABORT: $*" >&2; exit 1; }
 ```
 
-An `abort` in this skill means "return `CANNOT_VERIFY` to the
+An `abort` in this stage means "return `CANNOT_VERIFY` to the
 orchestrator with that message as the `blocker`", never "continue
 silently".
 
@@ -76,12 +67,12 @@ to be compiled for the edit to take effect.
 
 ## Step 2: Verify the fix
 
-Reaching this skill means `fix-reproduce` already ran the test and
+Reaching this stage means Stage 2 (`reproduce.md`) already ran the test and
 observed the failure (the "before" state). This step rebuilds with the
 fix applied (when needed) and sets up for the Step 3 test run that
-confirms it now passes. `fix-implement` always leaves the fix
+confirms it now passes. Stage 4 (`implement.md`) always leaves the fix
 **staged**; the caller may additionally have committed it onto a branch
-before invoking this skill. Both arrangements are accepted — do not
+before entering this stage. Both arrangements are accepted — do not
 assume either. No stash/checkout dance is needed.
 
 **Assert the tested tree is the tree that gets handed off.** The caller
@@ -143,7 +134,7 @@ python -c "import torch, os; print(os.path.realpath(torch.__file__))"
   — same `CANNOT_VERIFY(reason=wheel_install_not_source)`.
 
 The "before" cell of the comparison table (Output section) is filled
-from `fix-reproduce`'s recorded failure, not re-run here; "after" is the
+from Stage 2 (`reproduce.md`)'s recorded failure, not re-run here; "after" is the
 result from Step 3 with the fix applied. The two come from different
 phases (reproduce may have run against a nightly wheel, verify against
 the rebuilt tree), so the table is a before-fix-vs-after-fix
@@ -154,7 +145,7 @@ summary, not a single-build A/B.
 > with the fix, a PASSED verdict means "the test passes on a source build
 > that includes the fix" — it does **not** prove the fix is what made it
 > pass. If the bug was already resolved upstream after the nightly was
-> cut, the source build passes regardless of the fix. This skill does not
+> cut, the source build passes regardless of the fix. This stage does not
 > re-run the source build without the fix to rule that out (that would
 > cost a second cold build). State this limitation in the report; a human
 > reviewing the patch should confirm the change is actually responsible.
@@ -171,13 +162,13 @@ Result interpretation:
     `expectedFailureXPU`, `skipXPU`, or a message containing "xpu")
     → `FAILED` with `reason=stale_skip_after_fix`. Rationale: a fix
     that leaves the failing test skipped is an incomplete fix. This
-    is intentionally different from `fix-reproduce`'s handling —
+    is intentionally different from Stage 2 (`reproduce.md`)'s handling —
     reproduce temporarily unskips to confirm the bug, but verify's
     job is to confirm the fix; if the XPU-marker skip is still in
     place, the fix did not touch what it should have. Suggest in
     `reason_detail`: "test still skipped after fix — the stale skip
     decorator should have been removed as part of the fix (see the
-    Skip operations section of `fix-implement`)."
+    Skip operations section of Stage 4 (`implement.md`))."
   - Reason is environmental (missing dep, no GPU, tool not found,
     "no accelerator", etc.) →
     `CANNOT_VERIFY(reason=environmental_skip)` with
@@ -213,9 +204,9 @@ spin lint 2>&1 | tail -40
 ## Output
 
 Return to the orchestrator a report (markdown block plus JSON block).
-The skill does not commit or push — the caller consumes stdout and
-decides what to do, per the pattern established by `issue-triage`,
-`fix-reproduce`, `fix-root-cause`, and `fix-implement`.
+This stage does not commit or push — the caller consumes stdout and
+decides what to do, per the pattern established by Stages 1–4
+(`triage.md`, `reproduce.md`, `root-cause.md`, `implement.md`).
 
 Include the `<!-- agent:verify -->` marker on the first line of the
 markdown block so a downstream caller can locate its own previous
@@ -235,7 +226,7 @@ fixed builds differ only by the changed files.>
 |-----------|--------|-------|
 | `TestFooXPU::test_bar` | FAIL | PASS |
 
-<One line saying what `Before` was: the failure signature `fix-reproduce`
+<One line saying what `Before` was: the failure signature Stage 2 (`reproduce.md`)
 recorded, backticked.>
 
 Regression checks on the fixed build:
@@ -247,10 +238,10 @@ Regression checks on the fixed build:
 - **Verdict:** <PASSED | FAILED | CANNOT_VERIFY> — <one-line reason>
 - **Lint:** <clean | errors: <summary>>
 
-*Automated by fix-verify.*
+*Automated by issue-handler (verify).*
 ```
 
-`Before` = the failure `fix-reproduce` recorded; `After` = the Step 3
+`Before` = the failure Stage 2 (`reproduce.md`) recorded; `After` = the Step 3
 test result with the fix applied. One row per test case, same labels the
 reproduce block used. The regression table lists the suites run beyond
 the reproducer; omit the table and its heading line when none were run.
@@ -270,11 +261,11 @@ the reproducer; omit the table and its heading line when none were run.
 
 ### Field contract
 
-- `target_repo` — echo from `fix-implement`'s output.
+- `target_repo` — echo from Stage 4 (`implement.md`)'s output.
 - `refined_command` — echo the exact command that was run.
-- `changed_files` — echo from `fix-implement`; downstream orchestrator
+- `changed_files` — echo from Stage 4 (`implement.md`); downstream orchestrator
   uses this to build the commit's file list.
-- `before_after_table` — the markdown table pairing `fix-reproduce`'s
+- `before_after_table` — the markdown table pairing Stage 2 (`reproduce.md`)'s
   recorded failure (before) with the Step 3 result (after); `null` only
   when the test never ran (e.g. a `CANNOT_VERIFY` before Step 3).
 - `failure_output` — non-null on `FAILED`; excerpt of the test or lint
@@ -317,6 +308,6 @@ On `verdict=CANNOT_VERIFY`:
   killed.
 - `other` — fallback; put full explanation in `reason_detail`.
 
-The orchestrator decides whether to loop back to `fix-implement` on
+The orchestrator decides whether to loop back to Stage 4 (`implement.md`) on
 `FAILED`, or proceed to commit/PR on `PASSED`, based on `verdict` and
 `reason`.

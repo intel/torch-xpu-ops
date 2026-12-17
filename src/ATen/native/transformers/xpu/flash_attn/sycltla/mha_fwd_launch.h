@@ -46,6 +46,12 @@
 #include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
+
 namespace cute {
 
 template <class...>
