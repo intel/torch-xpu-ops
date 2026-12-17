@@ -57,6 +57,8 @@ jobs:
       fix_runner: ${{ steps.parse.outputs.fix_runner }}
       fix_image: ${{ steps.parse.outputs.fix_image }}
       fix_review: ${{ steps.parse.outputs.fix_review }}
+      fix_review_model: ${{ steps.parse.outputs.fix_review_model }}
+      fix_review_limit: ${{ steps.parse.outputs.fix_review_limit }}
       container_options: ${{ steps.ci-config.outputs.container_options }}
       omix_note: ${{ steps.parse.outputs.omix_note }}
       dry_run: ${{ steps.parse.outputs.dry_run }}
@@ -94,7 +96,9 @@ jobs:
         uses: actions/github-script@v9
         env:
           FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}
+          FIX_REVIEW_MODEL_DEFAULT: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
           FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
         with:
           script: |
             const body = context.payload.comment.body;
@@ -248,18 +252,35 @@ jobs:
                 dryRun = 'true';
               }
             } else if (command === 'fix') {
-              const words = args.toLowerCase().split(/\s+/);
+              const words = args ? args.toLowerCase().split(/\s+/) : [];
               const flags = words.filter(w => /^--review\b/.test(w));
-              const review = flags.length ? words[words.indexOf('--review') + 1] : process.env.FIX_REVIEW_DEFAULT.toLowerCase();
+              const defaultReview = (process.env.FIX_REVIEW_DEFAULT || '').trim().toLowerCase();
+              const review = flags.length ? words[words.indexOf('--review') + 1] : defaultReview;
               if (flags.length > 1 || (flags.length && flags[0] !== '--review') || !['true', 'false'].includes(review)) {
                 reject('Use `--review true` or `--review false` once, or configure FIX_REVIEW_ENABLED as true or false.');
                 return;
               }
-              if (review === 'true' && !/^[123]$/.test(process.env.FIX_REVIEW_LIMIT)) {
-                reject('FIX_REVIEW_MAX_ROUNDS must be 1, 2 or 3.');
-                return;
+              const reviewModel = (process.env.FIX_REVIEW_MODEL_DEFAULT || '').trim();
+              const reviewLimit = (process.env.FIX_REVIEW_LIMIT || '').trim();
+              if (review === 'true') {
+                if (!/^[123]$/.test(reviewLimit)) {
+                  reject('FIX_REVIEW_MAX_ROUNDS must be 1, 2 or 3.');
+                  return;
+                }
+                const canonicalModel = (m) => (m || '').trim().toLowerCase()
+                  .replace(/^(?:global|us|eu|apac|jp|au|ca|sa)\./, '')
+                  .replace(/(?:-\d{8})?(?:-v\d+)?:\d+$/, '');
+                if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?$/.test(reviewModel)
+                    || !canonicalModel(reviewModel)
+                    || !canonicalModel(process.env.FIXER_MODEL)
+                    || canonicalModel(reviewModel) === canonicalModel(process.env.FIXER_MODEL)) {
+                  reject('FIX_REVIEW_MODEL must be a valid Bedrock model ID different from the fixer model.');
+                  return;
+                }
               }
               core.setOutput('fix_review', review);
+              core.setOutput('fix_review_model', reviewModel);
+              core.setOutput('fix_review_limit', reviewLimit);
               // Images are the ones OMIX publishes on Docker Hub. PVC hosts run
               // the LTS kernel driver, which the rolling 24.04 image still drives.
               const platforms = {
@@ -1547,8 +1568,10 @@ jobs:
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
       FIX_IMAGE: ${{ needs.parse-command.outputs.fix_image }}
       FIX_REVIEW_ENABLED: ${{ needs.parse-command.outputs.fix_review }}
-      FIX_REVIEW_MODEL: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
-      FIX_REVIEW_MAX_ROUNDS: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
+      FIX_REVIEW_MODEL: ${{ needs.parse-command.outputs.fix_review_model }}
+      FIX_REVIEW_MAX_ROUNDS: ${{ needs.parse-command.outputs.fix_review_limit }}
+      FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+      FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
       GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
       HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
@@ -1616,7 +1639,7 @@ jobs:
         uses: ./.github/actions/setup-python
 
       - name: Prepare agent scratch dir
-        run: mkdir -p "$AGENT_SPACE"
+        run: mkdir -p "$AGENT_SPACE" "$FIX_REVIEW_LEDGER_DIR"
 
       # Fail in seconds if the container lacks a prerequisite, instead of after
       # the agent burns turns (or the whole ~5h job) discovering it. Covers the
@@ -1656,16 +1679,6 @@ jobs:
           # Fail fast if the container has no working XPU runtime, instead of
           # burning a 300min job on a box where every reproduce/verify fails.
           python -c "import torch; print('torch', torch.__version__); assert torch.xpu.is_available(), 'torch.xpu.is_available() is False -- no working XPU runtime in this container'"
-
-      - name: Start independent fix reviewer
-        if: needs.parse-command.outputs.fix_review == 'true'
-        env:
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
-          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
-        run: |
-          python3 .github/scripts/bot_fix_gate.py serve </dev/null >/dev/null 2>&1 &
-          python3 .github/scripts/bot_fix_gate.py ready
 
       - name: Run AI fix
         id: ai-fix
@@ -1810,7 +1823,8 @@ jobs:
           while IFS= read -r f; do targets+=("$f"); done < <(
             find "$AGENT_SPACE" -maxdepth 1 -type f \
               \( -name 'fix_result*.json' -o -name 'batch_summary.json' \) 2>/dev/null
-            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null)
+            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null
+            [ -n "$FIX_REVIEW_LEDGER_DIR" ] && find "$FIX_REVIEW_LEDGER_DIR" -maxdepth 1 -type f -name 'fix_review*.json' 2>/dev/null || true)
           [ ${#targets[@]} -eq 0 ] && exit 0
           # Fail (not silently skip) if perl is missing, so the upload gates
           # (steps.redact.outcome == 'success') block an unredacted artifact.
@@ -1895,7 +1909,11 @@ jobs:
           # Stage 1 replaces the starting text, so restate the environment here.
           printf '\n\n> **Environment:** %s · `%s`\n' "$OMIX_NOTE" "$FIX_IMAGE" >> body.md
           if [ "$FIX_REVIEW_ENABLED" = true ]; then
-            printf '> **Independent review:** `%s` (limit %s). Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$EXPORT_OUTCOME" >> body.md
+            review_summary="$(python3 .github/scripts/bot_fix_review.py summary --markdown 2>/dev/null || echo 'summary unavailable')"
+            printf '> **Independent review:** `%s` (limit %s) -- %s. Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$review_summary" "$EXPORT_OUTCOME" >> body.md
+            if [ "$EXPORT_OUTCOME" != success ]; then
+              printf '> **Export gate:** `NEEDS_HUMAN` -- independent review gate blocked patch export; candidate preserved under `unverified/`.\n' >> body.md
+            fi
           else
             printf '> **Independent review:** skipped.\n' >> body.md
           fi
@@ -2043,6 +2061,30 @@ jobs:
             const inTok = ((usage.inputTokens || 0) + (usage.cacheReadInputTokens || 0) + (usage.cacheCreationInputTokens || 0)).toLocaleString();
             const outTok = (usage.outputTokens || 0).toLocaleString();
             const status = result.is_error ? 'error' : 'ok';
+            let reviewerNote = '';
+            const ledgerDir = process.env.FIX_REVIEW_LEDGER_DIR;
+            if (process.env.FIX_REVIEW_ENABLED === 'true' && ledgerDir && fs.existsSync(ledgerDir)) {
+              const path = require('path');
+              let revCalls = 0;
+              let revIn = 0;
+              let revOut = 0;
+              for (const name of fs.readdirSync(ledgerDir)) {
+                if (!/^fix_review.*\.json$/.test(name)) continue;
+                try {
+                  const ledger = JSON.parse(fs.readFileSync(path.join(ledgerDir, name), 'utf8'));
+                  for (const r of ledger.rounds || []) {
+                    if (r.status === 'completed') {
+                      revCalls += 1;
+                      revIn += Number(r.usage?.inputTokens || 0);
+                      revOut += Number(r.usage?.outputTokens || 0);
+                    }
+                  }
+                } catch (_) {}
+              }
+              if (revCalls > 0) {
+                reviewerNote = ` + reviewer \`${process.env.FIX_REVIEW_MODEL}\`: ${revCalls} calls (${revIn.toLocaleString()} in / ${revOut.toLocaleString()} out)`;
+              }
+            }
             const [costOwner, costRepo] = '${{ env.COST_TRACKING_REPO }}'.split('/');
             // The tracker lives in another org, so the row is written with a
             // token scoped to it rather than MERGE_TOKEN, which is not.
@@ -2054,7 +2096,7 @@ jobs:
             await costClient.rest.issues.createComment({
               owner: costOwner, repo: costRepo,
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
-              body: `\`${date}\` [\`fix\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
+              body: `\`${date}\` [\`fix\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out)${reviewerNote} [${status}]`
             });
 
       # Keep the agent transcript (thinking + every tool call/result) for
@@ -2084,6 +2126,7 @@ jobs:
           path: |
             ${{ env.AGENT_SPACE }}/fix_result*.json
             ${{ env.AGENT_SPACE }}/batch_summary.json
+            ${{ env.FIX_REVIEW_LEDGER_DIR }}/fix_review*.json
           if-no-files-found: ignore
 
       # Persist the fix itself as a downloadable patch (it is never pushed).
