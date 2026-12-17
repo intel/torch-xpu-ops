@@ -1570,8 +1570,6 @@ jobs:
       FIX_REVIEW_ENABLED: ${{ needs.parse-command.outputs.fix_review }}
       FIX_REVIEW_MODEL: ${{ needs.parse-command.outputs.fix_review_model }}
       FIX_REVIEW_MAX_ROUNDS: ${{ needs.parse-command.outputs.fix_review_limit }}
-      FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
-      FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
       GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
       HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
@@ -1639,7 +1637,7 @@ jobs:
         uses: ./.github/actions/setup-python
 
       - name: Prepare agent scratch dir
-        run: mkdir -p "$AGENT_SPACE" "$FIX_REVIEW_LEDGER_DIR"
+        run: mkdir -p "$AGENT_SPACE" "$RUNNER_TEMP/fix-review"
 
       # Fail in seconds if the container lacks a prerequisite, instead of after
       # the agent burns turns (or the whole ~5h job) discovering it. Covers the
@@ -1782,6 +1780,8 @@ jobs:
           SESSION_COMMENT_ID: ${{ steps.start-comment.outputs.comment_id }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
 
       # Turn the pipeline's fixes into downloadable patch series. The schema
       # gate, the lost-fix cross-check and the salvage rules live in the script
@@ -1793,6 +1793,8 @@ jobs:
         if: always()
         env:
           OUT: ${{ runner.temp }}/fixpatch
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
         run: |
           mkdir -p "$OUT"
           python3 .github/scripts/bot_export_fix_patch.py
@@ -1824,7 +1826,7 @@ jobs:
             find "$AGENT_SPACE" -maxdepth 1 -type f \
               \( -name 'fix_result*.json' -o -name 'batch_summary.json' \) 2>/dev/null
             find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null
-            [ -n "$FIX_REVIEW_LEDGER_DIR" ] && find "$FIX_REVIEW_LEDGER_DIR" -maxdepth 1 -type f -name 'fix_review*.json' 2>/dev/null || true)
+            find "$RUNNER_TEMP/fix-review" -maxdepth 1 -type f -name 'fix_review*.json' 2>/dev/null || true)
           [ ${#targets[@]} -eq 0 ] && exit 0
           # Fail (not silently skip) if perl is missing, so the upload gates
           # (steps.redact.outcome == 'success') block an unredacted artifact.
@@ -1901,6 +1903,7 @@ jobs:
         env:
           ID: ${{ steps.start-comment.outputs.comment_id }}
           EXPORT_OUTCOME: ${{ steps.fix-export.outcome }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         run: |
           [ -n "$ID" ] || exit 0
           C="/repos/${{ github.repository }}/issues/comments/$ID"
@@ -2038,6 +2041,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           COST_TRACKING_TOKEN: ${{ secrets.COST_TRACKING_TOKEN }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -2126,7 +2130,7 @@ jobs:
           path: |
             ${{ env.AGENT_SPACE }}/fix_result*.json
             ${{ env.AGENT_SPACE }}/batch_summary.json
-            ${{ env.FIX_REVIEW_LEDGER_DIR }}/fix_review*.json
+            ${{ runner.temp }}/fix-review/fix_review*.json
           if-no-files-found: ignore
 
       # Persist the fix itself as a downloadable patch (it is never pushed).
