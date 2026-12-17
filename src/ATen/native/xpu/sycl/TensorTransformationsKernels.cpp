@@ -236,7 +236,11 @@ inline int32_t shifted_copy_row_offset(
     if (d < p.ndim) {
       const int32_t s = shifted_copy_src(p, d, c[d]);
       if constexpr (kFill) {
-        valid &= shifted_copy_inside(p, d, s);
+        // Outside the input, s * stride may overflow; it is never read.
+        if (!shifted_copy_inside(p, d, s)) {
+          valid = false;
+          continue;
+        }
       }
       off += s * p.stride[d];
     }

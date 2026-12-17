@@ -7,6 +7,8 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 
 # Owner(s): ["module: intel"]
+import unittest
+
 import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
 
@@ -26,6 +28,12 @@ def to_xpu(t):
     return flat.to("xpu").as_strided(t.shape, t.stride(), t.storage_offset())
 
 
+# The XPU kernel is dispatched only once PyTorch registers
+# `XPU: constant_pad_nd_xpu`; until then the composite would run instead.
+@unittest.skipUnless(
+    torch._C._dispatch_has_kernel_for_dispatch_key("aten::constant_pad_nd", "XPU"),
+    "constant_pad_nd_xpu is not registered in this PyTorch build",
+)
 class TestConstantPadNd(TestCase):
     def test_constant_pad_nd_layouts(self):
         # Pad, crop and mixed pads in one pass; channels-last, strided and
