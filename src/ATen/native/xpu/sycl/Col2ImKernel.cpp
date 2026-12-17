@@ -908,13 +908,25 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
 
 namespace {
 
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
 template <typename T, int kMaxCoverH, int kMaxCoverW>
 bool launch_col2im_tiled(
     const col2im_detail::Col2ImTileParams& params,
     int64_t num_tasks) {
   constexpr auto kfn = col2im_tiled_kernel_impl<T, kMaxCoverH, kMaxCoverW>;
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>()) <
-      params.wg_size) {
+  const auto stream = at::xpu::getCurrentXPUStream();
+  if (cached_kernel_max_wg_size<kfn>(stream.device_index()) < params.wg_size) {
     return false;
   }
   const size_t slm_bytes = static_cast<size_t>(params.slm_tile_vecs + 1) *
@@ -923,11 +935,7 @@ bool launch_col2im_tiled(
        static_cast<size_t>(params.rows_per_tile) * kMaxCoverH) *
           sizeof(int);
   sycl_kernel_submit<kfn>(
-      num_tasks * params.wg_size,
-      params.wg_size,
-      at::xpu::getCurrentXPUStream(),
-      slm_bytes,
-      params);
+      num_tasks * params.wg_size, params.wg_size, stream, slm_bytes, params);
   return true;
 }
 
