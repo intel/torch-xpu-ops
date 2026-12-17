@@ -444,8 +444,18 @@ static inline bool overlaps_dense_output(
   return input_begin < output_end && output_begin < input_end;
 }
 
+// Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
+// (e.g., 32 * 8 = 256 on PVC/BMG), specialized for compile-time offset math.
+constexpr int default_vectorized_wg_size = 256;
+// Target WG=64 for occupancy-narrowed small contiguous tensors to lower the
+// full-tile divisibility granularity (cur_wg * vec_size, e.g., 1024 -> 256 for
+// FP16 vec=4 and 512 -> 128 for vec=2), avoiding the per-thread partial-tile
+// overhead (extra numel_ argument exceeding the 32-byte inline payload limit,
+// scalar tail bloat, and bounds-check flow).
+constexpr int small_vectorized_wg_size = 64;
+
 template <
-    int target_wg_size = 256,
+    int target_wg_size = default_vectorized_wg_size,
     typename func_t,
     typename array_t,
     typename in_calc_t>
@@ -461,49 +471,43 @@ static inline void launch_vectorized_kernel(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
 
-  // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
-  // (e.g., 32 * 8 = 256 on PVC/BMG), specialized for compile-time offset math.
-  // Default target_wg_size is 256 so broadcast, Reduce/Sorting callers, and
-  // alignment-limited large tensors keep WG=256. Small contiguous tensors
-  // whose vector width was narrowed for occupancy request target_wg_size = 64
-  // to lower the full-tile divisibility granularity (cur_wg * vec_size, e.g.,
-  // 1024 -> 256 for FP16 vec=4 and 512 -> 128 for vec=2), avoiding the
-  // per-thread partial-tile overhead (extra numel_ argument exceeding the
-  // 32-byte inline payload limit, scalar tail bloat, and bounds-check flow).
-#define VEC_KER(vec_size)                                                   \
-  {                                                                         \
-    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                          \
-    if constexpr (max_scalar_bytes * vec_size <= 16) {                      \
-      constexpr int specialized_wg_size =                                   \
-          (max_scalar_bytes * vec_size < 16) ? target_wg_size : 256;        \
-      int64_t cur_wg = (specialized_wg_size < 256)                          \
-          ? std::min<int64_t>(wg_sz, specialized_wg_size)                   \
-          : wg_sz;                                                          \
-      auto submit = [&](auto group_size) {                                  \
-        auto launch = [&](auto full_tile) {                                 \
-          auto ker = VectorizedElementwiseKernel<                           \
-              vec_size,                                                     \
-              func_t,                                                       \
-              array_t,                                                      \
-              in_calc_t,                                                    \
-              decltype(full_tile)::value,                                   \
-              decltype(group_size)::value>(N, f, data, input_calc);         \
-          int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);         \
-          sycl_kernel_submit(                                               \
-              cur_wg* num_wg, cur_wg, getCurrentXPUStream(), ker);          \
-        };                                                                  \
-        if (N % (cur_wg * vec_size) == 0) {                                 \
-          launch(std::true_type{});                                         \
-        } else {                                                            \
-          launch(std::false_type{});                                        \
-        }                                                                   \
-      };                                                                    \
-      if (cur_wg == specialized_wg_size) {                                  \
-        submit(std::integral_constant<int, specialized_wg_size>{});         \
-      } else {                                                              \
-        submit(std::integral_constant<int, 0>{});                           \
-      }                                                                     \
-    }                                                                       \
+  // Default target_wg_size is default_vectorized_wg_size so broadcast,
+  // Reduce/Sorting callers, and alignment-limited large tensors keep WG=256.
+#define VEC_KER(vec_size)                                                    \
+  {                                                                          \
+    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                           \
+    if constexpr (max_scalar_bytes * vec_size <= 16) {                       \
+      constexpr int specialized_wg_size = (max_scalar_bytes * vec_size < 16) \
+          ? target_wg_size                                                   \
+          : default_vectorized_wg_size;                                      \
+      int64_t cur_wg = (specialized_wg_size < default_vectorized_wg_size)    \
+          ? std::min<int64_t>(wg_sz, specialized_wg_size)                    \
+          : wg_sz;                                                           \
+      auto submit = [&](auto group_size) {                                   \
+        auto launch = [&](auto full_tile) {                                  \
+          auto ker = VectorizedElementwiseKernel<                            \
+              vec_size,                                                      \
+              func_t,                                                        \
+              array_t,                                                       \
+              in_calc_t,                                                     \
+              decltype(full_tile)::value,                                    \
+              decltype(group_size)::value>(N, f, data, input_calc);          \
+          int64_t num_wg = ceil_div<int64_t>(N, cur_wg * vec_size);          \
+          sycl_kernel_submit(                                                \
+              cur_wg* num_wg, cur_wg, getCurrentXPUStream(), ker);           \
+        };                                                                   \
+        if (N % (cur_wg * vec_size) == 0) {                                  \
+          launch(std::true_type{});                                          \
+        } else {                                                             \
+          launch(std::false_type{});                                         \
+        }                                                                    \
+      };                                                                     \
+      if (cur_wg == specialized_wg_size) {                                   \
+        submit(std::integral_constant<int, specialized_wg_size>{});          \
+      } else {                                                               \
+        submit(std::integral_constant<int, 0>{});                            \
+      }                                                                      \
+    }                                                                        \
   }
 
   switch (vec_size) {
@@ -896,7 +900,8 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
         narrowed = true;
       }
       if (narrowed) {
-        launch_vectorized_kernel<64>(numel, f, data, input_calc, vec_size);
+        launch_vectorized_kernel<small_vectorized_wg_size>(
+            numel, f, data, input_calc, vec_size);
         return;
       }
     }
