@@ -8,29 +8,61 @@
 
 # Owner(s): ["oncall: profiler"]
 
-import json
-from pathlib import Path
+import os
+import sys
+import unittest
 
+import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from profiling_test_utils import export_trace
 
 EXCLUDE_MEMCPY = True
 OVERLAP_TOLERANCE = 1  # in microseconds
 
 
-def load_trace(filepath):
-    """Load trace JSON file"""
-    with open(filepath) as f:
-        return json.load(f)
+def profile_rn50_training(batch_size=2, num_iterations=5):
+    """Profile ResNet50 training steps on XPU and return the trace events.
+
+    Mirrors the rn50.py reproducer from
+    https://github.com/intel/torch-xpu-ops/issues/2741: wait 1, warmup 3,
+    active 1 step, on the default (in-order) queue, so kernels must not overlap.
+    """
+    import torchvision.models as models
+
+    model = models.resnet50().to("xpu").train()
+    criterion = torch.nn.CrossEntropyLoss()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    images = torch.randn(batch_size, 3, 224, 224, device="xpu")
+    target = torch.randint(0, 1000, (batch_size,), device="xpu")
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.XPU,
+        ],
+        schedule=torch.profiler.schedule(wait=1, warmup=3, active=1),
+    ) as prof:
+        for _ in range(num_iterations):
+            loss = criterion(model(images), target)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            torch.xpu.synchronize()
+            prof.step()
+    return export_trace(prof)
 
 
-def extract_kernels(trace_data):
+def extract_kernels(trace_events):
     """Extract kernel events with timing info"""
     kernels = []
 
     # GPU-related categories to include
     gpu_categories = {"kernel", "gpu_memcpy", "gpu_memset"}
 
-    for event in trace_data.get("traceEvents", []):
+    for event in trace_events:
         # Filter events that have timestamp and duration
         if "ts" in event and "dur" in event:
             cat = event.get("cat", "").lower()
@@ -115,16 +147,11 @@ def check_overlaps(kernels):
 
 
 class TestOverlappingKernels(TestCase):
+    @unittest.skipUnless(torch.xpu.is_available(), "test requires XPU")
     def test_overlapping_kernels(self):
-        filepath = Path("rn50.log.json")
+        kernels = extract_kernels(profile_rn50_training())
+        self.assertTrue(kernels, "No XPU kernel events in the profiled trace")
 
-        self.assertTrue(
-            filepath.exists(),
-            f"File {filepath} does not exist, cannot find tracefile.",
-        )
-
-        trace_data = load_trace(filepath)
-        kernels = extract_kernels(trace_data)
         overlaps = check_overlaps(kernels)
 
         self.assertEqual(
