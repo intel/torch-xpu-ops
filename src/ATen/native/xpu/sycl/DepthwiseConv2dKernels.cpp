@@ -298,8 +298,7 @@ void conv_depthwise2d_backward_kernel(
 }
 
 template <typename scalar_t, typename acc_t, typename index_t, int SIMD>
-[[sycl::reqd_sub_group_size(SIMD)]] SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
-    (syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
 void conv_depthwise2d_grad_weight_kernel(
     const PackedTensorAccessor32<const scalar_t, 4, DefaultPtrTraits>
@@ -475,7 +474,7 @@ void conv_depthwise2d_forward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               input_a,
               output_a,
@@ -505,7 +504,7 @@ void conv_depthwise2d_forward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               input_a,
               output_a,
@@ -535,7 +534,7 @@ void conv_depthwise2d_forward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               input_a,
               output_a,
@@ -565,7 +564,7 @@ void conv_depthwise2d_forward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               input_a,
               output_a,
@@ -659,7 +658,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -688,7 +687,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -717,7 +716,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -748,7 +747,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -777,7 +776,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -806,7 +805,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -837,7 +836,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -866,7 +865,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -895,7 +894,7 @@ void conv_depthwise2d_backward_kernel(
             sycl_kernel_submit<kptr>(
                 global_range * local_range,
                 local_range,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 grad_output_a,
                 grad_input_a,
@@ -925,7 +924,7 @@ void conv_depthwise2d_backward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               grad_output_a,
               grad_input_a,
@@ -954,7 +953,7 @@ void conv_depthwise2d_backward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               grad_output_a,
               grad_input_a,
@@ -983,7 +982,7 @@ void conv_depthwise2d_backward_kernel(
           sycl_kernel_submit<kptr>(
               global_range * local_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               grad_output_a,
               grad_input_a,
@@ -1078,7 +1077,7 @@ void conv_depthwise2d_grad_weight_kernel(
         sycl_kernel_submit<kptr>(
             global_range * local_range,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             slm_sz,
             grad_output_a,
             input_a,

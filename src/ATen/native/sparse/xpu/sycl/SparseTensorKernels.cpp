@@ -81,7 +81,7 @@ void coalesce_values_kernel(
 
 #pragma unroll
       for (int ii = 0; ii < SZ; ii++) {
-        int featureDim = startFeature + ii * C10_WARP_SIZE;
+        int featureDim = startFeature + ii * item.get_local_range(1);
         if (featureDim < stride) {
           tmp[ii] += static_cast<Acctype>(values[valueRow + featureDim]);
         }
@@ -89,7 +89,7 @@ void coalesce_values_kernel(
     }
 #pragma unroll
     for (int ii = 0; ii < SZ; ii++) {
-      int featureDim = startFeature + ii * C10_WARP_SIZE;
+      int featureDim = startFeature + ii * item.get_local_range(1);
       if (featureDim < stride) {
         newValues[newValueRow + featureDim] = static_cast<Dtype>(tmp[ii]);
       }
@@ -160,7 +160,7 @@ SparseTensor coalesce_sparse_kernel(const SparseTensor& self) {
           sycl_kernel_submit<coalesce_values_kernel<scalar_t, accscalar_t>>(
               global_range,
               local_range,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               uniqueOffsets.data_ptr<int64_t>(),
               origIndices.data_ptr<int64_t>(),

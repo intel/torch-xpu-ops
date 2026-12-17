@@ -28,7 +28,7 @@ on:
       python:
         type: string
         default: ''
-        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.json
+        description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.yaml
       category:
         type: string
         default: ''
@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: torch-xpu-ops
-      - name: Resolve python version
+      - name: Resolve CI config
         uses: ./torch-xpu-ops/.github/actions/ci-config
         with:
           python: ${{ inputs.python }}
@@ -88,17 +88,17 @@ jobs:
       - name: Snapshot open skipped issues at build start
         run: |
           touch known_issue_static.log issues_snapshot.log issues_snapshot_bmg.log issues_snapshot_dpclang.log
-          bash torch-xpu-ops/.github/scripts/fetch_issues.sh static > known_issue_static.log
-          bash torch-xpu-ops/.github/scripts/fetch_issues.sh open "${{ inputs.category }}" > issues_snapshot.log
+          bash torch-xpu-ops/.github/scripts/ut_known_issues.sh static > known_issue_static.log
+          bash torch-xpu-ops/.github/scripts/ut_known_issues.sh open "${{ inputs.category }}" > issues_snapshot.log
           # Runner/category specific labels snapshotted separately so the summary job
           # only applies them on the matching runner (avoids masking failures elsewhere).
-          bash torch-xpu-ops/.github/scripts/fetch_issues.sh open "" "bmg-test" "extra-only" > issues_snapshot_bmg.log
-          bash torch-xpu-ops/.github/scripts/fetch_issues.sh open "dpclang" "" "extra-only" > issues_snapshot_dpclang.log
-      - name: Upload skipped issues snapshot
+          bash torch-xpu-ops/.github/scripts/ut_known_issues.sh open "" "bmg-test" "extra-only" > issues_snapshot_bmg.log
+          bash torch-xpu-ops/.github/scripts/ut_known_issues.sh open "dpclang" "" "extra-only" > issues_snapshot_dpclang.log
+      - name: Upload known issues snapshot
         if: ${{ ! cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: Skipped-Issues-Snapshot-${{ github.event.pull_request.number || github.sha }}-linux-build-start
+          name: UT-Known-Issues${{ inputs.category != '' && format('-{0}', inputs.category) || '' }}
           path: |
             known_issue_static.log
             issues_snapshot.log
@@ -152,12 +152,11 @@ jobs:
         run: |
           export USE_XCCL=1
           export IS_XPU_CI=1
-          # PR CI needs pvc (e2e/perf jobs) and bmg (UT jobs) AOT targets.
+          # PR CI runs every GPU job on BMG; other runs keep the default AOT targets.
           if [ "${{ github.event_name }}" == "pull_request" ];then
-            export TORCH_XPU_ARCH_LIST='pvc,bmg'
+            export TORCH_XPU_ARCH_LIST='bmg'
           fi
-          # gcc 13
-          source /opt/rh/gcc-toolset-13/enable
+          source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
           ${{ github.workspace }}/torch-xpu-ops/.github/scripts/build.sh \
             --WORKSPACE="${{ github.workspace }}" \
             2>&1 |tee ${{ github.workspace }}/build_pytorch.log
@@ -167,8 +166,7 @@ jobs:
           fi
       - name: Build Torchvision and Torchaudio
         run: |
-          # gcc 13
-          source /opt/rh/gcc-toolset-13/enable
+          source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
           cd ./pytorch
           TORCHVISION_COMMIT_ID="$(cat .github/ci_commit_pins/vision.txt)"
           TORCHAUDIO_COMMIT_ID="$(cat .github/ci_commit_pins/audio.txt)"
@@ -215,8 +213,7 @@ jobs:
               curl -sSL https://raw.githubusercontent.com/intel/intel-xpu-backend-for-triton/${TRITON_COMMIT_ID}/python/triton/__init__.py 2>&1 |\
                       grep '__version__' |head -n 1 |awk -F "'" '{print $2}'
             )"
-            # gcc 13
-            source /opt/rh/gcc-toolset-13/enable
+            source /opt/rh/gcc-toolset-${GCC_VERSION}/enable
             dnf install -y zlib-devel
             pip install cmake ninja pybind11
             python .github/scripts/build_triton_wheel.py --device xpu --commit-hash ${TRITON_COMMIT_ID} --triton-version ${TRITON_VERSION_NAME} \

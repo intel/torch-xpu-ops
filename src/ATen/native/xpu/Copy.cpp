@@ -27,7 +27,6 @@ DISABLE_SYCL_DEPRECATED_WARNING_END
 #include <c10/core/ScalarType.h>
 #include <c10/util/env.h>
 #include <c10/xpu/XPUStream.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/CopyKernel.h>
 #include <ATen/native/xpu/sycl/TransposeKernel.h>
@@ -271,7 +270,7 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
   void* src = iter.data_ptr(1);
   int64_t nbytes = iter.numel() * iter.element_size(0);
 
-  auto q = getCurrentSYCLQueue();
+  auto& q = getCurrentXPUStream().queue();
   if (non_blocking) {
     if (copy_kind == _H2D_) {
       if (at::detail::getXPUHooks().isPinnedPtr(src)) {
@@ -310,8 +309,7 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
       }
     }
   } else {
-    auto e = q.memcpy(dst, src, nbytes);
-    e.wait();
+    c10::xpu::memcpy_and_sync(dst, src, nbytes, q);
   }
 
   if (iter.tensor(0).is_conj() != iter.tensor(1).is_conj()) {

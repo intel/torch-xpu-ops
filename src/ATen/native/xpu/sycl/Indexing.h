@@ -15,6 +15,7 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/comm/IndexKernelUtils.h>
 #include <ATen/xpu/XPUContext.h>
+#include <comm/Macros.h>
 #include <comm/TensorInfo.h>
 
 using namespace at::xpu::detail;
@@ -364,9 +365,9 @@ template <
     bool TrivialOffCal = false,
     bool KnownProblemInner = false>
 static inline void launch_index_kernel(IdxConfig& cfg) {
-  auto& queue = getCurrentSYCLQueue();
   IndexKernel<IdxConfig, TrivialOffCal, KnownProblemInner> idx_ker(cfg);
-  sycl_kernel_submit(cfg.global_size(), cfg.group_size(), queue, idx_ker);
+  sycl_kernel_submit(
+      cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), idx_ker);
 }
 
 template <typename func_t, typename index_buf_type>
@@ -386,9 +387,8 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
         if (indice_size_bytes_ == 4) {
           int32_t index =
               *(int32_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
-          SYCL_KERNEL_ASSERT(
-              index >= -sizes_[i] && index < sizes_[i] &&
-              "index out of bounds");
+          XPU_KERNEL_ASSERT_WORKAROUND(
+              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
           if (index < 0) {
             index += sizes_[i];
           }
@@ -396,9 +396,8 @@ struct SmallIndexKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
         } else {
           int64_t index =
               *(int64_t*)(index_ptrs_[i] + local_index * indice_size_bytes_);
-          SYCL_KERNEL_ASSERT(
-              index >= -sizes_[i] && index < sizes_[i] &&
-              "index out of bounds");
+          XPU_KERNEL_ASSERT_WORKAROUND(
+              index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
           if (index < 0) {
             index += sizes_[i];
           }
@@ -525,7 +524,6 @@ void small_index_kernel(
 
   auto numel = iter.numel();
   auto indices_size = iter.tensor(2).size(-1);
-  auto& queue = getCurrentSYCLQueue();
   int64_t max_group_num =
       at::xpu::getDeviceXeCoreCount() * OVER_SUBSCRIBE_XECORE_FACTOR;
 
@@ -592,7 +590,10 @@ void small_index_kernel(
       in_data,
       index_ptrs);
   sycl_kernel_submit(
-      sycl::range<1>(global_size), sycl::range<1>(wgroup_size), queue, kfn);
+      sycl::range<1>(global_size),
+      sycl::range<1>(wgroup_size),
+      getCurrentXPUStream(),
+      kfn);
 }
 
 template <
@@ -613,16 +614,16 @@ struct IndexKernelFunctor {
       // with numbers of input datatypes.
       if (indice_size_bytes_ == 4) {
         int32_t index = *(int32_t*)(index_ptrs_[i] + offsets[2]);
-        SYCL_KERNEL_ASSERT(
-            index >= -sizes_[i] && index < sizes_[i] && "index out of bounds");
+        XPU_KERNEL_ASSERT_WORKAROUND(
+            index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
         if (index < 0) {
           index += sizes_[i];
         }
         offset += index * strides_[i];
       } else {
         int64_t index = *(int64_t*)(index_ptrs_[i] + offsets[2]);
-        SYCL_KERNEL_ASSERT(
-            index >= -sizes_[i] && index < sizes_[i] && "index out of bounds");
+        XPU_KERNEL_ASSERT_WORKAROUND(
+            index >= -sizes_[i] && index < sizes_[i], "index out of bounds");
         if (index < 0) {
           index += sizes_[i];
         }
@@ -680,7 +681,6 @@ void index_kernel_impl(
 
   int64_t indice_size_bytes = iter.tensor(2).element_size();
 
-  auto& queue = getCurrentSYCLQueue();
   auto out_data = (char*)iter.data_ptr(0);
   auto in_data = (char*)iter.data_ptr(1);
   using index_buf_type = decltype((char*)iter.data_ptr(0));
@@ -700,7 +700,7 @@ void index_kernel_impl(
       index_ptrs,
       sizes,
       strides);
-  sycl_kernel_submit(sycl::range<1>(numel), queue, kfn);
+  sycl_kernel_submit(sycl::range<1>(numel), getCurrentXPUStream(), kfn);
 }
 
 template <typename func_t>
@@ -971,7 +971,7 @@ void launch_index_put_deterministic_kernel(
         v_stride_before,
         cfg);
     sycl_kernel_submit(
-        cfg.global_size(), cfg.group_size(), getCurrentSYCLQueue(), kfn);
+        cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), kfn);
   } else {
     using KernelClass = IndexPutDeterministicKernelFunctor<scalar_t>;
     BatchKernelConfig cfg = BatchKernelConfig::make_config<KernelClass>(
@@ -992,7 +992,7 @@ void launch_index_put_deterministic_kernel(
         v_stride_before,
         cfg);
     sycl_kernel_submit(
-        cfg.global_size(), cfg.group_size(), getCurrentSYCLQueue(), kfn);
+        cfg.global_size(), cfg.group_size(), getCurrentXPUStream(), kfn);
   }
 }
 
@@ -1030,7 +1030,7 @@ static void launch_index_group_stride_kernel(const int64_t N, const func_t& f) {
       at::xpu::getDeviceEUCountPerXeCore();
   int num_wg = (N + wg_sz * vt - 1) / (wg_sz * vt);
   auto ker = IndexElementwiseKernelFunctor<vt, func_t>(N, f);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), ker);
+  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
 }
 
 #define TAKE_PUT_UNROLL_SZIE 4

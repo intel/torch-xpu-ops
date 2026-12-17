@@ -22,7 +22,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BEDROCK_MODEL: global.anthropic.claude-opus-5
+  # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
+  # each task can be overridden on its own with AWS_BEDROCK_MODEL_<TASK>.
+  AWS_BEDROCK_MODEL: ${{ secrets.AWS_BEDROCK_MODEL || 'global.anthropic.claude-opus-5-5' }}
   ALIGNMENT_RUN_ROOT: agent_space_xpu/runs
   ALIGNMENT_ARTIFACT: xpu-alignment-${{ github.run_id }}-${{ github.run_attempt }}
   ALIGNMENT_TRIAGE_ISSUE: '5018'
@@ -37,11 +39,19 @@ jobs:
     timeout-minutes: 30
     outputs:
       scan_date: ${{ steps.context.outputs.scan_date }}
+      image: ${{ steps.ci-config.outputs.ut_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
     steps:
       - name: Checkout deterministic collector
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Resolve CI config
+        id: ci-config
+        uses: ./.github/actions/ci-config
+        with:
+          runner: xpu-agent
 
       - name: Resolve scan window
         id: context
@@ -114,7 +124,7 @@ jobs:
           github_token: ${{ github.token }}
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: >-
-            --model ${{ env.BEDROCK_MODEL }} --max-turns 300
+            --model ${{ secrets.AWS_BEDROCK_MODEL_XPU_ALIGNMENT || env.AWS_BEDROCK_MODEL }} --max-turns 300
             --allowedTools "Bash(gh api:*),Bash(gh search:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(git log:*),Bash(git show:*),Bash(sha256sum:*),Read,Write,Edit,Glob,Grep,WebFetch,Skill"
           prompt: |
             Use .claude/skills/xpu-alignment/SKILL.md in automation mode with
@@ -215,14 +225,10 @@ jobs:
     runs-on: xpu-agent
     timeout-minutes: 120
     container:
-      image: intelgpu/ubuntu-26.04-rolling:26.18
+      image: ${{ needs.collect.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: >-
-        --device=/dev/mem --device=/dev/dri
-        --security-opt seccomp=unconfined --cap-add=SYS_PTRACE
-        --cap-add=NET_ADMIN --shm-size=8g
-        -e ZE_AFFINITY_MASK
+      options: ${{ needs.collect.outputs.container_options }} --cap-add=NET_ADMIN
     steps:
       - name: Checkout deterministic runner
         uses: actions/checkout@v4
@@ -315,7 +321,13 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          runner_owner="$(stat --format='%u:%g' /__e)"
+          runner_owner=''
+          for mount in /__e /__w "$GITHUB_WORKSPACE"; do
+            candidate=$(stat --format='%u:%g' "$mount" 2>/dev/null) || continue
+            runner_owner=$candidate
+            [[ $runner_owner == 0:* ]] || break
+          done
+          : "${runner_owner:?Cannot determine runner owner}"
           for target in \
             "$GITHUB_WORKSPACE" \
             /__w/_actions \
@@ -369,7 +381,7 @@ jobs:
           github_token: ${{ github.token }}
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: >-
-            --model ${{ env.BEDROCK_MODEL }} --max-turns 300
+            --model ${{ secrets.AWS_BEDROCK_MODEL_XPU_ALIGNMENT || env.AWS_BEDROCK_MODEL }} --max-turns 300
             --allowedTools Bash(sha256sum:*),Read,Write,Edit,Glob,Grep,Skill
           prompt: |
             Use .claude/skills/xpu-alignment/SKILL.md in automation mode with
@@ -513,7 +525,7 @@ jobs:
           github_token: ${{ github.token }}
           settings: '{"alwaysThinkingEnabled": true}'
           claude_args: >-
-            --model ${{ env.BEDROCK_MODEL }} --max-turns 300
+            --model ${{ secrets.AWS_BEDROCK_MODEL_XPU_ALIGNMENT || env.AWS_BEDROCK_MODEL }} --max-turns 300
             --allowedTools "Bash(gh api:*),Bash(gh search:*),Bash(gh pr view:*),Bash(gh issue view:*),Read,Write,Edit,Glob,Grep,WebFetch,Skill"
           prompt: |
             Use .claude/skills/xpu-alignment/SKILL.md in automation mode with

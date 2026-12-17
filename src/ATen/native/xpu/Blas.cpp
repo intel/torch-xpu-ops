@@ -8,15 +8,20 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/TensorOperators.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/Blas.h>
 #if defined(USE_ONEMKL_XPU)
 #include <ATen/native/xpu/mkl/BlasImpl.h>
-#elif AT_PER_OPERATOR_HEADERS
+#endif
+#ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_efficientzerotensor.h>
+#include <ATen/ops/bmm.h>
 #include <ATen/ops/dot_native.h>
+#include <ATen/ops/mm.h>
 #include <ATen/ops/vdot_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #endif
@@ -447,6 +452,15 @@ Tensor dot_xpu(const Tensor& self, const Tensor& other) {
 
   if (self._is_zerotensor() || other._is_zerotensor()) {
     return at::_efficientzerotensor({}, self.options());
+  }
+
+  // oneMKL BLAS has no integral dot, while CPU dot covers every integral
+  // type. Reducing the elementwise products in the wider accumulator and
+  // truncating back to scalar_t is congruent mod 2^N with the CPU loop,
+  // which accumulates in opmath_type (identity for integers), so XPU and
+  // CPU agree exactly.
+  if (at::isIntegralType(self.scalar_type(), /*includeBool=*/false)) {
+    return self.mul(other).sum(self.scalar_type());
   }
 
 #if defined(USE_ONEMKL_XPU)

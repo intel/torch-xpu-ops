@@ -4,9 +4,6 @@
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
-// Requires Intel oneAPI DPC++/C++ Compiler >= 2026.0 for
-// <sycl/ext/oneapi/experimental/ipc_memory.hpp>.
-
 #include <xccl/ProcessGroupXCCL.hpp>
 
 #include <ATen/ceil_div.h>
@@ -408,6 +405,9 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   sycl::context ctx = current_queue.get_context();
   sycl::device dev = current_queue.get_device();
 
+  // ipc_memory is deprecated in favor of ipc::memory since oneAPI 2026.2,
+  // which older toolchains lack; keep ipc_memory until 2026.1 is dropped.
+  C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
   namespace syclexp = sycl::ext::oneapi::experimental;
   syclexp::ipc_memory::handle local_handle =
       syclexp::ipc_memory::get(base_ptr, ctx);
@@ -444,6 +444,7 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
     buffers[r] = remote_base;
     signal_pads[r] = (void*)((uintptr_t)remote_base + block->signal_pad_offset);
   }
+  C10_DIAGNOSTIC_POP()
   storeExchange.barrier(store, rank, world_size);
 
   std::vector<c10::intrusive_ptr<AllocationRef>> alloc_refs;

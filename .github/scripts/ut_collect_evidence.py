@@ -21,6 +21,8 @@ Run by hand against a past nightly to see what it collected:
 from __future__ import annotations
 
 import argparse
+import base64
+import functools
 import hashlib
 import json
 import os
@@ -31,6 +33,9 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from ut_create_issues import AUTO_ISSUE_MARK, DEDUP_LABELS, parse_cases_block
+from ut_results import EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
 SERVER = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
@@ -79,6 +84,23 @@ MAX_TRACEBACK_CHARS = 300_000
 # name became another; a dtype parametrization alone runs to dozens.
 NAME_SAMPLE = 20
 HEALTH_RATIO = 0.95
+# Most modules per truncated category filed as synthesized whole-module rows;
+# past it none are, and shrunk_modules in the report still lists them all.
+MAX_MODULE_GONE_ISSUES = 3
+# Earlier nightlies with a check artifact read for whether a failing module failed there too.
+HISTORY_NIGHTS = 5
+# Of those, how many must have had the same kind of new failure for it to recur.
+RECURRING_NIGHTS = 3
+# Failure messages that read like a machine fault, by kind. Only these get a
+# history: anything else an open issue tracks after its first night.
+MACHINE_SIGNATURES = (
+    ("worker_crash", re.compile(
+        r"worker '?gw\d+'? (?:crashed|died unexpectedly|terminated)", re.I)),
+    ("device_lost", re.compile(r"DEVICE_LOST", re.I)),
+    ("out_of_memory", re.compile(r"out of memory", re.I)),
+    ("native_api", re.compile(r"Native API failed", re.I)),
+    ("hang", re.compile(r"Test hung|timed out|Timeout >", re.I)),
+)
 
 # Covered UT jobs. The upstream_* jobs run weekly only.
 UT_JOB_CATEGORIES = {
@@ -92,17 +114,8 @@ UT_JOB_CATEGORIES = {
 }
 CATEGORY_UT_JOB = {c: job for job, cats in UT_JOB_CATEGORIES.items() for c in cats}
 
-# Mirrors EXPECTED_CASES in ut_result_check.sh (linux column). Only a fallback:
-# runs predating run_health.jsonl carry no recorded verdict of their own.
-EXPECTED_CASES = {
-    "op_extended": 5349,
-    "op_regression": 268,
-    "op_regression_dev1": 1,
-    "op_ut": 178548,
-    "upstream_default": 83126,
-    "upstream_inductor": 33999,
-    "upstream_distributed": 3323,
-}
+# Fallback for a category with no run_health.jsonl entry; op_ut uses its linux column.
+EXPECTED_CASES = {**CHECK_EXPECTED_CASES, "op_ut": OP_UT_EXPECTED["linux"]}
 
 
 # --------------------------------------------------------------------------- #
@@ -240,6 +253,8 @@ class Evidence:
     ut_job_health: dict[str, dict]
     gates: dict[str, bool]
     report: dict = field(default_factory=dict)
+    history: list[dict] = field(default_factory=list)
+    open_issues: list[dict] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -255,6 +270,7 @@ def case_digest(lines) -> str:
 # --------------------------------------------------------------------------- #
 
 
+@functools.cache
 def list_artifacts(run_id: int) -> list[tuple[str, bool]]:
     rows = gh_tsv(
         f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100",
@@ -263,15 +279,31 @@ def list_artifacts(run_id: int) -> list[tuple[str, bool]]:
     return [(r[0], r[1] == "true") for r in rows if len(r) >= 2]
 
 
-def pick_artifact(names: list[tuple[str, bool]], prefix: str, ut_job: str, run_id: int):
-    """Highest run attempt of `<prefix>-<sha>-<ut_job>-<run_id>-<attempt>`."""
-    pat = re.compile(rf"^{re.escape(prefix)}-.+-{re.escape(ut_job)}-{run_id}-(\d+)")
+def pick_artifact(names: list[tuple[str, bool]], prefix: str, ut_job: str):
+    """Highest run attempt of `<prefix>-linux-<ut_job>-<attempt>`.
+
+    Linux only: Windows UT jobs share scope names such as op_ut.
+    """
+    pat = re.compile(rf"^{re.escape(prefix)}-linux-{re.escape(ut_job)}-(\d+)$")
     best, best_attempt = None, -1
     for name, expired in names:
         m = pat.match(name)
         if m and not expired and int(m.group(1)) > best_attempt:
             best, best_attempt = name, int(m.group(1))
     return best
+
+
+def merge_check(run_id: int, names: list[tuple[str, bool]], ut_job: str,
+                dest: Path) -> None:
+    """Put what the check concluded next to the data artifact it read.
+
+    The UT job uploads the reports and logs; the check job turns them into a
+    verdict, a health record, the case logs and the new-failure table.
+    Everything downstream reads the two as one tree.
+    """
+    artifact = pick_artifact(names, "UT-Check", ut_job)
+    if artifact is not None:
+        download(run_id, artifact, dest / "check")
 
 
 def download(run_id: int, artifact: str, dest: Path) -> bool:
@@ -288,8 +320,8 @@ def download(run_id: int, artifact: str, dest: Path) -> bool:
 
 
 def find_file(root: Path, name: str) -> Path | None:
-    """Shallowest match. The summary job moves the per-category logs into
-    ut_log/<ut_job>/, so their depth differs before and after it runs."""
+    """Shallowest match: UT-Data keeps files under env/, junit/, logs/<ut>/ and
+    UT-Check under <ut_job>/ and <ut_job>/cases/."""
     hits = sorted(root.rglob(name), key=lambda p: (len(p.parts), str(p)))
     return hits[0] if hits else None
 
@@ -315,8 +347,10 @@ def read_lines(path: Path | None) -> list[str]:
 #                                     the category never ran: a quiet skip, not
 #                                     an error
 #   H5  case-count health             actual < HEALTH_RATIO * expected: the run
-#                                     is truncated and the machine is suspect
-#   H6  new-failure CSV row count     disagrees with new_failure_list.txt, so
+#                                     is truncated. Per module against the last
+#                                     nightly with data, only failures in
+#                                     modules below HEALTH_RATIO are dropped
+#   H6  new-failure CSV row count     disagrees with new_failures.txt, so
 #                                     some failures lost their error message
 #
 # H2 needs no code of its own - a cancelled or skipped UT job uploads no artifact,
@@ -330,17 +364,19 @@ def read_lines(path: Path | None) -> list[str]:
 
 
 def read_run_health(root: Path) -> dict[str, dict]:
-    """Last record wins: a re-run of the summary job appends to the copy it
-    downloaded from the previous attempt."""
-    path = find_file(root, "run_health.jsonl")
+    """Per category over every UT job; an unhealthy record outranks a healthy one."""
     records: dict[str, dict] = {}
-    for line in read_lines(path):
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "category" in rec:
-            records[rec["category"]] = rec
+    for path in sorted(root.rglob("run_health.jsonl")):
+        for line in read_lines(path):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "category" not in rec:
+                continue
+            kept = records.get(rec["category"])
+            if kept is None or (kept.get("healthy") and not rec.get("healthy")):
+                records[rec["category"]] = rec
     return records
 
 
@@ -377,7 +413,7 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
 
 
 def parse_failure_csv(path: Path | None) -> list[Case]:
-    """Headerless markdown rows written by check-ut.py:print_md_row:
+    """Headerless markdown rows written by ut_results.py:Report.write_failure_csv:
     `| Category | Class name | Test name | Status | Message | Source |`."""
     cases = []
     for line in read_lines(path):
@@ -396,6 +432,7 @@ def parse_failure_csv(path: Path | None) -> list[Case]:
     return cases
 
 
+@functools.cache
 def resolve_jobs(run_id: int) -> list[tuple[int, str, str, str]]:
     rows = gh_tsv(
         f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100",
@@ -408,7 +445,8 @@ def resolve_jobs(run_id: int) -> list[tuple[int, str, str, str]]:
 def jobs_for(jobs: list[tuple[int, str, str, str]], ut_job: str) -> list[tuple]:
     """The workflow jobs of one UT job: ones that ran before skipped ones (a
     distributed job skips its container half), then the container one first."""
-    cands = [j for j in jobs if f"({ut_job})" in j[1]]
+    cands = [j for j in jobs
+             if f"({ut_job})" in j[1] and not j[1].startswith("windows")]
     return sorted(cands, key=lambda j: (j[2] == "skipped",
                                         not j[1].endswith("test-in-container"), j[0]))
 
@@ -432,19 +470,11 @@ def job_runner(jobs: list[tuple[int, str, str, str]], ut_job: str) -> str:
 
 
 def read_versions(root: Path) -> tuple[str, str]:
-    versions = find_file(root, "versions.txt")
-    if versions is not None:
-        kv = dict(
-            line.split("=", 1) for line in read_lines(versions) if "=" in line
-        )
-        return kv.get("torch", ""), kv.get("torch_xpu_ops", "")
-    # Runs predating the linux-testenv change: collect_env carries an
-    # abbreviated torch sha and no torch-xpu-ops sha at all.
-    for line in read_lines(find_file(root, "collect_env.log")):
-        m = re.match(r"PyTorch version:.*\+git([0-9a-f]{7,40})", line)
-        if m:
-            return m.group(1), ""
-    return "", ""
+    kv = dict(
+        line.split("=", 1)
+        for line in read_lines(find_file(root, "versions.txt")) if "=" in line
+    )
+    return kv.get("torch", ""), kv.get("torch_xpu_ops", "")
 
 
 def read_collect_env(root: Path) -> str:
@@ -552,6 +582,7 @@ def read_reproduce(root: Path, category: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 
+@functools.cache
 def baseline_candidates(run_id: int) -> list[dict]:
     """Nightlies older than `run_id`, newest first.
 
@@ -640,9 +671,10 @@ def resolve_baselines(run_id: int, categories: set[str], work: Path,
         jobs = resolve_jobs(cand_id)
         dirs: dict[str, Path] = {}
         for ut_job in {CATEGORY_UT_JOB[c] for c in pending}:
-            artifact = pick_artifact(names, "Inductor-XPU-UT-Data", ut_job, cand_id)
+            artifact = pick_artifact(names, "UT-Data", ut_job)
             dest = work / f"baseline-{cand_id}-{ut_job}"
             if artifact and download(cand_id, artifact, dest):
+                merge_check(cand_id, names, ut_job, dest)
                 dirs[ut_job] = dest
         for category in sorted(pending):
             root = dirs.get(CATEGORY_UT_JOB[category])
@@ -696,6 +728,149 @@ def resolve_baselines(run_id: int, categories: set[str], work: Path,
             "be filed unclassified"
         )
     return baselines
+
+
+def reference_module_counts(run_id: int, ut_job: str, categories: list[str],
+                            work: Path) -> dict[str, tuple[int, dict[str, int]]]:
+    """Per category, (run id, per-module case counts) of the newest older
+    nightly that has any.
+
+    Healthy or not, unlike a baseline: it only says which modules of a
+    truncated category shrank, never whether a case used to pass.
+    """
+    pending = set(categories)
+    found: dict[str, tuple[int, dict[str, int]]] = {}
+    read = 0
+    for cand in baseline_candidates(run_id):
+        if not pending or read >= MAX_BASELINE_LOOKBACK:
+            break
+        cand_id = int(cand["databaseId"])
+        names = list_artifacts(cand_id)
+        artifact = pick_artifact(names, "UT-Data", ut_job)
+        dest = work / f"reference-{cand_id}-{ut_job}"
+        if artifact is None or not download(cand_id, artifact, dest):
+            continue
+        read += 1
+        merge_check(cand_id, names, ut_job, dest)
+        for category in sorted(pending):
+            counts = module_counts(read_case_sets(dest, category)[2])
+            if counts:
+                found[category] = (cand_id, counts)
+                pending.discard(category)
+        shutil.rmtree(dest, ignore_errors=True)
+    return found
+
+
+def open_auto_issues() -> dict[tuple[str, str], list[dict]]:
+    """Per (category, module), the open bot-filed issues whose `Cases:` still
+    hold cases of it: where a new failure there may already be tracked."""
+    by_module: dict[tuple[str, str], list[dict]] = {}
+    seen: set[str] = set()
+    for label in DEDUP_LABELS:
+        path = f"repos/{REPO}/issues?state=open&labels={label}&per_page=100"
+        jq = (".[] | select(.pull_request == null) | [(.number|tostring), "
+              '(.title | @base64), (.body // "" | @base64)] | @tsv')
+        try:
+            out = run(["gh", "api", "--paginate", path, "-q", jq])
+        except RuntimeError as exc:
+            warn(f"could not list open issues labelled {label}, so none of them "
+                 f"is offered as existing_issue: {exc}")
+            continue
+        rows = [line.split("\t") for line in out.splitlines() if line.strip()]
+        for row in rows:
+            if len(row) < 3 or row[0] in seen:
+                continue
+            seen.add(row[0])
+            body = base64.b64decode(row[2]).decode("utf-8", errors="replace")
+            if AUTO_ISSUE_MARK not in body:
+                continue
+            title = base64.b64decode(row[1]).decode("utf-8", errors="replace")
+            counts: dict[tuple[str, str], int] = {}
+            for line in parse_cases_block(body):
+                case = case_from_line(line)
+                if case and case.module:
+                    key = (case.category, case.module)
+                    counts[key] = counts.get(key, 0) + 1
+            for key, n in counts.items():
+                by_module.setdefault(key, []).append(
+                    {"number": int(row[0]), "title": title, "cases": n})
+    return by_module
+
+
+def machine_signature(message: str) -> str:
+    """The kind of machine-like failure `message` is, or "" for any other."""
+    for name, pattern in MACHINE_SIGNATURES:
+        if pattern.search(message):
+            return name
+    return ""
+
+
+def module_history(run_id: int, cases: list[Case], work: Path,
+                   current: RunInfo) -> list[dict]:
+    """Per (category, module, machine_signature) failing tonight, which of the
+    last HISTORY_NIGHTS nightlies had new failures of that kind there, and on
+    which runner.
+
+    On any one night a fault that follows the code looks the same as a bad
+    runner; only the nights before can tell them apart. New failures only:
+    failures_<category>.log also holds those an open issue already tracks.
+    """
+    wanted: dict[str, set[tuple[str, str, str]]] = {}
+    for case in cases:
+        sig = machine_signature(case.message)
+        if case.module and sig:
+            wanted.setdefault(case.ut_job, set()).add(
+                (case.category, case.module, sig))
+    records = []
+    for ut_job, keys in sorted(wanted.items()):
+        past: dict[tuple[str, str, str], list[dict]] = {key: [] for key in keys}
+        read = 0
+        for cand in baseline_candidates(run_id):
+            if read >= HISTORY_NIGHTS:
+                break
+            cand_id = int(cand["databaseId"])
+            artifact = pick_artifact(list_artifacts(cand_id), "UT-Check", ut_job)
+            dest = work / f"history-{cand_id}-{ut_job}"
+            if artifact is None or not download(cand_id, artifact, dest):
+                continue
+            read += 1
+            runner = job_runner(resolve_jobs(cand_id), ut_job)
+            failing: dict[tuple[str, str, str], int] = {}
+            for case in parse_failure_csv(find_file(dest, "new_failures.csv")):
+                key = (case.category, case.module, machine_signature(case.message))
+                failing[key] = failing.get(key, 0) + 1
+            for key in keys:
+                if failing.get(key):
+                    past[key].append({
+                        "run_id": cand_id,
+                        "created_at": cand["createdAt"][:10],
+                        "runner": runner,
+                        "failures": failing[key],
+                    })
+            shutil.rmtree(dest, ignore_errors=True)
+        tonight = current.runners.get(ut_job, "")
+        for (category, module, sig), nights in sorted(past.items()):
+            runners = {n["runner"] for n in nights if n["runner"]}
+            if tonight:
+                runners.add(tonight)
+            records.append({
+                "category": category,
+                "module": module,
+                "signature": sig,
+                "nights_checked": read,
+                "earlier_failing_nights": nights,
+                "runners": sorted(runners),
+                "recurring": (len(nights) >= RECURRING_NIGHTS
+                              and len(runners) >= 2),
+            })
+    recurring = [r for r in records if r["recurring"]]
+    if recurring:
+        print(f"note: {len(recurring)} machine-like failure kind(s) also hit the "
+              f"same module on {RECURRING_NIGHTS}+ of the last {HISTORY_NIGHTS} "
+              "nightlies, on 2+ runners: "
+              + ", ".join(f"{r['category']}/{r['module']}/{r['signature']}"
+                          for r in recurring))
+    return records
 
 
 # --------------------------------------------------------------------------- #
@@ -752,10 +927,10 @@ def classify_case(case: Case, baselines: dict[str, Baseline],
 #
 # A case can leave the run without failing: a module that will not import
 # erases its cases rather than failing them, and a test removed or renamed in
-# stock pytorch is simply not there. Neither reaches new_ut_failure_list.csv,
+# stock pytorch is simply not there. Neither reaches new_failures.csv,
 # and a few hundred missing cases sit far below the 5% count gate in
-# ut_result_check.sh:check_test_cases. Comparing this run's roster against the
-# baseline's is the only thing here that sees them.
+# ut_results.py:Checker.check_case_counts. Comparing this run's roster against
+# the baseline's is the only thing here that sees them.
 #
 # It matters twice. The count of cases a module used to pass is the blast
 # radius an issue about that module has to state. And a module whose names
@@ -872,17 +1047,22 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
                 jobs: list, report: dict, current: RunInfo,
                 ut_job_health: dict) -> list[Case]:
     """Artifact health checks plus this run's new failures, for one UT job."""
-    data_artifact = pick_artifact(names, "Inductor-XPU-UT-Data", ut_job, run_id)
+    data_artifact = pick_artifact(names, "UT-Data", ut_job)
     if data_artifact is None:
         report["skipped_ut_jobs"].append(
             {"ut_job": ut_job, "reason": "no UT data artifact"})
-        warn(f"{ut_job}: no usable Inductor-XPU-UT-Data artifact; filing nothing")
+        warn(f"{ut_job}: no usable UT-Data artifact; filing nothing")
         return []
     root = work / f"current-{ut_job}"
     if not download(run_id, data_artifact, root):
         report["skipped_ut_jobs"].append(
             {"ut_job": ut_job, "reason": "artifact download failed"})
         return []
+
+    # The check holds what the comparison produced for this UT job (health
+    # verdicts, case logs, new failures); the data artifact holds the reports
+    # it was built from.
+    merge_check(run_id, names, ut_job, root)
 
     current.job_urls[ut_job] = job_url(run_id, jobs, ut_job)
     current.runners[ut_job] = job_runner(jobs, ut_job)
@@ -892,46 +1072,91 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
     current.collect_env[ut_job] = read_collect_env(root)
 
     healthy_categories = set()
+    truncated: dict[str, dict] = {}
     for category in UT_JOB_CATEGORIES[ut_job]:
         state, actual, expected = category_state(root, category)
-        report["categories"].append({
+        entry = {
             "category": category, "state": state,
             "actual": actual, "expected": expected,
-        })
+        }
+        report["categories"].append(entry)
         if state == "complete":
             healthy_categories.add(category)
         elif state == "truncated":
-            warn(
-                f"{category}: {actual}/{expected} cases, below the "
-                f"{int(HEALTH_RATIO * 100)}% expected for a complete run. The "
-                "failures may be real but the machine is suspect; filing "
-                "nothing for it."
-            )
+            truncated[category] = entry
         else:
             print(f"note: {category} never ran in this UT job; nothing to file")
 
-    failures_artifact = pick_artifact(names, "New-UT-Failures", ut_job, run_id)
-    if failures_artifact is None:
+    # Per truncated category, the modules whose failures are not filed.
+    shrunk: dict[str, set[str]] = {}
+    synthesized: list[Case] = []
+    references = (reference_module_counts(run_id, ut_job, sorted(truncated), work)
+                  if truncated else {})
+    for category, entry in truncated.items():
+        below = (f"{category}: {entry['actual']}/{entry['expected']} cases, below "
+                 f"the {int(HEALTH_RATIO * 100)}% expected for a complete run")
+        ref = references.get(category)
+        if ref is None:
+            warn(f"{below}, and no earlier nightly has its cases to compare "
+                 "modules against; filing nothing for it.")
+            continue
+        ref_run, ref_counts = ref
+        tonight = module_counts(read_case_sets(root, category)[2])
+        low = {m: (tonight.get(m, 0), n) for m, n in ref_counts.items()
+               if tonight.get(m, 0) < HEALTH_RATIO * n}
+        shrunk[category] = set(low)
+        entry["reference_run"] = ref_run
+        entry["shrunk_modules"] = [
+            {"module": m, "actual": now, "reference": n}
+            for m, (now, n) in sorted(low.items())
+        ]
+        warn(f"{below}. {len(low)} module(s) ran under "
+             f"{int(HEALTH_RATIO * 100)}% of their cases in nightly {ref_run}; "
+             "failures in those are not filed, the rest of the category is.")
+        gone = sorted(m for m, (now, _) in low.items() if now == 0)
+        if len(gone) > MAX_MODULE_GONE_ISSUES:
+            warn(f"{category}: {len(gone)} module(s) produced no cases, more than "
+                 f"the {MAX_MODULE_GONE_ISSUES} filed as whole-module rows; "
+                 "filing none of them, see shrunk_modules in the report.")
+            continue
+        synthesized += [
+            Case(category, "", m,
+                 f"no case of this module ran, against {low[m][1]} in nightly "
+                 f"{ref_run}, and no collection error was recorded for it")
+            for m in gone
+        ]
+
+    csv_path = find_file(root, "new_failures.csv")
+    if csv_path is None:
         print(f"note: {ut_job} produced no new failures")
-        return []
-    csv_dir = work / f"current-{ut_job}-newfail"
-    if not download(run_id, failures_artifact, csv_dir):
-        return []
-    cases = parse_failure_csv(find_file(csv_dir, "new_ut_failure_list.csv"))
+    cases = parse_failure_csv(csv_path)
 
     # H6: the CSV is built by grepping ut_failure_list.csv per filtered-log line,
     # so a mismatch means some failures lost their error message.
-    expected_rows = len(read_lines(find_file(root, "new_failure_list.txt")))
+    expected_rows = len(read_lines(find_file(root, "new_failures.txt")))
     if expected_rows and expected_rows != len(cases):
         warn(
             f"{ut_job}: new failure count mismatch: filtered={expected_rows}, "
             f"csv={len(cases)}, so some failures lost their error message"
         )
 
-    kept = [c for c in cases if c.category in healthy_categories]
+    def filed(case: Case) -> bool:
+        if case.category in healthy_categories:
+            return True
+        if case.category not in shrunk:
+            return False
+        # A collection error is why its module shrank, so it is filed.
+        return case.is_collection_error or case.module not in shrunk[case.category]
+
+    kept = [c for c in cases if filed(c)]
     dropped = len(cases) - len(kept)
     if dropped:
-        print(f"note: dropped {dropped} {ut_job} cases from unhealthy categories")
+        print(f"note: dropped {dropped} {ut_job} cases from truncated categories "
+              "or modules")
+    if synthesized:
+        print(f"note: {len(synthesized)} {ut_job} module(s) produced no cases; "
+              "filed as whole-module rows")
+    kept += synthesized
 
     ut_job_health[ut_job] = {
         "runner_name": current.runners.get(ut_job, ""),
@@ -1045,12 +1270,21 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         if entry:
             reproduce[category] = entry
 
+    history = module_history(args.run_id, cases, work, current)
+    tracked = open_auto_issues()
+    open_issues = [
+        {"category": category, "module": module, "issues": tracked[(category, module)]}
+        for category, module in sorted({(c.category, c.module) for c in cases})
+        if (category, module) in tracked
+    ]
+
     return Evidence(
         run=current, cases=cases, classification=classification,
         cls_reason=cls_reason, collection_context=context,
         baselines={cat: b.meta for cat, b in baselines.items()},
         tracebacks=tracebacks, reproduce=reproduce, ut_job_health=ut_job_health,
-        gates=gates, report=carried_report(report),
+        gates=gates, report=carried_report(report), history=history,
+        open_issues=open_issues,
     )
 
 
@@ -1111,6 +1345,8 @@ def emit_evidence(evidence: Evidence, out: Path) -> None:
             for c in evidence.cases
         ],
         "collection_context": list(evidence.collection_context.values()),
+        "module_history": evidence.history,
+        "open_issues": evidence.open_issues,
         "reproduce": evidence.reproduce,
         "tracebacks": evidence.tracebacks,
     })
@@ -1170,6 +1406,26 @@ def finish(report: dict, report_dir: Path) -> int:
         lines.append("")
     for skipped in report["skipped_ut_jobs"]:
         lines.append(f"- Skipped `{skipped['ut_job']}`: {skipped['reason']}")
+    shrunk = [(c["category"], c["reference_run"], m)
+              for c in report["categories"] for m in c.get("shrunk_modules", [])]
+    if shrunk:
+        lines += [
+            "",
+            "### Modules of truncated categories that shrank",
+            "",
+            f"Under {int(HEALTH_RATIO * 100)}% of their cases in the last nightly "
+            "that had them. Their failures are not filed, except a module that "
+            "would not import; the rest of the category is.",
+            "",
+            "| Category | Module | Cases | In nightly | Nightly |",
+            "|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {cat} | `{m['module']}` | {m['actual']} | {m['reference']} "
+            f"| {ref} |"
+            for cat, ref, m in shrunk
+        ]
+        lines.append("")
     if report.get("counts_by_cls"):
         lines += ["", "| Classification | New failures |", "|---|---|"]
         lines += [

@@ -10,6 +10,12 @@
 
 #include <ATen/native/xpu/sycl/WeightInt4PackKernel.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
+
 namespace at::native {
 
 // input is [n][k / 2] (uint8 dtype)

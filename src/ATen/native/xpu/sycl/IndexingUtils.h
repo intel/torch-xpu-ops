@@ -75,7 +75,8 @@ computeLinearIndex(const Tensor& src, TensorList indices, bool check_range) {
       } else {
         linearIndex = index;
         if (i > 0) {
-          strideBefore = src.stride(i - 1); // stride after undefined dimensions
+          // Dense stride: size-1 dims of a contiguous src may have any stride.
+          strideBefore = strides[i - 1];
         }
       }
     } else if (linearIndex.defined()) {

@@ -24,7 +24,11 @@ class TestSimpleConversion(TestCase):
         src_xpu = src_cpu.to(xpu_device)
         dst_cpu = src_cpu.to(dtype)
         dst_xpu = src_xpu.to(dtype)
-        self.assertEqual(dst_xpu.to(cpu_device), dst_cpu)
+        # Compare raw bytes instead of values: -0.0 and +0.0 compare equal as
+        # floats, so a value comparison cannot see a lost sign of zero.
+        self.assertEqual(
+            dst_xpu.to(cpu_device).view(torch.uint8), dst_cpu.view(torch.uint8)
+        )
 
     @dtypes(*float8_types())
     def test_half_zero(self, dtype):
@@ -43,6 +47,12 @@ class TestSimpleConversion(TestCase):
         x = torch.empty((5, 0, 2), device=xpu_device)
         y = x.nonzero()
         self.assertEqual(y.stride(), (1, 1))
+
+    def test_nonzero_chunked(self):
+        # N > 2**25 takes the chunked count path, a halving reduction sized
+        # from the kernel max work-group size (not always a power of two).
+        x = torch.rand((1 << 25) + 12345) < 0.3
+        self.assertEqual(torch.nonzero(x.to(xpu_device)).cpu(), torch.nonzero(x))
 
 
 instantiate_device_type_tests(

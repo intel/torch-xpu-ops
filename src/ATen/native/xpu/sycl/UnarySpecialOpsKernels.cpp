@@ -20,25 +20,12 @@
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/complex.h>
-#include <comm/xpu_aten.h>
 #include <numbers>
 
+#include <ATen/native/xpu/sycl/SigmoidOps.h>
 #include <ATen/native/xpu/sycl/UnarySpecialOpsKernels.h>
 
 namespace at::native::xpu {
-
-template <typename scalar_t>
-struct SigmoidFunctor {
-  scalar_t operator()(scalar_t a) const {
-    using opmath_t = at::opmath_type<scalar_t>;
-    const auto one = opmath_t{1.0};
-    if constexpr (c10::is_complex<opmath_t>::value) {
-      return one / (one + std::exp(-static_cast<opmath_t>(a)));
-    } else {
-      return one / (one + sycl::exp(-static_cast<opmath_t>(a)));
-    }
-  }
-};
 
 void sigmoid_kernel(TensorIteratorBase& iter) {
   AT_DISPATCH_V2(

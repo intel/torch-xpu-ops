@@ -7,6 +7,8 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 
 import os
+import re
+import shlex
 import subprocess
 import sys
 
@@ -17,42 +19,88 @@ res = 0
 res2 = 0
 fail_test = []
 
-os.environ["PYTHONPATH"] = "$PYTHONPATH:../../../../test/distributed/pipelining"
-# Get the xelink group card affinity
-ret = os.system("xpu-smi topology -m 2>&1|tee topology.log")
-if ret == 0:
-    gpu_dict = {}
-    with open("topology.log") as file:
-        lines = file.readlines()
-        for line in lines:
-            if "CPU Affinity" in line:
-                continue
-            line = line.strip()
-            if line.startswith("GPU "):
-                items = line.split(" ")
-                items = [x for x in items if x]
-                gpu_id = items[1]
-                i = gpu_id.split("/")[0]
-                affinity = ""
-                for j, item in enumerate(items):
-                    if "SYS" not in item and ("XL" in item or "S" in item):
-                        if len(affinity) == 0:
-                            affinity = str(j - 2)
-                        else:
-                            affinity = affinity + "," + str(j - 2)
-                gpu_dict[i] = affinity
+# xdist options that take a value, as in detect-devices.sh's PYTEST_ADDOPTS.
+# Keep XDIST_*, strip_xdist, and 4-GPU group selection synchronized with
+# .github/scripts/run_upstream_ut.py.
+XDIST_VALUE_OPTS = ("-n", "--numprocesses", "--maxprocesses", "--tx", "--dist")
+XDIST_FLAG_OPTS = (
+    "-d",
+    "--distload",
+    "--disteach",
+    "--distno",
+    "--loadscope",
+    "--loadfile",
+    "--loadgroup",
+    "--worksteal",
+)
+XDIST_EQ_PREFIXES = tuple(f"{o}=" for o in XDIST_VALUE_OPTS)
 
-    max_affinity = ""
-    for key, value in gpu_dict.items():
-        if len(value) > len(max_affinity):
-            max_affinity = value
 
-    os.environ["ZE_AFFINITY_MASK"] = str(max_affinity)
-    print(str("ZE_AFFINITY_MASK=" + os.environ.get("ZE_AFFINITY_MASK")))
+def strip_xdist(addopts):
+    """addopts tokens without the xdist worker options."""
+    tokens, rest = shlex.split(addopts or ""), []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in XDIST_VALUE_OPTS:
+            i += 2
+            continue
+        if tok in XDIST_FLAG_OPTS or tok.startswith(XDIST_EQ_PREFIXES):
+            i += 1
+            continue
+        if re.fullmatch(r"-n\S+", tok):
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return rest
 
-else:
-    print("xpu-smi topology failed")
-    sys.exit(255)
+
+def distributed_group(mask):
+    """First complete 4-GPU group (0-3, 4-7, ...) in mask."""
+    raw = mask if mask and mask.strip() else "0,1,2,3,4,5,6,7"
+    gpus = list(dict.fromkeys(g.strip() for g in raw.split(",") if g.strip()))
+    bad = [g for g in gpus if not (g.isascii() and g.isdigit())]
+    if bad:
+        raise RuntimeError(f"distributed needs integer GPU ids, got {','.join(bad)}")
+    ids = {int(g) for g in gpus}
+    groups = sorted(
+        {i // 4 for i in ids if all(i // 4 * 4 + k in ids for k in range(4))}
+    )
+    if not groups:
+        got = ",".join(gpus) or raw.strip()
+        raise RuntimeError(
+            f"distributed needs a complete 4-GPU group (0-3, 4-7, ...), got {got}"
+        )
+    base = groups[0] * 4
+    return [str(base + k) for k in range(4)]
+
+
+# Above MultiProcessTestCase's own timeouts, so pytest-timeout doesn't orphan ranks.
+DISTRIBUTED_TIMEOUT = 1800
+
+# -rA prints PASSED lines when PYTEST_ADDOPTS is not set; always run in one
+# xdist worker (-n 1).
+rest = strip_xdist(os.environ.get("PYTEST_ADDOPTS"))
+os.environ["PYTEST_ADDOPTS"] = shlex.join(
+    [*(rest or ["-rA"]), "-n", "1", f"--timeout={DISTRIBUTED_TIMEOUT}"]
+)
+
+pipelining = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "../../../../test/distributed/pipelining")
+)
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    p for p in (os.environ.get("PYTHONPATH"), pipelining) if p
+)
+
+try:
+    gpus = distributed_group(os.environ.get("ZE_AFFINITY_MASK"))
+except RuntimeError as e:
+    print(f"[ERROR] {e}", file=sys.stderr)
+    sys.exit(2)
+
+os.environ["ZE_AFFINITY_MASK"] = ",".join(gpus)
+print(f"ZE_AFFINITY_MASK={os.environ['ZE_AFFINITY_MASK']}")
 
 
 # run python test
@@ -66,8 +114,8 @@ def run(test_command):
 
 
 # run pytest with skiplist
-for key in skip_dict:
-    skip_list = skip_dict[key]
+for key in sys.argv[1:] or skip_dict:
+    skip_list = skip_dict.get(key)
     fail = launch_test(key, skip_list, xml_prefix="xpu_distributed")
     res2 += fail
     if fail:

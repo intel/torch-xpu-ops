@@ -8,6 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#include <ATen/ExpandUtils.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/core/op_registration/adaption.h>
@@ -15,8 +16,11 @@
 #include <ATen/native/IndexKernel.h>
 #include <ATen/native/TensorTransformations.h>
 #include <ATen/native/xpu/sycl/TensorTransformationsKernels.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
-#include <comm/xpu_aten.h>
+#include <c10/util/strides.h>
 
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ops/roll_native.h>
@@ -31,14 +35,15 @@ Tensor roll_xpu(const Tensor& self, IntArrayRef shifts, IntArrayRef dims) {
     // Flattened roll and argument errors.
     return at::native::roll_common(self, shifts, dims);
   }
-  auto out = at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
-  if (out.numel() == 0 || xpu::roll_kernel(self, out, shifts, dims)) {
+  if (self.numel() == 0) {
+    return at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  }
+  auto out = xpu::roll_kernel(self, shifts, dims);
+  if (out.defined()) {
     return out;
   }
-  // Free the unused output before the fallback allocates its own. The fallback
-  // is built on cat, which keeps the input's layout; return the same
-  // contiguous layout as the fast path.
-  out.reset();
+  // The fallback is built on cat, which keeps the input's layout; return the
+  // same contiguous layout as the fast path.
   return at::native::roll(self, shifts, dims).contiguous();
 }
 
@@ -79,21 +84,37 @@ Tensor constant_pad_nd_xpu(
   if (crop_only) {
     // The composite returns input.clone(); a strided crop is gathered here.
     if (!input.is_non_overlapping_and_dense() && input.numel() > 0) {
-      auto output = at::empty_like(input);
-      if (xpu::constant_pad_nd_kernel(input, output, lo, value)) {
+      auto output = xpu::constant_pad_nd_kernel(
+          input,
+          input.sizes(),
+          infer_dense_strides(input.sizes(), input.strides()),
+          lo,
+          value);
+      if (output.defined()) {
         return output;
       }
     }
     return input.clone();
   }
-  auto output = at::empty(
-      out_sizes, self.options().memory_format(self.suggest_memory_format()));
-  if (output.numel() == 0 ||
-      (input.numel() > 0 &&
-       xpu::constant_pad_nd_kernel(input, output, lo, value))) {
-    return output;
+  const auto memory_format = self.suggest_memory_format();
+  if (c10::multiply_integers(out_sizes) == 0) {
+    return at::empty(out_sizes, self.options().memory_format(memory_format));
   }
-  output.reset();
+  if (input.numel() > 0) {
+    auto strides = c10::contiguous_strides(out_sizes);
+    if (memory_format == MemoryFormat::ChannelsLast) {
+      const auto cl = get_channels_last_strides_2d(out_sizes);
+      strides.assign(cl.begin(), cl.end());
+    } else if (memory_format == MemoryFormat::ChannelsLast3d) {
+      const auto cl = get_channels_last_strides_3d(out_sizes);
+      strides.assign(cl.begin(), cl.end());
+    }
+    auto output =
+        xpu::constant_pad_nd_kernel(input, out_sizes, strides, lo, value);
+    if (output.defined()) {
+      return output;
+    }
+  }
   return at::native::constant_pad_nd(self, pad, value);
 }
 

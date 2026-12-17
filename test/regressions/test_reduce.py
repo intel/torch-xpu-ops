@@ -8,8 +8,14 @@
 
 # Owner(s): ["module: intel"]
 
+from itertools import product
+
 import torch
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
 
 class TestSimpleReduce(TestCase):
@@ -26,6 +32,120 @@ class TestSimpleReduce(TestCase):
 
         self.assertEqual(xpu_min.cpu(), cpu_min)
         self.assertEqual(xpu_max.cpu(), cpu_max)
+
+
+class TestMinMaxReduce(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @parametrize("op", ("argmax", "argmin", "max", "min"))
+    @parametrize("layout", ("contiguous", "offset", "strided", "output_vectorized"))
+    def test_minmax_first_index(self, device, dtype, op, layout):
+        # Odd row widths exercise alignment heads and vector tails.
+        length = 4099
+        step = 2 if layout == "strided" else 1
+        offset = 1 if layout == "offset" else 0
+        extremum = 1.0 if op in ("argmax", "max") else -1.0
+        cpu_base = torch.full((12, length * step + offset), -extremum, dtype=dtype)
+        cpu_input = cpu_base[:, offset::step]
+        cpu_input[0].fill_(extremum)
+        cpu_input[1, [0, 1, 2, 1024, -1]] = extremum
+        cpu_input[2, [1, 2, 1025, -1]] = extremum
+        cpu_input[3, [1, 2, 1025, -1]] = float("nan")
+        cpu_input[4, [33, 34, 1057, -1]] = float("nan")
+        cpu_input[5].fill_(float("inf"))
+        cpu_input[6].fill_(-float("inf"))
+        cpu_input[7:9].zero_()
+        cpu_input[7, 0] = -0.0
+        cpu_input[8, 1:] = -0.0
+        cpu_input[9, [-2, -1]] = extremum
+        cpu_input[10, [-2, -1]] = float("nan")
+        cpu_input[11, [31, 32, 1055, -1]] = extremum
+
+        # Transfer the base before slicing to preserve offsets and strides.
+        device_input = cpu_base.to(device)[:, offset::step]
+        dim = 1
+        if layout == "output_vectorized":
+            cpu_input = cpu_input.t().contiguous()
+            device_input = device_input.t().contiguous()
+            dim = 0
+
+        reduce = getattr(torch, op)
+        expected = reduce(cpu_input, dim=dim)
+        actual = reduce(device_input, dim=dim)
+        if op in ("argmax", "argmin"):
+            self.assertEqual(actual.cpu(), expected)
+        else:
+            actual_values = actual.values.cpu()
+            self.assertEqual(actual_values, expected.values, atol=0, rtol=0)
+            self.assertEqual(actual.indices.cpu(), expected.indices)
+            zeros = expected.values == 0
+            self.assertEqual(
+                actual_values[zeros].signbit(), expected.values[zeros].signbit()
+            )
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("op", ("argmax", "argmin"))
+    @parametrize("shape", ((96, 128), (96, 126), (200, 128), (255, 127)))
+    def test_argminmax_dim0_non_pow2_group(self, device, dtype, op, shape):
+        # Regression for pytorch/pytorch#205114: on PTL the per-kernel max
+        # work-group size can be 768, which produced a non-power-of-two
+        # group_height and dropped partials in the halving group_y_reduce.
+        # Only fails on such hardware; a per-column permutation keeps values
+        # unique and exact in bf16.
+        cpu_input = torch.rand(shape).argsort(dim=0).to(dtype)
+        expected = getattr(torch, op)(cpu_input, dim=0)
+        actual = getattr(torch, op)(cpu_input.to(device), dim=0)
+        self.assertEqual(actual.cpu(), expected)
+
+
+instantiate_device_type_tests(
+    TestMinMaxReduce, globals(), only_for="xpu", allow_xpu=True
+)
+
+
+class TestMedianReduce(TestCase):
+    # Regression for intel/torch-xpu-ops#5647: XPU median with dim returns
+    # the first occurrence of the median value among tied values, matching
+    # CUDA/ROCm behavior (PyTorch #199947).
+    @dtypes(torch.int8, torch.int32, torch.half, torch.bfloat16, torch.float)
+    def test_median_dim_index_is_first_occurrence(self, device, dtype):
+        for size in [(7, 1100), (5, 19999)]:
+            t = torch.randint(0, 4, size, device=device).to(dtype)
+            if dtype.is_floating_point:
+                t[0, 5::3] = float("nan")
+                t[1] = float("nan")
+            # dim=0 reduces strided slices, dim=1 reduces contiguous slices
+            for op, dim in product([torch.median, torch.nanmedian], [0, 1]):
+                values, indices = op(t, dim)
+                is_median = (t == values.unsqueeze(dim)) | (
+                    t.isnan() & values.isnan().unsqueeze(dim)
+                )
+                self.assertEqual(indices, is_median.int().argmax(dim))
+
+    @dtypes(torch.int8, torch.int32, torch.half, torch.bfloat16, torch.float)
+    def test_median_dim_all_tied(self, device, dtype):
+        # When all elements in a slice are identical, the first occurrence must be index 0
+        for size in [(10,), (1024,), (4099,), (7, 1100)]:
+            t = torch.ones(size, dtype=dtype, device=device)
+            for op in (torch.median, torch.nanmedian):
+                values, indices = op(t, dim=-1)
+                self.assertEqual(indices, torch.zeros_like(indices))
+
+    @dtypes(torch.int8, torch.int32, torch.half, torch.bfloat16, torch.float)
+    def test_median_dim_ties_deterministic(self, device, dtype):
+        # Values with duplicate medians: verify values and indices match first occurrence
+        t = torch.tensor([3, 1, 2, 2, 2, 1, 3], dtype=dtype, device=device)
+        for op in (torch.median, torch.nanmedian):
+            for _ in range(10):
+                values, indices = op(t, dim=0)
+                self.assertEqual(values, torch.tensor(2, dtype=dtype, device=device))
+                self.assertEqual(
+                    indices, torch.tensor(2, dtype=torch.long, device=device)
+                )
+
+
+instantiate_device_type_tests(
+    TestMedianReduce, globals(), only_for="xpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":
