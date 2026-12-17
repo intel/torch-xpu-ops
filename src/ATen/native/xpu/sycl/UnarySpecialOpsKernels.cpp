@@ -31,9 +31,15 @@ namespace at::native::xpu {
 
 template <typename scalar_t>
 struct SigmoidFunctor {
+  using opmath_t = at::opmath_type<scalar_t>;
+
+  template <typename math_t>
+  static math_t compute_opmath(math_t a) {
+    const auto one = math_t(opmath_t{1.0});
+    return one / (one + sycl::exp(-a));
+  }
+
   scalar_t operator()(scalar_t a) const {
-    using opmath_t = at::opmath_type<scalar_t>;
-    [[maybe_unused]] const auto one = opmath_t{1.0};
     const auto a_ = static_cast<opmath_t>(a);
     if constexpr (c10::is_complex<opmath_t>::value) {
       using value_t = typename opmath_t::value_type;
@@ -46,9 +52,10 @@ struct SigmoidFunctor {
       namespace syclex = sycl::ext::oneapi::experimental;
       const syclex::complex<value_t> z(a_.real(), a_.imag());
       const auto e = syclex::exp(-z);
+      const auto one = opmath_t{1.0};
       return one / (one + opmath_t(e.real(), e.imag()));
     } else {
-      return one / (one + sycl::exp(-a_));
+      return compute_opmath(a_);
     }
   }
 };

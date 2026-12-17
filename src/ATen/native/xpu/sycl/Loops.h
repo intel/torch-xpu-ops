@@ -124,7 +124,32 @@ struct VectorizedElementwiseKernel {
       uint32_t grpsz) {
     auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
         data, ic, lid, grpid, grpsz);
-    elementwise_kernel_helper<width>(f, policy);
+    using traits = function_traits<func_t>;
+    using scalar_t = typename traits::result_type;
+    // Keep contiguous low-precision unary inputs packed through FP32 opmath.
+    if constexpr (
+        width > 1 && std::is_same_v<in_calc_t, TrivialOffsetCalculator<1>> &&
+        (std::is_same_v<scalar_t, c10::Half> ||
+         std::is_same_v<scalar_t, c10::BFloat16>) &&
+        std::is_same_v<typename traits::ArgsTuple, std::tuple<scalar_t>> &&
+        requires(sycl::vec<float, width> x) { f.compute_opmath(x); }) {
+      using native_t = std::conditional_t<
+          std::is_same_v<scalar_t, c10::Half>,
+          sycl::half,
+          sycl::ext::oneapi::bfloat16>;
+      using native_vec_t = sycl::vec<native_t, width>;
+      using aligned_vec_t = memory::aligned_vector<scalar_t, width>;
+      const auto input = policy.template load_unary<scalar_t>();
+      // Bit-cast the loaded value so tensor memory retains its ATen type.
+      const auto values =
+          sycl::bit_cast<native_vec_t>(input).template convert<float>();
+      const auto results = f.compute_opmath(values);
+      const auto output =
+          results.template convert<native_t, sycl::rounding_mode::rte>();
+      policy.store_aligned(sycl::bit_cast<aligned_vec_t>(output));
+    } else {
+      elementwise_kernel_helper<width>(f, policy);
+    }
   }
 
   void operator()(sycl::nd_item<1> item) const {
