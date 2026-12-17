@@ -50,16 +50,19 @@ void norm_kernel_xpu_impl(TensorIterator& iter, double p) {
 }
 
 void norm_launch_kernel(TensorIterator& iter, double ord) {
-  if (iter.dtype(0) == kHalf) {
+  if (iter.input_dtype() == kHalf && iter.dtype(0) == kHalf) {
     return norm_kernel_xpu_impl<at::Half, float>(iter, ord);
   } else if (iter.input_dtype() == kHalf && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
     return norm_kernel_xpu_impl<at::Half, float, float>(iter, ord);
-  } else if (iter.dtype(0) == kBFloat16) {
+  } else if (iter.input_dtype() == kBFloat16 && iter.dtype(0) == kBFloat16) {
     return norm_kernel_xpu_impl<at::BFloat16, float>(iter, ord);
   } else if (iter.input_dtype() == kBFloat16 && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
     return norm_kernel_xpu_impl<at::BFloat16, float, float>(iter, ord);
+  } else if (iter.input_dtype() == kComplexHalf) {
+    return norm_kernel_xpu_impl<c10::complex<at::Half>, float, at::Half>(
+        iter, ord);
   }
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(iter.input_dtype(), "norm_xpu", [&] {
     norm_kernel_xpu_impl<scalar_t>(iter, ord);
@@ -104,16 +107,19 @@ void powsum_kernel_xpu_impl(TensorIterator& iter, double p) {
 }
 
 void powsum_launch_kernel(TensorIterator& iter, double ord) {
-  if (iter.dtype(0) == kHalf) {
+  if (iter.input_dtype() == kHalf && iter.dtype(0) == kHalf) {
     return powsum_kernel_xpu_impl<at::Half, float>(iter, ord);
   } else if (iter.input_dtype() == kHalf && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
     return powsum_kernel_xpu_impl<at::Half, float, float>(iter, ord);
-  } else if (iter.dtype(0) == kBFloat16) {
+  } else if (iter.input_dtype() == kBFloat16 && iter.dtype(0) == kBFloat16) {
     return powsum_kernel_xpu_impl<at::BFloat16, float>(iter, ord);
   } else if (iter.input_dtype() == kBFloat16 && iter.dtype(0) == kFloat) {
     // type promotion that does cast and reduction in a single kernel
     return powsum_kernel_xpu_impl<at::BFloat16, float, float>(iter, ord);
+  } else if (iter.input_dtype() == kComplexHalf) {
+    return powsum_kernel_xpu_impl<c10::complex<at::Half>, float, at::Half>(
+        iter, ord);
   }
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(iter.input_dtype(), "powsum_xpu", [&] {
     powsum_kernel_xpu_impl<scalar_t>(iter, ord);
