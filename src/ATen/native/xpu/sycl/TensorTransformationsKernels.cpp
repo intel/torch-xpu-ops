@@ -333,20 +333,23 @@ void launch_shifted_copy(
   }
 }
 
-// Returns a new dense tensor of `sizes` and `strides` with
-// out[c] = in[(c + shift) mod size], `shift[d]` in [0, sizes[d]), and the
-// bytes of `fill` (the fill value repeated over 16 bytes) where that is
-// outside the input. Roll: the input has the output's sizes and `fill` is
-// null. Pad: `shift[d]` is (-left padding) mod sizes[d]. Returns an undefined
-// tensor if the shape is unsupported; support is decided before the output is
-// allocated.
+// Writes out[c] = in[(c + shift) mod size], `shift[d]` in [0, size[d]), and
+// the bytes of `fill` (the fill value repeated over 16 bytes) where that is
+// outside the input, into the dense `output` and returns it. Roll: `output`
+// is undefined and allocated contiguous with the input's sizes once the shape
+// is known to be supported; `fill` is null. Pad: `shift[d]` is (-left
+// padding) mod size[d]. Returns an undefined tensor if the shape is
+// unsupported.
 Tensor shifted_copy(
     const Tensor& input,
-    IntArrayRef sizes,
-    IntArrayRef strides,
+    Tensor output,
     IntArrayRef shift,
     const std::array<char, 16>* fill) {
   const int64_t ndim = input.dim();
+  const auto contiguous = c10::contiguous_strides(input.sizes());
+  const IntArrayRef sizes = output.defined() ? output.sizes() : input.sizes();
+  const IntArrayRef strides =
+      output.defined() ? output.strides() : IntArrayRef(contiguous);
   // The output is dense, so its numel bounds its offsets.
   if (ndim == 0 || !canUse32BitIndexMath(input) ||
       c10::multiply_integers(sizes) > std::numeric_limits<int32_t>::max()) {
@@ -393,7 +396,9 @@ Tensor shifted_copy(
     nd = 1;
   }
 
-  Tensor output = at::empty_strided(sizes, strides, input.options());
+  if (!output.defined()) {
+    output = at::empty_strided(sizes, strides, input.options());
+  }
   // Unit: the largest power of two (<= 16 bytes) dividing every byte offset
   // the kernel forms, so it moves U-byte units instead of elements. Needs a
   // contiguous inner dim.
@@ -484,18 +489,12 @@ Tensor roll_kernel(const Tensor& input, IntArrayRef shifts, IntArrayRef dims) {
     const int64_t n = input.size(d);
     start[d] = ((start[d] - shifts[i]) % n + n) % n;
   }
-  return shifted_copy(
-      input,
-      input.sizes(),
-      c10::contiguous_strides(input.sizes()),
-      start,
-      nullptr);
+  return shifted_copy(input, Tensor(), start, nullptr);
 }
 
-Tensor constant_pad_nd_kernel(
+bool constant_pad_nd_kernel(
     const Tensor& input,
-    IntArrayRef sizes,
-    IntArrayRef strides,
+    Tensor& output,
     IntArrayRef lo,
     const Scalar& value) {
   std::array<char, 16> fill{};
@@ -518,9 +517,9 @@ Tensor constant_pad_nd_kernel(
       kBFloat16);
   c10::SmallVector<int64_t, kShiftedCopyMaxDims> shift(lo.size());
   for (const auto d : c10::irange(lo.size())) {
-    shift[d] = lo[d] ? sizes[d] - lo[d] : 0;
+    shift[d] = lo[d] ? output.size(d) - lo[d] : 0;
   }
-  return shifted_copy(input, sizes, strides, shift, &fill);
+  return shifted_copy(input, output, shift, &fill).defined();
 }
 
 } // namespace at::native::xpu

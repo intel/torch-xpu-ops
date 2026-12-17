@@ -8,7 +8,6 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ExpandUtils.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/core/op_registration/adaption.h>
@@ -18,9 +17,7 @@
 #include <ATen/native/xpu/sycl/TensorTransformationsKernels.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
-#include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
-#include <c10/util/strides.h>
 
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ops/roll_native.h>
@@ -54,8 +51,7 @@ Tensor constant_pad_nd_xpu(
     IntArrayRef pad,
     const Scalar& value) {
   const int64_t ndim = self.dim();
-  if (self.is_quantized() || pad.size() % 2 != 0 ||
-      static_cast<int64_t>(pad.size() / 2) > ndim) {
+  if (pad.size() % 2 != 0 || static_cast<int64_t>(pad.size() / 2) > ndim) {
     return at::native::constant_pad_nd(self, pad, value);
   }
   // Narrow away the negative pads as the composite does; the positive left
@@ -83,39 +79,30 @@ Tensor constant_pad_nd_xpu(
   }
   if (crop_only) {
     // The composite returns input.clone(); a strided crop is gathered here.
-    if (!input.is_non_overlapping_and_dense() && input.numel() > 0) {
-      auto output = xpu::constant_pad_nd_kernel(
-          input,
-          input.sizes(),
-          infer_dense_strides(input.sizes(), input.strides()),
-          lo,
-          value);
-      if (output.defined()) {
-        return output;
-      }
+    if (input.is_non_overlapping_and_dense() || input.numel() == 0) {
+      return input.clone();
     }
-    return input.clone();
-  }
-  const auto memory_format = self.suggest_memory_format();
-  if (c10::multiply_integers(out_sizes) == 0) {
-    return at::empty(out_sizes, self.options().memory_format(memory_format));
-  }
-  if (input.numel() > 0) {
-    auto strides = c10::contiguous_strides(out_sizes);
-    if (memory_format == MemoryFormat::ChannelsLast) {
-      const auto cl = get_channels_last_strides_2d(out_sizes);
-      strides.assign(cl.begin(), cl.end());
-    } else if (memory_format == MemoryFormat::ChannelsLast3d) {
-      const auto cl = get_channels_last_strides_3d(out_sizes);
-      strides.assign(cl.begin(), cl.end());
+    auto output = at::empty_like(input);
+    if (!xpu::constant_pad_nd_kernel(input, output, lo, value)) {
+      output.copy_(input);
     }
-    auto output =
-        xpu::constant_pad_nd_kernel(input, out_sizes, strides, lo, value);
-    if (output.defined()) {
-      return output;
-    }
+    return output;
   }
-  return at::native::constant_pad_nd(self, pad, value);
+  // Same layout as the composite.
+  auto output = at::empty(
+      out_sizes, self.options().memory_format(self.suggest_memory_format()));
+  if (output.numel() > 0 &&
+      (input.numel() == 0 ||
+       !xpu::constant_pad_nd_kernel(input, output, lo, value))) {
+    // As the composite: fill, then copy the input into its window.
+    output.fill_(value);
+    auto window = output;
+    for (const auto d : c10::irange(ndim)) {
+      window = window.narrow(d, lo[d], input.size(d));
+    }
+    window.copy_(input);
+  }
+  return output;
 }
 
 } // namespace native

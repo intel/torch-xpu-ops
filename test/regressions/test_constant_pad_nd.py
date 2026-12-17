@@ -52,6 +52,18 @@ class TestConstantPadNd(TestCase):
                     self.assertEqual(res.stride(), ref.stride())
                     self.assertEqual(res.cpu(), ref, atol=0, rtol=0)
 
+    def test_constant_pad_nd_fallback_and_empty(self):
+        # 7 dims left after merging: the kernel declines and the output is
+        # filled and copied instead. Empty inputs are only filled.
+        x = make((3,) * 7, torch.float32)
+        cases = [(x, [1, 0] * 7), (x.permute(6, 5, 4, 3, 2, 1, 0), [-1, 0] * 7)]
+        cases += [(make((2, 0, 3), torch.float32), [1, 1, 1, 1])]
+        for inp, pad in cases:
+            ref = torch.constant_pad_nd(inp, pad, 2)
+            res = torch.constant_pad_nd(to_xpu(inp), pad, 2)
+            self.assertEqual(res.stride(), ref.stride())
+            self.assertEqual(res.cpu(), ref, atol=0, rtol=0)
+
     def test_constant_pad_nd_autograd_and_errors(self):
         x = torch.randn(3, 4, 5, device="xpu", requires_grad=True)
         torch.constant_pad_nd(x, [1, 2, -1, 1]).sum().backward()
