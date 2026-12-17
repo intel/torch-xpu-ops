@@ -31,9 +31,15 @@ namespace at::native::xpu {
 
 template <typename scalar_t>
 struct SigmoidFunctor {
+  using opmath_t = at::opmath_type<scalar_t>;
+
+  template <typename math_t>
+  static math_t compute_opmath(math_t a) {
+    const auto one = math_t(opmath_t{1.0});
+    return one / (one + sycl::exp(-a));
+  }
+
   scalar_t operator()(scalar_t a) const {
-    using opmath_t = at::opmath_type<scalar_t>;
-    [[maybe_unused]] const auto one = opmath_t{1.0};
     const auto a_ = static_cast<opmath_t>(a);
     if constexpr (c10::is_complex<opmath_t>::value) {
       using value_t = typename opmath_t::value_type;
@@ -46,12 +52,41 @@ struct SigmoidFunctor {
       namespace syclex = sycl::ext::oneapi::experimental;
       const syclex::complex<value_t> z(a_.real(), a_.imag());
       const auto e = syclex::exp(-z);
+      const auto one = opmath_t{1.0};
       return one / (one + opmath_t(e.real(), e.imag()));
     } else {
-      return one / (one + sycl::exp(-a_));
+      return compute_opmath(a_);
     }
   }
 };
+
+// The shared kernel selects this overload for complete vectors only.
+template <int width, typename scalar_t, typename data_t>
+  requires(
+      width > 1 &&
+      (std::is_same_v<scalar_t, at::Half> ||
+       std::is_same_v<scalar_t, at::BFloat16>))
+inline void elementwise_kernel_helper(
+    SigmoidFunctor<scalar_t> f,
+    memory::policies::vectorized<width, data_t, TrivialOffsetCalculator<1>>
+        policy) {
+  using native_t = std::conditional_t<
+      std::is_same_v<scalar_t, at::Half>,
+      sycl::half,
+      sycl::ext::oneapi::bfloat16>;
+  using vec_t = sycl::vec<native_t, width>;
+  using pack_t = memory::aligned_vector<scalar_t, width>;
+
+  const auto* src = reinterpret_cast<const scalar_t*>(policy.data[1]);
+  const int offset =
+      policy.group_work_size * policy.group_idx + policy.item_idx * width;
+  const auto input = memory::load_vector<width>(src + offset, 0);
+  const auto x = sycl::bit_cast<vec_t>(input).template convert<float>();
+  const auto y = f.compute_opmath(x)
+                     .template convert<native_t, sycl::rounding_mode::rte>();
+  auto output = sycl::bit_cast<pack_t>(y);
+  policy.store(output.val);
+}
 
 void sigmoid_kernel(TensorIteratorBase& iter) {
   AT_DISPATCH_V2(
