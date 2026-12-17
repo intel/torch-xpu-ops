@@ -447,6 +447,51 @@ class TestRMSNormGammaBackward(TestCase):
             )
 
 
+class TestNormBackwardFusedOverLLC(TestCase):
+    """Cover the fused dX + dgamma/dbeta backward kernel.
+
+    It is only selected once `2 * M * N * sizeof(scalar_t)` reaches the LLC
+    size, so M is derived from the device LLC and made odd so it is never a
+    multiple of the power-of-two `rows_per_wg`. N=64 packs several rows into a
+    sub-group with `num_cols < wg_size`; N=768 leaves some lanes without a
+    column; N=1024 spans several sub-groups per row (SLM row sums) and, for
+    fp32, has `num_cols >= wg_size`.
+    """
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("rms_norm,has_bias", [(False, True), (False, False), (True, False)])
+    @parametrize("N", [64, 768, 1024])
+    def test_norm_backward_fused_over_llc(self, device, dtype, rms_norm, has_bias, N):
+        llc = torch.xpu.get_device_properties(device).last_level_cache_size
+        M = -(-llc // (2 * N * dtype.itemsize)) | 1
+        torch.manual_seed(0)
+        x = torch.randn(M, N, dtype=dtype)
+        grad = torch.randn(M, N, dtype=dtype)
+        weight = torch.randn(N, dtype=dtype)
+        bias = torch.randn(N, dtype=dtype) if has_bias else None
+
+        def grads(dev, ref_dtype):
+            tensors = [t for t in (x, weight, bias) if t is not None]
+            inputs = [t.to(dev, ref_dtype).requires_grad_() for t in tensors]
+            if rms_norm:
+                out = nn.functional.rms_norm(inputs[0], (N,), inputs[1])
+            else:
+                out = nn.functional.layer_norm(inputs[0], (N,), *inputs[1:])
+            return torch.autograd.grad(out, inputs, grad.to(dev, ref_dtype))
+
+        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        for actual, expected in zip(grads(device, dtype), grads("cpu", torch.float)):
+            self.assertEqual(
+                actual.cpu().float(),
+                expected,
+                atol=tol * max(expected.abs().max().item(), 1.0),
+                rtol=0,
+            )
+
+
+instantiate_device_type_tests(
+    TestNormBackwardFusedOverLLC, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     TestLayerNormGammaBetaBackward, globals(), only_for="xpu", allow_xpu=True
 )
