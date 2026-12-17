@@ -381,21 +381,31 @@ groups:
       test/profiler/test_execution_trace.py:
         select:
           - "TestExecutionTraceXPU"
-      test/profiler/test_memory_profiler.py:
-        select:
-          - "TestMemoryProfilerTimelineXPU"
       test/profiler/test_profiler_tree.py:
         select:
           - "TestProfilerTreeXPU"
-    xpu_ops:
-      test/profiling/test_issue_reproducers.py: {}
-      test/profiling/test_rn50_profiling.py: {}
-      test/profiling/test_profiler_correctness.py: {}
-      test/xpu/profiler/test_cpp_thread_xpu.py:
+      test/profiler/test_cpp_thread.py:
         select:
           - "CppThreadTestXPU"
+      test/profiler/test_kineto.py:
+        select:
+          - "SimpleKinetoInitializationTestXPU"
+      test/profiler/test_trace_validator.py:
+        select:
+          - "TestTraceValidatorE2EAgnosticDeviceXPU"
+      test/profiler/test_profiler.py:
+        select:
+          - "TestProfilerDeviceXPU"
+          - "TestProfilerDeviceStoppedXPU"
+          - "TestProfilerEventsParityDeviceXPU"
+          - "TestPythonChromeTraceExportXPU"
+          - "TestExperimentalUtilsDeviceXPU"
+    xpu_ops:
+      test/profiling/test_issue_reproducers.py:
+        select:
+          - "TestProfilingIssueReproducers::test_missing_gpu_kernel_time"
+          - "TestProfilingIssueReproducers::test_time_precision"
+      test/profiling/test_for_overlapping_kernels.py: {}
+      test/profiling/test_rn50_profiling.py: {}
+      test/profiling/test_profiler_correctness.py: {}
       test/xpu/profiler/test_profiler_use_cases.py: {}
-      test/xpu/profiler/test_profiler_xpu.py:
-        exclude:
-          # https://github.com/intel/torch-xpu-ops/issues/5638
-          - "test_source_multithreaded"
