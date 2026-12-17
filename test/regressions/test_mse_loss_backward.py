@@ -177,7 +177,9 @@ class TestMseLossBackward(TestCase):
     @parametrize("reduction", ["none", "mean", "sum"])
     def test_mse_backward_dense_1d_and_tail(self, device, dtype, reduction):
         torch.manual_seed(2)
-        # numel % kVecElems != 0 to exercise tail handling (aligned and unaligned)
+        # Contiguous 1D buffers with numel % kVecElems != 0: exercises
+        # dense 1D fast path (aligned and unaligned tails) for mean/sum, and
+        # gpu_kernel fallback for contiguous reduction="none".
         for numel in (17, 4096 + 5, 65536 + 3):
             in_cpu = torch.randn(numel, dtype=dtype)
             tgt_cpu = torch.randn(numel, dtype=dtype)
@@ -196,7 +198,7 @@ class TestMseLossBackward(TestCase):
                 reduction,
             )
 
-            # Unaligned dense 1D buffers (storage offset = 1 -> VecAligned=false)
+            # Unaligned dense 1D buffers (storage offset = 1 -> scalar tail path)
             raw_in = torch.randn(numel + 1, dtype=dtype, device=device)
             raw_tgt = torch.randn(numel + 1, dtype=dtype, device=device)
             raw_out = torch.empty(numel + 1, dtype=dtype, device=device)
@@ -219,34 +221,44 @@ class TestMseLossBackward(TestCase):
                 out_dev=out_u,
             )
 
-        # Matching non-contiguous dense layout (all channels_last including grad_input)
+        # Matching non-contiguous dense layout (all channels_last including
+        # grad_input), covering both aligned and unaligned tails when
+        # reduction="none" (non-scalar grad_output).
         shape = (2, 19, 11, 13)  # numel % kVecElems != 0
-        in_cl = torch.randn(shape, dtype=dtype, device=device).to(
-            memory_format=torch.channels_last
-        )
-        tgt_cl = torch.randn(shape, dtype=dtype, device=device).to(
-            memory_format=torch.channels_last
-        )
-        out_cl = torch.empty(shape, dtype=dtype, device=device).to(
-            memory_format=torch.channels_last
-        )
-        go_cl = (
-            torch.randn(shape, dtype=dtype, device=device).to(
-                memory_format=torch.channels_last
+        numel_cl = math.prod(shape)
+        for offset in (0, 1):
+            in_cl = (
+                torch.randn(offset + numel_cl, dtype=dtype, device=device)[offset:]
+                .view(shape[0], shape[2], shape[3], shape[1])
+                .permute(0, 3, 1, 2)
             )
-            if reduction == "none"
-            else torch.randn((), dtype=dtype, device=device)
-        )
-        self._run_and_compare(
-            go_cl.cpu(),
-            in_cl.cpu(),
-            tgt_cl.cpu(),
-            go_cl,
-            in_cl,
-            tgt_cl,
-            reduction,
-            out_dev=out_cl,
-        )
+            tgt_cl = (
+                torch.randn(offset + numel_cl, dtype=dtype, device=device)[offset:]
+                .view(shape[0], shape[2], shape[3], shape[1])
+                .permute(0, 3, 1, 2)
+            )
+            out_cl = (
+                torch.empty(offset + numel_cl, dtype=dtype, device=device)[offset:]
+                .view(shape[0], shape[2], shape[3], shape[1])
+                .permute(0, 3, 1, 2)
+            )
+            go_cl = (
+                torch.randn(offset + numel_cl, dtype=dtype, device=device)[offset:]
+                .view(shape[0], shape[2], shape[3], shape[1])
+                .permute(0, 3, 1, 2)
+                if reduction == "none"
+                else torch.randn((), dtype=dtype, device=device)
+            )
+            self._run_and_compare(
+                go_cl.cpu(),
+                in_cl.cpu(),
+                tgt_cl.cpu(),
+                go_cl,
+                in_cl,
+                tgt_cl,
+                reduction,
+                out_dev=out_cl,
+            )
 
     def test_mse_backward_fallbacks(self, device):
         torch.manual_seed(3)
