@@ -2066,30 +2066,14 @@ jobs:
             const outTok = (usage.outputTokens || 0).toLocaleString();
             const status = result.is_error ? 'error' : 'ok';
             let reviewerNote = '';
-            const ledgerDir = process.env.FIX_REVIEW_LEDGER_DIR;
-            if (process.env.FIX_REVIEW_ENABLED === 'true' && ledgerDir && fs.existsSync(ledgerDir)) {
-              const path = require('path');
-              let revCalls = 0;
-              let revIn = 0;
-              let revOut = 0;
-              for (const name of fs.readdirSync(ledgerDir)) {
-                if (!/^fix_review.*\.json$/.test(name)) continue;
-                try {
-                  const ledger = JSON.parse(fs.readFileSync(path.join(ledgerDir, name), 'utf8'));
-                  for (const r of ledger.rounds || []) {
-                    if (r.status === 'completed') {
-                      revCalls += 1;
-                      revIn += Number(r.usage?.inputTokens || 0)
-                        + Number(r.usage?.cacheReadInputTokens || 0)
-                        + Number(r.usage?.cacheWriteInputTokens || 0);
-                      revOut += Number(r.usage?.outputTokens || 0);
-                    }
-                  }
-                } catch (_) {}
-              }
-              if (revCalls > 0) {
-                reviewerNote = ` + reviewer \`${process.env.FIX_REVIEW_MODEL}\`: ${revCalls} calls (${revIn.toLocaleString()} in / ${revOut.toLocaleString()} out)`;
-              }
+            if (process.env.FIX_REVIEW_ENABLED === 'true') {
+              try {
+                const { execFileSync } = require('child_process');
+                const rev = JSON.parse(execFileSync('python3', ['.github/scripts/bot_fix_review.py', 'summary'], { encoding: 'utf8' }));
+                if (rev.calls > 0) {
+                  reviewerNote = ` + reviewer \`${process.env.FIX_REVIEW_MODEL}\`: ${rev.calls} calls (${rev.input_tokens.toLocaleString()} in / ${rev.output_tokens.toLocaleString()} out)`;
+                }
+              } catch (_) {}
             }
             const [costOwner, costRepo] = '${{ env.COST_TRACKING_REPO }}'.split('/');
             // The tracker lives in another org, so the row is written with a
