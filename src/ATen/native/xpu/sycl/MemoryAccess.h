@@ -146,16 +146,10 @@ struct vectorized {
     }
   }
 
-  template <typename scalar_t>
-  inline aligned_vector<scalar_t, vec_size> load_unary() const {
-    auto offset = input_offset_calculator.get(linear_index());
-    return load_vector<vec_size>(
-        reinterpret_cast<const scalar_t*>(data[1]) + offset[0], 0);
-  }
-
   template <typename args_t>
   inline void load(args_t* args) {
     constexpr int arity = std::tuple_size_v<args_t>;
+    int group_offset = group_work_size * group_idx;
     // `Unroll` policy cannot feed memory bandwidth well on Intel GPU,
     // 1. Small loop size cannot provide enough payloads, specially for small
     //    size data type s8/u8/f16/bf16.
@@ -163,33 +157,25 @@ struct vectorized {
     // Apply `Vectorized` policy for some 'non-contiguous' cases,
     // like broadcast. The broadcasted operands are dense and could be
     // optimized by the policy if satisfying vectorization conditions.
-    auto offset = input_offset_calculator.get(linear_index());
+    // auto offset = input_offset_calculator.get(group_offset);
+    auto linear_idx = group_offset + item_idx * vec_size;
+    auto offset = input_offset_calculator.get(linear_idx);
     detail::static_unroll<detail::vectorized_load_helper, arity>::with_args(
         *this, args, offset);
   }
 
   template <typename scalar_t>
   inline void store(scalar_t* from) {
-    aligned_vector<scalar_t, vec_size> v;
-#pragma unroll
-    for (int j = 0; j < vec_size; j++) {
-      v.val[j] = from[j];
-    }
-    store_aligned(v);
-  }
-
-  template <typename scalar_t>
-  inline void store_aligned(const aligned_vector<scalar_t, vec_size>& v) const {
     using vec_t = aligned_vector<scalar_t, vec_size>;
     scalar_t* to =
         reinterpret_cast<scalar_t*>(data[0]) + group_work_size * group_idx;
     vec_t* to_ = reinterpret_cast<vec_t*>(to);
+    vec_t v;
+#pragma unroll
+    for (int j = 0; j < vec_size; j++) {
+      v.val[j] = from[j];
+    }
     to_[item_idx] = v;
-  }
-
- private:
-  inline int linear_index() const {
-    return group_work_size * group_idx + item_idx * vec_size;
   }
 };
 
