@@ -44,7 +44,12 @@ def response(verdict="APPROVED", blockers=None, resolved=None, *, fenced=False):
         "stopReason": "end_turn",
         "output": {"message": {"content": [{"text": text}]}},
         "metrics": {"latencyMs": 10},
-        "usage": {"inputTokens": 20, "outputTokens": 12},
+        "usage": {
+            "inputTokens": 2,
+            "cacheReadInputTokens": 8,
+            "cacheWriteInputTokens": 10,
+            "outputTokens": 12,
+        },
     }
 
 

@@ -2079,7 +2079,9 @@ jobs:
                   for (const r of ledger.rounds || []) {
                     if (r.status === 'completed') {
                       revCalls += 1;
-                      revIn += Number(r.usage?.inputTokens || 0);
+                      revIn += Number(r.usage?.inputTokens || 0)
+                        + Number(r.usage?.cacheReadInputTokens || 0)
+                        + Number(r.usage?.cacheWriteInputTokens || 0);
                       revOut += Number(r.usage?.outputTokens || 0);
                     }
                   }

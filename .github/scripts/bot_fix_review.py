@@ -633,7 +633,11 @@ def summarize_ledgers(ledger_dir):
                 if entry.get("status") == "completed":
                     calls += 1
                     usage = entry.get("usage") or {}
-                    input_tokens += int(usage.get("inputTokens") or 0)
+                    input_tokens += (
+                        int(usage.get("inputTokens") or 0)
+                        + int(usage.get("cacheReadInputTokens") or 0)
+                        + int(usage.get("cacheWriteInputTokens") or 0)
+                    )
                     output_tokens += int(usage.get("outputTokens") or 0)
             last = rounds[-1] if rounds else {}
             units.append(
