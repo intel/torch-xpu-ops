@@ -67,11 +67,18 @@ class TestNllLossForward(TestCase):
     ):
         torch.manual_seed(0)
         # Cover:
-        # 1) multi-WG + full tiles + partial last tile: nframe = 2048 * 3 + 17
-        # 2) grid-stride loop wrap on B60 (160 WGs): nframe = 160 * 2048 + 5
-        shapes = [(2048 * 3 + 17, 19), (160 * 2048 + 5, 13)]
+        # 1) single-WG small batches exercising 1-subgroup and multi-subgroup direct writes
+        # 2) multi-WG + full tiles + partial last tile: nframe = 2048 * 3 + 17
+        # 3) grid-stride loop wrap across 160-WG and 512-WG device topologies
+        shapes = [
+            (1, 7),
+            (19, 11),
+            (256, 13),
+            (513, 17),
+            (2048 * 3 + 17, 19),
+            (160 * 2048 + 5, 13),
+        ]
         if dtype != torch.float64:
-            # Also wrap grid-stride loop on PVC-class devices (512 CUs)
             shapes.append((512 * 2048 + 5, 8))
 
         ignore_index = -100
@@ -79,15 +86,47 @@ class TestNllLossForward(TestCase):
             x = torch.randn((nframe, nclasses), dtype=dtype) * 0.1
             target = torch.randint(0, nclasses, (nframe,), dtype=torch.int64)
             # Hit ignore_index in both full tiles and tail rows
-            target[0] = ignore_index
-            target[2047] = ignore_index
-            target[2048] = ignore_index
-            target[-1] = ignore_index
-            target[-17] = ignore_index
+            if nframe > 1:
+                target[0] = ignore_index
+            if nframe > 2048:
+                target[2047] = ignore_index
+                target[2048] = ignore_index
+            if nframe > 17:
+                target[-1] = ignore_index
+                target[-17] = ignore_index
             weight = (torch.rand(nclasses, dtype=dtype) + 0.5) if weighted else None
             self._assert_nll_loss_matches_cpu(
                 x, target, weight, reduction, ignore_index=ignore_index, device=device
             )
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("reduction", ["mean", "sum"])
+    def test_nll_loss_uint8_target_index(self, device, dtype, reduction):
+        torch.manual_seed(3)
+        for nframe, nclasses in [(19, 11), (2048 * 3 + 17, 13)]:
+            x = torch.randn((nframe, nclasses), dtype=dtype) * 0.1
+            target = torch.randint(0, nclasses, (nframe,), dtype=torch.uint8)
+            weight = torch.rand(nclasses, dtype=dtype) + 0.5
+            # aten.nll_loss_forward directly accepts uint8 targets via AT_DISPATCH_NLL_LOSS_INDEX_TYPES
+            red_id = 1 if reduction == "mean" else 2
+            ref, _ = torch.ops.aten.nll_loss_forward(
+                x.float(), target, weight.float(), red_id, 255
+            )
+            out, _ = torch.ops.aten.nll_loss_forward(
+                x.to(device), target.to(device), weight.to(device), red_id, 255
+            )
+            torch.xpu.synchronize()
+            atol = (
+                5e-2
+                if dtype == torch.bfloat16
+                else (1e-2 if dtype == torch.float16 else 1e-4)
+            )
+            rtol = (
+                2e-2
+                if dtype == torch.bfloat16
+                else (5e-3 if dtype == torch.float16 else 1e-4)
+            )
+            self.assertEqual(out.cpu(), ref.to(dtype), atol=atol, rtol=rtol)
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
     @parametrize("reduction", ["none", "mean", "sum"])
@@ -96,13 +135,13 @@ class TestNllLossForward(TestCase):
         torch.manual_seed(1)
         ignore_index = -100
         for nframe, nclasses in [(64, 17), (2048 * 3 + 17, 17)]:
-            # 1) Column-major transposed view: stride(1) != 1 (ContigRow=false)
+            # 1) Column-major transposed view: stride(1) != 1
             base_t = torch.randn((nclasses, nframe), dtype=dtype) * 0.1
             x_t_cpu = base_t.t()
             x_t_dev = base_t.to(device).t()
             self.assertNotEqual(x_t_dev.stride(1), 1)
 
-            # 2) Column-sliced non-contiguous view: stride(1) == 2 (ContigRow=false)
+            # 2) Column-sliced non-contiguous view: stride(1) == 2
             base_s = torch.randn((nframe, nclasses * 2), dtype=dtype) * 0.1
             x_s_cpu = base_s[:, ::2]
             x_s_dev = base_s.to(device)[:, ::2]
