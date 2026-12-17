@@ -66,13 +66,21 @@ void trigamma_kernel(TensorIteratorBase& iter) {
       [&]() { gpu_kernel(iter, TrigammaFunctor<scalar_t>()); });
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool USE_FP64>
 struct PolygammaFunctor {
   scalar_t operator()(scalar_t a) const {
     // Avoid rounding zeta() to half before scaling by n!, which can overflow.
     using opmath_t = at::opmath_type<scalar_t>;
-    return static_cast<scalar_t>(calc_polygamma<opmath_t, true>(
-        static_cast<opmath_t>(a), static_cast<int>(n_)));
+    if constexpr (USE_FP64) {
+      // Match the CPU/scipy reference exactly: Cephes zeta() accumulates in
+      // double on the CPU path, so float accumulation on XPU lands a few
+      // elements on the other side of an fp16 rounding boundary.
+      return static_cast<scalar_t>(calc_polygamma<double, false>(
+          static_cast<double>(a), static_cast<int>(n_)));
+    } else {
+      return static_cast<scalar_t>(calc_polygamma<opmath_t, true>(
+          static_cast<opmath_t>(a), static_cast<int>(n_)));
+    }
   }
   PolygammaFunctor(const int64_t n) : n_(n) {}
 
@@ -91,7 +99,13 @@ void polygamma_kernel(TensorIteratorBase& iter, int64_t n) {
         at::ScalarType::BFloat16,
         iter.common_dtype(),
         "polygamma_xpu",
-        [&]() { gpu_kernel(iter, PolygammaFunctor<scalar_t>(n)); });
+        [&]() {
+          if (at::xpu::getCurrentDeviceProperties()->has_fp64) {
+            gpu_kernel(iter, PolygammaFunctor<scalar_t, true>(n));
+          } else {
+            gpu_kernel(iter, PolygammaFunctor<scalar_t, false>(n));
+          }
+        });
   }
 }
 
