@@ -16,10 +16,10 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/util/irange.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <algorithm>
 

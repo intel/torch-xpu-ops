@@ -13,8 +13,8 @@ inductor
       part1: run_test.py --inductor --include <INDUCTOR_PART1>
       part2: run_test.py --include <INDUCTOR_PART2>
     (--inductor only sets PYTORCH_TEST_WITH_INDUCTOR=1), run from pytorch/test
-    with run_test.py's pytest options. Each file runs twice: `-m serial` on the
-    first GPU, then `-m "not serial"`.
+    with run_test.py's pytest options. Each file runs twice: `-m serial` in one
+    worker on the default GPU (ZE_AFFINITY_MASK left as is), then `-m "not serial"`.
 
 distributed
     Files under test/distributed/ from --files or the tracking issue, with XCCL,
@@ -186,10 +186,16 @@ def strip_xdist(addopts):
     return rest
 
 
-def single_worker(env, gpus, timeout=600):
-    """(env, pytest args) for one xdist worker that sees all of gpus."""
+def single_worker(env, gpus=None, timeout=600):
+    """(env, pytest args) for one xdist worker that sees all of gpus.
+
+    `gpus=None` keeps the caller's ZE_AFFINITY_MASK, so a single-card run uses
+    the default device instead of pinning one.
+    """
     addopts = shlex.join(strip_xdist(env.get("PYTEST_ADDOPTS")))
-    env = {**env, "PYTEST_ADDOPTS": addopts, "ZE_AFFINITY_MASK": ",".join(gpus)}
+    env = {**env, "PYTEST_ADDOPTS": addopts}
+    if gpus is not None:
+        env["ZE_AFFINITY_MASK"] = ",".join(gpus)
     return env, ["-n", "1", f"--timeout={timeout}", *XDIST_ARGS]
 
 
@@ -594,8 +600,8 @@ def inductor_jobs(args, env, files):
             label = f"part{part} {test_file} -m '{marker}'"
             if marker == "serial":
                 name += "_serial"
-                label += f" on GPU {args.gpus[0]}"
-                job_env, extra = single_worker(file_env, args.gpus[:1])
+                label += " on the default GPU"
+                job_env, extra = single_worker(file_env)
             else:
                 job_env, extra = worker_per_card(args, file_env, args.gpus)
             xml = xml_dir / f"{args.ut_name}_{name}.xml"

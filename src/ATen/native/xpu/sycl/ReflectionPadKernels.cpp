@@ -20,7 +20,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/ReflectionPadKernels.h>
 

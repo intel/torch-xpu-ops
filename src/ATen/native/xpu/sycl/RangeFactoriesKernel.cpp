@@ -14,8 +14,8 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/RangeUtils.h>
+#include <ATen/ops/empty_like.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/RangeFactoriesKernel.h>
 

@@ -15,9 +15,9 @@
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/_softmax_backward_data.h>
 #include <ATen/ops/empty_like_native.h>

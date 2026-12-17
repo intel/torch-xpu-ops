@@ -90,8 +90,8 @@ gh api repos/intel/torch-xpu-ops/branches/release/MAJOR_MINOR --jq '.name'
 Create a milestone `PTMAJOR_MINOR` in torch-xpu-ops if it does not exist yet:
 
 ```bash
-# Check if milestone exists; create if not
-[ -n "$(gh api repos/intel/torch-xpu-ops/milestones \
+# Check if milestone exists (open or closed); create if not
+[ -n "$(gh api "repos/intel/torch-xpu-ops/milestones?state=all&per_page=100" \
   --jq '.[] | select(.title == "PTMAJOR_MINOR") | .title')" ] \
   || gh api repos/intel/torch-xpu-ops/milestones -f title="PTMAJOR_MINOR" -f state=open
 ```

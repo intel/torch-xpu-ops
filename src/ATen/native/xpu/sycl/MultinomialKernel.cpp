@@ -23,6 +23,13 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/cumsum.h>
+#include <ATen/ops/empty.h>
+#endif
+
 #include <limits>
 #include <type_traits>
 

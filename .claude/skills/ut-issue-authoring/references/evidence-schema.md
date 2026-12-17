@@ -34,9 +34,9 @@ is a judgement.
     },
 
     "report": {
-      // Anything but `complete` means the category was truncated and its
-      // failures were dropped during collection: a statement about the machine
-      // rather than about the code.
+      // Anything but `complete` means the category was below its expected case
+      // count. Its failures were dropped only in `shrunk_modules`, the modules
+      // under 95% of their cases in `reference_run`, collection errors kept.
       "categories": [{ "category": "op_ut", "state": "complete",
                        "actual": 178102, "expected": 178548 }],
       "skipped_ut_jobs": [],
@@ -78,7 +78,9 @@ is a judgement.
     "test_file": "test_ops_xpu.py",
     "module": "test_ops_xpu",
     // A test *file* that would not import. Such a row stands in for every case
-    // in the file and never shares a group with a real case.
+    // in the file and never shares a group with a real case. One whose message
+    // starts `no case of this module ran` is synthesized: a module of a
+    // truncated category that ran nothing and recorded no error.
     "is_collection_error": false,
     "message": "RuntimeError: ...",   // the last line of the traceback
     // Exact set membership against the baseline. Not yours to question,
@@ -93,6 +95,29 @@ is a judgement.
     { "line": "op_ut,,test_foo_xpu", "category": "op_ut",
       "module": "test_foo_xpu", "state": "was passing",
       "baseline_passed": 412, "baseline_run": 12345000 }
+  ],
+
+  // Only for machine-like failures tonight - `signature` is one of
+  // worker_crash, device_lost, out_of_memory, native_api, hang. One per
+  // (category, module, signature): which of the last `nights_checked`
+  // nightlies with data (up to 5) had new failures of that kind in that module
+  // (ones no open issue tracked), and where. `runners` includes tonight's.
+  // `recurring` is true when at least 3 of those nightlies did and `runners`
+  // holds 2 or more.
+  "module_history": [
+    { "category": "op_ut", "module": "test.test_testing",
+      "signature": "worker_crash", "nights_checked": 5,
+      "earlier_failing_nights": [{ "run_id": 12345000, "created_at": "2026-08-29",
+                                   "runner": "bmg-test-02", "failures": 45 }],
+      "runners": ["bmg-test-02", "bmg-test-04"], "recurring": true }
+  ],
+
+  // Per failing (category, module), the open bot-filed issues whose `Cases:`
+  // still hold cases of it, with how many. The only numbers `existing_issue`
+  // may name.
+  "open_issues": [
+    { "category": "op_ut", "module": "test.test_testing",
+      "issues": [{ "number": 6123, "title": "[Bug Skip]: ...", "cases": 45 }] }
   ],
 
   // Per category, for the filing step's Reproduce section. A category missing

@@ -106,6 +106,14 @@ class TestSimpleUnary(TestCase):
         torch.tanh(z_xpu).backward(torch.ones_like(z_xpu))
         self.assertEqual(z_cpu.grad, z_xpu.grad.cpu())
 
+    @Dtypes([torch.bfloat16, torch.float16])
+    def test_sigmoid_backward_reduced_precision(self, dtype):
+        grad = torch.randn(1027, device="xpu").to(dtype)
+        out = torch.rand(1027, device="xpu").to(dtype)
+        expected = (grad.float() * (1 - out.float()) * out.float()).to(dtype)
+        actual = torch.ops.aten.sigmoid_backward(grad, out)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
     def test_sigmoid_special_value_complex(self):
         # (xpu_dtype, compare_dtype, numpy_dtype, z)
         cases = [

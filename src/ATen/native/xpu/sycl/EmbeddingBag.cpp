@@ -17,7 +17,6 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/EmbeddingBackwardKernel.h>

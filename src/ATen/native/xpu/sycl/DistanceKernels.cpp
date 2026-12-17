@@ -16,6 +16,8 @@
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 
+#include <ATen/Dispatch.h>
+#include <ATen/TensorOperators.h>
 #include <ATen/native/xpu/sycl/DistanceKernels.h>
 
 namespace at::native::xpu {
