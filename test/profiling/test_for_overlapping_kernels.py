@@ -17,24 +17,29 @@ from torch.testing._internal.common_utils import run_tests, TestCase
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from profiling_test_utils import export_trace
+from profiling_test_utils import DEVICE_ACTIVITY_CATEGORIES, export_trace
 
 EXCLUDE_MEMCPY = True
 OVERLAP_TOLERANCE = 1  # in microseconds
 
 
-def profile_rn50_training(batch_size=2, num_iterations=5):
-    """Profile ResNet50 training steps on XPU and return the trace events.
+def profile_rn50_training(batch_size=2, num_iterations=20):
+    r"""Profile ResNet50 training steps on XPU and return the trace events.
 
-    Mirrors the rn50.py reproducer from
-    https://github.com/intel/torch-xpu-ops/issues/2741: wait 1, warmup 3,
-    active 1 step, on the default (in-order) queue, so kernels must not overlap.
+    Follows the profiling schedule and optimizer settings of the rn50.py reproducer
+    from https://github.com/intel/torch-xpu-ops/issues/2741: skip 15, wait 1,
+    warmup 3, active 1 step, on the default (in-order) queue, so kernels must not overlap.
     """
-    import torchvision.models as models
+    try:
+        import torchvision.models as models
+    except ImportError as e:
+        raise unittest.SkipTest("test requires torchvision") from e
 
     model = models.resnet50().to("xpu").train()
     criterion = torch.nn.CrossEntropyLoss()
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    optimizer = torch.optim.SGD(
+        model.parameters(), lr=0.1, momentum=0.9, weight_decay=1e-4
+    )
     images = torch.randn(batch_size, 3, 224, 224, device="xpu")
     target = torch.randint(0, 1000, (batch_size,), device="xpu")
 
@@ -43,7 +48,7 @@ def profile_rn50_training(batch_size=2, num_iterations=5):
             torch.profiler.ProfilerActivity.CPU,
             torch.profiler.ProfilerActivity.XPU,
         ],
-        schedule=torch.profiler.schedule(wait=1, warmup=3, active=1),
+        schedule=torch.profiler.schedule(skip_first=15, wait=1, warmup=3, active=1),
     ) as prof:
         for _ in range(num_iterations):
             loss = criterion(model(images), target)
@@ -59,9 +64,6 @@ def extract_kernels(trace_events):
     """Extract kernel events with timing info"""
     kernels = []
 
-    # GPU-related categories to include
-    gpu_categories = {"kernel", "gpu_memcpy", "gpu_memset"}
-
     for event in trace_events:
         # Filter events that have timestamp and duration
         if "ts" in event and "dur" in event:
@@ -72,7 +74,7 @@ def extract_kernels(trace_events):
                 continue
 
             # Only include GPU-related events
-            if cat in gpu_categories:
+            if cat in DEVICE_ACTIVITY_CATEGORIES:
                 kernels.append(
                     {
                         "name": event.get("name", "unknown"),
