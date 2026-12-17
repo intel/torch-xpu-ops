@@ -18,12 +18,6 @@ skip_dict = {
         "test_cache_lazy_backward_for_compiled_autograd",
     ),
     "dynamo/test_compiler_bisector_xpu.py": None,
-    "dynamo/test_ctx_manager_xpu.py": (
-        # Autocast to float64 is CUDA-specific and not supported on XPU.
-        # More details in https://github.com/pytorch/pytorch/pull/179141
-        "test_autocast_float64",
-        "test_cuda_amp_autocast",
-    ),
     "dynamo/test_cudagraphs_xpu.py": None,
     "dynamo/test_deviceguard_xpu.py": None,
     "dynamo/test_export_xpu.py": None,
@@ -224,6 +218,7 @@ skip_dict = {
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_ctx_manager.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
         "test_torch_size_tensor_index_scalar_constant_dynamic_shapes",
