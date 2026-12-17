@@ -61,10 +61,12 @@ def extract_parse_script(workflow_path):
 
 
 def test_parse_command_fix_review():
-    script = extract_parse_script(Path(__file__).parents[1] / "workflows/bot.yml")
+    workflow = Path(__file__).parents[1] / "workflows/bot.yml"
+    assert "FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'true' }}" in workflow.read_text(encoding="utf-8")
+    script = extract_parse_script(workflow)
     js = (
         "const assert = require('node:assert/strict');\n"
-        "async function parse(body, def='false', limit='3', model='global.openai.gpt-6.3-astra', fixer='global.anthropic.claude-opus-5-5') {\n"
+        "async function parse(body, def='true', limit='3', model='global.openai.gpt-6.3-astra', fixer='global.anthropic.claude-opus-5-5') {\n"
         "  Object.assign(process.env, {FIX_REVIEW_DEFAULT: def, FIX_REVIEW_LIMIT: limit, FIX_REVIEW_MODEL_DEFAULT: model, FIXER_MODEL: fixer});\n"
         "  const out = {}, core = {setOutput: (k, v) => out[k] = v, setFailed: m => { throw new Error(m); }};\n"
         "  const context = {repo: {owner: 'intel', repo: 'torch-xpu-ops'}, payload: {issue: {number: 1, state: 'open', labels: [], user: {login: 't'}}, comment: {body, user: {login: 't'}, author_association: 'MEMBER'}}};\n"

@@ -95,7 +95,7 @@ jobs:
         id: parse
         uses: actions/github-script@v9
         env:
-          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}
+          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'true' }}
           FIX_REVIEW_MODEL_DEFAULT: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
           FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
           FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
@@ -447,7 +447,7 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot fix\` | Reproduce this issue on an XPU host and attempt a fix (OWNER/MEMBER only) |
             | \`@torchxpubot fix --on pvc --with omix 0.4.0\` | Same, on a PVC runner (default \`bmg\`) and/or a pinned \`intel/omix\` version (default \`latest\`) |
-            | \`@torchxpubot fix --review true\` | Enable independent review for this run; \`--review false\` skips it. Omit to use the repo default (off). Works with \`--on\` and \`--with\`. |
+            | \`@torchxpubot fix --review false\` | Skip independent review for this run (\`--review true\` forces it on). Omit to use the repo default (on). Works with \`--on\` and \`--with\`. |
             | \`@torchxpubot triage\` | Shallow text-only triage: classify, detect reproducer, apply agent labels |
             | \`@torchxpubot label\` | Derive and apply this issue's labels, type, and priority |
             | \`@torchxpubot label --dry-run\` | Same, but only report what it would apply |
