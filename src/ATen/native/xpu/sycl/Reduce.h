@@ -290,7 +290,13 @@ struct ReduceConfig {
   bool vectorize_input = false;
   int input_vec_size = 1;
   int output_vec_size = 1;
-  bool vectorize_output_store = false;
+  // Store a work-item's output_vec_size outputs as one explicitly built
+  // vector. Separate stores of 1/2-byte outputs leave dwords partially written
+  // in each store message, which runs several times slower on some platforms,
+  // and output_vec_size depends on the iterator layout, so the compiler cannot
+  // be relied on to vectorize the writes. Set on the host only when the outputs
+  // are dense and vector-aligned (can_vectorize_output_store).
+  bool explicit_vectorize_output = false;
 
   template <typename T, auto* K>
   void set_group_dimension(int64_t dim0, int64_t dim1) {
@@ -988,14 +994,9 @@ struct ReduceOp {
     assert(final_output);
     using res_t = std::decay_t<decltype(ops.project(value[0]))>;
     if constexpr (output_vec_size > 1 && !is_xpu_pair_v<res_t>) {
-      // Separate stores of 1/2-byte outputs leave dwords partially written in
-      // each store message, which runs several times slower on some
-      // platforms. Store consecutive outputs as one vector instead.
-      if (config.vectorize_output_store) {
+      if (config.explicit_vectorize_output) {
         using vec_t = memory::aligned_vector<out_scalar_t, output_vec_size>;
         vec_t v;
-        // output_vec_size depends on iterator layout, so explicitly build the
-        // vector store instead of relying on the compiler to vectorize writes.
 #pragma unroll(output_vec_size)
         for (int i = 0; i < output_vec_size; ++i) {
           v.val[i] = ops.project(value[i]);
@@ -1427,8 +1428,9 @@ inline void gpu_reduce_kernel(
     } else if (!reduction_on_fastest_striding_dimension) {
       // Case 2: "vectorize along output"
       config.output_vec_size = get_output_vec_size<scalar_t, vt1>(iter);
-      config.vectorize_output_store = can_vectorize_output_store<out_scalar_t>(
-          iter, config.output_vec_size);
+      config.explicit_vectorize_output =
+          can_vectorize_output_store<out_scalar_t>(
+              iter, config.output_vec_size);
       dim0 /= config.output_vec_size;
     }
   }
