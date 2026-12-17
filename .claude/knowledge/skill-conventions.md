@@ -25,11 +25,11 @@ Reference conventions for organizing `.claude/skills/` and `.claude/knowledge/` 
    - From `references/*.md` to knowledge: `../../../knowledge/<layer>/<file>`.
    - Within `.claude/knowledge/`: use relative links (e.g., `../domain/<file>`). Keep UT review checklists free of outbound links so `ut_refactor_review.yml` can keep a minimal `sparse-checkout`.
    - Helper scripts inside a skill directory should be referenced relative to the skill directory.
-3. **One-way dependencies**: `workflow -> tool-* / knowledge/` and `tool-* -> knowledge/`. Keep single-skill references inside their skill directory; put newly added rules shared by review and implementation under `.claude/knowledge/`.
-4. **Protected CI entries**: CI-referenced skills (`auto-label`, `issue-handler`, `issue-triage`, `label-issue`, `pr-review`, `skill-writer`, `ut-check`, `ut-issue-authoring`, `ut-refactor-review`, `xpu-alignment`) must remain present unless all workflows and `PROTECTED_SKILLS` are updated together.
+3. **One-way dependencies**: `workflow -> tool-* / knowledge/` and `tool-* -> knowledge/`. Keep single-skill references inside their skill directory; put newly added rules shared by review and implementation under `.claude/knowledge/`. (Existing exception: `pr-review/references/review-checklist.md` remains in place per #6547 as the single SYCL kernel checklist, with direct 1-hop links from `issue-handler/references/implement.md` and `knowledge/domain/xpu-kernel.md`.)
+4. **Protected CI entries**: CI-referenced skills (`auto-label`, `issue-handler`, `label-issue`, `pr-review`, `skill-writer`, `ut-check`, `ut-issue-authoring`, `ut-refactor-review`, `xpu-alignment`) must remain present unless all workflows and `PROTECTED_SKILLS` are updated together.
 5. **`sparse-checkout` closure**: Workflows using `sparse-checkout` (`auto_label.yml`, `ut_refactor_review.yml`) must include every file in their skill's transitive reference closure.
 6. **Data contracts**: `.github/scripts/apply_labels.py` `LABELS_JSON` and every `reference_file` listed in the domain registry must exist on disk.
 
-## 4. Transition Scope
+## 4. Review Scope
 
-Apply these conventions to newly added skills and sections modified in a PR. Do not block unrelated PRs for untouched legacy skill layout while #6513 is in progress.
+Apply these conventions to newly added skills and sections modified in a PR so unrelated PRs are not blocked by untouched legacy content.

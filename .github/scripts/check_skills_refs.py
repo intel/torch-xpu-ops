@@ -29,7 +29,6 @@ ALLOWED_SKILLS_ROOT_FILES = frozenset({"README.md"})
 PROTECTED_SKILLS = (
     "auto-label",
     "issue-handler",
-    "issue-triage",
     "label-issue",
     "pr-review",
     "skill-writer",
