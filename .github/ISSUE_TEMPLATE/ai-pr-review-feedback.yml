@@ -1,6 +1,7 @@
 name: Automated PR review feedback
 description: Report an incorrect, unhelpful or missing finding from torchxpubot
 title: "[AI PR review] "
+labels: [bot-review-feedback]
 body:
   - type: markdown
     attributes:

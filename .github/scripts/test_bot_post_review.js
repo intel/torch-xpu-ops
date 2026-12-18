@@ -14,8 +14,11 @@ const files = [{ filename: 'a.cpp', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n
 
 const reviewBody = '<!-- bot:review -->\n' + foldDetails(markdown);
 
-async function publish(findings, { errors = [], head = sha, result = markdown, diffError = false, labels = [], reviews = [] } = {}) {
+async function publish(findings, {
+  errors = [], head = sha, result = markdown, diffError = false, labels = [], reviews = [], live = [], foldError,
+} = {}) {
   const calls = [];
+  const pr = { state: 'open', head: { sha: head }, labels };
   const github = {
     paginate: async (method, params) => {
       if (method === github.rest.pulls.listReviews) return reviews;
@@ -26,9 +29,13 @@ async function publish(findings, { errors = [], head = sha, result = markdown, d
     },
     rest: {
       pulls: {
+        get: async () => ({ data: { ...pr, ...live.shift() } }),
         listFiles: () => {},
         listReviews: () => {},
-        updateReview: async request => calls.push(request),
+        updateReview: async request => {
+          calls.push(request);
+          if (request.review_id === foldError) throw new Error('fold failed');
+        },
         createReview: async request => {
           calls.push(request);
           if (errors.length) throw Object.assign(new Error('review failed'), { status: errors.shift() });
@@ -41,8 +48,8 @@ async function publish(findings, { errors = [], head = sha, result = markdown, d
   const text = findings === undefined ? result :
     [result, '', '<!-- bot:findings -->', '```json', JSON.stringify(findings), '```'].join('\n');
   await postReview(github, { warning() {} }, {
-    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr: { state: 'open', head: { sha: head }, labels },
-    gate: parseGate(text), text, render: foldDetails, jobUrl,
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr,
+    gate: parseGate(text), text, render: (body, stale) => (stale ? 'Stale: ' : '') + foldDetails(body), jobUrl,
   });
   return calls;
 }
@@ -120,6 +127,8 @@ test('only fold earlier automated bot comments after a successful review', async
   assert.equal(calls[1].body, `<details><summary>Previous automated review</summary>\n\n${reviewBody}\n\n</details>`);
   assert.equal((await publish([], { reviews: [{ ...old, body: calls[1].body }, { id: 10 }] })).length, 1);
   assert.equal((await publish([], { reviews, errors: [422] })).length, 2);
+  const partial = await publish([], { reviews: [old, { ...old, id: 2 }, { id: 10 }], foldError: 2 });
+  assert.deepEqual(partial.map(c => c.review_id), [undefined, 2, 1]);
 });
 
 test('duplicate messages keep the blocking severity in either order', async () => {
@@ -141,15 +150,29 @@ test('blocking findings take priority at the inline comment limit', async () => 
   assert.match(review.comments[24].body, /Suggestion 23/);
 });
 
-test('malformed trailers stay out of the review without stripping marker references', async () => {
-  for (const block of ['```json\n[', '```\n[]\n```', '```json\n[]\n```\nextra']) {
-    const [review] = await publish(undefined, { result: `${markdown}\n<!-- bot:findings -->\n${block}` });
-    assert.equal(review.body, reviewBody);
+test('only strip terminal fenced trailers, preserving examples and ambiguous Markdown', async () => {
+  const marker = '<!-- bot:findings -->';
+  const example = marker + '\n```json\n[]\n```';
+  const [plain] = await publish(undefined, { result: markdown + '\n' + marker + '\n```\n[]\n```' });
+  assert.equal(plain.body, reviewBody);
+  for (const suffix of ['Mention ' + marker, marker + '\n```json\n[', example + '\nConclusion',
+    '````markdown\n' + example + '\n````\nConclusion\n```cpp\nx\n```']) {
+    const result = markdown + '\n' + suffix;
+    const [review] = await publish(undefined, { result });
+    assert.equal(review.body, '<!-- bot:review -->\n' + foldDetails(result));
     assert.equal(review.comments, undefined);
   }
-  const result = markdown + '\nMention <!-- bot:findings --> in the docs.';
-  const [review] = await publish(undefined, { result });
-  assert.equal(review.body, '<!-- bot:review -->\n' + foldDetails(result));
+});
+
+test('recheck the PR after listing files and before a 422 retry', async () => {
+  for (const change of [{ head: { sha: 'b'.repeat(40) } }, { state: 'closed' }, { labels: [{ name: 'no automated review' }] }]) {
+    for (const retry of [false, true]) {
+      const calls = await publish([finding], { live: retry ? [{}, change] : [change], errors: retry ? [422] : [] });
+      assert.equal(calls.length, retry ? 2 : 1);
+      assert.equal(calls.at(-1).issue_number, 42);
+      assert.equal(calls.at(-1).body, 'Stale: ' + foldDetails(markdown));
+    }
+  }
 });
 
 test('stale, opted-out and incomplete results never create inline threads', async () => {

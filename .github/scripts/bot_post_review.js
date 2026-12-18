@@ -67,13 +67,14 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
   // The Markdown is the complete review. The optional trailer only adds anchors.
   let findings = [];
   const marker = text.lastIndexOf('<!-- bot:findings -->');
-  if (marker > 0 && text[marker - 1] === '\n' && text.slice(0, marker).trim() &&
-      /^<!-- bot:findings -->\s*```(?:json)?\s/i.test(text.slice(marker))) {
-    const trailer = text.slice(marker).match(/^<!-- bot:findings -->\s*```json\s*([\s\S]*?)\s*```\s*$/i);
+  // Stop at the first closing fence: a quoted example may precede more review text.
+  const trailer = marker > 0 && text[marker - 1] === '\n' &&
+    text.slice(marker).match(/^<!-- bot:findings -->\s*```(json)?[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/im);
+  if (trailer && text.slice(0, marker).trim() && !text.slice(marker + trailer[0].length).trim()) {
     text = text.slice(0, marker).trimEnd();
-    if (trailer) {
+    if (trailer[1]) {
       try {
-        const parsed = JSON.parse(trailer[1]);
+        const parsed = JSON.parse(trailer[2]);
         if (Array.isArray(parsed)) findings = parsed;
       } catch {
         core.warning('Malformed findings JSON; posting the Markdown review only');
@@ -82,16 +83,21 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
       core.warning('Malformed findings trailer; posting the Markdown review only');
     }
   }
-  const body = render(text);
-  const issueComment = () => github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
-  if (!gate || pr.state !== 'open' || !sha || pr.head.sha !== sha ||
-      pr.labels.some(label => label.name === 'no automated review')) return issueComment();
+  const currentPR = p => p.state === 'open' && p.head.sha === sha &&
+    !p.labels.some(label => label.name === 'no automated review');
+  const issueComment = (stale = false) => github.rest.issues.createComment({
+    owner, repo, issue_number: pull_number, body: render(text, stale),
+  });
+  if (!gate || !sha) return issueComment();
+  if (!currentPR(pr)) return issueComment(true);
 
   const target = { owner, repo, pull_number };
   const prefix = '<!-- bot:review -->\n';
-  const review = { ...target, commit_id: sha, event: 'COMMENT', body: prefix + body };
+  const review = { ...target, commit_id: sha, event: 'COMMENT', body: prefix + render(text) };
   const { pulls } = github.rest;
   async function publish(request) {
+    // Listing the diff and retrying rejected anchors can span a push or opt-out.
+    if (!currentPR((await pulls.get(target)).data)) return issueComment(true);
     const posted = await pulls.createReview(request);
     // Folding is best effort. Never retry a successful post on a cleanup error.
     try {
@@ -101,10 +107,14 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
       for (let i = current - 1; i >= 0; i--) {
         const old = reviews[i];
         if (old.user?.login !== 'torchxpubot' || old.state !== 'COMMENTED' || !old.body?.startsWith(prefix)) continue;
-        await pulls.updateReview({
-          ...target, review_id: old.id,
-          body: `<details><summary>Previous automated review</summary>\n\n${old.body}\n\n</details>`,
-        });
+        try {
+          await pulls.updateReview({
+            ...target, review_id: old.id,
+            body: `<details><summary>Previous automated review</summary>\n\n${old.body}\n\n</details>`,
+          });
+        } catch (error) {
+          core.warning(`Could not fold review ${old.id} (${error.status})`);
+        }
       }
     } catch (error) {
       core.warning(`Could not fold earlier bot reviews (${error.status})`);
