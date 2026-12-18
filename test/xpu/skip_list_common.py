@@ -24,7 +24,6 @@ skip_dict = {
         "test_autocast_float64",
         "test_cuda_amp_autocast",
     ),
-    "dynamo/test_cudagraphs_xpu.py": None,
     "dynamo/test_deviceguard_xpu.py": None,
     "dynamo/test_export_xpu.py": None,
     "dynamo/test_logging_xpu.py": None,
@@ -118,7 +117,7 @@ skip_dict = {
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
     "test_linalg_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu",
@@ -148,9 +147,8 @@ skip_dict = {
     ),
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::narrow_copy
         "narrow_copy",
-        "histogramdd",
         "_jiterator_",
         # https://github.com/intel/torch-xpu-ops/issues/2285
         "_efficient_attention_forward",
@@ -167,7 +165,6 @@ skip_dict = {
         # crash
         "test_dtypes__refs_nn_functional_pdist_xpu",
         # not implemented
-        "histogramdd",
         "_flash_attention_",
         "_efficient_attention_",
         # Exception: The supported dtypes for linalg.multi_dot on device type xpu are incorrect!
@@ -224,6 +221,7 @@ skip_dict = {
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_cudagraphs.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
         "test_torch_size_tensor_index_scalar_constant_dynamic_shapes",
