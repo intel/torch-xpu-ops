@@ -304,28 +304,32 @@ class ProcessGroupXCCLOpTest(MultiProcContinuousTest):
                 ):
                     reduce(tensors, self.rank, rt, op)
 
-        # Premul Sum not supported for reduce op
-        # for factor in (3.0, torch.tensor([5.0], device=local_device_id)):
-        #     if isinstance(factor, torch.Tensor):
-        #         factor_ref = factor.cpu().item()
-        #     else:
-        #         factor_ref = factor
-        #     float_tensors = [
-        #         torch.tensor(
-        #             [self.rank + 1.0], device=f"xpu:{local_device_id}"
-        #         )
-        #     ]
-        #     float_tensors_ref = [
-        #         torch.tensor(
-        #             [(self.rank + 1.0) * factor_ref],
-        #             device=f"xpu:{local_device_id}",
-        #         )
-        #     ]
+            for factor in (3.0, torch.tensor([5.0], device=local_device_id)):
+                if isinstance(factor, torch.Tensor):
+                    factor_ref = factor.cpu().item()
+                else:
+                    factor_ref = factor
+                float_tensors = [
+                    torch.tensor([self.rank + 1.0], device=f"xpu:{local_device_id}")
+                ]
+                float_tensors_ref = [
+                    torch.tensor(
+                        [(self.rank + 1.0) * factor_ref],
+                        device=f"xpu:{local_device_id}",
+                    )
+                ]
 
-        #     reduce(float_tensors_ref, rt, 0)
-        #     reduce(float_tensors, rt, 0, c10d.ReduceOp.PREMUL_SUM(factor))
-        #     if self.rank == rt:
-        #         self.assertEqual(float_tensors_ref[0], float_tensors[0])
+                reduce(float_tensors_ref, rt, 0)
+                reduce(float_tensors, rt, 0, c10d.ReduceOp.PREMUL_SUM(factor))
+                if self.rank == rt:
+                    self.assertEqual(float_tensors_ref[0], float_tensors[0])
+                else:
+                    self.assertEqual(
+                        torch.tensor(
+                            [self.rank + 1.0], device=f"xpu:{local_device_id}"
+                        ),
+                        float_tensors[0],
+                    )
 
     @requires_xccl()
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "XCCL test requires 2+ GPUs")
@@ -794,6 +798,36 @@ class ProcessGroupXCCLOpTest(MultiProcContinuousTest):
             reduce_scatter(output, tensor_lists, c10d.ReduceOp.PREMUL_SUM(factor))
             reduce_scatter(output_ref, tensor_lists_ref, c10d.ReduceOp.SUM)
             self.assertEqual(output_ref, output)
+
+    @requires_xccl()
+    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "XCCL test requires 2+ GPUs")
+    def test_reduce_scatter_v_premul_sum(self):
+        # Uneven input sizes take the _reduce_oop path in ProcessGroupXCCL::reduce_scatter.
+        device = torch.device("xpu", self.rank_to_GPU[self.rank][0])
+        for factor in (3.0, torch.tensor([5.0], device=device)):
+            factor_ref = factor.item() if isinstance(factor, torch.Tensor) else factor
+            sizes = [i + 1 for i in range(self.world_size)]
+
+            inputs = [
+                torch.full((s,), (self.rank + 1.0) * (i + 1), device=device)
+                for i, s in enumerate(sizes)
+            ]
+            inputs_orig = [t.clone() for t in inputs]
+            output = torch.zeros(sizes[self.rank], device=device)
+            c10d.reduce_scatter(
+                output, inputs, op=c10d.ReduceOp.PREMUL_SUM(factor), group=self.pg
+            )
+
+            expected = (
+                factor_ref
+                * (self.rank + 1)
+                * self.world_size
+                * (self.world_size + 1)
+                / 2
+            )
+
+            self.assertEqual(torch.full_like(output, expected), output)
+            self.assertEqual(inputs_orig, inputs)
 
     @requires_xccl()
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "XCCL test requires 2+ GPUs")
