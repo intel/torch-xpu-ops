@@ -848,8 +848,37 @@ static inline bool try_launch_strided_binary(
   }
 }
 
-template <typename func_t>
-class PackedRowKernel;
+// Either input can alias the dense output for an exact in-place update.
+template <int vec, typename T, typename func_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void packed_row_kernel(
+    memory::aligned_vector<T, vec>* out,
+    const T* a,
+    const T* b,
+    const func_t f,
+    uint32_t vectors,
+    uint32_t pitch_a,
+    uint32_t pitch_b,
+    at::detail::IntDivider<uint32_t> width) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t index = item.get_global_linear_id();
+  if (index >= vectors) {
+    return;
+  }
+  auto pos = width.divmod(index * vec);
+  memory::aligned_vector<T, vec> result;
+#pragma unroll
+  for (int i = 0; i < vec; ++i) {
+    result.val[i] =
+        f(c10::load(a + pos.div * pitch_a + pos.mod),
+          c10::load(b + pos.div * pitch_b + pos.mod));
+    if (++pos.mod == width.divisor) {
+      pos.mod = 0;
+      ++pos.div;
+    }
+  }
+  out[index] = result;
+}
 
 // Sliced inputs can have unaligned rows even when the output is dense.
 // Pack across row boundaries to avoid partial writes of 16-bit results.
@@ -890,35 +919,22 @@ static inline bool try_launch_packed_rows(
       }
     }
 
-    const auto* a = reinterpret_cast<const T*>(data[1]);
-    const auto* b = reinterpret_cast<const T*>(data[2]);
-    auto* out = reinterpret_cast<pack_t*>(data[0]);
-    const uint32_t pitch_a = iter.strides(1)[1] / sizeof(T);
-    const uint32_t pitch_b = iter.strides(2)[1] / sizeof(T);
-    const auto div = at::detail::IntDivider<uint32_t>(width);
     const uint32_t vectors = iter.numel() / vec;
+    // Match the work-group size used for vectorized broadcasts.
     constexpr int wg = 256;
-    const auto groups = ceil_div<int64_t>(vectors, wg);
-    getCurrentXPUStream().queue().parallel_for<PackedRowKernel<func_t>>(
-        sycl::nd_range<1>(groups * wg, wg), [=](sycl::nd_item<1> item) {
-          const uint32_t index = item.get_global_linear_id();
-          if (index >= vectors) {
-            return;
-          }
-          auto pos = div.divmod(index * vec);
-          pack_t result;
-#pragma unroll
-          for (int i = 0; i < vec; ++i) {
-            result.val[i] =
-                f(c10::load(a + pos.div * pitch_a + pos.mod),
-                  c10::load(b + pos.div * pitch_b + pos.mod));
-            if (++pos.mod == width) {
-              pos.mod = 0;
-              ++pos.div;
-            }
-          }
-          out[index] = result;
-        });
+    sycl_kernel_submit<packed_row_kernel<vec, T, func_t>>(
+        ceil_div<int64_t>(vectors, wg) * wg,
+        wg,
+        getCurrentXPUStream(),
+        0,
+        reinterpret_cast<pack_t*>(data[0]),
+        reinterpret_cast<const T*>(data[1]),
+        reinterpret_cast<const T*>(data[2]),
+        f,
+        vectors,
+        uint32_t(iter.strides(1)[1] / sizeof(T)),
+        uint32_t(iter.strides(2)[1] / sizeof(T)),
+        at::detail::IntDivider<uint32_t>(width));
     return true;
   }
 }
