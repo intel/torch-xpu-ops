@@ -5,7 +5,17 @@ from junitparser import JUnitXml, Error, Failure, Skipped
 
 parser = argparse.ArgumentParser()
 parser.add_argument('junitxml', nargs='+')
+parser.add_argument('--known-issues', help='`class::test issue <link>` lines (ut_results.py issue-cases)')
 args = parser.parse_args()
+
+# Cases of open skip issues: known when they fail; passing ones are only listed.
+issue_cases = {}
+if args.known_issues:
+    with open(args.known_issues) as f:
+        for line in f:
+            case, *flags = line.split() or ['']
+            if case:
+                issue_cases[case] = next((x for x in flags if x.startswith('http')), '')
 
 # That's a list of known test failures. Each listed test can have
 # associated metadata in the following format:
@@ -1711,6 +1721,7 @@ failing_cases = {
 new_failures = []
 known_failures = []
 new_passes = []
+issue_passes = []
 flakies = []
 skipped_flakies = []
 
@@ -1758,6 +1769,8 @@ def get_cuda_status(classname, name):
     return ""
 
 def get_link(classname, name):
+    if f"{classname}::{name}" in issue_cases and not is_known_failure(classname, name):
+        return f"[issue]({issue_cases[f'{classname}::{name}']})"
     if classname in failing_cases and name in failing_cases[classname]:
         _case = failing_cases[classname][name]
         if _case is None or 'link' not in _case:
@@ -1781,14 +1794,17 @@ for idx, xml in enumerate(xmls):
                 else:
                     flakies.append(case)
             else:
+                in_issue = f"{classname}::{name}" in issue_cases
                 if result not in ["passed", "skipped"]:
-                    if is_known_failure(classname, name):
+                    if is_known_failure(classname, name) or in_issue:
                         known_failures.append(case)
                     else:
                         new_failures.append(case)
                 else:
                     if is_known_failure(classname, name):
                         new_passes.append(case)
+                    elif in_issue and result == "passed":
+                        issue_passes.append(case)
 
 def print_md_row(row, print_header):
     if print_header:
@@ -1841,6 +1857,12 @@ if new_passes:
     print("")
     print("> [!NOTE]")
     print("> Adjust baseline: some tests which previously failed now pass.")
+    printed = True
+
+if issue_passes:
+    print_break(printed)
+    print("### Passing cases of open skip issues")
+    print_cases(issue_passes)
     printed = True
 
 if skipped_flakies:

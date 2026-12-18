@@ -58,6 +58,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
+  GH_TOKEN: ${{ github.token }}
   HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
   HF_HUB_ETAG_TIMEOUT: 120
@@ -337,7 +338,11 @@ jobs:
                   -k "${{ matrix.test.filter}}" ${{ matrix.test.cmd }} || true
       - name: Check for errors in tests
         run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml
+          # Cases of open `skipped` issues (`transformers,<class>,<test>`) are known failures too.
+          python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" --out "transformers/logs/issue_cases-${TEST_CASE}.txt"
+          python torch-xpu-ops/.github/scripts/check-transformers.py \
+            --known-issues "transformers/logs/issue_cases-${TEST_CASE}.txt" transformers/reports/*.xml
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./torch-xpu-ops/.github/actions/print-environment
@@ -367,7 +372,7 @@ jobs:
           path: ${{ github.workspace }}/transformers/logs
 
   report:
-    needs: tests
+    needs: [config, tests]
     if: ${{ success() || failure() }}
     runs-on: ubuntu-24.04
     steps:
@@ -411,6 +416,9 @@ jobs:
                   print(" ".join(filter(None, [f"{cls}::{name}", "flaky" if meta.get("flaky") else "",
                                                meta.get("link", "")])))
           EOF
+          python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" --out issue_cases.txt
+          cat issue_cases.txt >> known_failures.txt
           # New failures already fail their tests shard; here they only go into the report.
           python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
             --known known_failures.txt --out ut-ci/check transformers/reports/*.xml || true

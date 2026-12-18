@@ -4,8 +4,10 @@
     report   junit/log reports    -> per-category case logs and a results table
     check    a run's UT artifacts -> new and known failures per job, and a verdict
     summary  the checks of a run  -> one markdown report
-    junit-check  junit reports + a baseline file -> a check, for suites without
-                 GitHub known issues (Accelerate, Transformers)
+    junit-check  junit reports + a baseline file -> a check, for suites whose
+                 known failures are a file (Accelerate, Transformers)
+    issue-cases  open skip issues -> baseline lines of one suite, so its new
+                 failures are muted by a GitHub issue as in the other UTs
 
 The UT job runs `report`; the check job of each UT scope runs `check` and fails
 on a new failure; the report job runs `summary` once for the whole run.
@@ -20,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -1259,10 +1262,18 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
     """
     known: dict[str, bool] = {}
     links: dict[str, str] = {}
+    # Cases of an open skip issue: known when they fail, a new pass (not a failure) when they pass.
+    issue_cases: dict[str, str] = {}
     for line in read_lines(known_file) if known_file else []:
         case, *flags = line.split()
+        link = next((f for f in flags if f.startswith("http")), "-")
+        if "issue" in flags:
+            issue_cases.setdefault(case, link)
+            continue
         known[case] = "flaky" in flags
-        links[case] = next((f for f in flags if f.startswith("http")), "-")
+        links[case] = link
+    issue_cases = {case: link for case, link in issue_cases.items() if case not in known}
+    links.update(issue_cases)
 
     report = Report(ut_job, category_of=lambda ut, _job: ut)
     for path in inputs:
@@ -1280,17 +1291,19 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
     for category in sorted({c.category for c in report.cases}):
         cases = [c for c in report.cases if c.category == category]
         failures = [c for c in cases if c.status not in ("passed", "skipped")]
-        new = [c for c in failures if f"{c.classname}::{c.name}" not in known]
-        was_known = [c for c in failures if f"{c.classname}::{c.name}" in known]
+        new = [c for c in failures if f"{c.classname}::{c.name}" not in links]
+        was_known = [c for c in failures if f"{c.classname}::{c.name}" in links]
         # Like check-transformers.py: a skipped known case (flaky or not) or a passing
         # non-flaky known case means the baseline needs an update.
         passes = [c for c in cases if (c.status == "skipped" and f"{c.classname}::{c.name}" in known)
                   or (c.status == "passed" and known.get(f"{c.classname}::{c.name}") is False)]
+        issue_passes = [c for c in cases
+                        if c.status == "passed" and f"{c.classname}::{c.name}" in issue_cases]
         new_rows += [md_row(row) for row in report.failure_rows(new)]
         known_rows += [f"{md_row(row)} {links[f'{c.classname}::{c.name}']} |"
                        for c, row in zip(was_known, report.failure_rows(was_known))]
         pass_rows += [md_row([category, c.classname, c.name, links[f"{c.classname}::{c.name}"]])
-                      for c in passes]
+                      for c in [*passes, *issue_passes]]
         # Same verdict as check-transformers.py: new failures and new passes fail, all-skipped does not.
         if new or passes:
             result = "failed"
@@ -1301,12 +1314,13 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         failed = failed or result == "failed"
         verdict["categories"].append({
             "category": category, "total": len(cases), "known": len(was_known),
-            "new": len(new), "new_passes": len(passes), "passed": result != "failed",
+            "new": len(new), "new_passes": len(passes) + len(issue_passes),
+            "passed": result != "failed",
             "status": result,
         })
 
     write_lines(out_job / NEW_FAILURES_TXT, [c.line for c in report.failures
-                                             if f"{c.classname}::{c.name}" not in known])
+                                             if f"{c.classname}::{c.name}" not in links])
     write_lines(out_job / NEW_FAILURES_CSV, new_rows)
     write_lines(out_job / KNOWN_FAILURES_CSV, known_rows)
     write_lines(out_job / NEW_PASSES_CSV, pass_rows)
@@ -1315,6 +1329,48 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         print(f"::error::{ut_job}: no junit report carried a test case")
         return 1
     return 1 if failed else 0
+
+
+def fetch_skip_issues(runner: str) -> str:
+    """Open skip issues, printed as `ut_known_issues.sh open` does, without needing `gh`."""
+    labels = ["skipped", *(["skipped_bmg"] if "bmg" in runner else [])]
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    repo = os.environ.get("GITHUB_REPOSITORY") or REPO
+    chunks = []
+    for label in labels:
+        page = 1
+        while True:
+            url = (f"https://api.github.com/repos/{repo}/issues?state=open"
+                   f"&labels={label}&per_page=100&page={page}")
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                        timeout=60) as resp:
+                items = json.load(resp)
+            chunks += [f"Issue #{i['number']}: {i['title']}\n{i.get('body') or ''}\n"
+                       for i in items if "pull_request" not in i]
+            if len(items) < 100:
+                break
+            page += 1
+    return "\n".join(chunks)
+
+
+def issue_cases(ut_job: str, runner: str, out: Path) -> int:
+    """`<ut_job>,class,test` lines of open skip issues as `class::test issue <link>` lines."""
+    try:
+        text = fetch_skip_issues(runner)
+    except OSError as exc:
+        # Without the list nothing is muted, so no failure is hidden.
+        warn(f"could not read the open skip issues: {exc}")
+        text = ""
+    lines = []
+    for issue, line in KnownIssues.issue_cases(text, rf"^{re.escape(ut_job)},"):
+        classname, name = case_fields(line.strip())
+        lines.append(f"{classname}::{name} issue https://github.com/{REPO}/issues/{issue}")
+    write_lines(out, lines)
+    print(f"{len(lines)} {ut_job} case(s) muted by open skip issues")
+    return 0
 
 
 def render_report(checks_dir: Path, out_dir: Path, title: str = "UT Report") -> int:
@@ -1436,10 +1492,17 @@ def main(argv: list[str] | None = None) -> int:
     junit = commands.add_parser("junit-check",
                                 help="junit reports against a baseline file -> a check dir")
     junit.add_argument("--ut", required=True, help="UT job name, e.g. transformers")
-    junit.add_argument("--known", type=Path, help="`class::test [flaky]` lines")
+    junit.add_argument("--known", type=Path,
+                       help="`class::test [flaky] [link]` and `class::test issue <link>` lines")
     junit.add_argument("--out", required=True, type=Path, help="check dir, as `check` writes")
     junit.add_argument("--runner", default="")
     junit.add_argument("input_files", nargs="+", type=Path, help="JUnit XML files")
+
+    cases = commands.add_parser("issue-cases",
+                                help="open skip issues -> `class::test issue <link>` lines")
+    cases.add_argument("--ut", required=True, help="category in the issue Cases: block")
+    cases.add_argument("--runner", default="", help="runner label; bmg adds skipped_bmg")
+    cases.add_argument("--out", required=True, type=Path)
 
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
@@ -1457,6 +1520,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "junit-check":
         return junit_check(args.ut, args.input_files, args.known, args.out, args.runner)
+
+    if args.command == "issue-cases":
+        return issue_cases(args.ut, args.runner, args.out)
 
     return render_report(args.checks, args.out, args.title)
 
