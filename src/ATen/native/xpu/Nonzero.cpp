@@ -70,15 +70,11 @@ Tensor& nonzero_static_out_xpu(
       "nonzero_static: Expected out tensor to have scalar type Long");
   nonzero_common_checks(self, out, "nonzero_static");
 
-  // The output shape depends only on `size` and self.dim(), never on the data,
-  // so no device-to-host synchronization is needed: the real nonzero count is
-  // produced and consumed on the device by xpu::nonzero_static_kernel.
   out.resize_({size, self.dim()});
   if (out.numel() == 0) {
     return out;
   }
 
-  // The kernel writes a contiguous row-major {size, dim} buffer.
   Tensor out_ = out.is_contiguous()
       ? out
       : at::detail::empty_xpu({size, self.dim()}, out.options());

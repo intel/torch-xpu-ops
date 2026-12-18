@@ -391,27 +391,13 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// nonzero_static: host-sync-free implementation.
-//
-// The output shape {size, num_dim} is fixed by the caller, so the host never
-// needs the real nonzero count. Every count/offset stays on the device and is
-// passed between kernels through device memory:
-//   1. count:  each work-group counts the nonzeros of its segment.
-//   2. scan:   a single work-group turns the per-group counts into an
-//              inclusive prefix sum (in place). The last entry is the total.
-//   3. write:  each work-group starts at its exclusive offset, scans its
-//              segment tile by tile and writes the coordinates of the first
-//              `size` nonzeros (row-major output). Work-groups whose offset is
-//              already >= size exit immediately.
-//   4. fill:   rows [min(total, size), size) are set to fill_value; the total
-//              is read from device memory inside the kernel.
-// ---------------------------------------------------------------------------
+// nonzero_static keeps the nonzero count on the device so the host never
+// synchronizes: count per work-group -> scan the counts -> write the first
+// `size` coordinates -> pad the rest with fill_value.
 
 template <typename scalar_t>
 inline bool nonzero_static_is_nonzero(const scalar_t* data, int64_t i) {
   if constexpr (std::is_same_v<scalar_t, bool>) {
-    // See is_nonzero_kernel_impl for why bool is read through volatile int.
     volatile int in = static_cast<int>(data[i]);
     return in != 0;
   } else {
@@ -444,8 +430,7 @@ void nonzero_static_count_kernel_impl(
   }
 }
 
-// Launched with exactly one work-group. In-place inclusive scan of
-// counts[0, num_groups).
+// Single work-group, in-place inclusive scan.
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void nonzero_static_scan_kernel_impl(int64_t* counts, int64_t num_groups) {
   auto item = syclext::this_work_item::get_nd_item<1>();
@@ -473,8 +458,8 @@ void nonzero_static_write_kernel_impl(
     const scalar_t* data,
     int64_t N,
     int64_t seg_size,
-    const int64_t* group_offsets, // inclusive prefix sum of group counts
-    int64_t* out, // row-major {size, num_dim}
+    const int64_t* group_offsets,
+    int64_t* out,
     int64_t size,
     int64_t num_dim,
     DivisorSizes divisor_sizes) {
@@ -484,8 +469,7 @@ void nonzero_static_write_kernel_impl(
   const int64_t local_id = item.get_local_linear_id();
   const int64_t wg_size = item.get_local_range(0);
 
-  // Uniform across the work-group, so the early exits below never split it
-  // around a group collective.
+  // offset is uniform within the work-group, so the early exits are too.
   int64_t offset = group_id == 0 ? 0 : group_offsets[group_id - 1];
   if (offset >= size) {
     return;
@@ -520,7 +504,7 @@ void nonzero_static_write_kernel_impl(
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void nonzero_static_fill_kernel_impl(
     const int64_t* total_ptr,
-    int64_t* out, // row-major {size, num_dim}
+    int64_t* out,
     int64_t size,
     int64_t num_dim,
     int64_t fill_value) {
@@ -543,8 +527,7 @@ void nonzero_static_template(
   const scalar_t* self_data = self.const_data_ptr<scalar_t>();
   int64_t* out_ptr = out.data_ptr<int64_t>();
 
-  // The count and write kernels must agree on the segment each work-group
-  // owns, so they share one work-group size and segment size.
+  // count and write kernels must use the same segmentation.
   const int64_t wg_size = std::min<int64_t>(
       at::xpu::getKernelMaxWorkGroupSize<
           nonzero_static_count_kernel_impl<scalar_t>>(),
@@ -559,7 +542,6 @@ void nonzero_static_template(
   Tensor group_counts = at::empty({num_groups}, out.options());
   int64_t* group_counts_ptr = group_counts.data_ptr<int64_t>();
 
-  // 1. per-group counts
   sycl_kernel_submit<nonzero_static_count_kernel_impl<scalar_t>>(
       num_groups * wg_size,
       wg_size,
@@ -570,7 +552,6 @@ void nonzero_static_template(
       seg_size,
       group_counts_ptr);
 
-  // 2. inclusive scan of the counts, one work-group
   const int64_t scan_wg_size =
       at::xpu::getKernelMaxWorkGroupSize<nonzero_static_scan_kernel_impl>();
   sycl_kernel_submit<nonzero_static_scan_kernel_impl>(
@@ -581,7 +562,6 @@ void nonzero_static_template(
       group_counts_ptr,
       num_groups);
 
-  // 3. write coordinates of the first `size` nonzeros
   DivisorSizes divisor_sizes;
   divisor_sizes.sizes[num_dim - 1] = self.size(num_dim - 1);
   divisor_sizes.divisor[num_dim - 1] = 1;
@@ -604,7 +584,6 @@ void nonzero_static_template(
       num_dim,
       divisor_sizes);
 
-  // 4. pad rows [min(total, size), size) with fill_value
   const int64_t fill_wg_size =
       at::xpu::getKernelMaxWorkGroupSize<nonzero_static_fill_kernel_impl>();
   const int64_t fill_groups =
@@ -626,8 +605,7 @@ void nonzero_static_kernel(
     int64_t size,
     int64_t fill_value,
     Tensor& out) {
-  // Preconditions (checked by the caller): self.numel() > 0, self.dim() > 0,
-  // size > 0, out is a contiguous Long tensor of shape {size, self.dim()}.
+  // Requires numel > 0, dim > 0, size > 0 and a contiguous {size, dim} out.
   AT_DISPATCH_V2(
       self.scalar_type(),
       "nonzero_static_xpu",
