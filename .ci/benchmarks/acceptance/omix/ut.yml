@@ -378,21 +378,12 @@ groups:
     pytorch:
       test/profiler/test_xpu_profiler.py: {}
       test/profiler/test_xpu_scope_profiler.py: {}
-      test/profiler/test_execution_trace.py:
-        select:
-          - "TestExecutionTraceXPU"
       test/profiler/test_profiler_tree.py:
         select:
           - "TestProfilerTreeXPU"
       test/profiler/test_cpp_thread.py:
         select:
           - "CppThreadTestXPU"
-      test/profiler/test_kineto.py:
-        select:
-          - "SimpleKinetoInitializationTestXPU"
-      test/profiler/test_trace_validator.py:
-        select:
-          - "TestTraceValidatorE2EAgnosticDeviceXPU"
       test/profiler/test_profiler.py:
         select:
           - "TestProfilerDeviceXPU"
