@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -54,7 +55,8 @@ weakened tests and whether verification covers the final change. Ignore style.
 Return only JSON: {"verdict":"REQUEST_CHANGES","summary":"why",
 "blockers":{"F1":"location, evidence and required change or check"},
 "resolved":{"F2":"specific evidence in this handoff that closes F2"}}.
-Preserve finding IDs, never recycle closed IDs. Use empty objects when applicable.
+Use fresh IDs for new findings. Never repurpose an open ID or recycle a closed ID.
+Unresolved findings stay open automatically. Use empty objects when applicable.
 Choose WRONG_ROOT_CAUSE for misdiagnosis, REQUEST_CHANGES for code or test edits,
 NEED_EVIDENCE for a missing check without edits, NEEDS_HUMAN if unable to decide,
 or APPROVED only when all blockers are explicitly resolved and verification suffices."""
@@ -130,7 +132,8 @@ def advance_state(pending, closed, review, round_number, limit):
     if not resolved <= pending.keys() or (closed | resolved) & blockers:
         raise ValueError("inconsistent finding IDs")
     new_closed = closed | set(resolved)
-    new_pending = {k: v for k, v in pending.items() if k not in resolved} | review["blockers"]
+    # Keep the original finding until explicitly resolved.
+    new_pending = review["blockers"] | {k: v for k, v in pending.items() if k not in resolved}
     verdict = review["verdict"]
     if verdict in RETRY and not new_pending:
         raise ValueError("retry without a finding")
@@ -157,8 +160,15 @@ def converse(model, payload):
     req = urllib.request.Request(
         url, data=body, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.load(resp)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            if attempt == 2 or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            exc.close()
+            time.sleep(2 ** attempt)
 
 
 def call_reviewer(model, case, pending, closed, round_number, limit):
@@ -276,6 +286,9 @@ def candidate(records, unit):
         head = r_head.stdout.strip()
         if head != rec.get("verified_sha"):
             raise LocalValidationError(f"{name}: verified_sha != branch HEAD ({head})")
+        parents = git(repo, "show", "-s", "--format=%P", head)
+        if parents.returncode != 0 or parents.stdout.strip() != base:
+            raise LocalValidationError(f"{name}: expected a single fix commit on top of base_sha")
         r_diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", base, head, "--")
         if r_diff.returncode != 0 or not r_diff.stdout.strip():
             raise LocalValidationError(f"{name}: empty or failed git diff for {base}..{head}")
@@ -287,6 +300,16 @@ def candidate(records, unit):
         raise DiffTooLargeError(f"combined diff exceeds {MAX_DIFF_BYTES} bytes")
     digest = hashlib.sha256(json.dumps([revisions, case], sort_keys=True).encode("utf-8")).hexdigest()
     return digest, case, revisions
+
+
+def validate_attempts(attempts, previous):
+    if not isinstance(attempts, dict) or not attempts:
+        raise ValueError("missing verification attempts")
+    values = attempts.values()
+    if any(type(v) is not int or v < 1 for v in values) or len(set(values)) != 1:
+        raise ValueError("all unit members must share one positive verification_attempt")
+    if previous and min(values) <= max(previous.values()):
+        raise ValueError("verification_attempt must increase after each verification")
 
 
 def _load_ledger(path, *, unit, run_id, run_attempt, model, fixer_model, max_limit, exact_limit=False):
@@ -308,7 +331,7 @@ def _load_ledger(path, *, unit, run_id, run_attempt, model, fixer_model, max_lim
     if not isinstance(rounds, list) or len(rounds) > limit:
         raise ValueError("invalid ledger rounds")
 
-    pending, closed, seen_attempts, last_route = {}, set(), [], None
+    pending, closed, previous, last_route = {}, set(), None, None
     for idx, entry in enumerate(rounds, 1):
         if not isinstance(entry, dict) or entry.get("round") != idx:
             raise ValueError(f"corrupt round {idx}")
@@ -319,9 +342,8 @@ def _load_ledger(path, *, unit, run_id, run_attempt, model, fixer_model, max_lim
                 raise ValueError("rounds present after failed/in-flight round")
             return ledger, pending, closed, "NEEDS_HUMAN"
         attempts = entry.get("attempts")
-        if not isinstance(attempts, dict) or not attempts or attempts in seen_attempts:
-            raise ValueError(f"duplicate or missing attempts in round {idx}")
-        seen_attempts.append(attempts)
+        validate_attempts(attempts, previous)
+        previous = attempts
         route, pending, closed = advance_state(pending, closed, entry.get("review"), idx, limit)
         if entry.get("route") != route or entry.get("open") != pending:
             raise ValueError(f"tampered round {idx} state")
@@ -371,8 +393,11 @@ def review_unit(unit, *, agent_space, ledger_dir, model, fixer_model, limit, run
     if any(str(records[n].get("verdict", "")).upper() != "PENDING_REVIEW" for n in revisions):
         raise LocalValidationError("all unit records must have verdict=PENDING_REVIEW")
     attempts = {n: rev[4] for n, rev in revisions.items()}
-    if any(prev.get("attempts") == attempts for prev in ledger["rounds"]):
-        raise LocalValidationError("verification_attempt already reviewed; increment after new verification")
+    previous = ledger["rounds"][-1]["attempts"] if ledger["rounds"] else None
+    try:
+        validate_attempts(attempts, previous)
+    except ValueError as exc:
+        raise LocalValidationError(str(exc)) from exc
 
     # Reserve the round on disk BEFORE Bedrock I/O so an outage/crash fails closed.
     base_entry = {"round": round_number, "open": pending.copy(), "digest": digest, "attempts": attempts}

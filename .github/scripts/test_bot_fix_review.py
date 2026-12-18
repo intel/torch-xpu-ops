@@ -2,13 +2,14 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
+import io
 import json
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -165,6 +166,61 @@ def run_review(unit_name):
         run_id=os.environ["GITHUB_RUN_ID"],
         run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
     )
+
+
+def test_extra_commit_rejected(review_env):
+    space, _ = review_env
+    path = make_unit(space, "one")
+    repo = space / "one"
+    git(repo, "commit", "--allow-empty", "-qm", "extra")
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    update_json(path, verified_sha=head)
+    with pytest.raises(bot.LocalValidationError, match="single fix commit"):
+        run_review(path.name)
+
+
+def test_open_finding_keeps_original_description():
+    review = {"verdict": "NEED_EVIDENCE", "summary": "check", "blockers": {"F1": "shape"}, "resolved": {}}
+    _, pending, _ = bot.advance_state({"F1": "dtype"}, set(), review, 2, 3)
+    assert pending == {"F1": "dtype"}
+
+
+def test_paired_attempts_on_review_and_export(review_env):
+    space, ledger_dir = review_env
+    first = make_unit(space, "first", verification_attempt=2)
+    second = make_unit(space, "second", target_repo="pytorch", depends_on=first.name, verification_attempt=2)
+    with patch.object(bot, "converse", side_effect=[response("NEED_EVIDENCE", {"F1": "check"}), response(resolved={"F1": "ok"})]):
+        run_review(first.name)
+        for a, b in [(3, 2), (1, 1), (2, 2)]:
+            update_json(first, verification_attempt=a)
+            update_json(second, verification_attempt=b)
+            with pytest.raises(bot.LocalValidationError, match="verification_attempt"):
+                run_review(first.name)
+        for path in (first, second):
+            update_json(path, verification_attempt=3)
+        assert run_review(first.name)["route"] == "APPROVED"
+    for path in (first, second):
+        update_json(path, verdict="PASSED")
+    ledger = bot.ledger_path(ledger_dir, first.name)
+    rounds = json.loads(ledger.read_text())["rounds"]
+    rounds[0]["attempts"] = {first.name: 4, second.name: 4}
+    update_json(ledger, rounds=rounds)
+    assert exporter.export(str(space), str(space / "out"), str(space))[:2] == (0, 2)
+
+
+@pytest.mark.parametrize("codes, delays", [([429, 503], [1, 2]), ([500, 502, 504], [1, 2]), ([403], [])])
+def test_http_retries_stay_in_one_round(review_env, monkeypatch, codes, delays):
+    space, _ = review_env
+    path = make_unit(space, "one")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test")
+    replies = [bot.urllib.error.HTTPError("", code, "error", {}, None) for code in codes]
+    replies.append(io.BytesIO(json.dumps(response()).encode()))
+    with patch.object(bot.urllib.request, "urlopen", side_effect=replies), patch.object(bot.time, "sleep") as sleep:
+        result = run_review(path.name)
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+    assert result["round"] == 1
+    assert result["route"] == ("APPROVED" if codes == [429, 503] else "NEEDS_HUMAN")
 
 
 def test_local_error_recoverable_and_io_or_diff_fails_closed(review_env, capsys):
