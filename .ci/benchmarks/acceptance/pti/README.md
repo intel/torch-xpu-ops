@@ -1,17 +1,17 @@
 # `pti` — PTI (Profiling Tools Interface) Acceptance Test Scope
 
-Defines **what to test** to qualify Intel oneAPI Profiling Tools Interface (`pti-gpu` / `libpti_view` `ptiView` API) and PyTorch Kineto `XPUPTI` integration on 1x Intel Arc Pro B60 GPU (`<= 6.0 h` budget): kernel, memcpy/memset, and runtime (`urEnqueue*` / Level Zero) activity tracing, `ac2g` async CPU-to-GPU correlation flows, SYCL/XPU Command Graph correlation IDs, overlapping multi-stream kernel timing, `MetricsScope` hardware telemetry (`test_xpu_scope_profiler.py`), execution trace with Kineto, SYCL kernel demangling in profiler trees, Kineto daemon initialization, trace causality validation, and C++ thread profiling, plus native C++ `libkineto` `XPUPTI` GTest targets and representative E2E Inductor/Triton workloads.
+Defines **what to test** to qualify Intel oneAPI Profiling Tools Interface (`pti-gpu` / `libpti_view` `ptiView` API) and PyTorch Kineto `XPUPTI` integration on 1x Intel Arc Pro B60 GPU (`<= 6.0 h` budget): kernel, memcpy/memset, and runtime (`urEnqueue*` / Level Zero) activity tracing, `ac2g` async CPU-to-GPU correlation flows, SYCL/XPU Command Graph correlation IDs, overlapping multi-stream kernel timing, `MetricsScope` hardware telemetry (`test_xpu_scope_profiler.py`), SYCL kernel demangling in profiler trees, and C++ thread profiling, plus native C++ `libkineto` `XPUPTI` GTest targets and representative E2E Inductor/Triton workloads.
 
-> **Scope Boundary (`pti-gpu` / `XPUPTI` vs. general `torch.profiler`)**: Pure host-side or PTI-independent profiler features (such as `test_memory_profiler.py`, which hooks the XPU caching allocator rather than PTI) are intentionally excluded here and covered in PyTorch `p0`. Multi-GPU distributed XCCL profiling runs on multi-GPU runners in `p0`.
+> **Scope Boundary (`pti-gpu` / `XPUPTI` vs. general `torch.profiler`)**: Pure host-side or PTI-independent profiler features (such as `test_memory_profiler.py`, `test_kineto.py` daemon init, `test_trace_validator.py` CPU autograd sequence IDs, and `test_execution_trace.py` host execution-trace observer) are intentionally excluded here and covered in PyTorch `p0`. Multi-GPU distributed XCCL profiling runs on multi-GPU runners in `p0`.
 
 ## Budget & Coverage Overview (1x Intel Arc Pro B60 GPU)
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Python Unit Tests (`ut.yml`)** | 1 group (`pti-profiling`), XPU-only (`pytorch` + `xpu_ops`) | 13 files / ~98 cases | 3.0 min (0.05 h) |
+| **Python Unit Tests (`ut.yml`)** | 1 group (`pti-profiling`), XPU-only (`pytorch` + `xpu_ops`) | 10 files / ~85 cases | 2.7 min (0.05 h) |
 | **Native C++ GTests (Scope Target)** | `pytorch/torch/csrc/profiler/kineto/libkineto/test/xpupti/` (`BUILD_TEST=1`) | 5 GTest binaries | < 1.0 min (< 0.02 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 19 inf + 15 trn = 68 tasks | 53.1 min (0.89 h unprofiled; ~2.0–2.5 h with `--export-profiler-trace`) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 13 Python UT files + 5 C++ GTests + 68 E2E tasks | **56.1 min (0.94 h current; ~2.1–2.6 h with full trace export)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`; `--export-profiler-trace` applies to `performance` runs) | 19 inf + 15 trn = 68 tasks | 53.1 min (0.89 h unprofiled; ~2.0–2.5 h with `--export-profiler-trace`) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 Python UT files + 5 C++ GTests + 68 E2E tasks | **55.8 min (0.93 h current; ~2.1–2.6 h with full trace export)** |
 
 ## How to Test
 
@@ -37,7 +37,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `pti-profiling` | 13 | 98 | 3.0 min |
+| `pti-profiling` | 10 | 85 | 2.7 min |
 
 ### Included Python UT Files & Case Selectors
 
@@ -45,11 +45,8 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---|---|---|---:|
 | `pti-profiling` | `pytorch` | `test/profiler/test_xpu_profiler.py` | full file | 8 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full file (requires `observation_paranoid=0` / `perf_stream_paranoid=0` for hardware metrics) | 2 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_execution_trace.py` | classes: `TestExecutionTraceXPU` | 11 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeXPU` | 2 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_cpp_thread.py` | classes: `CppThreadTestXPU` | 3 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_kineto.py` | classes: `SimpleKinetoInitializationTestXPU` | 1 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_trace_validator.py` | classes: `TestTraceValidatorE2EAgnosticDeviceXPU` | 1 |
 | `pti-profiling` | `pytorch` | `test/profiler/test_profiler.py` | classes: `TestProfilerDeviceXPU`, `TestProfilerDeviceStoppedXPU`, `TestProfilerEventsParityDeviceXPU`, `TestPythonChromeTraceExportXPU`, `TestExperimentalUtilsDeviceXPU` | 46 |
 | `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | methods: `TestProfilingIssueReproducers::test_missing_gpu_kernel_time`, `TestProfilingIssueReproducers::test_time_precision` | 2 |
 | `pti-profiling` | `xpu_ops` | `test/profiling/test_for_overlapping_kernels.py` | full file | 1 |
@@ -74,7 +71,8 @@ Because this scope defines the complete set of validations required for `pti-gpu
    - *Follow-up enablement*: Configure `dev.xe.observation_paranoid=0` (or `dev.i915.perf_stream_paranoid=0`) on acceptance runners so `scope_profiler` tests execute unskipped.
 3. **Profiler Trace Export in E2E Benchmarks (`e2e.yaml`)**:
    - The 19 inference and 15 training models below define the representative Inductor/Triton workload set to exercise `XPUPTI` under real model compilation and execution (`--export-profiler-trace` in TorchBench/Dynamo benchmarks).
-   - *Follow-up enablement*: Plumb an optional profiler-trace flag (e.g., `--export-profiler-trace`) through `run_benchmarks` for `--test-scope pti` (leaving `omix` / `p0` unprofiled so general E2E latency baselines are unaffected). Even with ~2–3x profiler overhead, the 68 tasks stay around ~2.0–2.5 h, well inside the `<= 6.0 h` single-GPU cap.
+   - **Scenario note (`performance` vs. `accuracy`)**: In `pytorch/benchmarks/dynamo/common.py`, `--export-profiler-trace` is only hooked into `performance` (`latency_experiment` and `speedup_experiment`, which execute a separate post-timing `maybe_profile` pass to export `<trace>_<model>.json` without polluting wall-clock latency measurements); `accuracy` (`check_accuracy`) has no profiler integration and serves only as model compilation/execution sanity.
+   - *Follow-up enablement*: Plumb an optional profiler-trace flag (e.g., `--export-profiler-trace`) through `run_benchmarks` for `--test-scope pti` (leaving `omix` / `p0` unprofiled so general E2E latency baselines are unaffected). Even with ~2–3x profiler overhead on the `performance` pass, the 68 tasks stay around ~2.0–2.5 h, well inside the `<= 6.0 h` single-GPU cap.
 4. **Additional Model-Level Profiling Checks (Optional)**:
    - `xpu_ops` `test/profiling/test_llama_profiling.py` (currently in `p1` due to extra `transformers>=5.19` / model-cache dependency) can be promoted into `pti` once runner image dependencies are pre-cached.
 
