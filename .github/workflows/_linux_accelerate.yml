@@ -172,14 +172,10 @@ jobs:
           # Excluding tests due to:
           # * tests/test_examples.py::FeatureExamplesTests::test_profiler fails on
           #   Kineto profiler initialization for XPU device: PTI_ERROR_INTERNAL
-          # * tests/test_cli.py::ModelEstimatorTester::test_gated for failures due
-          #   to not root caused environment configuration issue
           # * tests/test_big_modeling.py::test_dispatch_model_tied_weights_memory_with_nested_offload_cpu fails
           #   with OOM. That's a new test added by https://github.com/huggingface/accelerate/pull/3445
-          # * tests/test_cli.py::ModelEstimatorTester::test_invalid_model_name_transformers expects no Hub
-          #   config for muellerzr/dummy, but the Hub API now returns `config: {}` instead of null
-          pattern="not test_profiler and not test_gated and not test_dispatch_model_tied_weights_memory_with_nested_offload_cpu"
-          pattern+=" and not test_invalid_model_name_transformers"
+          # Other known failures are cases of open `skipped` issues (`accelerate,<class>,<test>`).
+          pattern="not test_profiler and not test_dispatch_model_tied_weights_memory_with_nested_offload_cpu"
           # PYTEST_ADDOPTS (detect-devices.sh) runs xdist with --dist worksteal, which splits a class across
           # workers; test_load_states_* resume from checkpoints that earlier tests of the same class wrote
           cmd=(python -m pytest --dist loadfile --junitxml=reports/accelerate.xml -k "$pattern" tests/)
@@ -190,16 +186,22 @@ jobs:
             echo "\`\`\`"
           } >> $GITHUB_STEP_SUMMARY
           # transformers v5 loads Hub kernels by default; cache their read-only Hub API lookups per process.
-          PYTEST_PLUGINS=hub_api_cache "${cmd[@]}"
-      - name: Print UT report
+          # The check step decides: a failure listed in an open skip issue is not a new one.
+          PYTEST_PLUGINS=hub_api_cache "${cmd[@]}" || echo "pytest exited with $?"
+      - name: Check for errors in tests
         if: ${{ ! cancelled() }}
         run: |
           ut_results="${{ github.workspace }}/.github/scripts/ut_results.py"
           cd $WORK_DIR
-          # The pytest step already failed on a failure; here it only goes into the report.
-          python "${ut_results}" junit-check --ut accelerate --out ut-ci/check reports/accelerate.xml || true
+          mkdir -p ut-ci
+          python "${ut_results}" issue-cases --ut accelerate \
+            --runner "${{ needs.config.outputs.runner }}" --out ut-ci/issue_cases.txt
+          rc=0
+          python "${ut_results}" junit-check --ut accelerate --known ut-ci/issue_cases.txt \
+            --out ut-ci/check reports/accelerate.xml || rc=$?
           python "${ut_results}" summary --title "Accelerate UT Report" --checks ut-ci/check --out ut-ci/report
           cat ut-ci/report/ut_report.md >> $GITHUB_STEP_SUMMARY
+          exit "${rc}"
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./.github/actions/print-environment
