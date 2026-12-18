@@ -4,10 +4,11 @@
 
 """`@torchxpubot ut-disable`: mute a PR's new UT failures, then recheck.
 
-Takes the latest completed `pull` run of the PR head, files one dynamic-skip
-issue for the new failures its UT checks reported, and reruns the failed UT
-check jobs. The check reads open skip issues live, so the rerun picks the new
-issue up without rerunning the tests.
+Takes the latest completed `pull` run of the PR head and the bot's ut-check
+report on it, files one dynamic-skip issue for the new failures that report
+judged Unrelated, and reruns the failed UT check jobs. The check reads open
+skip issues live, so the rerun picks the new issue up without rerunning the
+tests.
 
     python .github/scripts/bot_ut_disable.py --pr-number 123 \\
         --repo intel/torch-xpu-ops --actor someone --comment-url URL
@@ -29,6 +30,9 @@ from ut_results import KnownIssues
 SKIP_LABELS = ("skipped", "skipped_bmg", "skipped_windows", "skipped_dpclang")
 CHECK_ARTIFACT = re.compile(r"^(UT-Check-.+)-(\d+)$")
 MAX_ERROR_ROWS = 50
+# A ut-check report row: | `Class::test` | category | status | Unrelated |
+UNRELATED_ROW = re.compile(r"^\|\s*`([^`]+::[^`]+)`\s*\|[^|]*\|[^|]*\|\s*Unrelated\s*\|",
+                           re.MULTILINE)
 
 
 def gh(*args: str) -> str:
@@ -106,6 +110,22 @@ def muted_cases(repo: str) -> dict[str, str]:
             for issue, line in KnownIssues.issue_cases(text, "")}
 
 
+def unrelated_cases(repo: str, pr: int, run_id: int) -> set[str] | None:
+    """`Class::test` keys the bot's latest ut-check report on `run_id` called Unrelated.
+
+    None when no such report exists. Only comments by the bot account count,
+    so a pasted marker cannot stand in for an analysis.
+    """
+    bot = gh("api", "user", "--jq", ".login").strip()
+    comments = gh_lines(f"repos/{repo}/issues/{pr}/comments?per_page=100",
+                        ".[] | {login: .user.login, body}")
+    marker = f"<!-- ut-check:run={run_id} -->"
+    reports = [c["body"] for c in comments if c["login"] == bot and marker in c["body"]]
+    if not reports:
+        return None
+    return set(UNRELATED_ROW.findall(reports[-1]))
+
+
 def find_existing(repo: str, marker: str) -> int | None:
     found = gh_json("issue", "list", "--repo", repo, "--state", "open",
                     "--search", f'"{marker}" in:body', "--json", "number,body")
@@ -129,8 +149,8 @@ def render(lines: list[str], messages: dict[str, str], ctx: dict) -> tuple[str, 
             "",
             uci.cases_section(lines),
         ]),
-        "summary": source + " The PR author judged these failures unrelated "
-                   "to the PR; please triage and fix, then close this issue.",
+        "summary": source + " The bot's `ut-check` report on that run judged these "
+                   "failures unrelated to the PR; please triage and fix, then close this issue.",
         "error_log": "\n".join(["| Case | Message |", "| --- | --- |", *shown]),
         "pytorch_version": f"PR #{ctx['pr']} head `{ctx['sha']}`, CI run {ctx['run_url']}",
         "versions": f"See the environment of {ctx['run_url']}.",
@@ -194,22 +214,32 @@ def main() -> int:
                           "listed no new failures, so there is nothing to mute.")
         return 1
 
+    run_link = f"[CI run {run['id']}]({run['html_url']})"
+    unrelated = unrelated_cases(repo, pr, run["id"])
+    if unrelated is None:
+        comment(repo, pr, f"`ut-disable`: there is no `@torchxpubot ut-check` report on {run_link}. "
+                          "Run `@torchxpubot ut-check` first, then retry once it has posted.")
+        return 1
+    judged = [ln for ln in lines if case_key(ln) in unrelated]
+    kept = [ln for ln in lines if case_key(ln) not in unrelated]
+    if not judged:
+        comment(repo, pr, f"`ut-disable`: the ut-check report on {run_link} found none of the "
+                          f"{len(lines)} new failure(s) unrelated to this PR, so nothing was disabled.")
+        return 1
+
     muted = muted_cases(repo)
-    covered = {ln: muted[ln] for ln in lines if ln in muted}
-    todo = [ln for ln in lines if ln not in muted]
+    covered = {ln: muted[ln] for ln in judged if ln in muted}
+    todo = [ln for ln in judged if ln not in muted]
     ctx = {"actor": args.actor, "comment_url": args.comment_url, "pr": pr,
            "run_id": run["id"], "run_url": run["html_url"],
            "attempt": run["run_attempt"], "sha": sha}
 
-    notes = []
-    if covered:
-        issues = ", ".join(f"#{n}" for n in sorted(set(covered.values()), key=int))
-        notes.append(f"{len(covered)} case(s) are already muted by {issues}.")
+    out = [f"### `ut-disable` on {run_link}", ""]
     if todo:
         body, marker = render(todo, messages, ctx)
         existing = find_existing(repo, marker)
         if existing:
-            notes.append(f"#{existing} was already filed for this run.")
+            out.append(f"Disable issue #{existing} was already filed for this run.")
         else:
             if len(body) > uci.SAFE_BODY_LIMIT:
                 comment(repo, pr, f"`ut-disable`: {len(todo)} new failures do not fit in one issue body; "
@@ -220,10 +250,20 @@ def main() -> int:
             labels = uci.form_labels(uci.form_text())
             with tempfile.TemporaryDirectory() as tmp:
                 number = uci.create_issue(title, body, labels, Path(tmp))
-            notes.append(f"Filed #{number} muting {len(todo)} case(s).")
-
-    notes.append(f"{rerun_checks(repo, run['id'], failed_checks)} in [CI run {run['id']}]({run['html_url']}).")
-    comment(repo, pr, "`ut-disable`: " + " ".join(notes))
+            out.append(f"Filed disable issue #{number} for {len(todo)} case(s) "
+                       "the ut-check report judged unrelated:")
+        out += ["", *(f"- `{case_key(ln)}`" for ln in todo)]
+    if covered:
+        issues = ", ".join(f"#{n}" for n in sorted(set(covered.values()), key=int))
+        out += ["", f"{len(covered)} unrelated case(s) were already disabled by {issues}."]
+    if kept:
+        out += ["", f"{len(kept)} case(s) were left running because the ut-check report "
+                    "did not judge them `Unrelated`:", "",
+                *(f"- `{case_key(ln)}`" for ln in kept),
+                "", "The UT check was not rerun, since it would still fail on these."]
+    else:
+        out += ["", f"{rerun_checks(repo, run['id'], failed_checks)}."]
+    comment(repo, pr, "\n".join(out))
     return 0
 
 
