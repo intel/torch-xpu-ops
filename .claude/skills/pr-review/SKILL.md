@@ -153,7 +153,7 @@ A `role_name` of `triage`, `write`, `maintain` or `admin` means a maintainer. If
 
 The review re-runs on every push, and the author is fixing what the last review asked for, so each round should leave fewer blocking findings, not new ones. When the PR already has an automated review:
 
-1. **Settle the earlier blocking findings first.** The earlier review is a single comment, so objections to a finding come as PR comments that name it. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD: drop the finding only if the claim holds, otherwise report it again and address the reply.
+1. **Settle the earlier blocking findings first.** Earlier automated reviews are PR reviews by `torchxpubot` with inline comments (read both `pulls/<PR_NUMBER>/reviews` and `pulls/<PR_NUMBER>/comments`), so objections to a finding may come as inline replies or top-level PR comments. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD: drop the finding only if the claim holds, otherwise report it again and address the reply.
 2. **Review what changed since the last review in full**, with the same scrutiny as a first review.
 3. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break); say why it was not raised before. Any other new point there is non-blocking, except an unaddressed maintainer comment, which always blocks (see "Maintainer Comments") whatever code it is on.
 4. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse.
@@ -246,6 +246,32 @@ Recommend **Request Changes** only for a blocking point. Recommend **Needs Discu
 
 [Brief justification — focus on what blocks approval. IMPORTANT: Do NOT use `#N` (e.g., #1, #2, #3) to reference findings — GitHub auto-links these to real issues/PRs. Instead use descriptive references like "the step numbering issue", "the stale path in auto-labeling", or inline the file path.]
 ```
+
+### Inline Findings JSON (Automated Bot Review Only)
+
+**Only include this block when the calling workflow explicitly asks for `<!-- bot:findings -->`.** Omit it in local CLI reviews.
+
+Append a single fenced JSON array at the very end of the output, one entry per finding raised above (use `[]` when there are no findings):
+
+````markdown
+<!-- bot:findings -->
+```json
+[
+  {
+    "path": "src/ATen/native/xpu/Foo.cpp",
+    "line": 42,
+    "side": "RIGHT",
+    "severity": "blocking",
+    "message": "Concise actionable explanation of the problem and requested fix."
+  }
+]
+```
+````
+
+- `path`: repo-relative file path from the PR diff.
+- `line`: 1-based line number in the file at HEAD (for `side: "RIGHT"`), or in the pre-PR file for removed lines (`side: "LEFT"`). Anchor every finding to a line inside the PR diff hunks; for a PR-wide finding (such as a missing test), anchor it to the most relevant changed line.
+- `severity`: `"blocking"` or `"non-blocking"`. Must agree with `GATE`: `"changes_requested"` iff at least one finding is `"blocking"`.
+- `message`: self-contained actionable comment (concise, no `#N` shorthand).
 
 ### Specific Comments (Detailed Review Only)
 

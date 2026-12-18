@@ -1,6 +1,8 @@
 name: bot-review label
 
 # Bot review gate, triggered like pytorch's hardened-pr-review.yml:
+#   - opening a non-draft PR or marking a draft ready automatically adds
+#     `in progress` (unless it already carries a gate label),
 #   - someone adds `in progress`, or comments `@torchxpubot review` on a PR
 #     with no gate label (bot.yml adds `in progress`), or
 #   - the author pushes / reopens / marks ready while `in progress` is on and
@@ -14,12 +16,13 @@ name: bot-review label
 # the description's `Reviewers:` line. Authors may also request
 # reviewers themselves at any time; those requests are kept and not re-sent:
 # reviewers check the label themselves.
-# No PR code is checked out here. Writes use MERGE_TOKEN because GITHUB_TOKEN
-# comments and labels do not trigger other workflows.
+# No PR code is checked out here (only the trusted default branch in `opt-out`).
+# Writes use MERGE_TOKEN because GITHUB_TOKEN comments and labels do not trigger
+# other workflows.
 
 on:
   pull_request_target:
-    types: [labeled, synchronize, reopened, ready_for_review, review_requested]
+    types: [opened, labeled, synchronize, reopened, ready_for_review, review_requested]
   workflow_run:
     workflows: ["bot-review demote capture"]
     types: [completed]
@@ -27,6 +30,38 @@ on:
 permissions: {}
 
 jobs:
+  # Automatically put ready PRs from repo members/collaborators into the bot
+  # review gate (like PyTorch's prStatusBot). External contributor PRs still
+  # wait for a maintainer to add `in progress` or comment `@torchxpubot review`
+  # so untrusted PRs cannot trigger Bedrock runs unapproved.
+  auto-enter:
+    if: |
+      github.event_name == 'pull_request_target' &&
+      github.repository_owner == 'intel' &&
+      contains(fromJSON('["opened", "ready_for_review"]'), github.event.action) &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
+      !github.event.pull_request.draft &&
+      !contains(github.event.pull_request.labels.*.name, 'in progress') &&
+      !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
+      !contains(github.event.pull_request.labels.*.name, 'no automated review')
+    concurrency:
+      group: bot-review-auto-enter-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
+            const labels = pr.labels.map(l => l.name);
+            if (pr.state !== 'open' || pr.draft ||
+                !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association) ||
+                ['in progress', 'ready for review', 'no automated review'].some(l => labels.includes(l))) return;
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
+
   trigger:
     if: |
       github.event_name == 'pull_request_target' &&
@@ -59,9 +94,14 @@ jobs:
             if (labels.includes('ready for review')) {
               await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(() => {});
             }
-            await github.rest.issues.createComment({
-              owner, repo, issue_number,
-              body: `@torchxpubot review\n\n_Automated review (\`${context.payload.action}\` by @${context.payload.sender.login})._`
+            // Dispatch bot.yml instead of commenting `@torchxpubot review`,
+            // so each push does not add a trigger comment to the PR.
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id: 'bot.yml', ref: context.payload.repository.default_branch,
+              inputs: {
+                pr_number: String(issue_number),
+                reason: `\`${context.payload.action}\` by @${context.payload.sender.login}`
+              }
             });
 
   # Opted out of automated review (with or without `in progress`): skip straight
@@ -70,7 +110,7 @@ jobs:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
-      contains(fromJSON('["labeled", "reopened", "ready_for_review"]'), github.event.action) &&
+      contains(fromJSON('["opened", "labeled", "reopened", "ready_for_review"]'), github.event.action) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'no automated review') &&
       !contains(github.event.pull_request.labels.*.name, 'ready for review')
@@ -91,6 +131,15 @@ jobs:
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['ready for review'] });
             await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'in progress' }).catch(() => {});
             core.setOutput('promoted', 'true');
+      - name: Dismiss bot change requests
+        if: steps.swap.outputs.promoted == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+        run: >-
+          python3 .github/scripts/bot_post_review.py --dismiss
+          --repo ${{ github.repository }}
+          --pr ${{ github.event.pull_request.number }}
+          --message "Withdrawn: PR opted out of automated review."
       - name: Request reviewers
         if: steps.swap.outputs.promoted == 'true'
         env:
@@ -166,7 +215,8 @@ jobs:
             }
             let by = null;
             for (const [username, state] of latest) {
-              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login) continue;
+              // The bot's own change requests are the gate, not a maintainer's.
+              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login || username === 'torchxpubot') continue;
               // Fail closed: an unknown role still demotes (a re-review is cheap).
               const role = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
                 r => r.data.role_name,
