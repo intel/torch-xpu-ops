@@ -9,7 +9,7 @@
 from skip_list_common import PYTORCH_TEST_DIR
 
 skip_dict = {
-    "test_binary_ufuncs_xpu": (
+    f"{PYTORCH_TEST_DIR}/test_binary_ufuncs.py": (
         "test_batch_vs_slicing___rpow___xpu_complex64",
         "test_batch_vs_slicing__refs_pow_xpu_complex64",
         "test_batch_vs_slicing_pow_xpu_complex64",
