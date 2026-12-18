@@ -1,0 +1,170 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Driver acceptance UT scope: exact deduplicated union of NEO (Compute Runtime UMD), IGC (Intel Graphics Compiler), and L0 (Level Zero Runtime).
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope driver
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+groups:
+  neo-umd:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_xpu.py: {}
+      test/test_xpu_expandable_segments.py: {}
+      test/test_multiprocessing.py:
+        filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
+      test/inductor/test_memory_planning.py: {}
+      test/inductor/test_move_constructors_to_gpu.py: {}
+    xpu_ops:
+      test/xpu/test_tensor_creation_ops_xpu.py:
+        select:
+          - "TestTensorCreationXPU"
+          - "TestLikeTensorCreationXPU"
+          - "TestAsArrayXPU"
+      test/xpu/test_utils_xpu.py:
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/xpu/dynamo/test_streams_xpu.py: {}
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}
+      test/regressions/test_pin_memory.py: {}
+      test/regressions/test_record_stream.py: {}
+      test/regressions/test_copy.py: {}
+      test/regressions/test_copy_downcast_fp8.py: {}
+      test/regressions/test_transpose_alignment.py: {}
+      test/regressions/test_zero_xpu.py: {}
+      test/regressions/test_sleep.py: {}
+  igc-codegen:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/inductor/test_xpu_basic.py: {}
+      test/inductor/test_cudacodecache.py: {}
+      test/inductor/test_device_assert.py:
+        select:
+          - "TestTorchDeviceAssertTriggerAcceleratorXPU"
+      test/inductor/test_static_triton_launcher.py:
+        select:
+          - "TestStaticTritonCompileResultXPU"
+          - "TestFastLauncherXPU"
+      test/inductor/test_async_compile.py: {}
+      test/inductor/test_triton_kernels.py: {}
+      test/inductor/test_native_matmul.py:
+        filter: "TestNativeMatmulChoices or shape0 or shape5 or TestTritonDotReduction"
+      test/inductor/test_torchinductor.py:
+        select:
+          - "TritonCodeGenTests"
+          - "SweepInputsGPUTest"
+          - "PinMemoryTestsXPU"
+        skip:
+          # Additional failures observed in the 2.15 BMG CI run 40892572474.
+          # https://github.com/intel/torch-xpu-ops/issues/5860
+          - "TritonCodeGenTests::test_indirect_device_assert"
+      test/inductor/test_flex_decoding.py:
+        select:
+          - "TestFlexDecodingXPU"
+        filter: "(test_builtin_score_mods and float16) or test_padded_dense_causal or test_gqa_block_m_fits_sparse_q_block"
+      test/inductor/test_max_autotune.py:
+        select:
+          - "TestPrologueFusion"
+      test/inductor/test_kernel_benchmark.py: {}
+      test/inductor/test_aot_inductor.py:
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "not float64 and not complex64 and not complex128"
+        skip:
+          - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
+          # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent 2.15 release-wheel P0 failures; independent causes)
+          - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
+    xpu_ops:
+      test/regressions/test_adaptive_pool_alignment.py: {}
+      test/regressions/test_assert_async.py: {}
+      test/regressions/test_avg_pool2d_fwd.py: {}
+      test/regressions/test_batch_norm.py: {}
+      test/regressions/test_batch_norm_gather_stats.py: {}
+      test/regressions/test_bcomplex32.py: {}
+      test/regressions/test_bessel.py: {}
+      test/regressions/test_binary.py: {}
+      test/regressions/test_cat.py: {}
+      test/regressions/test_clamp_promotion.py: {}
+      test/regressions/test_compare.py: {}
+      test/regressions/test_conv_transpose_complex32.py: {}
+      test/regressions/test_conversion.py: {}
+      test/regressions/test_deform_conv.py: {}
+      test/regressions/test_div_mode.py: {}
+      test/regressions/test_embedding_backward_large_segments.py: {}
+      test/regressions/test_embedding_bag_large_index.py: {}
+      test/regressions/test_fake_quantize_per_channel.py: {}
+      test/regressions/test_fft_c2c_sycl_kernel.py: {}
+      test/regressions/test_fft_out.py: {}
+      test/regressions/test_fft_r2c_bf16.py: {}
+      test/regressions/test_foreach_list.py: {}
+      test/regressions/test_foreach_metadata.py: {}
+      test/regressions/test_foreach_scalar.py: {}
+      test/regressions/test_foreach_scalarlist.py: {}
+      test/regressions/test_grid_sample.py: {}
+      test/regressions/test_group_norm.py: {}
+      test/regressions/test_im2col.py: {}
+      test/regressions/test_index_add_fp64.py: {}
+      test/regressions/test_index_and_index_put.py: {}
+      test/regressions/test_int4pack.py: {}
+      test/regressions/test_layer_norm.py: {}
+      test/regressions/test_linalg.py: {}
+      test/regressions/test_loops.py: {}
+      test/regressions/test_max_pool2d_bwd.py: {}
+      test/regressions/test_max_pool3d_fwd_int64.py: {}
+      test/regressions/test_max_unpool_index_bounds.py: {}
+      test/regressions/test_maximum_minimum_signed_zero.py: {}
+      test/regressions/test_nextafter.py: {}
+      test/regressions/test_nll_loss2d_backward_large_offset.py: {}
+      test/regressions/test_nms.py: {}
+      test/regressions/test_operation_on_device_1.py: {}
+      test/regressions/test_override_warning.py: {}
+      test/regressions/test_rand.py: {}
+      test/regressions/test_reduce.py: {}
+      test/regressions/test_replication_pad_channel_mismatch.py: {}
+      test/regressions/test_resize.py: {}
+      test/regressions/test_rms_norm.py: {}
+      test/regressions/test_roi_align.py: {}
+      test/regressions/test_roll.py: {}
+      test/regressions/test_rrelu_with_noise.py: {}
+      test/regressions/test_safe_softmax.py: {}
+      test/regressions/test_scan.py: {}
+      test/regressions/test_scan_dispatch.py: {}
+      test/regressions/test_scatter_gather.py: {}
+      test/regressions/test_softmax.py: {}
+      test/regressions/test_sort.py: {}
+      test/regressions/test_tensor_factory.py: {}
+      test/regressions/test_torchvision_roi_ops.py: {}
+      test/regressions/test_triangular_solve_sparse.py: {}
+      test/regressions/test_tril.py: {}
+      test/regressions/test_unary.py: {}
+      test/regressions/test_unfold_backward.py: {}
+      test/regressions/test_upsample_bilinear_bwd.py: {}
+      test/regressions/test_upsample_nearest.py: {}
+      test/regressions/test_weight_norm.py: {}
+      test/regressions/test_where.py: {}
+      test/regressions/test_xpu_ops_header.py: {}
+  l0-runtime:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_dlpack.py:
+        select:
+          - "TestTorchDlPackDeviceXPU"
+      test/test_gpu_trace.py:
+        select:
+          - "TestGpuTraceDeviceXPU"
+      test/inductor/test_user_streams.py:
+        select:
+          - "TestUserStreamCompile"
+          - "TestAOTIUserStreams"
+    xpu_ops:
+      test/xpu/dynamo/test_cudagraphs_xpu.py: {}
+      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}
