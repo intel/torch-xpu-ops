@@ -1670,7 +1670,8 @@ jobs:
               names). Do not read this issue's body or its other comments. Set
               `allow_skip=true`. Record the upstream issue number in
               fix_result.json as `upstream_disabled_issue`. For DISABLED issues,
-              identify the guilty PR that caused the UT failure in `<!-- agent:root-cause -->`.
+              identify the guilty PR that caused the UT failure in
+              `<!-- agent:root-cause -->`.
             - Any other issue: read that issue's body and comments.
 
 

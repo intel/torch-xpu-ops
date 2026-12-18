@@ -103,7 +103,9 @@ Determine:
 
 ## Step 0: Quick classification
 
-Skip deep analysis if any of these apply:
+Skip deep analysis if any of these apply (for upstream `pytorch/pytorch`
+`DISABLED` test issues, still run Step 3 rule 2 to record `- **Guilty PR:**`
+before exiting, and do not reuse a prior comment that lacks it):
 
 - **Already analyzed by a prior root-cause run.** This
   fast-path only applies when the orchestrator gave you an issue
@@ -278,13 +280,15 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
 
    **For CI DISABLED issues** (upstream `pytorch/pytorch` `DISABLED`
    tests), you **MUST** find the PR that caused the failure and record
-   it in `## Root Cause` (even on `NEEDS_HUMAN`, `SKIPPED`, or when
-   reviewing a fix PR). Check recent git history for the test/OpInfo,
-   failing source, and pin files (`third_party/xpu.txt`, `triton*.txt`);
-   resolve the commit to its PR number (`git show -s`), wrap upstream
-   PRs in backticks (`` `pytorch/pytorch#197199` `` — never bare, URL,
-   or link, to avoid backlinks), or write `unknown` with what was
-   checked.
+   it in `## Root Cause` (even on `NEEDS_HUMAN` or when a fix already
+   exists upstream). Check recent git history for the test/OpInfo,
+   failing source, and pin files (`third_party/xpu.txt`,
+   `.ci/docker/ci_commit_pins/triton-xpu.txt`); resolve the commit to
+   its PR number via `git show -s` (`Pull Request resolved:` trailer in
+   `pytorch/pytorch`; `(#N)` subject suffix in `intel/torch-xpu-ops`),
+   wrap upstream PRs in backticks (`` `pytorch/pytorch#NNNNNN` `` —
+   never bare, URL, or link, to avoid backlinks), or write `unknown`
+   with what was checked.
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
    already exists, report it and do NOT duplicate it. A commit
