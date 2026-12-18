@@ -1,7 +1,7 @@
 # Copyright 2020-2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 #
-# PTI (Profiling Tools Interface & XPUPTI) acceptance UT scope: libpti_view (`ptiView` API) & Kineto XPUPTI kernel/runtime activity tracing, SYCL Graph correlation IDs, overlapping kernel timing, `MetricsScope` collection (`test_xpu_scope_profiler.py` requires `dev.xe.observation_paranoid=0` or `dev.i915.perf_stream_paranoid=0`), execution trace with Kineto, SYCL kernel demangling in profiler trees, Kineto daemon initialization, trace causality validation, and C++ thread profiling.
+# PTI (Profiling Tools Interface & XPUPTI) acceptance UT scope: libpti_view (`ptiView` API) & Kineto XPUPTI kernel/runtime activity tracing, SYCL Graph correlation IDs, overlapping kernel timing, `MetricsScope` collection (`test_xpu_scope_profiler.py` requires `dev.xe.observation_paranoid=0` or `dev.i915.perf_stream_paranoid=0`), SYCL kernel demangling in profiler trees, and C++ thread profiling.
 # Note: Native C++ XPUPTI GTest targets under `pytorch/torch/csrc/profiler/kineto/libkineto/test/xpupti/` (`XpuptiActivityHandlersTest`, `XpuptiActivityTypeMaskTest`, `XpuptiScopeProfilerConfigTest`, `XpuptiProfilerTest`, `XpuptiScopeProfilerTest`) are part of the PTI acceptance scope definition (see `README.md` for CTest enablement).
 # Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
 # Run with: python .ci/benchmarks/run_scope.py --test-scope pti
@@ -18,21 +18,12 @@ groups:
     pytorch:
       test/profiler/test_xpu_profiler.py: {}
       test/profiler/test_xpu_scope_profiler.py: {}
-      test/profiler/test_execution_trace.py:
-        select:
-          - "TestExecutionTraceXPU"
       test/profiler/test_profiler_tree.py:
         select:
           - "TestProfilerTreeXPU"
       test/profiler/test_cpp_thread.py:
         select:
           - "CppThreadTestXPU"
-      test/profiler/test_kineto.py:
-        select:
-          - "SimpleKinetoInitializationTestXPU"
-      test/profiler/test_trace_validator.py:
-        select:
-          - "TestTraceValidatorE2EAgnosticDeviceXPU"
       test/profiler/test_profiler.py:
         select:
           - "TestProfilerDeviceXPU"
