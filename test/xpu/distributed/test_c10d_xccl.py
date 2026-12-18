@@ -2174,12 +2174,20 @@ except ImportError:
     _HAS_XPU_AND_TRITON = False
 
 
+_SYMM_MEM_COLLECTIVE_CASES = [
+    (1024, 0),
+    (1024, 16),
+    (4 * 1024 * 1024, 0),
+    (4 * 1024 * 1024, 16),
+]
+
+
 @instantiate_parametrized_tests
 class SymmetricMemoryTest(MultiProcContinuousTest):
     """XPU SymmetricMemory tests (SYCL IPC backend)."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:
         return "xccl"
 
     @classmethod
@@ -2464,6 +2472,100 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
 
         t = symm_mem.empty(numel, dtype=dtype, device=self.device)
         symm_mem.rendezvous(t, group=dist.group.WORLD.group_name)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("numel,offset", _SYMM_MEM_COLLECTIVE_CASES)
+    def test_xccl_collectives_on_symm_mem(self, numel: int, offset: int) -> None:
+        _check_xccl_collectives_on_symm_mem(self, numel, offset)
+
+
+def _check_xccl_collectives_on_symm_mem(test, numel: int, offset: int) -> None:
+    """XCCL collectives must accept symmetric-memory tensors as inputs and
+    outputs. oneCCL inspects and IPC-exports collective buffers, so this
+    guards against symmetric memory using an allocation type it does not
+    handle. A nonzero offset passes a pointer inside the allocation."""
+    test._init_process()
+
+    ws = test.world_size
+    group = dist.group.WORLD
+
+    def symm(n: int) -> torch.Tensor:
+        t = symm_mem.empty(n + offset, dtype=torch.float32, device=test.device)
+        symm_mem.rendezvous(t, group=group)
+        return t[offset:]
+
+    x = symm(numel)
+    x.fill_(float(test.rank + 1))
+    dist.all_reduce(x, group=group)
+    test.assertEqual(x, torch.full_like(x, ws * (ws + 1) / 2))
+
+    x.fill_(float(test.rank))
+    gathered = symm(numel * ws)
+    dist.all_gather_into_tensor(gathered, x, group=group)
+    expected = torch.arange(ws, dtype=torch.float32, device=test.device)
+    test.assertEqual(gathered.view(ws, numel), expected[:, None].expand(ws, numel))
+
+    scattered = symm(numel)
+    dist.reduce_scatter_tensor(scattered, gathered, group=group)
+    test.assertEqual(scattered, torch.full_like(scattered, float(test.rank * ws)))
+
+    x.fill_(float(test.rank))
+    dist.broadcast(x, src=ws - 1, group=group)
+    test.assertEqual(x, torch.full_like(x, float(ws - 1)))
+
+
+@instantiate_parametrized_tests
+class SymmetricMemoryPhysicalIPCTest(MultiProcContinuousTest):
+    """XPU SymmetricMemory backed by physical memory IPC, the experimental
+    path enabled with TORCH_XPU_SYMM_MEM_PHYSICAL_IPC=1. Its own workers
+    inherit the variable; on devices without ext_oneapi_ipc_physical_memory,
+    or on oneAPI older than 2026.2, symmetric memory falls back to USM.
+
+    Kept in a class of its own: on this path, the (4M, 16) all_gather fails
+    with UR_RESULT_ERROR_OUT_OF_RESOURCES in oneCCL's large all_gather kernel
+    when the rest of SymmetricMemoryTest has run first in the same workers,
+    and the device is then lost. It passes with fresh workers, as here."""
+
+    _saved_physical_ipc: str | None = None
+
+    @classmethod
+    def backend_str(cls, device=None) -> str:
+        return "xccl"
+
+    @classmethod
+    def setUpClass(cls):
+        for _k in ("TORCH_FR_DUMP_TEMP_FILE", "TORCH_FR_DEBUG_INFO_PIPE_FILE"):
+            os.environ.pop(_k, None)
+        # Workers are spawned lazily, in setUp of the first test, and inherit
+        # the variable; tearDownClass restores it for later classes.
+        cls._saved_physical_ipc = os.environ.get("TORCH_XPU_SYMM_MEM_PHYSICAL_IPC")
+        os.environ["TORCH_XPU_SYMM_MEM_PHYSICAL_IPC"] = "1"
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            if cls._saved_physical_ipc is None:
+                os.environ.pop("TORCH_XPU_SYMM_MEM_PHYSICAL_IPC", None)
+            else:
+                os.environ["TORCH_XPU_SYMM_MEM_PHYSICAL_IPC"] = cls._saved_physical_ipc
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("xpu", self.rank)
+
+    def _init_process(self):
+        torch.xpu.set_device(self.device)
+        torch.manual_seed(42 + self.rank)
+
+    @requires_xccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("numel,offset", _SYMM_MEM_COLLECTIVE_CASES)
+    def test_xccl_collectives_on_symm_mem(self, numel: int, offset: int) -> None:
+        _check_xccl_collectives_on_symm_mem(self, numel, offset)
 
 
 # ------------------------------------------------------------------
