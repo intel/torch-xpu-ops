@@ -90,6 +90,7 @@ void embedding_bag_kernel(
     }
     index_t index_offset, weight_index;
     vec_t wei_load;
+    bool is_first = true;
     auto handle_non_padding = [&]() {
       wei_load =
           w_vec[weight_index * vectorized_feature_dim_len + current_feature];
@@ -110,13 +111,14 @@ void embedding_bag_kernel(
       } else if constexpr (mode == MODE_MAX) {
 #pragma unroll
         for (int i = 0; i < vec_size; i++) {
-          if (wei_load[i] > value_max[i]) {
+          if (is_first || wei_load[i] > value_max[i]) {
             value_max[i] = wei_load[i];
             if (max_index) {
               index_max[i] = weight_index;
             }
           }
         }
+        is_first = false;
       }
     };
 
@@ -166,10 +168,7 @@ void embedding_bag_kernel(
       for (int i = 0; i < vec_size; i++) {
         padding[i] = 0;
       }
-      o_vec[o_off] =
-          value_max[0] == at::numeric_limits<accscalar_t>::lower_bound()
-          ? padding
-          : value_max;
+      o_vec[o_off] = bsize == 0 ? padding : value_max;
       if (max_index) {
         max_idx_vec[o_off] = index_max;
       }
