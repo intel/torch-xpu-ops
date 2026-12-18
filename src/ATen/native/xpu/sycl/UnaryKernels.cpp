@@ -309,7 +309,10 @@ struct FrexpFunctor {
   std::tuple<scalar_t, int32_t> operator()(scalar_t a) const {
     using opmath_t = at::opmath_type<scalar_t>;
     int32_t exponent;
-    opmath_t mantissa = sycl::frexp(static_cast<opmath_t>(a), &exponent);
+    opmath_t x = static_cast<opmath_t>(a);
+    // IGC's frexp returns +0.0 for -0.0, see
+    // https://github.com/intel/intel-graphics-compiler/issues/507
+    opmath_t mantissa = sycl::copysign(sycl::frexp(x, &exponent), x);
     return {static_cast<scalar_t>(mantissa), exponent};
   }
 };

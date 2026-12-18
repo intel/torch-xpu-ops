@@ -10,13 +10,6 @@ PYTORCH_TEST_DIR = "../../../../test"
 
 skip_dict = {
     # torch-xpu-ops tests, not upstreamed yet, must be sorted alphabetically
-    "dynamo/test_aot_autograd_cache_xpu.py": (
-        # CPU-only parametrizations of test_cache_hot_load: not XPU target.
-        # XPU-side hot_load failures: https://github.com/intel/torch-xpu-ops/issues/3539
-        "test_cache_hot_load_device_cpu",
-        # CPU test: https://github.com/intel/torch-xpu-ops/issues/3540
-        "test_cache_lazy_backward_for_compiled_autograd",
-    ),
     "dynamo/test_compiler_bisector_xpu.py": None,
     "dynamo/test_ctx_manager_xpu.py": (
         # Autocast to float64 is CUDA-specific and not supported on XPU.
@@ -24,7 +17,6 @@ skip_dict = {
         "test_autocast_float64",
         "test_cuda_amp_autocast",
     ),
-    "dynamo/test_cudagraphs_xpu.py": None,
     "dynamo/test_deviceguard_xpu.py": None,
     "dynamo/test_export_xpu.py": None,
     "dynamo/test_logging_xpu.py": None,
@@ -52,16 +44,6 @@ skip_dict = {
         "test_qrelu_xpu",
         # CPU-only qnnpack backend, not applicable to XPU
         "test_qsoftmax_qnnpack_xpu",
-    ),
-    "quantization/core/test_quantized_tensor_xpu.py": (
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_qtensor_cuda_xpu",
-        "test_qtensor_masked_fill_cuda_xpu",
-        "test_qtensor_index_put_cuda_xpu",
-        "test_qtensor_index_select_cuda_xpu",
-        "test_per_channel_qtensor_creation_cuda_xpu",
-        "test_per_channel_to_device_xpu",
-        "test_per_tensor_to_device_xpu",
     ),
     "quantization/core/test_workflow_module_xpu.py": None,
     "quantization/core/test_workflow_ops_xpu.py": (
@@ -118,7 +100,7 @@ skip_dict = {
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
     "test_linalg_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu",
@@ -148,9 +130,8 @@ skip_dict = {
     ),
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::narrow_copy
         "narrow_copy",
-        "histogramdd",
         "_jiterator_",
         # https://github.com/intel/torch-xpu-ops/issues/2285
         "_efficient_attention_forward",
@@ -167,7 +148,6 @@ skip_dict = {
         # crash
         "test_dtypes__refs_nn_functional_pdist_xpu",
         # not implemented
-        "histogramdd",
         "_flash_attention_",
         "_efficient_attention_",
         # Exception: The supported dtypes for linalg.multi_dot on device type xpu are incorrect!
@@ -224,6 +204,8 @@ skip_dict = {
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_aot_autograd_cache.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_cudagraphs.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
         "test_torch_size_tensor_index_scalar_constant_dynamic_shapes",
