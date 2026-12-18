@@ -395,6 +395,9 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
 // synchronizes: count per work-group -> scan the counts -> write the first
 // `size` coordinates -> pad the rest with fill_value.
 
+// Matches ITEMS_PER_THREAD of CUDA's nonzero_static flag_kernel.
+constexpr int NONZERO_STATIC_ITEMS_PER_THREAD = 16;
+
 template <typename scalar_t>
 inline bool nonzero_static_is_nonzero(const scalar_t* data, int64_t i) {
   if constexpr (std::is_same_v<scalar_t, bool>) {
@@ -477,20 +480,31 @@ void nonzero_static_write_kernel_impl(
 
   const int64_t begin = group_id * seg_size;
   const int64_t end = std::min(begin + seg_size, N);
-  for (int64_t tile = begin; tile < end; tile += wg_size) {
-    const int64_t i = tile + local_id;
-    const bool is_nz = i < end && nonzero_static_is_nonzero(data, i);
-    const int64_t flag = is_nz ? 1 : 0;
-    const int64_t rank =
-        sycl::exclusive_scan_over_group(group, flag, sycl::plus<int64_t>());
-    const int64_t tile_count =
-        sycl::reduce_over_group(group, flag, sycl::plus<int64_t>());
+  for (int64_t tile = begin; tile < end;
+       tile += wg_size * NONZERO_STATIC_ITEMS_PER_THREAD) {
+    const int64_t first = tile + local_id * NONZERO_STATIC_ITEMS_PER_THREAD;
+    bool is_nz[NONZERO_STATIC_ITEMS_PER_THREAD];
+    int count = 0;
+#pragma unroll
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD; j++) {
+      const int64_t i = first + j;
+      is_nz[j] = i < end && nonzero_static_is_nonzero(data, i);
+      count += is_nz[j] ? 1 : 0;
+    }
+    const int rank =
+        sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+    const int tile_count =
+        sycl::group_broadcast(group, rank + count, wg_size - 1);
 
-    const int64_t slot = offset + rank;
-    if (is_nz && slot < size) {
-      int64_t* row = out + slot * num_dim;
-      for (int64_t d = 0; d < num_dim; d++) {
-        row[d] = i / divisor_sizes.divisor[d] % divisor_sizes.sizes[d];
+    int64_t slot = offset + rank;
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD && slot < size; j++) {
+      if (is_nz[j]) {
+        const int64_t i = first + j;
+        int64_t* row = out + slot * num_dim;
+        for (int64_t d = 0; d < num_dim; d++) {
+          row[d] = i / divisor_sizes.divisor[d] % divisor_sizes.sizes[d];
+        }
+        slot++;
       }
     }
 
@@ -533,10 +547,10 @@ void nonzero_static_template(
           nonzero_static_count_kernel_impl<scalar_t>>(),
       at::xpu::getKernelMaxWorkGroupSize<
           nonzero_static_write_kernel_impl<scalar_t>>());
-  const int64_t num_tiles = at::ceil_div(N, wg_size);
-  const int64_t tiles_per_group =
-      at::ceil_div(num_tiles, xpuKernelLoopGroupRange(N, wg_size));
-  const int64_t seg_size = tiles_per_group * wg_size;
+  const int64_t tile_size = wg_size * NONZERO_STATIC_ITEMS_PER_THREAD;
+  const int64_t tiles_per_group = at::ceil_div(
+      at::ceil_div(N, tile_size), xpuKernelLoopGroupRange(N, wg_size));
+  const int64_t seg_size = tiles_per_group * tile_size;
   const int64_t num_groups = at::ceil_div(N, seg_size);
 
   Tensor group_counts = at::empty({num_groups}, out.options());
