@@ -27,18 +27,22 @@ function inlineComments(files, findings) {
   }
   const seen = new Set();
   const comments = [];
-  for (const finding of findings) {
+  // Spend the inline comment budget on blocking findings first.
+  const prioritized = [...findings].sort((a, b) =>
+    Number(b?.severity === 'blocking') - Number(a?.severity === 'blocking'));
+  for (const finding of prioritized) {
     const { path, line, side, severity, message } = finding || {};
     if (side !== 'LEFT' && side !== 'RIGHT') continue;
     if (!patches.get(path)?.[side].has(line)) continue;
-    if (typeof message !== 'string' || !message.trim()) continue;
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!text) continue;
     if (severity !== 'blocking' && severity !== 'non-blocking') continue;
-    const key = JSON.stringify([path, line, side, message]);
+    const key = JSON.stringify([path, line, side, text]);
     if (seen.has(key)) continue;
     seen.add(key);
     const body = severity === 'blocking'
-      ? `**Blocking:** ${message.trim()}`
-      : `<details><summary>Non-blocking suggestion</summary>\n\n${message.trim()}\n\n</details>`;
+      ? `**Blocking:** ${text}`
+      : `<details><summary>Non-blocking suggestion</summary>\n\n${text}\n\n</details>`;
     comments.push({ path, line, side, body });
     if (comments.length === 30) break;
   }
@@ -49,21 +53,25 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
   // The Markdown is the complete review. The optional trailer only adds anchors.
   let findings = [];
   const marker = text.lastIndexOf('<!-- bot:findings -->');
-  if (marker >= 0 && text.slice(0, marker).trim()) {
+  if (marker > 0 && text[marker - 1] === '\n' && text.slice(0, marker).trim() &&
+      /^<!-- bot:findings -->\s*```(?:json)?\s/i.test(text.slice(marker))) {
     const trailer = text.slice(marker).match(/^<!-- bot:findings -->\s*```json\s*([\s\S]*?)\s*```\s*$/i);
+    text = text.slice(0, marker).trimEnd();
     if (trailer) {
-      text = text.slice(0, marker).trimEnd();
       try {
         const parsed = JSON.parse(trailer[1]);
         if (Array.isArray(parsed)) findings = parsed;
       } catch {
         core.warning('Malformed findings JSON; posting the Markdown review only');
       }
+    } else {
+      core.warning('Malformed findings trailer; posting the Markdown review only');
     }
   }
   const body = render(text);
   const issueComment = () => github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
-  if (!gate || pr.state !== 'open' || !sha || pr.head.sha !== sha) return issueComment();
+  if (!gate || pr.state !== 'open' || !sha || pr.head.sha !== sha ||
+      pr.labels.some(label => label.name === 'no automated review')) return issueComment();
 
   const target = { owner, repo, pull_number };
   const review = { ...target, commit_id: sha, event: 'COMMENT', body };

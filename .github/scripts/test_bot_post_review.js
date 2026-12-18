@@ -11,7 +11,7 @@ const markdown = 'VERDICT: Fix overflow.\nGATE: changes_requested\n\nUse int64. 
 const finding = { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking', message: 'Use int64.' };
 const files = [{ filename: 'a.cpp', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' }];
 
-async function publish(findings, { errors = [], head = sha, result = markdown, diffError = false } = {}) {
+async function publish(findings, { errors = [], head = sha, result = markdown, diffError = false, labels = [] } = {}) {
   const calls = [];
   const github = {
     paginate: async (method, params) => {
@@ -34,7 +34,7 @@ async function publish(findings, { errors = [], head = sha, result = markdown, d
   const text = findings === undefined ? result :
     [result, '', '<!-- bot:findings -->', '```json', JSON.stringify(findings), '```'].join('\n');
   await postReview(github, { warning() {} }, {
-    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr: { state: 'open', head: { sha: head } },
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr: { state: 'open', head: { sha: head }, labels },
     gate: parseGate(text), text, render: foldDetails,
   });
   return calls;
@@ -78,8 +78,37 @@ test('422 retries without anchors, then falls back to a conversation comment', a
   await assert.rejects(publish([finding], { errors: [403] }), { status: 403 });
 });
 
-test('stale and incomplete results never create inline threads', async () => {
-  for (const options of [{ head: 'b'.repeat(40) }, { result: 'No verdict' }]) {
+test('duplicate messages keep the blocking severity in either order', async () => {
+  const suggestion = { ...finding, severity: 'non-blocking', message: ` ${finding.message}\n` };
+  for (const findings of [[suggestion, finding], [finding, suggestion]]) {
+    const [review] = await publish(findings);
+    assert.deepEqual(review.comments.map(c => c.body), ['**Blocking:** Use int64.']);
+  }
+});
+
+test('blocking findings take priority at the inline comment limit', async () => {
+  const suggestions = Array.from({ length: 30 }, (_, i) => ({
+    ...finding, severity: 'non-blocking', message: `Suggestion ${i}`,
+  }));
+  const [review] = await publish([...suggestions, finding]);
+  assert.equal(review.comments.length, 30);
+  assert.match(review.comments[0].body, /^\*\*Blocking:/);
+  assert.match(review.comments[29].body, /Suggestion 28/);
+});
+
+test('malformed trailers stay out of the review without stripping marker references', async () => {
+  for (const block of ['```json\n[', '```\n[]\n```', '```json\n[]\n```\nextra']) {
+    const [review] = await publish(undefined, { result: `${markdown}\n<!-- bot:findings -->\n${block}` });
+    assert.equal(review.body, foldDetails(markdown));
+    assert.equal(review.comments, undefined);
+  }
+  const result = markdown + '\nMention <!-- bot:findings --> in the docs.';
+  const [review] = await publish(undefined, { result });
+  assert.equal(review.body, foldDetails(result));
+});
+
+test('stale, opted-out and incomplete results never create inline threads', async () => {
+  for (const options of [{ head: 'b'.repeat(40) }, { labels: [{ name: 'no automated review' }] }, { result: 'No verdict' }]) {
     const [comment] = await publish([finding], options);
     assert.equal(comment.issue_number, 42);
     assert.equal(comment.comments, undefined);
