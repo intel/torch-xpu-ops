@@ -196,6 +196,8 @@ _subclass_xpu = globals()["TestNestedTensorSubclassXPU"]
 for _name in dir(_subclass_xpu):
     if _name.startswith(("test_sdpa_compile_xpu_", "test_sdpa_backwards_xpu_float32")):
         getattr(_subclass_xpu, _name).__unittest_expecting_failure__ = False
+# Avoid a second module-level class reference (tests would run twice).
+del _subclass_xpu
 instantiate_device_type_tests(
     TestNestedTensorOpInfo, globals(), only_for="xpu", allow_xpu=True
 )
