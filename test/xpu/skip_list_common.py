@@ -52,16 +52,6 @@ skip_dict = {
         # CPU-only qnnpack backend, not applicable to XPU
         "test_qsoftmax_qnnpack_xpu",
     ),
-    "quantization/core/test_quantized_tensor_xpu.py": (
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_qtensor_cuda_xpu",
-        "test_qtensor_masked_fill_cuda_xpu",
-        "test_qtensor_index_put_cuda_xpu",
-        "test_qtensor_index_select_cuda_xpu",
-        "test_per_channel_qtensor_creation_cuda_xpu",
-        "test_per_channel_to_device_xpu",
-        "test_per_tensor_to_device_xpu",
-    ),
     "quantization/core/test_workflow_module_xpu.py": None,
     "quantization/core/test_workflow_ops_xpu.py": (
         # AssertionError:
