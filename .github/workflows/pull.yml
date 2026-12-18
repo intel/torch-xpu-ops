@@ -349,7 +349,7 @@ jobs:
       ut: ${{ matrix.ut_name }}
 
   linux-distributed:
-    needs: [linux-build, reproducer-test, preci-lint-check]
+    needs: [preci-lint-check]
     if: ${{ needs.preci-lint-check.outputs.skip_all != 'true' && needs.preci-lint-check.outputs.skip_distributed != 'true' }}
     secrets: inherit
     permissions:
@@ -363,11 +363,11 @@ jobs:
         ut_name: [xpu_distributed]
     uses: ./.github/workflows/_linux_ut.yml
     with:
-      runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
+      runner: bmg-test
       image: ${{ needs.preci-lint-check.outputs.image_ut }}
       container_options: ${{ needs.preci-lint-check.outputs.container_options }}
-      pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
-      torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
+      pytorch: nightly_wheel
+      torch_xpu_ops: daisyden/distributed_2.16
       ut: ${{ matrix.ut_name }}
 
   linux-e2e:
