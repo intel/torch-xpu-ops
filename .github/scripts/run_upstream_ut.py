@@ -210,22 +210,74 @@ def worker_per_card(args, env, gpus):
     return env, ["--timeout=600", *XDIST_ARGS, "--dist=worksteal", *tx]
 
 
+def normalize_test_file(test_file, pytorch_dir=Path("pytorch"), test_dir=None):
+    """Normalize a CLI or issue test file path to ('test/<rel>', '<rel-to-test>')."""
+    test_dir = (
+        Path(test_dir).resolve()
+        if test_dir is not None
+        else (Path(pytorch_dir) / "test").resolve()
+    )
+    raw = str(test_file).strip().replace("\\", "/")
+    if not raw or not raw.endswith(".py"):
+        raise ValueError(f"Invalid test file path: {test_file!r}")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(test_dir) or resolved == test_dir:
+            raise ValueError(f"Test file {test_file!r} is not under {test_dir}")
+        rel = resolved.relative_to(test_dir).as_posix()
+        return f"test/{rel}", rel
+
+    while raw.startswith("./"):
+        raw = raw[2:]
+    pt_raw = str(pytorch_dir).replace("\\", "/").rstrip("/")
+    while pt_raw.startswith("./"):
+        pt_raw = pt_raw[2:]
+    if pt_raw and raw.startswith(f"{pt_raw}/"):
+        raw = raw[len(pt_raw) + 1 :]
+    if not raw.startswith("test/"):
+        raise ValueError(
+            f"Test file must be 'test/<path>.py' (or under {test_dir}): {test_file!r}"
+        )
+    rel = raw.removeprefix("test/")
+    rel_path = Path(rel)
+    if not rel or rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"Invalid test file path: {test_file!r}")
+    rel_posix = rel_path.as_posix()
+    return f"test/{rel_posix}", rel_posix
+
+
+def normalize_test_files(files, pytorch_dir, test_dir):
+    """`normalize_test_file` of each entry; a bad one (e.g. a hand-edited issue line) is skipped."""
+    valid = []
+    for raw_file in files:
+        try:
+            valid.append(normalize_test_file(raw_file, pytorch_dir, test_dir))
+        except ValueError as exc:
+            print(f"[WARN] skipped: {exc}", file=sys.stderr)
+    if files and not valid:
+        raise ValueError("no valid test file to run")
+    return valid
+
+
 def file_jobs(args, env, files, extra):
-    """One plain pytest run per file, from the current directory."""
+    """One plain pytest run per file, from test/ like run_test.py does."""
+    test_dir = (args.pytorch_dir / "test").resolve()
+    xml_dir = args.xml_dir.resolve()
     jobs = []
-    for test_file in files:
+    for test_file, rel in normalize_test_files(files, args.pytorch_dir, test_dir):
         name = test_file.replace("/", "_")
-        xml = args.xml_dir / f"{args.ut_name}_{name}.xml"
+        xml = xml_dir / f"{args.ut_name}_{name}.xml"
         cmd = [
             sys.executable,
             "-m",
             "pytest",
             "-v",
-            str(args.pytorch_dir / test_file),
+            rel,
             *extra,
             f"--junit-xml={xml}",
         ]
-        jobs.append(Job(name, test_file, cmd, env, xml=xml))
+        jobs.append(Job(name, test_file, cmd, env, test_dir, xml=xml))
     return jobs
 
 
@@ -591,9 +643,8 @@ def inductor_jobs(args, env, files):
     test_dir = (args.pytorch_dir / "test").resolve()
     xml_dir = args.xml_dir.resolve()
     jobs = []
-    for test_file in files:
+    for test_file, rel in normalize_test_files(files, args.pytorch_dir, test_dir):
         part = 1 if test_file in INDUCTOR_PART1 else 2
-        rel = test_file.removeprefix("test/")
         file_env = {**env, "PYTORCH_TEST_WITH_INDUCTOR": "1"} if part == 1 else env
         for marker in ("serial", "not serial"):
             name = f"part{part}_{rel.replace('/', '_')}"
@@ -675,7 +726,8 @@ def distributed_jobs(args, env, files):
         gpus,
         DISTRIBUTED_TIMEOUT,
     )
-    pipelining = (args.pytorch_dir / "test" / "distributed" / "pipelining").resolve()
+    test_dir = (args.pytorch_dir / "test").resolve()
+    pipelining = (test_dir / "distributed" / "pipelining").resolve()
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (env.get("PYTHONPATH"), str(pipelining)) if p
     )
@@ -689,6 +741,7 @@ def distributed_jobs(args, env, files):
                 "import torch;print(torch.distributed.is_xccl_available())",
             ],
             env=env,
+            cwd=test_dir,
             capture_output=True,
             text=True,
             check=True,

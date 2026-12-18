@@ -21,7 +21,7 @@ on:
         required: true
         type: string
         default: ''
-        description: Test case, such as 'python xxx.py or pytest -k xxx'
+        description: Test case command (cwd is torch-xpu-ops/test for op_regressions/op_extended/ut_xpu, e.g. 'pytest -sv xpu/test_xxx.py -k xxx'; pytorch/test for other UTs, e.g. 'pytest -sv test_xxx.py -k xxx')
       search_criteria:
         type: string
         default: '0.1'

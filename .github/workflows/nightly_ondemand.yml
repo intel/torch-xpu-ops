@@ -17,7 +17,7 @@ on:
       torch_xpu_ops:
         type: string
         default: ''
-        description: Torch-xpu-ops by default is the run triggered branch, 'commit/branch', or 'repo@commit/repo@branch', or 'pinned' for pytorch pin
+        description: Torch-xpu-ops by default is the run triggered branch, 'commit/branch', or 'repo@commit/repo@branch', or 'pinned' for pytorch pin. Prebuilt *_wheel runs always use 'pinned'
       triton:
         type: string
         default: ''
@@ -143,8 +143,17 @@ jobs:
             run_microbench=false; run_windows=true
           else
             pytorch="${IN_PYTORCH}"
-            torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
-            [[ "${pytorch}" == *_wheel ]] && test_type="wheel-ondemand" || test_type="build-ondemand"
+            if [[ "${pytorch}" == *_wheel ]]; then
+              test_type="wheel-ondemand"
+              # Prebuilt wheels were compiled against the torch-xpu-ops their pytorch pins.
+              if [[ -n "${IN_TORCH_XPU_OPS}" && "${IN_TORCH_XPU_OPS}" != "pinned" ]]; then
+                echo "::warning::torch_xpu_ops=${IN_TORCH_XPU_OPS} is ignored for ${pytorch}; prebuilt wheels use the pinned torch-xpu-ops"
+              fi
+              torch_xpu_ops="pinned"
+            else
+              test_type="build-ondemand"
+              torch_xpu_ops="${IN_TORCH_XPU_OPS:-${REF_NAME}}"
+            fi
             ut="$(to_json "${IN_UT}" 'microbench|windows')"
             suite="$(to_json "${IN_SUITE}")"
             scenario="$(to_json "${IN_SCENARIO:-accuracy,performance}")"
