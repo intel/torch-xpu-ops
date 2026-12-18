@@ -112,9 +112,61 @@ def get_emulate_precision_casts(suite: str) -> frozenset[str]:
     return frozenset(str(m) for m in models)
 
 
+def _load_scope_defs(dynamo_dir: Path | None = None):
+    candidates = []
+    if dynamo_dir is not None:
+        candidates.append(dynamo_dir)
+    candidates.extend(
+        [
+            Path("benchmarks/dynamo"),
+            Path(__file__).resolve().parents[3] / ".ci" / "benchmarks",
+        ]
+    )
+    for cand in candidates:
+        if (cand / "scope_defs.py").is_file():
+            cand_str = str(cand.resolve())
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+            import scope_defs  # type: ignore[import-not-found]
+
+            return scope_defs
+    raise FileNotFoundError("scope_defs.py not found in benchmarks/dynamo or .ci/benchmarks")
+
+
+def resolve_legacy_task_file(path: str) -> str:
+    """Support legacy `--task-file .../config.yaml` paths by falling back to `.../e2e.yaml`."""
+    p = Path(path)
+    if not p.is_file() and p.name == "config.yaml" and (p.parent / "e2e.yaml").is_file():
+        alt = p.parent / "e2e.yaml"
+        log(f"'{path}' was renamed to '{alt}'; using '{alt}'", level="WARN")
+        return str(alt)
+    return path
+
+
+def resolve_e2e_scope_files(scope_spec: str, dynamo_dir: Path | None = None) -> list[str]:
+    """Resolve `--test-scope` tokens (`p0`, `p0,p1`, `full`, `<comp>`, `acceptance/<comp>`) to `e2e.yaml` paths."""
+    base = dynamo_dir or Path("benchmarks/dynamo")
+    scope_defs = _load_scope_defs(base)
+    files: list[str] = []
+    seen: set[Path] = set()
+    for _, label, sdir in scope_defs.expand_scope_tokens(scope_spec, base):
+        e2e_path = sdir / "e2e.yaml"
+        if not e2e_path.is_file() and (sdir / "config.yaml").is_file():
+            e2e_path = sdir / "config.yaml"
+        if not e2e_path.is_file():
+            raise FileNotFoundError(f"Scope file not found for '{label}': {sdir / 'e2e.yaml'}")
+        resolved = e2e_path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            files.append(str(e2e_path))
+    if not files:
+        raise ValueError("--test-scope requires at least one scope")
+    return files
+
+
 @cache
 def get_model_list(suite: str, mode: str, model_only: str | None, scenario: str | None = None) -> list[str]:
-    """Retrieve model names from a tier config.yaml, CSV file, string list, or default text file.
+    """Retrieve model names from a scope e2e.yaml, CSV file, string list, or default text file.
 
     Cached: callers must treat the returned list as read-only.
     """
@@ -264,7 +316,8 @@ def load_tasks_from_file(path: str, default_backend: str = "default") -> list[Te
     """
     file_path = Path(path)
     if not file_path.is_file():
-        sys.exit(f"ERROR: Task file not found: {path}")
+        print(f"ERROR: Task file not found: {path}", file=sys.stderr)
+        sys.exit(2)
 
     tasks = [t for row in _read_task_rows(file_path) if (t := _task_from_row(row, default_backend))]
 
@@ -329,9 +382,12 @@ def load_tasks_from_scope(
     modes: set[str] | None = None,
     scenarios: set[str] | None = None,
 ) -> list[TestTask]:
-    """Build tasks from a tier config.yaml; combinations not claimed by any group come from the top level."""
+    """Build tasks from a scope e2e.yaml; combinations not claimed by any group come from the top level."""
     import yaml
 
+    path = resolve_legacy_task_file(path)
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"Scope file not found: {path}")
     tier_dir = Path(path).resolve().parent
     with open(path, encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}

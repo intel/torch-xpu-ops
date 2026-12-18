@@ -3,15 +3,17 @@ name: OnDemand Acceptance Comparison
 # Self-contained orchestration workflow that runs two pipelines (target vs
 # baseline) in the same workflow run, then compares their results.
 #
-# Test scope is fixed to the acceptance comparison scope:
-#   * UT  : xpu_p0 (inductor/non-inductor/profiling in container, distributed in baremetal)
-#   * E2E : huggingface, timm_models, torchbench
-#           (training amp_fp16 + inference bfloat16, accuracy + performance)
+# Test scope resolves per component via `.ci/benchmarks/scope_defs.py`:
+#   * UT  : `acceptance_<component>` when `.ci/benchmarks/acceptance/<component>/ut.yml`
+#           exists (falling back to `xpu_p0` until that component scope directory lands)
+#   * E2E : `acceptance/<component>` when `.ci/benchmarks/acceptance/<component>/e2e.yaml`
+#           exists (falling back to `p0` when the component directory is absent, or
+#           skipped for UT-only component scopes)
 #
 # Flexibility is on the *component* under test: select one component
-# (`triton`, `onednn`) via `test_component`, then set `target_version` /
-# `baseline_version` for that component. Other components use their base
-# inputs or upstream-pinned defaults.
+# (`onednn`, `sycltla`, `triton-xpu`/`triton`, `neo`, `igc`, `l0`, `driver`,
+# `compiler`, `onemkl`, `oneccl`, `pti`, `omix`) via `test_component`,
+# then set `target_version` / `baseline_version` for that component.
 
 on:
   workflow_dispatch:
@@ -42,9 +44,9 @@ on:
       # ----- Component under test -----
       test_component:
         type: choice
-        options: [onednn, triton]
+        options: [onednn, sycltla, triton-xpu, triton, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix]
         default: onednn
-        description: 'Which component varies between target and baseline.'
+        description: 'Which XPU component varies between target and baseline (onednn, sycltla, triton-xpu, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix).'
       target_version:
         type: string
         required: true
@@ -90,6 +92,10 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       python: ${{ steps.pick.outputs.python }}
+      component_scope: ${{ steps.scope.outputs.component_scope }}
+      ut_scope: ${{ steps.scope.outputs.ut_scope }}
+      e2e_scope: ${{ steps.scope.outputs.e2e_scope }}
+      has_e2e: ${{ steps.scope.outputs.has_e2e }}
       runner: ${{ steps.config.outputs.ut }}
       image: ${{ steps.config.outputs.ut_image }}
       container_options: ${{ steps.config.outputs.container_options }}
@@ -98,7 +104,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            .ci/benchmarks
 
       - name: Resolve CI config
         id: config
@@ -126,6 +134,16 @@ jobs:
             echo "python=${default}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Resolve acceptance scope
+        id: scope
+        env:
+          COMPONENT: ${{ inputs.test_component }}
+          PATTERN: ${{ inputs.test_pattern }}
+        run: |
+          python3 .ci/benchmarks/scope_defs.py acceptance \
+            --component "${COMPONENT}" \
+            --pattern "${PATTERN}" | tee -a "$GITHUB_OUTPUT"
+
   # ==================================================================
   # TARGET pipeline
   # ==================================================================
@@ -138,14 +156,15 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ inputs.test_component == 'triton' && inputs.target_version || '' }}
+      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.target_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.target_version || '' }}
+      sycltla: ${{ inputs.test_component == 'sycltla' && inputs.target_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: target
 
   target-ut:
     name: target / ut
-    if: ${{ inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_ut' || inputs.test_pattern == 'test_pt_smoke' }}
+    if: ${{ (inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_ut' || inputs.test_pattern == 'test_pt_smoke') && needs.config.outputs.ut_scope != '' }}
     needs: [config, target-build]
     secrets: inherit
     permissions:
@@ -161,12 +180,12 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || 'xpu_p0'}}
+      ut: ${{ needs.config.outputs.ut_scope }}
       category: target
 
   target-e2e:
     name: target / e2e
-    if: ${{ inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_e2e' || inputs.test_pattern == 'test_pt_smoke' }}
+    if: ${{ (inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_e2e' || inputs.test_pattern == 'test_pt_smoke') && needs.config.outputs.has_e2e == 'true' }}
     needs: [config, target-build]
     secrets: inherit
     uses: ./.github/workflows/_linux_e2e.yml
@@ -180,6 +199,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
       scenario: accuracy,performance
+      test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: target
       model: ${{ inputs.test_pattern == 'test_pt_smoke' && 'BertForMaskedLM' || ''}}
 
@@ -195,14 +215,15 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ inputs.test_component == 'triton' && inputs.baseline_version || '' }}
+      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.baseline_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.baseline_version || '' }}
+      sycltla: ${{ inputs.test_component == 'sycltla' && inputs.baseline_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: baseline
 
   baseline-ut:
     name: baseline / ut
-    if: ${{ inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_ut' || inputs.test_pattern == 'test_pt_smoke' }}
+    if: ${{ (inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_ut' || inputs.test_pattern == 'test_pt_smoke') && needs.config.outputs.ut_scope != '' }}
     needs: [config, baseline-build]
     secrets: inherit
     permissions:
@@ -218,12 +239,12 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      ut: ${{ inputs.test_pattern == 'test_pt_smoke' && 'op_regression' || 'xpu_p0'}}
+      ut: ${{ needs.config.outputs.ut_scope }}
       category: baseline
 
   baseline-e2e:
     name: baseline / e2e
-    if: ${{ inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_e2e' || inputs.test_pattern == 'test_pt_smoke' }}
+    if: ${{ (inputs.test_pattern == 'test_pt' || inputs.test_pattern == 'test_pt_e2e' || inputs.test_pattern == 'test_pt_smoke') && needs.config.outputs.has_e2e == 'true' }}
     needs: [config, baseline-build]
     secrets: inherit
     uses: ./.github/workflows/_linux_e2e.yml
@@ -237,6 +258,7 @@ jobs:
       python: ${{ needs.config.outputs.python }}
       suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
       scenario: accuracy,performance
+      test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: baseline
       model: ${{ inputs.test_pattern == 'test_pt_smoke' && 'BertForMaskedLM' || ''}}
 
@@ -260,21 +282,39 @@ jobs:
           python: ${{ needs.config.outputs.python }}
 
       - name: Print configuration
+        env:
+          COMPONENT: ${{ inputs.test_component }}
+          TARGET_VER: ${{ inputs.target_version }}
+          BASE_VER: ${{ inputs.baseline_version }}
+          PYTORCH_REF: ${{ inputs.pytorch }}
+          XPU_OPS_REF: ${{ inputs.torch_xpu_ops }}
+          PATTERN: ${{ inputs.test_pattern }}
+          UT_SCOPE: ${{ needs.config.outputs.ut_scope }}
+          E2E_SCOPE: ${{ needs.config.outputs.e2e_scope }}
+          HAS_E2E: ${{ needs.config.outputs.has_e2e }}
         run: |
+          e2e_desc="skipped (UT-only component scope)"
+          if [ "${HAS_E2E}" = "true" ]; then
+            if [ "${PATTERN}" = "test_pt_smoke" ]; then
+              e2e_desc="huggingface (BertForMaskedLM)"
+            else
+              e2e_desc="\`${E2E_SCOPE}\` (huggingface,timm_models,torchbench; accuracy+performance)"
+            fi
+          fi
           {
             echo "## Acceptance comparison"
             echo ""
             echo "| | Value |"
             echo "| --- | --- |"
-            echo "| **Component under test** | ${{ inputs.test_component }} |"
-            echo "| Target version   | \`${{ inputs.target_version }}\` |"
-            echo "| Baseline version | \`${{ inputs.baseline_version }}\` |"
-            echo "| Base pytorch     | ${{ inputs.pytorch }} |"
-            echo "| Base torch-xpu-ops | ${{ inputs.torch_xpu_ops }} |"
-            echo "| Test pattern     | ${{ inputs.test_pattern }} |"
+            echo "| **Component under test** | ${COMPONENT} |"
+            echo "| Target version   | \`${TARGET_VER}\` |"
+            echo "| Baseline version | \`${BASE_VER}\` |"
+            echo "| Base pytorch     | ${PYTORCH_REF} |"
+            echo "| Base torch-xpu-ops | ${XPU_OPS_REF} |"
+            echo "| Test pattern     | ${PATTERN} |"
             echo "| Triggered by     | ${{ github.actor }} |"
             echo ""
-            echo "Scope: \`${{ inputs.test_pattern }}\` — smoke = op_regression UT + huggingface(BertForMaskedLM); otherwise UT=\`xpu_p0\`, E2E=huggingface,timm_models,torchbench (training amp_fp16 + inference bfloat16, accuracy+performance)."
+            echo "Scope (\`${PATTERN}\`): UT=\`${UT_SCOPE:-skipped}\`, E2E=${e2e_desc}."
           } > "${GITHUB_STEP_SUMMARY}"
 
       - name: Download target E2E logs
