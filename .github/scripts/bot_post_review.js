@@ -30,7 +30,7 @@ function suggestion(text) {
   return `<details><summary>Non-blocking: ${headline}</summary>\n\n${rest}\n\n</details>`;
 }
 
-function inlineComments(files, findings, report) {
+function inlineComments(files, findings) {
   const paths = new Set(findings.map(f => f?.path));
   const patches = new Map();
   for (const { filename, patch } of files) {
@@ -52,9 +52,7 @@ function inlineComments(files, findings, report) {
     const key = JSON.stringify([path, line, side, text]);
     if (seen.has(key)) continue;
     seen.add(key);
-    const messageBody = severity === 'blocking' ? `**Blocking:** ${text}` : suggestion(text);
-    report.searchParams.set('finding', `${path}:${line}`);
-    const body = `${messageBody}\n\n<sub>[Report this finding](${report})</sub>`;
+    const body = severity === 'blocking' ? `**Blocking:** ${text}` : suggestion(text);
     const comment = { path, line, side, body };
     comments.push(comment);
     if (severity === 'blocking') blocking.push(comment);
@@ -63,7 +61,7 @@ function inlineComments(files, findings, report) {
   return { comments, blocking };
 }
 
-module.exports = async function postReview(github, core, { owner, repo, pull_number, sha, pr, gate, text, render, jobUrl }) {
+module.exports = async function postReview(github, core, { owner, repo, pull_number, sha, pr, gate, text, render }) {
   // The Markdown is the complete review. The optional trailer only adds anchors.
   let findings = [];
   const marker = text.lastIndexOf('<!-- bot:findings -->');
@@ -128,13 +126,7 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
     } catch (error) {
       core.warning(`Could not check diff lines (${error.status}); posting the Markdown review only`);
     }
-    const base = `https://github.com/${owner}/${repo}`;
-    const report = new URL(`${base}/issues/new`);
-    report.search = new URLSearchParams({
-      template: 'ai-pr-review-feedback.yml', title: `[AI PR review] ${owner}/${repo}#${pull_number}`,
-      pr: `${base}/pull/${pull_number}`, commit: sha, run: jobUrl,
-    });
-    const { comments, blocking } = inlineComments(files, findings, report);
+    const { comments, blocking } = inlineComments(files, findings);
     const attempts = [comments];
     if (blocking.length && blocking.length < comments.length) attempts.push(blocking);
     for (const batch of attempts) {
