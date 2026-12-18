@@ -9,7 +9,6 @@ on:
       - main
     paths:
       - '.github/scripts/hub_api_cache.py'
-      - '.github/scripts/patch-datasets-videoreader.sh'
       - '.github/scripts/ut_results.py'
       - '.github/actions/print-environment/action.yml'
       - '.github/workflows/_linux_accelerate.yml'
@@ -137,7 +136,6 @@ jobs:
             transformers==${{ env.transformers }} \
             -e . \
             -e ".[testing]"
-          bash ${{ github.workspace }}/.github/scripts/patch-datasets-videoreader.sh
           rm -rf tests_log && mkdir -p tests_log
           rm -rf reports
           cp ${{ github.workspace }}/.github/scripts/spec.py ./

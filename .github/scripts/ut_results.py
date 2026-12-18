@@ -4,10 +4,9 @@
     report   junit/log reports    -> per-category case logs and a results table
     check    a run's UT artifacts -> new and known failures per job, and a verdict
     summary  the checks of a run  -> one markdown report
-    junit-check  junit reports + a baseline file -> a check, for suites whose
-                 known failures are a file (Accelerate, Transformers)
-    issue-cases  open skip issues -> baseline lines of one suite, so its new
-                 failures are muted by a GitHub issue as in the other UTs
+    junit-check  junit reports + issue-cases lines -> a check (Accelerate, Transformers)
+    issue-cases  open skip issues -> `class::test issue <link>` lines of one suite,
+                 so its known failures are tracked by GitHub issues as in the other UTs
 
 The UT job runs `report`; the check job of each UT scope runs `check` and fails
 on a new failure; the report job runs `summary` once for the whole run.
@@ -1252,28 +1251,17 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
 
 def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_dir: Path,
                 runner: str = "") -> int:
-    """`check` for suites whose known failures are a baseline file, not GitHub issues.
+    """`check` for suites whose junit reports are checked against `issue-cases` lines.
 
-    One category per junit file (its stem). Baseline lines are
-    `class::test [flaky] [link]`. A `flaky` baseline case is known when it fails
-    and no news when it passes; when it is skipped it is a new pass, as in
-    check-transformers.py. Writes `out_dir/<ut_job>/` as `check_run` does,
-    so `summary` renders it.
+    One category per junit file (its stem). A case listed in `known_file`
+    (`class::test issue <link>`) is known when it fails and a new pass, which
+    does not fail the check, when it passes. Writes `out_dir/<ut_job>/` as
+    `check_run` does, so `summary` renders it.
     """
-    known: dict[str, bool] = {}
     links: dict[str, str] = {}
-    # Cases of an open skip issue: known when they fail, a new pass (not a failure) when they pass.
-    issue_cases: dict[str, str] = {}
     for line in read_lines(known_file) if known_file else []:
         case, *flags = line.split()
-        link = next((f for f in flags if f.startswith("http")), "-")
-        if "issue" in flags:
-            issue_cases.setdefault(case, link)
-            continue
-        known[case] = "flaky" in flags
-        links[case] = link
-    issue_cases = {case: link for case, link in issue_cases.items() if case not in known}
-    links.update(issue_cases)
+        links.setdefault(case, next((f for f in flags if f.startswith("http")), "-"))
 
     report = Report(ut_job, category_of=lambda ut, _job: ut)
     for path in inputs:
@@ -1293,19 +1281,14 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         failures = [c for c in cases if c.status not in ("passed", "skipped")]
         new = [c for c in failures if f"{c.classname}::{c.name}" not in links]
         was_known = [c for c in failures if f"{c.classname}::{c.name}" in links]
-        # Like check-transformers.py: a skipped known case (flaky or not) or a passing
-        # non-flaky known case means the baseline needs an update.
-        passes = [c for c in cases if (c.status == "skipped" and f"{c.classname}::{c.name}" in known)
-                  or (c.status == "passed" and known.get(f"{c.classname}::{c.name}") is False)]
-        issue_passes = [c for c in cases
-                        if c.status == "passed" and f"{c.classname}::{c.name}" in issue_cases]
+        passes = [c for c in cases
+                  if c.status == "passed" and f"{c.classname}::{c.name}" in links]
         new_rows += [md_row(row) for row in report.failure_rows(new)]
         known_rows += [f"{md_row(row)} {links[f'{c.classname}::{c.name}']} |"
                        for c, row in zip(was_known, report.failure_rows(was_known))]
         pass_rows += [md_row([category, c.classname, c.name, links[f"{c.classname}::{c.name}"]])
-                      for c in [*passes, *issue_passes]]
-        # Same verdict as check-transformers.py: new failures and new passes fail, all-skipped does not.
-        if new or passes:
+                      for c in passes]
+        if new:
             result = "failed"
         elif any(c.status == "passed" for c in cases):
             result = "passed"
@@ -1314,8 +1297,7 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
         failed = failed or result == "failed"
         verdict["categories"].append({
             "category": category, "total": len(cases), "known": len(was_known),
-            "new": len(new), "new_passes": len(passes) + len(issue_passes),
-            "passed": result != "failed",
+            "new": len(new), "new_passes": len(passes), "passed": result != "failed",
             "status": result,
         })
 
@@ -1492,8 +1474,7 @@ def main(argv: list[str] | None = None) -> int:
     junit = commands.add_parser("junit-check",
                                 help="junit reports against a baseline file -> a check dir")
     junit.add_argument("--ut", required=True, help="UT job name, e.g. transformers")
-    junit.add_argument("--known", type=Path,
-                       help="`class::test [flaky] [link]` and `class::test issue <link>` lines")
+    junit.add_argument("--known", type=Path, help="`class::test issue <link>` lines (issue-cases)")
     junit.add_argument("--out", required=True, type=Path, help="check dir, as `check` writes")
     junit.add_argument("--runner", default="")
     junit.add_argument("input_files", nargs="+", type=Path, help="JUnit XML files")
