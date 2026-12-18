@@ -1256,7 +1256,9 @@ jobs:
             const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
             await postReview(github, core, {
               owner, repo, pull_number: issue_number, sha, pr, gate, jobUrl, text: result.result,
-              render: text => header + banner + foldDetails(text, core.warning) + footer
+              render: (text, stale) => header + (stale
+                ? `**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.\n\n`
+                : banner) + foldDetails(text, core.warning) + footer
             });
             if (!gate) core.setFailed('The review output has no readable VERDICT/GATE lines.');
 
