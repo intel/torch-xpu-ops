@@ -444,6 +444,10 @@ jobs:
     name: linux-e2e-summary
     needs: [linux-e2e, preci-lint-check]
     if: ${{ !cancelled() && needs.preci-lint-check.outputs.skip_all != 'true' && !endsWith(needs.linux-e2e.result, 'ed') }}
+    secrets:
+      E2E_DB_PASSWORD: ${{ secrets.E2E_DB_PASSWORD }}
+      E2E_DB_READ_PASSWORD: ${{ secrets.E2E_DB_READ_PASSWORD }}
+      E2E_ENV_KEY: ${{ secrets.E2E_ENV_KEY }}
     permissions:
       actions: read
       contents: read
