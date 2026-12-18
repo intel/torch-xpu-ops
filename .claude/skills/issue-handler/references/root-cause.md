@@ -284,9 +284,7 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
    resolve the commit to its PR number (`git show -s`), wrap upstream
    PRs in backticks (`` `pytorch/pytorch#197199` `` — never bare, URL,
    or link, to avoid backlinks), or write `unknown` with what was
-   checked. If the PR broke XPU by putting CUDA-only code/expectations
-   into an all-GPU test (or enabling a CUDA-only test on XPU), flag it
-   as a **revert candidate** so maintainers can revert it promptly.
+   checked.
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
    already exists, report it and do NOT duplicate it. A commit
@@ -406,9 +404,9 @@ Before emitting output, confirm all six:
    that leaks into `fix_strategy` becomes wasted Stage 4 (`implement.md`)
    work.
 6. **Guilty PR recorded (CI DISABLED issues)** — `## Root Cause` has
-   `- **Guilty PR:**` with the PR that caused the failure (upstream PR
-   in backticks to avoid backlinks; flag if revert candidate), or
-   `unknown` naming what was checked.
+   `- **Guilty PR:**` with the PR that caused the failure and what it
+   changed (upstream PR in backticks to avoid backlinks), or `unknown`
+   naming what was checked.
 
 If any check fails, revise before emitting.
 
@@ -455,7 +453,7 @@ upstream commit, PR, or config change that started exercising this path.>
 case, cited as `aten/src/ATen/native/cuda/Foo.cu:LINE-LINE`, and what
 this repo already has versus what is missing. This is the fix strategy.>
 
-- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`) [— revert candidate: <why>] | intel/torch-xpu-ops#NNNN (`<short_sha>`) | unknown (<checked>)> *(required for CI DISABLED issues)*
+- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`) — <what changed> | intel/torch-xpu-ops#NNNN (`<short_sha>`) — <what changed> | unknown (<checked>)> *(required for CI DISABLED issues)*
 - **Verdict:** <IMPLEMENTING | NEEDS_HUMAN> — <one-line reason>
 - **Target repo:** <pytorch | torch-xpu-ops | N/A>
 - **Domain:** <root-cause domain>
