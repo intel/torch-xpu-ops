@@ -52,7 +52,7 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.ok(group.includes("|| inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && '-auto-review' ||"));
 });
 
-test('only the bot demotion event skips a restart when both labels are present', () => {
+test('ready for review blocks all automatic triggers in the event snapshot', () => {
   const condition = gate.split('\n  trigger:\n    if: |')[1].split('\n    concurrency:')[0];
   const normalize = text => text.trim().replace(/\s+/g, ' ');
   assert.equal(normalize(condition), normalize(`
@@ -60,9 +60,9 @@ test('only the bot demotion event skips a restart when both labels are present',
     github.repository_owner == 'intel' &&
     !github.event.pull_request.draft &&
     !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
+    !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
     (
-      (github.event.action == 'labeled' && github.event.label.name == 'in progress' &&
-       (github.event.sender.login != 'torchxpubot' || !contains(github.event.pull_request.labels.*.name, 'ready for review'))) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
       (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
        contains(github.event.pull_request.labels.*.name, 'in progress'))
     )`));
@@ -110,18 +110,14 @@ test('queued triggers and dispatches recheck each live gate condition', async ()
   }
 });
 
-test('manual restart and subsequent pushes repair a dual-label snapshot before dispatch', async () => {
+test('dual-label events neither change labels nor dispatch a review', async () => {
   const both = { ...pr, labels: [progress, ready] };
   for (const action of ['labeled', 'synchronize', 'reopened', 'ready_for_review']) {
     const event = { ...context, payload: { ...context.payload, action, pull_request: both,
       sender: { login: 'maintainer' }, label: progress } };
     const github = client(both);
     await trigger(event, github);
-    assert.deepEqual(github.writes.map(([op]) => op), ['remove', 'dispatch']);
-    assert.equal(github.writes[0][1], ready.name);
-    const optedOut = client({ ...both, labels: [...both.labels, optOut] });
-    await trigger(event, optedOut);
-    assert.deepEqual(optedOut.writes, []);
+    assert.deepEqual(github.writes, [], action);
   }
 });
 
