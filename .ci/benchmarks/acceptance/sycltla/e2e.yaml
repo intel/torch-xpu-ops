@@ -1,0 +1,98 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Component acceptance E2E scope: sycltla (selected from p0, deduplicated).
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 110
+# Run with: python .ci/benchmarks/run_scope.py --test-scope sycltla --target e2e
+configs:
+  group1:
+    mode: training
+    dtype: amp_fp16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+  group2:
+    mode: inference
+    dtype: bfloat16
+    backends:
+      - default
+    suite:
+      - huggingface
+      - timm_models
+      - torchbench
+    scenario:
+      - accuracy
+      - performance
+
+# Model lists per suite and mode. Total models: 55 (32 inference, 23 training).
+models:
+  torchbench:
+    inference:  # 9 models
+    - BERT_pytorch
+    - cm3leon_generate
+    - doctr_reco_predictor
+    - llama
+    - moondream
+    - nanogpt
+    - sam
+    - speech_transformer
+    - torch_multimodal_clip
+    training:  # 4 models
+    - BERT_pytorch
+    - nanogpt
+    - speech_transformer
+    - torch_multimodal_clip
+  timm_models:
+    inference:  # 6 models
+    - beit_base_patch16_224
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - visformer_small
+    - vit_base_patch14_dinov2.lvd142m
+    - vit_base_patch16_siglip_256
+    training:  # 6 models
+    - beit_base_patch16_224
+    - mobilevit_s
+    - swin_base_patch4_window7_224
+    - visformer_small
+    - vit_base_patch14_dinov2.lvd142m
+    - vit_base_patch16_siglip_256
+  huggingface:
+    inference:  # 17 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - M2M100ForConditionalGeneration
+    - meta-llama/Llama-3.2-1B
+    - MobileBertForMaskedLM
+    - MT5ForConditionalGeneration
+    - openai/whisper-tiny
+    - PegasusForCausalLM
+    - Qwen/Qwen3.5-0.8B
+    - Qwen/Qwen3-0.6B
+    - T5ForConditionalGeneration
+    - TrOCRForCausalLM
+    - XGLMForCausalLM
+    - XLNetLMHeadModel
+    - YituTechConvBert
+    training:  # 13 models
+    - AllenaiLongformerBase
+    - BartForCausalLM
+    - BertForMaskedLM
+    - GPT2ForSequenceClassification
+    - M2M100ForConditionalGeneration
+    - MobileBertForMaskedLM
+    - MT5ForConditionalGeneration
+    - PegasusForCausalLM
+    - T5ForConditionalGeneration
+    - TrOCRForCausalLM
+    - XGLMForCausalLM
+    - XLNetLMHeadModel
+    - YituTechConvBert
