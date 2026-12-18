@@ -7,14 +7,18 @@ const postReview = require('./bot_post_review');
 const { foldDetails, parseGate } = require('./fold_details');
 
 const sha = 'a'.repeat(40);
+const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/123/job/456';
 const markdown = 'VERDICT: Fix overflow.\nGATE: changes_requested\n\nUse int64. Rename size. Add a test.';
 const finding = { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking', message: 'Use int64.' };
 const files = [{ filename: 'a.cpp', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' }];
 
-async function publish(findings, { errors = [], head = sha, result = markdown, diffError = false, labels = [] } = {}) {
+const reviewBody = '<!-- bot:review -->\n' + foldDetails(markdown);
+
+async function publish(findings, { errors = [], head = sha, result = markdown, diffError = false, labels = [], reviews = [] } = {}) {
   const calls = [];
   const github = {
     paginate: async (method, params) => {
+      if (method === github.rest.pulls.listReviews) return reviews;
       assert.equal(method, github.rest.pulls.listFiles);
       assert.equal(params.pull_number, 42);
       if (diffError) throw new Error('diff unavailable');
@@ -23,9 +27,12 @@ async function publish(findings, { errors = [], head = sha, result = markdown, d
     rest: {
       pulls: {
         listFiles: () => {},
+        listReviews: () => {},
+        updateReview: async request => calls.push(request),
         createReview: async request => {
           calls.push(request);
           if (errors.length) throw Object.assign(new Error('review failed'), { status: errors.shift() });
+          return { data: { id: 10 } };
         },
       },
       issues: { createComment: async request => calls.push(request) },
@@ -35,7 +42,7 @@ async function publish(findings, { errors = [], head = sha, result = markdown, d
     [result, '', '<!-- bot:findings -->', '```json', JSON.stringify(findings), '```'].join('\n');
   await postReview(github, { warning() {} }, {
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr: { state: 'open', head: { sha: head }, labels },
-    gate: parseGate(text), text, render: foldDetails,
+    gate: parseGate(text), text, render: foldDetails, jobUrl,
   });
   return calls;
 }
@@ -50,10 +57,27 @@ test('one COMMENT on the reviewed SHA with validated additions and deletions onl
   const [review] = calls;
   assert.equal(review.event, 'COMMENT');
   assert.equal(review.commit_id, sha);
-  assert.equal(review.body, foldDetails(markdown));
+  assert.equal(review.body, reviewBody);
   assert.deepEqual(review.comments.map(c => [c.path, c.side, c.line]), [['a.cpp', 'RIGHT', 11], ['a.cpp', 'LEFT', 40]]);
   assert.match(review.comments[0].body, /^\*\*Blocking:\*\* Use int64/);
-  assert.match(review.comments[1].body, /^<details>.*Rename size.*<\/details>$/s);
+  assert.match(review.comments[1].body, /^\*\*Non-blocking:\*\* Rename size\./);
+  for (const { body, line } of review.comments) {
+    const url = new URL(body.match(/\[Report this finding\]\(([^)]+)\)<\/sub>$/)[1]);
+    assert.equal(url.origin + url.pathname, 'https://github.com/intel/torch-xpu-ops/issues/new');
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      template: 'ai-pr-review-feedback.yml', title: '[AI PR review] intel/torch-xpu-ops#42',
+      pr: 'https://github.com/intel/torch-xpu-ops/pull/42', commit: sha, run: jobUrl, finding: `a.cpp:${line}`,
+    });
+  }
+});
+
+test('suggestions show a short escaped headline and keep feedback outside the fold', async () => {
+  const long = 'x'.repeat(151);
+  const [review] = await publish(['Use `a < b`. Avoid overflow.', long].map(message => ({
+    ...finding, severity: 'non-blocking', message,
+  })));
+  assert.match(review.comments[0].body, /^<details><summary>Non-blocking: Use <code>a &lt; b<\/code>\.<\/summary>\n\nAvoid overflow\.\n\n<\/details>\n\n<sub>/);
+  assert.match(review.comments[1].body, /x{147}\.\.\.<\/summary>\n\nx{151}/);
 });
 
 test('no anchors, missing patches, malformed JSON and diff failures preserve Markdown', async () => {
@@ -63,10 +87,18 @@ test('no anchors, missing patches, malformed JSON and diff failures preserve Mar
     assert.equal(calls.length, 1);
     assert.equal(calls[0].event, 'COMMENT');
     assert.equal(calls[0].comments, undefined);
-    assert.equal(calls[0].body, foldDetails(markdown));
+    assert.equal(calls[0].body, reviewBody);
   }
   const [clean] = await publish([], { result: 'VERDICT: Good.\nGATE: ready_for_human_review' });
   assert.equal(clean.event, 'COMMENT');
+});
+
+test('422 retries mixed findings with blocking anchors only before dropping all anchors', async () => {
+  const findings = [finding, { ...finding, severity: 'non-blocking', message: 'Rename size.' }];
+  const calls = await publish(findings, { errors: [422, 422] });
+  assert.deepEqual(calls.map(c => c.comments?.length), [2, 1, undefined]);
+  assert.deepEqual(calls[1].comments, [calls[0].comments[0]]);
+  for (const call of calls) assert.equal(call.body, reviewBody);
 });
 
 test('422 retries without anchors, then falls back to a conversation comment', async () => {
@@ -74,37 +106,50 @@ test('422 retries without anchors, then falls back to a conversation comment', a
   assert.deepEqual(calls.map(c => c.event), ['COMMENT', 'COMMENT', undefined]);
   assert.equal(calls[1].comments, undefined);
   assert.equal(calls[2].issue_number, 42);
-  for (const call of calls) assert.equal(call.body, foldDetails(markdown));
+  assert.deepEqual(calls.map(c => c.body), [reviewBody, reviewBody, foldDetails(markdown)]);
   await assert.rejects(publish([finding], { errors: [403] }), { status: 403 });
+});
+
+test('only fold earlier automated bot comments after a successful review', async () => {
+  const old = { id: 1, user: { login: 'torchxpubot' }, state: 'COMMENTED', body: reviewBody };
+  const reviews = [old, { ...old, id: 2, user: { login: 'human' } }, { ...old, id: 3, body: 'Other review' },
+    { ...old, id: 4, state: 'CHANGES_REQUESTED' }, { ...old, id: 10 }, { ...old, id: 11 }];
+  const calls = await publish([finding], { reviews });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].review_id, old.id);
+  assert.equal(calls[1].body, `<details><summary>Previous automated review</summary>\n\n${reviewBody}\n\n</details>`);
+  assert.equal((await publish([], { reviews: [{ ...old, body: calls[1].body }, { id: 10 }] })).length, 1);
+  assert.equal((await publish([], { reviews, errors: [422] })).length, 2);
 });
 
 test('duplicate messages keep the blocking severity in either order', async () => {
   const suggestion = { ...finding, severity: 'non-blocking', message: ` ${finding.message}\n` };
   for (const findings of [[suggestion, finding], [finding, suggestion]]) {
     const [review] = await publish(findings);
-    assert.deepEqual(review.comments.map(c => c.body), ['**Blocking:** Use int64.']);
+    assert.equal(review.comments.length, 1);
+    assert.match(review.comments[0].body, /^\*\*Blocking:\*\* Use int64\./);
   }
 });
 
 test('blocking findings take priority at the inline comment limit', async () => {
-  const suggestions = Array.from({ length: 30 }, (_, i) => ({
+  const suggestions = Array.from({ length: 25 }, (_, i) => ({
     ...finding, severity: 'non-blocking', message: `Suggestion ${i}`,
   }));
   const [review] = await publish([...suggestions, finding]);
-  assert.equal(review.comments.length, 30);
+  assert.equal(review.comments.length, 25);
   assert.match(review.comments[0].body, /^\*\*Blocking:/);
-  assert.match(review.comments[29].body, /Suggestion 28/);
+  assert.match(review.comments[24].body, /Suggestion 23/);
 });
 
 test('malformed trailers stay out of the review without stripping marker references', async () => {
   for (const block of ['```json\n[', '```\n[]\n```', '```json\n[]\n```\nextra']) {
     const [review] = await publish(undefined, { result: `${markdown}\n<!-- bot:findings -->\n${block}` });
-    assert.equal(review.body, foldDetails(markdown));
+    assert.equal(review.body, reviewBody);
     assert.equal(review.comments, undefined);
   }
   const result = markdown + '\nMention <!-- bot:findings --> in the docs.';
   const [review] = await publish(undefined, { result });
-  assert.equal(review.body, foldDetails(result));
+  assert.equal(review.body, '<!-- bot:review -->\n' + foldDetails(result));
 });
 
 test('stale, opted-out and incomplete results never create inline threads', async () => {

@@ -19,7 +19,18 @@ function changedLines(patch) {
   return lines;
 }
 
-function inlineComments(files, findings) {
+function suggestion(text) {
+  const first = text.split(/(?<=[.!?])\s+|\n/, 1)[0];
+  if (first === text && first.length <= 150) return `**Non-blocking:** ${text}`;
+  const cut = first.length > 150;
+  const headline = (cut ? first.slice(0, 147) + '...' : first)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+  const rest = cut ? text : text.slice(first.length).trimStart();
+  return `<details><summary>Non-blocking: ${headline}</summary>\n\n${rest}\n\n</details>`;
+}
+
+function inlineComments(files, findings, report) {
   const paths = new Set(findings.map(f => f?.path));
   const patches = new Map();
   for (const { filename, patch } of files) {
@@ -27,6 +38,7 @@ function inlineComments(files, findings) {
   }
   const seen = new Set();
   const comments = [];
+  const blocking = [];
   // Spend the inline comment budget on blocking findings first.
   const prioritized = [...findings].sort((a, b) =>
     Number(b?.severity === 'blocking') - Number(a?.severity === 'blocking'));
@@ -40,16 +52,18 @@ function inlineComments(files, findings) {
     const key = JSON.stringify([path, line, side, text]);
     if (seen.has(key)) continue;
     seen.add(key);
-    const body = severity === 'blocking'
-      ? `**Blocking:** ${text}`
-      : `<details><summary>Non-blocking suggestion</summary>\n\n${text}\n\n</details>`;
-    comments.push({ path, line, side, body });
-    if (comments.length === 30) break;
+    const messageBody = severity === 'blocking' ? `**Blocking:** ${text}` : suggestion(text);
+    report.searchParams.set('finding', `${path}:${line}`);
+    const body = `${messageBody}\n\n<sub>[Report this finding](${report})</sub>`;
+    const comment = { path, line, side, body };
+    comments.push(comment);
+    if (severity === 'blocking') blocking.push(comment);
+    if (comments.length === 25) break;
   }
-  return comments;
+  return { comments, blocking };
 }
 
-module.exports = async function postReview(github, core, { owner, repo, pull_number, sha, pr, gate, text, render }) {
+module.exports = async function postReview(github, core, { owner, repo, pull_number, sha, pr, gate, text, render, jobUrl }) {
   // The Markdown is the complete review. The optional trailer only adds anchors.
   let findings = [];
   const marker = text.lastIndexOf('<!-- bot:findings -->');
@@ -74,8 +88,29 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
       pr.labels.some(label => label.name === 'no automated review')) return issueComment();
 
   const target = { owner, repo, pull_number };
-  const review = { ...target, commit_id: sha, event: 'COMMENT', body };
+  const prefix = '<!-- bot:review -->\n';
+  const review = { ...target, commit_id: sha, event: 'COMMENT', body: prefix + body };
   const { pulls } = github.rest;
+  async function publish(request) {
+    const posted = await pulls.createReview(request);
+    // Folding is best effort. Never retry a successful post on a cleanup error.
+    try {
+      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      // GitHub returns reviews chronologically. Leave concurrent later reviews alone.
+      const current = reviews.findIndex(r => r.id === posted.data.id);
+      for (let i = current - 1; i >= 0; i--) {
+        const old = reviews[i];
+        if (old.user?.login !== 'torchxpubot' || old.state !== 'COMMENTED' || !old.body?.startsWith(prefix)) continue;
+        await pulls.updateReview({
+          ...target, review_id: old.id,
+          body: `<details><summary>Previous automated review</summary>\n\n${old.body}\n\n</details>`,
+        });
+      }
+    } catch (error) {
+      core.warning(`Could not fold earlier bot reviews (${error.status})`);
+    }
+    return posted;
+  }
   if (findings.length) {
     let files = [];
     try {
@@ -83,18 +118,27 @@ module.exports = async function postReview(github, core, { owner, repo, pull_num
     } catch (error) {
       core.warning(`Could not check diff lines (${error.status}); posting the Markdown review only`);
     }
-    const comments = inlineComments(files, findings);
-    if (comments.length) {
+    const base = `https://github.com/${owner}/${repo}`;
+    const report = new URL(`${base}/issues/new`);
+    report.search = new URLSearchParams({
+      template: 'ai-pr-review-feedback.yml', title: `[AI PR review] ${owner}/${repo}#${pull_number}`,
+      pr: `${base}/pull/${pull_number}`, commit: sha, run: jobUrl,
+    });
+    const { comments, blocking } = inlineComments(files, findings, report);
+    const attempts = [comments];
+    if (blocking.length && blocking.length < comments.length) attempts.push(blocking);
+    for (const batch of attempts) {
+      if (!batch.length) break;
       try {
-        return await pulls.createReview({ ...review, comments });
+        return await publish({ ...review, comments: batch });
       } catch (error) {
         if (error.status !== 422) throw error;
-        core.warning('GitHub rejected inline comments; retrying with the complete review body');
+        core.warning(`GitHub rejected ${batch.length} inline comments; retrying with fewer or no anchors`);
       }
     }
   }
   try {
-    return await pulls.createReview(review);
+    return await publish(review);
   } catch (error) {
     if (error.status !== 422) throw error;
     core.warning('GitHub rejected the review; posting a PR conversation comment');

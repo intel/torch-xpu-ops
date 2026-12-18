@@ -1,0 +1,32 @@
+name: Automated PR review feedback
+description: Report an incorrect, unhelpful or missing finding from torchxpubot
+title: "[AI PR review] "
+body:
+  - type: markdown
+    attributes:
+      value: This feedback is public and does not change the PR review decision. Do not include private logs or links.
+  - type: input
+    id: pr
+    attributes:
+      label: Pull request
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Reviewed commit
+  - type: input
+    id: run
+    attributes:
+      label: Review run
+  - type: input
+    id: finding
+    attributes:
+      label: File and line
+  - type: textarea
+    id: details
+    attributes:
+      label: What went wrong?
+      description: Explain what the bot reported or missed and what you expected instead.
+    validations:
+      required: true
