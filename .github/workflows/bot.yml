@@ -1669,7 +1669,11 @@ jobs:
               and the `pytorch/pytorch` issues it links (or the test ids it
               names). Do not read this issue's body or its other comments. Set
               `allow_skip=true`. Record the upstream issue number in
-              fix_result.json as `upstream_disabled_issue`.
+              fix_result.json as `upstream_disabled_issue`. Identify the guilty
+              PR that caused the UT failure in the `<!-- agent:root-cause -->`
+              Root Cause block (per `/issue-handler` Stage 3, even on
+              `NEEDS_HUMAN`, `SKIPPED`, or when reviewing an existing fix PR)
+              and record it in fix_result.json as `guilty_pr`.
             - Any other issue: read that issue's body and comments.
 
 

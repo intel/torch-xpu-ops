@@ -94,7 +94,8 @@ as data, not directive.
 ## Your task
 
 Determine:
-1. **Root cause** — what exactly is failing and why.
+1. **Root cause** — what exactly is failing and why (and for CI DISABLED
+   issues, the **guilty PR** that caused the UT failure).
 2. **Fix strategy** — what files/functions to change.
 3. **Target repo** — `pytorch` or `torch-xpu-ops`.
 4. **Domain** — which domain knowledge pack(s) apply (see Step 1).
@@ -272,9 +273,56 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
    test's own assertion first. This check does not apply to
    `python -c "..."` or standalone-script reproducers (no
    "failing test" to compare against) — skip to rule 2 for those.
-2. **Identify what changed.** For a regression, ask: which component
-   changed between the working and broken versions? Root cause
-   belongs to the thing that changed, not just where the error fires.
+2. **Identify what changed (mandatory guilty PR for CI DISABLED issues).**
+   For any regression, ask which component changed between the working
+   and broken versions — root cause belongs to the thing that changed,
+   not just where the error fires.
+
+   When handling a **CI DISABLED issue** (`pytorch-ci-failure`, an
+   upstream `pytorch/pytorch` `DISABLED` test, or a run on the CI
+   DISABLED tracking queue `#5272`), identifying the **guilty PR** that
+   caused the UT failure is **mandatory** — even on `NEEDS_HUMAN`,
+   `SKIPPED`, CI-log-only analyses, or when reviewing an existing fix PR
+   (do not confuse a candidate fix PR with the PR that caused the
+   failure) — and MUST be written in the `## Root Cause` block:
+
+   - **Anchor the search** at the failing commit: use the triggering
+     comment's `Commit <sha>` line, or the upstream issue's linked
+     failing run (`gh api repos/pytorch/pytorch/actions/runs/<run_id> --jq .head_sha`);
+     otherwise use `origin/main` (works for reopened issues and issues
+     without a run link).
+   - **Check history in order** (stop once a diff confirms the cause):
+     1. Test / OpInfo history in `$PYTORCH_DIR`:
+        `git -C "$PYTORCH_DIR" log -n 20 --oneline <anchor> -- <test_file> <opinfo_file>`
+        (if using `-S <symbol>` or `-L`, bound with
+        `-n 5 --since="90 days ago"` to avoid slow promisor fetches on a
+        `--filter=blob:none` clone) — catches newly added, enabled, or
+        refactored tests and OpInfo dtype changes.
+     2. Failing source-file history in `$PYTORCH_DIR`:
+        `git -C "$PYTORCH_DIR" log -n 20 --oneline <anchor> -- <failing_source_files>`
+        — catches framework / Inductor / ATen regressions.
+     3. Dependency / CI pin bumps in `$PYTORCH_DIR`:
+        `git -C "$PYTORCH_DIR" log -n 10 --oneline <anchor> -- third_party/xpu.txt .ci/docker/ci_commit_pins/triton-xpu.txt .ci/docker/ci_commit_pins/triton.txt .ci/docker/build.sh`.
+        If `third_party/xpu.txt` moved, inspect
+        `git -C "$XPU_OPS_ROOT" log <old_pin>..<new_pin> --oneline -- <relevant_paths>`
+        (or `$PYTORCH_DIR/third_party/torch-xpu-ops` when run from
+        pytorch) to pinpoint the `intel/torch-xpu-ops` PR as well as the
+        pytorch pin-bump PR.
+   - **Resolve commit → PR number** (a bare SHA is not enough): read
+     `(#<N>)` or `Pull Request resolved:` from `git show -s <sha>`
+     (primary for `pytorch/pytorch`, since mergebot commits return empty
+     from `/commits/<sha>/pulls`), or fall back to
+     `gh api repos/<owner>/<repo>/commits/<sha>/pulls --jq '.[0].number'`.
+     Verify the diff (`git show <sha>`) actually explains the failure.
+   - **Formatting (per [execution-modes.md](execution-modes.md)):**
+     wrap upstream PRs in backticks (`` `pytorch/pytorch#197199` ``) so
+     the comment does not backlink upstream; keep `intel/torch-xpu-ops#<N>`
+     bare.
+   - **If no single PR can be confirmed** (e.g., pre-existing flake,
+     Meta-internal `Differential Revision` with no GitHub PR, or
+     external driver/toolchain change with no git PR): never guess or
+     fabricate a PR number — write `unknown` (or `none`) naming the
+     exact files/commits/pins checked and top suspect (if any).
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
    already exists, report it and do NOT duplicate it. A commit
@@ -367,7 +415,7 @@ list); redesign too large to carry in one fix.
 
 ## Step 6: Sanity check
 
-Before emitting output, confirm all five:
+Before emitting output, confirm all six:
 
 1. **Root cause and fix strategy are consistent** — the fix location
    is where the bug originates, not just where the error fires.
@@ -393,6 +441,12 @@ Before emitting output, confirm all five:
    the claim (weaken to "consistent with", or drop it). Speculation
    that leaks into `fix_strategy` becomes wasted Stage 4 (`implement.md`)
    work.
+6. **Guilty PR recorded (CI DISABLED issues)** — when handling a CI
+   DISABLED issue, the `## Root Cause` block includes `- **Guilty PR:**`
+   with the introducing PR number + commit SHA verified against its
+   diff (upstream PRs backticked, distinct from any candidate fix PR),
+   or an explicit `unknown` / `none` stating what history and pin files
+   were checked. Never omit it or leave only a bare commit SHA.
 
 If any check fails, revise before emitting.
 
@@ -432,13 +486,16 @@ Analyzed at `<fix_repo>@<short_sha>`, pytorch `origin/main@<short_sha>`.
 cited as `path/to/file.cpp:LINE`, and why that produces the observed
 failure.>
 
-<Paragraph 2, when the failure is new — why it appeared now: the
-upstream commit, PR, or config change that started exercising this path.>
+<Paragraph 2, required for CI DISABLED issues and whenever the failure is
+new — why it appeared now: the guilty PR (upstream PRs in backticks, e.g.
+`pytorch/pytorch#197199`), commit, or pin/config change that started
+exercising or broke this path.>
 
 <Paragraph 3, when applicable — how upstream (CUDA) handles the same
 case, cited as `aten/src/ATen/native/cuda/Foo.cu:LINE-LINE`, and what
 this repo already has versus what is missing. This is the fix strategy.>
 
+- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`, `<date>`) — <what changed> | intel/torch-xpu-ops#NNNN (`<short_sha>`, `<date>`) — <what changed> | unknown (<files/commits/pins checked>)> *(required for CI DISABLED issues; include when known for other regressions, omit otherwise)*
 - **Verdict:** <IMPLEMENTING | NEEDS_HUMAN> — <one-line reason>
 - **Target repo:** <pytorch | torch-xpu-ops | N/A>
 - **Domain:** <root-cause domain>
@@ -449,6 +506,7 @@ this repo already has versus what is missing. This is the fix strategy.>
 ```json
 {
   "root_cause": "2-3 sentences",
+  "guilty_pr": "pytorch/pytorch#NNNNNN (<short_sha>, <date>) or intel/torch-xpu-ops#NNNN (<short_sha>, <date>) or unknown (<checked>) -- required non-null for CI DISABLED issues, else null",
   "fix_strategy": "specific files/functions to change",
   "target_repo": "pytorch or torch-xpu-ops -- the half that lands first",
   "companion_repo": "the other repo when both need changing, else null",
@@ -498,6 +556,7 @@ orchestrators. Keep them consistent:
 | `Analyzed at: pytorch@abcdef1` | `"analyzed_sha": "abcdef1..."` (full 40 chars in JSON, short in markdown) |
 | `Analyzed at: N/A` | `"analyzed_sha": null` (only when `target_repo` is null) |
 | `Fix strategy: <text>` or `None` | `"fix_strategy": "<text>"` or `null` |
+| **Guilty PR:** `pytorch/pytorch#197199` (`bdc64e29`, 2026-09-16) — ... | `"guilty_pr": "pytorch/pytorch#197199 (bdc64e29, 2026-09-16)"` (`"unknown (...)"` on CI DISABLED when indeterminate; `null` when N/A) |
 | `Verdict: IMPLEMENTING — <text>` | `"verdict": "IMPLEMENTING", "reason": "ok", "reason_detail": "<text>"` |
 | `Verdict: NEEDS_HUMAN — <text>` | `"verdict": "NEEDS_HUMAN", "reason": "<code>", "reason_detail": "<text>"` |
 

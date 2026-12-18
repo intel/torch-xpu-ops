@@ -429,8 +429,11 @@ For each sub-item:
      malformed). Record, continue.
    - `CANNOT_VERIFY` → **UNVERIFIED** (environmental). Record, continue.
 3. **Root-cause, then branch.** Run **Stage 3** ([references/root-cause.md](references/root-cause.md))
-   first — it returns `target_repo`, which decides *which* checkout the
-   fix (and thus the branch) lives in:
+   first — pass through the failing commit / upstream issue context (for
+   CI DISABLED sub-items, Stage 3 MUST report the **Guilty PR** in its
+   `<!-- agent:root-cause -->` block, even on `NEEDS_HUMAN` or
+   `SKIPPED`). Stage 3 returns `target_repo`, which decides *which*
+   checkout the fix (and thus the branch) lives in:
    - `target_repo=pytorch` → `target_repo_dir = PYTORCH_DIR`, base is
      the reproduce `base` on the pytorch tree.
    - `target_repo=torch-xpu-ops` →
@@ -585,7 +588,8 @@ mkdir -p "$agent_space"
   - `changed_files` — list of the files the fix touched,
   - `depends_on` — the fix_result file that must land BEFORE this one,
     or absent. It is the only record of the order (see below).
-  plus `needs_build`, `refined_command`, `notes`. Suffixed by slug so each
+  plus `needs_build`, `refined_command`, `guilty_pr` (required for CI
+  DISABLED issues), `notes`. Suffixed by slug so each
   sub-item can be exported / re-verified independently.
 
 **A fix spanning both repos** (Stage 3 (`root-cause.md`) returned a
@@ -607,12 +611,17 @@ A unit that reports a verified fix but yields no patch fails the step.
 
 Run on the single-bug path, and once per sub-item from Stage 1u.
 Read and follow [references/root-cause.md](references/root-cause.md) with
-the failure description and the `refined_command` from Stage 2.
+the failure description, failing commit / upstream issue context (when
+available), and the `refined_command` from Stage 2. For CI DISABLED
+issues (`pytorch-ci-failure`, upstream `DISABLED` test, or the CI
+tracking queue), Stage 3 MUST identify and write the **Guilty PR** in
+the `<!-- agent:root-cause -->` block (even on `NEEDS_HUMAN`, `SKIPPED`,
+or when reviewing an existing fix PR).
 
 Branch on its `verdict`:
 
 - `IMPLEMENTING(reason=ok)` → record `target_repo`, `domain`,
-  `analyzed_sha`, `root_cause`, `fix_strategy`, then create the fix
+  `analyzed_sha`, `root_cause`, `guilty_pr`, `fix_strategy`, then create the fix
   branch before Stage 4 — `target_repo` is what decides which checkout
   it lives in, and Stage 4 (`implement.md`) expects a fresh branch with a clean
   worktree (`$base` is Stage 2's reproduce base; the batch path already
@@ -664,7 +673,8 @@ Branch on the verdict:
   Then write `fix_result.json` (see "Machine-readable outputs" for the
   path and its interactive-mode fallback) with the fields known so far
   and `verdict=PENDING_VERIFY`: `target_repo`, `fix_repo_dir`, `branch`,
-  `base_sha`, `changed_files`, `analyzed_sha`, `root_cause`, `notes`.
+  `base_sha`, `changed_files`, `analyzed_sha`, `root_cause`, `guilty_pr`
+  (when present; required for CI DISABLED), `notes`.
   The branch is local and dies with the runner, so this record is what
   lets the workflow salvage the commit as an `unverified/` patch if
   verification never finishes — without it, a crash after this point
@@ -730,7 +740,8 @@ Always include in the summary:
 - **Path:** `single-bug` / `batch` (with `batch_kind`).
 - **Outcome:** `IMPLEMENTING(fix_verified)` / `NEEDS_HUMAN(<reason>)`
   / `SKIPPED(<reason>)`.
-- **Root cause** (from Stage 3, if reached).
+- **Root cause** (from Stage 3, if reached — including **Guilty PR** for
+  CI DISABLED issues).
 - **Files changed** (from Stage 4, if reached).
 - **Verification** (from Stage 5, if reached).
 - For a batch: per-sub-item outcome + branch name (FIXED) or reason
