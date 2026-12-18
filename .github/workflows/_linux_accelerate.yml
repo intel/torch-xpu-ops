@@ -123,7 +123,6 @@ jobs:
           python: ${{ inputs.python }}
       - name: Install pytorch and deps
         run: |
-          uv pip install junitparser
           torch_spec=torch
           if [ -n "${PYTORCH_VERSION}" ] && [ "${PYTORCH_VERSION}" != "nightly" ]; then
             torch_spec="torch==${PYTORCH_VERSION}"

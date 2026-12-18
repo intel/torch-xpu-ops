@@ -8,7 +8,6 @@ on:
     branches:
       - main
     paths:
-      - '.github/scripts/check-transformers.py'
       - '.github/scripts/hub_api_cache.py'
       - '.github/scripts/spec.py'
       - '.github/scripts/ut_results.py'
@@ -276,7 +275,6 @@ jobs:
           python: ${{ inputs.python }}
       - name: Prepare pytorch and deps
         run: |
-          uv pip install junitparser
           uv pip install $TORCH_INDEX \
             torch==${{ needs.prepare.outputs.torch }} \
             torchvision==${{ needs.prepare.outputs.torchvision }} \
@@ -336,11 +334,19 @@ jobs:
                   -k "${{ matrix.test.filter}}" ${{ matrix.test.cmd }} || true
       - name: Check for errors in tests
         run: |
-          # Cases of open `skipped` issues (`transformers,<class>,<test>`) are known failures too.
-          python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
+          ut_results=torch-xpu-ops/.github/scripts/ut_results.py
+          check_dir="transformers/logs/ut-check-${TEST_CASE}"
+          # Cases of open `skipped` issues (`transformers,<class>,<test>`) are known failures.
+          python "${ut_results}" issue-cases --ut transformers \
             --runner "${{ needs.config.outputs.runner }}" --out "transformers/logs/issue_cases-${TEST_CASE}.txt"
-          python torch-xpu-ops/.github/scripts/check-transformers.py \
-            --known-issues "transformers/logs/issue_cases-${TEST_CASE}.txt" transformers/reports/*.xml
+          rc=0
+          python "${ut_results}" junit-check --ut transformers --runner "${{ needs.config.outputs.runner }}" \
+            --known "transformers/logs/issue_cases-${TEST_CASE}.txt" --out "${check_dir}/check" \
+            "transformers/reports/${TEST_CASE}.xml" || rc=$?
+          python "${ut_results}" summary --title "Transformers UT: ${TEST_CASE}" \
+            --checks "${check_dir}/check" --out "${check_dir}/report"
+          cat "${check_dir}/report/ut_report.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc}"
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./torch-xpu-ops/.github/actions/print-environment
@@ -396,9 +402,6 @@ jobs:
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
           python: ${{ inputs.python }}
-      - name: Install pip deps
-        run: |
-          uv pip install junitparser
       - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
