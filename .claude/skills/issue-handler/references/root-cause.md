@@ -277,21 +277,16 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
    belongs to the thing that changed, not just where the error fires.
 
    **For CI DISABLED issues** (upstream `pytorch/pytorch` `DISABLED`
-   test issues), you **MUST** find the PR that caused the UT failure and
-   record it in `## Root Cause` — even on `NEEDS_HUMAN`, `SKIPPED`, or
-   when reviewing an existing fix PR (do not confuse a candidate fix PR
-   with the PR that broke the test). Anchor at the failing commit
-   (`Commit <sha>` or the linked failing run's `head_sha`, else
-   `origin/main`) and check git history in order until a diff confirms
-   the cause: (1) test and OpInfo files, (2) failing source files,
-   (3) pin bumps (`third_party/xpu.txt`,
-   `.ci/docker/ci_commit_pins/triton*.txt`, `.ci/docker/build.sh` — if
-   `xpu.txt` moved, check the `<old>..<new>` range in `torch-xpu-ops`
-   too). Read the PR number from the commit message (`(#<N>)` /
-   `Pull Request resolved:`), not just a bare SHA; wrap upstream PRs in
-   backticks (`` `pytorch/pytorch#197199` ``) and keep
-   `intel/torch-xpu-ops#<N>` bare. If no single PR can be confirmed,
-   write `unknown` and list the files/pins checked — never guess.
+   tests), you **MUST** find the PR that caused the failure and record
+   it in `## Root Cause` (even on `NEEDS_HUMAN`, `SKIPPED`, or when
+   reviewing a fix PR — do not confuse a fix PR with the PR that broke
+   the test). Check recent git history for the test/OpInfo, failing
+   source, and pin files (`third_party/xpu.txt`, `triton*.txt`); resolve
+   the commit to its PR number (`git show -s`), backtick upstream PRs
+   (`` `pytorch/pytorch#197199` ``), or write `unknown` with what was
+   checked. If the PR broke XPU by putting CUDA-only code/expectations
+   into an all-GPU test (or enabling a CUDA-only test on XPU), flag it
+   as a **revert candidate** so maintainers can revert it promptly.
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
    already exists, report it and do NOT duplicate it. A commit
@@ -411,8 +406,8 @@ Before emitting output, confirm all six:
    that leaks into `fix_strategy` becomes wasted Stage 4 (`implement.md`)
    work.
 6. **Guilty PR recorded (CI DISABLED issues)** — `## Root Cause` has
-   `- **Guilty PR:**` with the diff-verified PR that caused the failure
-   (upstream backticked, distinct from any candidate fix PR), or
+   `- **Guilty PR:**` with the PR that caused the failure (upstream
+   backticked, distinct from any fix PR; flag if revert candidate), or
    `unknown` naming what was checked.
 
 If any check fails, revise before emitting.
@@ -460,7 +455,7 @@ upstream commit, PR, or config change that started exercising this path.>
 case, cited as `aten/src/ATen/native/cuda/Foo.cu:LINE-LINE`, and what
 this repo already has versus what is missing. This is the fix strategy.>
 
-- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`) | intel/torch-xpu-ops#NNNN (`<short_sha>`) | unknown (<checked>)> *(required for CI DISABLED issues)*
+- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`) [— revert candidate: <why>] | intel/torch-xpu-ops#NNNN (`<short_sha>`) | unknown (<checked>)> *(required for CI DISABLED issues)*
 - **Verdict:** <IMPLEMENTING | NEEDS_HUMAN> — <one-line reason>
 - **Target repo:** <pytorch | torch-xpu-ops | N/A>
 - **Domain:** <root-cause domain>
