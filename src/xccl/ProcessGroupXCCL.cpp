@@ -1888,7 +1888,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce(
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
         const int root = opts.rootRank + opts.rootTensor;
-        xccl::onecclReduce(input, output, comm, opts.reduceOp, root, stream);
+        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        xccl::onecclReduce(input, output, comm, actualReduceOp, root, stream);
         return;
       },
       OpType::REDUCE,
@@ -1912,7 +1913,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::_reduce_oop(
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
         const int root = opts.rootRank + opts.rootTensor;
-        xccl::onecclReduce(input, output, comm, opts.reduceOp, root, stream);
+        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        xccl::onecclReduce(input, output, comm, actualReduceOp, root, stream);
         return;
       },
       OpType::REDUCE,
