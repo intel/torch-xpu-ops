@@ -1,5 +1,5 @@
 name: CI Config
-description: Resolve the shared CI defaults from .github/ci-config/defaults.yaml (python, gcc, runner labels, container image and options), export PYTHON_VERSION and GCC_VERSION, and optionally install that gcc
+description: Resolve the shared CI defaults from .github/ci-config/defaults.yaml (python, build gcc, runner labels, container image and options), export PYTHON_VERSION and GCC_VERSION, and optionally install base packages with the distro default gcc
 
 inputs:
   python:
@@ -13,14 +13,14 @@ inputs:
     description: Runner label override applied to every job type. Empty uses the `runner` entries of the config
   setup_gcc:
     default: 'false'
-    description: Install the base packages with .ci/docker/common/install_base.sh and make the configured gcc the default (containers only)
+    description: Install the base packages (including the distro default gcc/g++) with .ci/docker/common/install_base.sh (containers only)
 
 outputs:
   python:
     description: Resolved python version
     value: ${{ steps.resolve.outputs.python }}
   gcc:
-    description: Resolved gcc version
+    description: Resolved gcc version (for wheel builds)
     value: ${{ steps.resolve.outputs.gcc }}
   json:
     description: Full resolved config as JSON, for use with fromJSON()
@@ -76,7 +76,7 @@ runs:
             core.setOutput(type, label);
             core.setOutput(`${type}_image`, label.includes('pvc') ? image.image_pvc : image.image_bmg);
           }
-    - name: Install gcc-${{ steps.resolve.outputs.gcc }}
+    - name: Install base packages and default gcc
       if: ${{ inputs.setup_gcc == 'true' }}
       shell: bash -xe {0}
       env:
