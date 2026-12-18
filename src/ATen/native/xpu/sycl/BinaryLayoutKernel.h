@@ -33,6 +33,7 @@ struct BinaryLayoutPointers {
 
 struct BinaryLayoutDescriptor {
   uint32_t rows = 0, cols = 0, leading = 0, batches = 1;
+  uint32_t direct_pitch = 0;
   int batch_dims = 0;
   bool direct_first = false;
   at::detail::IntDivider<uint32_t> batch_div[MAX_DIMS];
@@ -46,7 +47,7 @@ struct BinaryLayoutDescriptor {
       uint32_t row,
       uint32_t col) const {
     uint32_t output = row * cols + col;
-    uint32_t direct = output;
+    uint32_t direct = row * direct_pitch + col;
     uint32_t transposed = col * leading + row;
 #pragma unroll
     for (int dim = 0; dim < MAX_DIMS; ++dim) {
@@ -79,7 +80,7 @@ struct BinaryLayoutTile {
 };
 
 // Recognizes O = f(D, T) or f(T, D) where the output O and the direct input D
-// are row-major rows x cols matrices (C axes contiguous, then R axes), the
+// are row-major matrices, possibly with padding between rows of D. The
 // transposed input T is column-major with leading dimension `leading`, and
 // the remaining slower axes are independently strided batches. TI axes are
 // ordered fastest first; size-1 axes are dropped and the output must be dense
@@ -121,7 +122,7 @@ static inline bool make_binary_layout_descriptor(
     return false;
   }
   // T is the input whose fastest axis is strided. C axes: stride cols in D
-  // (and O), leading * cols in T; R axes: cols * rows in D, rows in T, with
+  // (and O), leading * cols in T; R axes: pitch * rows in D, rows in T, with
   // each T column within `leading`. Later axes are batches.
   const int direct = stride[0][0] == 1 ? 0 : 1, transposed = 1 - direct;
   const uint64_t leading = stride[transposed][0];
@@ -132,7 +133,11 @@ static inline bool make_binary_layout_descriptor(
        ++dim) {
     cols *= size[dim];
   }
-  for (; dim < dims && stride[direct][dim] == cols * rows &&
+  if (dim == dims || stride[direct][dim] < cols) {
+    return false;
+  }
+  const uint64_t pitch = stride[direct][dim];
+  for (; dim < dims && stride[direct][dim] == pitch * rows &&
        stride[transposed][dim] == rows && rows * size[dim] <= leading;
        ++dim) {
     rows *= size[dim];
@@ -161,6 +166,7 @@ static inline bool make_binary_layout_descriptor(
   result.rows = rows;
   result.cols = cols;
   result.leading = leading;
+  result.direct_pitch = pitch;
   result.direct_first = direct == 0;
   result.batch_dims = dims - dim;
   uint32_t output_stride = rows * cols;
@@ -219,7 +225,9 @@ static inline BinaryLayoutTile make_binary_layout_tile(
     t.col_tiles = (d.cols + cols - 1) / cols;
     t.chunks = (rows * cols + chunk - 1) / chunk;
     t.transposed_width = width(transposed_alignment, rows, d.leading, cols);
-    t.output_width = width(output_alignment, cols, d.cols, rows);
+    t.output_width = std::min(
+        width(output_alignment, cols, d.cols, rows),
+        width(output_alignment, cols, d.direct_pitch, rows));
     // Add a word to even 32-bit strides to reduce SLM bank conflicts.
     t.slm_pitch = rows % 4 == 0 ? rows + 2 : rows;
     t.div_rows = at::detail::IntDivider<uint32_t>(rows);
@@ -371,6 +379,8 @@ void layout_binary_tiled_kernel(
   const uint32_t start = lid * chunk;
   const uint32_t area = t.rows * t.cols;
   const typename transfer_t::Side direct{
+      d.direct_pitch, rows, cols, t.cols, t.output_width};
+  const typename transfer_t::Side output{
       d.cols, rows, cols, t.cols, t.output_width};
   const typename transfer_t::Side transposed{
       d.leading, cols, rows, t.rows, t.transposed_width};
@@ -421,7 +431,7 @@ void layout_binary_tiled_kernel(
     }
   }
   transfer_t::template move_chunk<true>(
-      tile.output, direct, direct_pos, start, results);
+      tile.output, output, direct_pos, start, results);
 }
 
 template <typename func_t>
