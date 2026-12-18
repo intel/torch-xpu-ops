@@ -10,7 +10,6 @@ on:
     paths:
       - '.github/scripts/check-transformers.py'
       - '.github/scripts/hub_api_cache.py'
-      - '.github/scripts/patch-datasets-videoreader.sh'
       - '.github/scripts/spec.py'
       - '.github/scripts/ut_results.py'
       - '.github/workflows/_linux_transformers.yml'
@@ -296,7 +295,6 @@ jobs:
             datasets==${{ env.datasets }} \
             -e . \
             -e ".[all,testing,sklearn]"
-          bash ${{ github.workspace }}/torch-xpu-ops/.github/scripts/patch-datasets-videoreader.sh
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
@@ -404,24 +402,11 @@ jobs:
       - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
-          # The baseline of check-transformers.py as `class::test [flaky] [link]` lines.
-          python - <<'EOF' > known_failures.txt
-          import ast
-          tree = ast.parse(open("torch-xpu-ops/.github/scripts/check-transformers.py").read())
-          cases = next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                       and any(getattr(t, "id", "") == "failing_cases" for t in n.targets))
-          for cls, tests in cases.items():
-              for name, meta in (tests or {}).items():
-                  meta = meta or {}
-                  print(" ".join(filter(None, [f"{cls}::{name}", "flaky" if meta.get("flaky") else "",
-                                               meta.get("link", "")])))
-          EOF
           python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
             --runner "${{ needs.config.outputs.runner }}" --out issue_cases.txt
-          cat issue_cases.txt >> known_failures.txt
           # New failures already fail their tests shard; here they only go into the report.
           python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
-            --known known_failures.txt --out ut-ci/check transformers/reports/*.xml || true
+            --known issue_cases.txt --out ut-ci/check transformers/reports/*.xml || true
           python torch-xpu-ops/.github/scripts/ut_results.py summary --title "Transformers UT Report" \
             --checks ut-ci/check --out ut-ci/report
           cat ut-ci/report/ut_report.md >> "$GITHUB_STEP_SUMMARY"
