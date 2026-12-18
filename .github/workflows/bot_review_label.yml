@@ -11,7 +11,7 @@ name: bot-review label
 # starts there. CI does not gate it: reviewers judge CI failures.
 # `no automated review` opts the PR out: it goes straight to `ready for review`.
 # A maintainer requesting changes on a `ready for review` PR sends it back to
-# `in progress`, which re-runs the review (see bot_review_demote.yml).
+# `in progress`; the next push or explicit review command re-runs the review.
 # On promotion, .github/scripts/bot_review_promote.py requests reviewers from
 # the description's `Reviewers:` line. Authors may also request
 # reviewers themselves at any time; those requests are kept and not re-sent:
@@ -62,17 +62,19 @@ jobs:
                 ['in progress', 'ready for review', 'no automated review'].some(l => labels.includes(l))) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
 
+  # Demotion adds `in progress` before removing `ready for review`. Check the
+  # event snapshot: the live PR may already have lost the latter label.
   trigger:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
+      !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
       (
         (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
         (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
-         contains(github.event.pull_request.labels.*.name, 'in progress') &&
-         !contains(github.event.pull_request.labels.*.name, 'ready for review'))
+         contains(github.event.pull_request.labels.*.name, 'in progress'))
       )
     concurrency:
       group: bot-review-label-${{ github.event.pull_request.number }}
@@ -88,12 +90,8 @@ jobs:
             // Queued events can be stale (opted out, drafted, closed since).
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || labels.includes('no automated review') || !labels.includes('in progress')) return;
-            // `in progress` added to a ready PR: drop `ready for review`, or a
-            // failing review leaves both labels and later pushes are ignored.
-            if (labels.includes('ready for review')) {
-              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(() => {});
-            }
+            if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
+                labels.includes('ready for review') || labels.includes('no automated review')) return;
             // Dispatch bot.yml instead of commenting `@torchxpubot review`,
             // so each push does not add a trigger comment to the PR.
             await github.rest.actions.createWorkflowDispatch({
@@ -124,9 +122,14 @@ jobs:
             // The event snapshot can be stale; act on live state only.
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || !labels.includes('no automated review') || labels.includes('ready for review')) return;
-            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['ready for review'] });
-            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'in progress' }).catch(() => {});
+            if (pr.state !== 'open' || pr.draft || !labels.includes('no automated review')) return;
+            // A retry can resume after adding the ready label but before removing the old one.
+            if (!labels.includes('ready for review')) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['ready for review'] });
+            } else if (!labels.includes('in progress')) return;
+            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'in progress' }).catch(error => {
+              if (error.status !== 404) throw error;
+            });
             core.setOutput('promoted', 'true');
       - name: Request reviewers
         if: steps.swap.outputs.promoted == 'true'
@@ -168,9 +171,8 @@ jobs:
                 `\`ready for review\`. Urgent PR: comment \`@torchxpubot review --skip\` to skip the bot review. ` +
                 `See [CONTRIBUTING.md](https://github.com/intel/torch-xpu-ops/blob/main/CONTRIBUTING.md#bot-review-before-human-review).` });
 
-  # A maintainer requested changes on a ready PR: back to `in progress`. Adding
-  # that label fires `trigger` above, so the review re-runs and must see the
-  # maintainer's comments addressed (pr-review skill, "Maintainer Comments").
+  # A maintainer requested changes: wait for the author's next push rather
+  # than reviewing the unchanged commit.
   demote:
     if: |
       github.event_name == 'workflow_run' &&
@@ -213,6 +215,8 @@ jobs:
             if (!by) return;
             // Add before removing so the PR always carries a status label.
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
-            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(() => {});
+            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(error => {
+              if (error.status !== 404) throw error;
+            });
             await github.rest.issues.createComment({ owner, repo, issue_number,
               body: `@${by} requested changes, so this PR is back to \`in progress\`. Address the requested changes and push; the bot review re-runs and must find them addressed before the PR returns to \`ready for review\`.` });
