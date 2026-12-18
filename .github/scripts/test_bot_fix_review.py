@@ -208,7 +208,7 @@ def test_paired_attempts_on_review_and_export(review_env):
     assert exporter.export(str(space), str(space / "out"), str(space))[:2] == (0, 2)
 
 
-@pytest.mark.parametrize("codes, delays", [([429, 503], [1, 2]), ([500, 502, 504], [1, 2]), ([403], [])])
+@pytest.mark.parametrize(("codes", "delays"), [([429, 503], [1, 2]), ([500, 502, 504], [1, 2]), ([403], [])])
 def test_http_retries_stay_in_one_round(review_env, monkeypatch, codes, delays):
     space, _ = review_env
     path = make_unit(space, "one")
