@@ -357,6 +357,8 @@ jobs:
     steps:
       - name: Post permission denied message
         uses: actions/github-script@v9
+        env:
+          FORCE_MERGE_USERS: ${{ vars.FORCE_MERGE_USERS }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -365,7 +367,13 @@ jobs:
             let msg = `You do not have permission to use \`@torchxpubot ${cmd}\`. `;
             msg += 'This command requires OWNER, MEMBER, or COLLABORATOR association.';
             if (cmd === 'merge' && force === 'true') {
-              msg = 'Only users on the force-merge allowlist (`FORCE_MERGE_USERS`) can use `@torchxpubot merge -f`.';
+              // Backticks keep the logins from becoming @-mentions.
+              const users = (process.env.FORCE_MERGE_USERS || '')
+                .split(',').map(u => u.trim()).filter(Boolean).map(u => `\`${u}\``);
+              msg = 'You do not have permission to use `@torchxpubot merge -f`. ';
+              msg += users.length
+                ? `Please ask one of ${users.join(', ')} to force merge this PR.`
+                : 'No one is currently allowed to force merge.';
             } else if (cmd === 'fix') {
               msg = 'Only OWNER or MEMBER can use `@torchxpubot fix`.';
             }
