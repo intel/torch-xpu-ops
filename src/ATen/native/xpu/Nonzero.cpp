@@ -10,8 +10,6 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/NonzeroKernel.h>
-#include <ATen/ops/cat.h>
-#include <ATen/ops/full.h>
 #include <ATen/xpu/EmptyTensor.h>
 #include <comm/TensorInfo.h>
 
@@ -71,24 +69,26 @@ Tensor& nonzero_static_out_xpu(
       out.dtype() == at::kLong,
       "nonzero_static: Expected out tensor to have scalar type Long");
   nonzero_common_checks(self, out, "nonzero_static");
-  if (self.numel() == 0) {
-    out = at::full({size, self.dim()}, fill_value, out.options());
+
+  // The output shape depends only on `size` and self.dim(), never on the data,
+  // so no device-to-host synchronization is needed: the real nonzero count is
+  // produced and consumed on the device by xpu::nonzero_static_kernel.
+  out.resize_({size, self.dim()});
+  if (out.numel() == 0) {
     return out;
   }
 
-  Tensor nonzero_out = at::detail::empty_xpu({0}, self.options().dtype(kLong));
-  xpu::nonzero_kernel(self, nonzero_out);
-  auto nonzero_size = nonzero_out.size(0);
-  out.resize_({size, self.dim()});
-
-  if (nonzero_size > size) {
-    out.copy_(nonzero_out.narrow(0, 0, size));
-  } else if (nonzero_size < size) {
-    auto padding =
-        at::full({size - nonzero_size, self.dim()}, fill_value, out.options());
-    out.copy_(at::cat({nonzero_out, padding}, 0));
+  // The kernel writes a contiguous row-major {size, dim} buffer.
+  Tensor out_ = out.is_contiguous()
+      ? out
+      : at::detail::empty_xpu({size, self.dim()}, out.options());
+  if (self.numel() == 0) {
+    out_.fill_(fill_value);
   } else {
-    out.copy_(nonzero_out);
+    xpu::nonzero_static_kernel(self, size, fill_value, out_);
+  }
+  if (!out_.is_same(out)) {
+    out.copy_(out_);
   }
   return out;
 }
