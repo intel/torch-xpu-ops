@@ -432,7 +432,7 @@ static inline bool has_dense_output(
   return true;
 }
 
-// Conservative bounding-range overlap check for broadcast inputs.
+// Conservative bounding-range overlap check for strided inputs.
 // Requires the output to be dense in iteration order.
 static inline bool overlaps_dense_output(
     const TensorIteratorBase& iter,
@@ -848,6 +848,81 @@ static inline bool try_launch_strided_binary(
   }
 }
 
+template <typename func_t>
+class PackedRowKernel;
+
+// Sliced inputs can have unaligned rows even when the output is dense.
+// Pack across row boundaries to avoid partial writes of 16-bit results.
+template <typename func_t, typename array_t>
+static inline bool try_launch_packed_rows(
+    const TensorIteratorBase& iter,
+    const func_t& f,
+    const array_t& data,
+    bool dense_output) {
+  using traits = function_traits<func_t>;
+  using T = typename traits::result_type;
+  using first_t = std::decay_t<typename traits::template arg<0>::type>;
+  using second_t = std::decay_t<typename traits::template arg<1>::type>;
+  if constexpr (
+      !(std::is_same_v<T, Half> || std::is_same_v<T, BFloat16>) ||
+      !std::is_same_v<T, first_t> || !std::is_same_v<T, second_t>) {
+    return false;
+  } else {
+    constexpr int vec = 4;
+    using pack_t = memory::aligned_vector<T, vec>;
+    if (!dense_output || iter.ndim() != 2 || iter.numel() % vec ||
+        reinterpret_cast<uintptr_t>(data[0]) % alignof(pack_t)) {
+      return false;
+    }
+    const uint32_t width = iter.shape()[0];
+    const int64_t row_bytes = width * sizeof(T);
+    for (int input = 1; input <= 2; ++input) {
+      const auto strides = iter.strides(input);
+      if (strides[0] != sizeof(T) || strides[1] < row_bytes) {
+        return false;
+      }
+      const auto begin = reinterpret_cast<uintptr_t>(data[input]);
+      const auto end = begin + (iter.shape()[1] - 1) * strides[1] + row_bytes;
+      const bool inplace =
+          data[input] == data[0] && strides[1] == iter.strides(0)[1];
+      if (!inplace && overlaps_dense_output(iter, data[0], begin, end)) {
+        return false;
+      }
+    }
+
+    const auto* a = reinterpret_cast<const T*>(data[1]);
+    const auto* b = reinterpret_cast<const T*>(data[2]);
+    auto* out = reinterpret_cast<pack_t*>(data[0]);
+    const uint32_t pitch_a = iter.strides(1)[1] / sizeof(T);
+    const uint32_t pitch_b = iter.strides(2)[1] / sizeof(T);
+    const auto div = at::detail::IntDivider<uint32_t>(width);
+    const uint32_t vectors = iter.numel() / vec;
+    constexpr int wg = 256;
+    const auto groups = ceil_div<int64_t>(vectors, wg);
+    getCurrentXPUStream().queue().parallel_for<PackedRowKernel<func_t>>(
+        sycl::nd_range<1>(groups * wg, wg), [=](sycl::nd_item<1> item) {
+          const uint32_t index = item.get_global_linear_id();
+          if (index >= vectors) {
+            return;
+          }
+          auto pos = div.divmod(index * vec);
+          pack_t result;
+#pragma unroll
+          for (int i = 0; i < vec; ++i) {
+            result.val[i] =
+                f(c10::load(a + pos.div * pitch_a + pos.mod),
+                  c10::load(b + pos.div * pitch_b + pos.mod));
+            if (++pos.mod == width) {
+              pos.mod = 0;
+              ++pos.div;
+            }
+          }
+          out[index] = result;
+        });
+    return true;
+  }
+}
+
 // Where the inputs of the vector starting at output element `first` are, for
 // BroadcastElementwiseKernel: in a one-dimensional iterator the dense input
 // follows the output and the broadcast input is a single element.
@@ -1146,7 +1221,8 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
       const bool dense_output = has_dense_output(iter, sizeof(arg0_t));
       if (try_launch_broadcast_kernel(iter, f, data, numel, dense_output) ||
           try_launch_strided_binary(iter, f, data, dense_output) ||
-          try_launch_layout_conflict_binary_kernel(iter, f)) {
+          try_launch_layout_conflict_binary_kernel(iter, f) ||
+          try_launch_packed_rows(iter, f, data, dense_output)) {
         return;
       }
     }

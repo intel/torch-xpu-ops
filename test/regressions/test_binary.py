@@ -447,6 +447,16 @@ class TestAlignedRowBinary(TestCase):
         self.assertEqual(actual.stride(), (1, cols))
         self.assertEqual(actual.cpu(), apply(a, b))
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_sliced_binary_rows(self, device, dtype):
+        a = torch.randn(261, 11, dtype=dtype)
+        b = torch.randn(261, 13, dtype=dtype)
+        # Four-element packs cross seven-element rows. One extra row leaves a tail.
+        for rows in (260, 261):
+            x = a.to(device)[:rows, 1:8]
+            y = b.to(device)[:rows, 2:9]
+            self.assertEqual((x - y).cpu(), a[:rows, 1:8] - b[:rows, 2:9])
+
     def test_inplace_outer_broadcast(self, device):
         x = torch.randn(16, 128, 32, 32, dtype=torch.float16).contiguous(
             memory_format=torch.channels_last
