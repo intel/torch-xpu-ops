@@ -1,3 +1,7 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# Run with: python .ci/benchmarks/run_scope.py --test-scope p0 --target e2e (contains all 12 component E2E scopes)
 # Priority p0 (CI gate). Cases = backends x scenario x (mode, dtype) x models.
 # Total cases: 388
 # Each group sets mode and dtype (string or list); a group without mode runs in both modes.
