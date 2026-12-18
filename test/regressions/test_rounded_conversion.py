@@ -138,7 +138,7 @@ class TestRoundedConversion(TestCase):
         self.assertEqual(actual.cpu().view(torch.uint8), expected)
 
 
-instantiate_device_type_tests(TestRoundedConversion, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestRoundedConversion, globals())
 
 if __name__ == "__main__":
     run_tests()
