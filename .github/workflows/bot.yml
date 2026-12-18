@@ -6,10 +6,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/bot.yml'
-      - '.github/scripts/bot_*.py'
-      - '.github/scripts/test_bot_*.py'
-      - '.github/scripts/fold_details.js'
-      - '.github/scripts/test_fold_details.js'
+      - '.github/scripts/bot/bot_*.py'
+      - '.github/scripts/bot/test_bot_*.py'
+      - '.github/scripts/bot/fold_details.js'
+      - '.github/scripts/bot/test_fold_details.js'
 
 env:
   # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
@@ -630,7 +630,7 @@ jobs:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
           REVERT_REASON: ${{ needs.parse-command.outputs.revert_reason }}
         run: |
-          python .github/scripts/bot_revert.py \
+          python .github/scripts/bot/bot_revert.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --reason "$REVERT_REASON" \
             --repo ${{ github.repository }}
@@ -1047,7 +1047,7 @@ jobs:
         if: steps.status.outputs.disputed == 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
+        run: python3 .github/scripts/bot/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
   review:
     needs: parse-command
@@ -1185,7 +1185,7 @@ jobs:
             let foldDetails = (text) => text;
             let parseGate = () => null;
             try {
-              ({ foldDetails, parseGate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
+              ({ foldDetails, parseGate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot/fold_details.js`));
             } catch (error) {
               core.warning(`fold_details.js unavailable (${error.message}); posting unfolded`);
             }
@@ -1243,7 +1243,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
+        run: python3 .github/scripts/bot/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
       - name: "Verify: AI review succeeded"
         uses: actions/github-script@v9
@@ -1337,7 +1337,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          python3 .github/scripts/bot_ut_check.py \
+          python3 .github/scripts/bot/bot_ut_check.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }} \
             --output /tmp/ut_data.json
@@ -1399,7 +1399,7 @@ jobs:
             // Fall back to raw text: losing the fold beats losing the comment.
             let foldDetails = (text) => text;
             try {
-              ({ foldDetails } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
+              ({ foldDetails } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot/fold_details.js`));
             } catch (error) {
               core.warning(`fold_details.js unavailable (${error.message}); posting unfolded`);
             }
@@ -1485,7 +1485,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          python3 .github/scripts/bot_ut_check.py \
+          python3 .github/scripts/bot/bot_ut_check.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }} \
             --deterministic
@@ -1505,7 +1505,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          python3 .github/scripts/bot_ut_disable.py \
+          python3 .github/scripts/bot/bot_ut_disable.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }} \
             --actor "${{ needs.parse-command.outputs.actor }}" \
@@ -1535,7 +1535,7 @@ jobs:
           ACTOR: ${{ needs.parse-command.outputs.actor }}
           REPO: ${{ github.repository }}
         run: |
-          python .github/scripts/bot_cherry_pick.py \
+          python .github/scripts/bot/bot_cherry_pick.py \
             --pr-number "$PR_NUMBER" \
             --onto "$ONTO_BRANCH" \
             --classification "$CLASSIFICATION" \
@@ -1779,7 +1779,7 @@ jobs:
           OUT: ${{ runner.temp }}/fixpatch
         run: |
           mkdir -p "$OUT"
-          python3 .github/scripts/bot_export_fix_patch.py
+          python3 .github/scripts/bot/bot_export_fix_patch.py
 
       # Redact known secret values BEFORE anything reads the agent output --
       # the result/cost comments post result.result verbatim to a public issue,
@@ -2591,8 +2591,8 @@ jobs:
       - name: Run bot script tests
         run: |
           pip install pytest
-          python -m pytest .github/scripts/test_bot_*.py -v
-          node .github/scripts/test_fold_details.js
+          python -m pytest .github/scripts/bot/test_bot_*.py -v
+          node .github/scripts/bot/test_fold_details.js
 
   token-permission-test:
     runs-on: ubuntu-latest

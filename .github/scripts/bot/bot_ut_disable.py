@@ -10,7 +10,7 @@ judged Unrelated, and reruns the failed UT check jobs. The check reads open
 skip issues live, so the rerun picks the new issue up without rerunning the
 tests.
 
-    python .github/scripts/bot_ut_disable.py --pr-number 123 \\
+    python .github/scripts/bot/bot_ut_disable.py --pr-number 123 \\
         --repo intel/torch-xpu-ops --actor someone --comment-url URL
 """
 
@@ -24,8 +24,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-import ut_create_issues as uci
-from ut_results import KnownIssues
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import ut_create_issues as uci  # noqa: E402
+from ut_results import KnownIssues  # noqa: E402
 
 SKIP_LABELS = ("skipped", "skipped_bmg", "skipped_windows", "skipped_dpclang")
 CHECK_ARTIFACT = re.compile(r"^(UT-Check-.+)-(\d+)$")

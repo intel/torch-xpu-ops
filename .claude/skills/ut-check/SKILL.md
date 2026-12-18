@@ -21,7 +21,7 @@ whether they relate to the PR changes, and verify new test coverage.
 ## Input
 
 The UT data is provided as a JSON file (typically `/tmp/ut_data.json`) produced
-by `.github/scripts/bot_ut_check.py`. The script already de-duplicates failures,
+by `.github/scripts/bot/bot_ut_check.py`. The script already de-duplicates failures,
 classifies each failure's relevance, summarizes new-test coverage, and computes
 a baseline verdict. The JSON contains:
 

@@ -5,7 +5,7 @@
 """Tests for bot_export_fix_patch.
 
 Usage:
-    python -m pytest .github/scripts/test_bot_export_fix_patch.py
+    python -m pytest .github/scripts/bot/test_bot_export_fix_patch.py
 
 Each case builds a real throwaway git repository rather than mocking git: every
 bug this suite pins down lived in the git interaction itself (which repos the

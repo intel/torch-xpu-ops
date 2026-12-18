@@ -1,7 +1,7 @@
 // Copyright 2026 Intel Corporation
 // Licensed under the Apache License, Version 2.0
 
-// Tests for fold_details.js. Run: node .github/scripts/test_fold_details.js
+// Tests for fold_details.js. Run: node .github/scripts/bot/test_fold_details.js
 
 const assert = require("assert");
 const { foldDetails, parseGate } = require("./fold_details.js");
