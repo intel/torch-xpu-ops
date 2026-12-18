@@ -7,7 +7,6 @@ const postReview = require('./bot_post_review');
 const { foldDetails, parseGate } = require('./fold_details');
 
 const sha = 'a'.repeat(40);
-const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/123/job/456';
 const markdown = 'VERDICT: Fix overflow.\nGATE: changes_requested\n\nUse int64. Rename size. Add a test.';
 const finding = { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking', message: 'Use int64.' };
 const files = [{ filename: 'a.cpp', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' }];
@@ -49,7 +48,7 @@ async function publish(findings, {
     [result, '', '<!-- bot:findings -->', '```json', JSON.stringify(findings), '```'].join('\n');
   await postReview(github, { warning() {} }, {
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr,
-    gate: parseGate(text), text, render: (body, stale) => (stale ? 'Stale: ' : '') + foldDetails(body), jobUrl,
+    gate: parseGate(text), text, render: (body, stale) => (stale ? 'Stale: ' : '') + foldDetails(body),
   });
   return calls;
 }
@@ -66,24 +65,16 @@ test('one COMMENT on the reviewed SHA with validated additions and deletions onl
   assert.equal(review.commit_id, sha);
   assert.equal(review.body, reviewBody);
   assert.deepEqual(review.comments.map(c => [c.path, c.side, c.line]), [['a.cpp', 'RIGHT', 11], ['a.cpp', 'LEFT', 40]]);
-  assert.match(review.comments[0].body, /^\*\*Blocking:\*\* Use int64/);
-  assert.match(review.comments[1].body, /^\*\*Non-blocking:\*\* Rename size\./);
-  for (const { body, line } of review.comments) {
-    const url = new URL(body.match(/\[Report this finding\]\(([^)]+)\)<\/sub>$/)[1]);
-    assert.equal(url.origin + url.pathname, 'https://github.com/intel/torch-xpu-ops/issues/new');
-    assert.deepEqual(Object.fromEntries(url.searchParams), {
-      template: 'ai-pr-review-feedback.yml', title: '[AI PR review] intel/torch-xpu-ops#42',
-      pr: 'https://github.com/intel/torch-xpu-ops/pull/42', commit: sha, run: jobUrl, finding: `a.cpp:${line}`,
-    });
-  }
+  assert.equal(review.comments[0].body, '**Blocking:** Use int64.');
+  assert.equal(review.comments[1].body, '**Non-blocking:** Rename size.');
 });
 
-test('suggestions show a short escaped headline and keep feedback outside the fold', async () => {
+test('suggestions show a short escaped headline and fold the details', async () => {
   const long = 'x'.repeat(151);
   const [review] = await publish(['Use `a < b`. Avoid overflow.', long].map(message => ({
     ...finding, severity: 'non-blocking', message,
   })));
-  assert.match(review.comments[0].body, /^<details><summary>Non-blocking: Use <code>a &lt; b<\/code>\.<\/summary>\n\nAvoid overflow\.\n\n<\/details>\n\n<sub>/);
+  assert.equal(review.comments[0].body, '<details><summary>Non-blocking: Use <code>a &lt; b</code>.</summary>\n\nAvoid overflow.\n\n</details>');
   assert.match(review.comments[1].body, /x{147}\.\.\.<\/summary>\n\nx{151}/);
 });
 
