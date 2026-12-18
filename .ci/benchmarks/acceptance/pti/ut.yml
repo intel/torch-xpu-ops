@@ -1,0 +1,42 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# PTI (Profiling Tools Interface & XPUPTI) acceptance UT scope: libpti_view (`ptiView` API) & Kineto XPUPTI kernel/runtime activity tracing, SYCL Graph correlation IDs, overlapping kernel timing, `MetricsScope` collection (`test_xpu_scope_profiler.py` requires `dev.xe.observation_paranoid=0` or `dev.i915.perf_stream_paranoid=0`), SYCL kernel demangling in profiler trees, and C++ thread profiling.
+# Note: Native C++ XPUPTI GTest targets under `pytorch/torch/csrc/profiler/kineto/libkineto/test/xpupti/` (`XpuptiActivityHandlersTest`, `XpuptiActivityTypeMaskTest`, `XpuptiScopeProfilerConfigTest`, `XpuptiProfilerTest`, `XpuptiScopeProfilerTest`) are part of the PTI acceptance scope definition (see `README.md` for CTest enablement).
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope pti
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+groups:
+  pti-profiling:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+      PYTEST_ADDOPTS: "-s -v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
+    pytorch:
+      test/profiler/test_xpu_profiler.py: {}
+      test/profiler/test_xpu_scope_profiler.py: {}
+      test/profiler/test_profiler_tree.py:
+        select:
+          - "TestProfilerTreeXPU"
+      test/profiler/test_cpp_thread.py:
+        select:
+          - "CppThreadTestXPU"
+      test/profiler/test_profiler.py:
+        select:
+          - "TestProfilerDeviceXPU"
+          - "TestProfilerDeviceStoppedXPU"
+          - "TestProfilerEventsParityDeviceXPU"
+          - "TestPythonChromeTraceExportXPU"
+          - "TestExperimentalUtilsDeviceXPU"
+    xpu_ops:
+      test/profiling/test_issue_reproducers.py:
+        select:
+          - "TestProfilingIssueReproducers::test_missing_gpu_kernel_time"
+          - "TestProfilingIssueReproducers::test_time_precision"
+      test/profiling/test_for_overlapping_kernels.py: {}
+      test/profiling/test_rn50_profiling.py: {}
+      test/profiling/test_profiler_correctness.py: {}
+      test/xpu/profiler/test_profiler_use_cases.py: {}
