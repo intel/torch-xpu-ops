@@ -276,20 +276,21 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
    changed between the working and broken versions? Root cause
    belongs to the thing that changed, not just where the error fires.
 
-   **For CI DISABLED issues** (`pytorch-ci-failure` or upstream `DISABLED`
-   tests), you **MUST** find the PR that caused the UT failure and record
-   it in `## Root Cause` — even on `NEEDS_HUMAN`, `SKIPPED`, or when
-   reviewing an existing fix PR (do not confuse a candidate fix PR with
-   the PR that broke the test). Anchor at the failing commit (`Commit <sha>`
-   or the linked failing run's `head_sha`, else `origin/main`) and check
-   git history in order until a diff confirms the cause: (1) test and
-   OpInfo files, (2) failing source files, (3) pin bumps
-   (`third_party/xpu.txt`, `.ci/docker/ci_commit_pins/triton*.txt`,
-   `.ci/docker/build.sh` — if `xpu.txt` moved, check the `<old>..<new>`
-   range in `torch-xpu-ops` too). Read the PR number from the commit
-   message (`(#<N>)` / `Pull Request resolved:`), not just a bare SHA;
-   wrap upstream PRs in backticks (`` `pytorch/pytorch#197199` ``) and
-   keep `intel/torch-xpu-ops#<N>` bare. If no single PR can be confirmed,
+   **For CI DISABLED issues** (upstream `pytorch/pytorch` `DISABLED`
+   test issues), you **MUST** find the PR that caused the UT failure and
+   record it in `## Root Cause` — even on `NEEDS_HUMAN`, `SKIPPED`, or
+   when reviewing an existing fix PR (do not confuse a candidate fix PR
+   with the PR that broke the test). Anchor at the failing commit
+   (`Commit <sha>` or the linked failing run's `head_sha`, else
+   `origin/main`) and check git history in order until a diff confirms
+   the cause: (1) test and OpInfo files, (2) failing source files,
+   (3) pin bumps (`third_party/xpu.txt`,
+   `.ci/docker/ci_commit_pins/triton*.txt`, `.ci/docker/build.sh` — if
+   `xpu.txt` moved, check the `<old>..<new>` range in `torch-xpu-ops`
+   too). Read the PR number from the commit message (`(#<N>)` /
+   `Pull Request resolved:`), not just a bare SHA; wrap upstream PRs in
+   backticks (`` `pytorch/pytorch#197199` ``) and keep
+   `intel/torch-xpu-ops#<N>` bare. If no single PR can be confirmed,
    write `unknown` and list the files/pins checked — never guess.
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
