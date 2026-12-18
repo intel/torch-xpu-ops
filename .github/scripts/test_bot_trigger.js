@@ -23,7 +23,17 @@ const parse = step(bot, '- name: Parse Command');
 const pr = { number: 42, state: 'open', draft: false, author_association: 'MEMBER', labels: [] };
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const context = { repo, payload: { pull_request: pr, repository: { default_branch: 'main' } } };
-const client = data => ({ rest: { pulls: { get: async () => ({ data }) } } });
+function client(data) {
+  const writes = [];
+  return { writes, rest: {
+    pulls: { get: async () => ({ data }) },
+    issues: {
+      addLabels: async ({ labels }) => writes.push(['add', labels]),
+      removeLabel: async ({ name }) => writes.push(['remove', name]),
+    },
+    actions: { createWorkflowDispatch: async request => writes.push(['dispatch', request]) },
+  } };
+}
 const progress = { name: 'in progress' };
 const ready = { name: 'ready for review' };
 const optOut = { name: 'no automated review' };
@@ -42,7 +52,7 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.ok(group.includes("|| inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && '-auto-review' ||"));
 });
 
-test('the event snapshot blocks both labels even if demotion finishes before the job runs', () => {
+test('only the bot demotion event skips a restart when both labels are present', () => {
   const condition = gate.split('\n  trigger:\n    if: |')[1].split('\n    concurrency:')[0];
   const normalize = text => text.trim().replace(/\s+/g, ' ');
   assert.equal(normalize(condition), normalize(`
@@ -50,9 +60,9 @@ test('the event snapshot blocks both labels even if demotion finishes before the
     github.repository_owner == 'intel' &&
     !github.event.pull_request.draft &&
     !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
-    !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
     (
-      (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
+      (github.event.action == 'labeled' && github.event.label.name == 'in progress' &&
+       (github.event.sender.login != 'torchxpubot' || !contains(github.event.pull_request.labels.*.name, 'ready for review'))) ||
       (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
        contains(github.event.pull_request.labels.*.name, 'in progress'))
     )`));
@@ -61,19 +71,16 @@ test('the event snapshot blocks both labels even if demotion finishes before the
 test('eligible PR enters once and dispatches review without a comment', async () => {
   for (const author_association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
     const github = client({ ...pr, author_association });
-    const added = [];
-    github.rest.issues = { addLabels: async request => added.push(request) };
     await enter(context, github);
-    assert.deepEqual(added, [{ ...repo, issue_number: 42, labels: ['in progress'] }]);
+    assert.deepEqual(github.writes, [['add', ['in progress']]]);
   }
   const active = client({ ...pr, labels: [progress] });
-  const dispatched = [];
-  active.rest.actions = { createWorkflowDispatch: async request => dispatched.push(request) };
   await enter(context, active);
   await trigger(context, active);
-  assert.deepEqual(dispatched, [{ ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } }]);
+  const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } };
+  assert.deepEqual(active.writes, [['dispatch', request]]);
   const outputs = {};
-  await parse({ eventName: 'workflow_dispatch', payload: dispatched[0] }, active, {
+  await parse({ eventName: 'workflow_dispatch', payload: request }, active, {
     setOutput: (key, value) => { outputs[key] = value; },
   });
   assert.equal(outputs.command, 'review');
@@ -84,7 +91,9 @@ test('eligible PR enters once and dispatches review without a comment', async ()
 test('external, draft, closed and already labeled PRs do not auto-enter', async () => {
   for (const change of [{ author_association: 'CONTRIBUTOR' }, { draft: true }, { state: 'closed' },
     { labels: [optOut] }, { labels: [ready] }]) {
-    await enter(context, client({ ...pr, ...change }));
+    const github = client({ ...pr, ...change });
+    await enter(context, github);
+    assert.deepEqual(github.writes, []);
   }
 });
 
@@ -93,7 +102,26 @@ test('queued triggers and dispatches recheck each live gate condition', async ()
     { labels: [progress, optOut] }, { labels: [progress, ready] }]) {
     const github = client({ ...pr, labels: [progress], ...change });
     await trigger(context, github);
-    await parse({ eventName: 'workflow_dispatch', payload: { inputs: { pr_number: '42' } } }, github, {});
+    const outputs = [];
+    await parse({ eventName: 'workflow_dispatch', payload: { inputs: { pr_number: '42' } } }, github,
+      { setOutput: (...args) => outputs.push(args) });
+    assert.deepEqual(github.writes, []);
+    assert.deepEqual(outputs, []);
+  }
+});
+
+test('manual restart and subsequent pushes repair a dual-label snapshot before dispatch', async () => {
+  const both = { ...pr, labels: [progress, ready] };
+  for (const action of ['labeled', 'synchronize', 'reopened', 'ready_for_review']) {
+    const event = { ...context, payload: { ...context.payload, action, pull_request: both,
+      sender: { login: 'maintainer' }, label: progress } };
+    const github = client(both);
+    await trigger(event, github);
+    assert.deepEqual(github.writes.map(([op]) => op), ['remove', 'dispatch']);
+    assert.equal(github.writes[0][1], ready.name);
+    const optedOut = client({ ...both, labels: [...both.labels, optOut] });
+    await trigger(event, optedOut);
+    assert.deepEqual(optedOut.writes, []);
   }
 });
 

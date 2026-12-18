@@ -62,17 +62,17 @@ jobs:
                 ['in progress', 'ready for review', 'no automated review'].some(l => labels.includes(l))) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
 
-  # Demotion adds `in progress` before removing `ready for review`. Check the
-  # event snapshot: the live PR may already have lost the latter label.
+  # Skip the bot's own demotion event even if the label swap has since finished.
+  # A human adding `in progress` to a ready PR explicitly restarts review.
   trigger:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
-      !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
       (
-        (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
+        (github.event.action == 'labeled' && github.event.label.name == 'in progress' &&
+         (github.event.sender.login != 'torchxpubot' || !contains(github.event.pull_request.labels.*.name, 'ready for review'))) ||
         (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
          contains(github.event.pull_request.labels.*.name, 'in progress'))
       )
@@ -90,8 +90,14 @@ jobs:
             // Queued events can be stale (opted out, drafted, closed since).
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
-                labels.includes('ready for review') || labels.includes('no automated review')) return;
+            if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') || labels.includes('no automated review')) return;
+            if (labels.includes('ready for review')) {
+              // Never undo a promotion that started after the triggering event.
+              if (!context.payload.pull_request.labels.some(l => l.name === 'ready for review')) return;
+              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'ready for review' }).catch(error => {
+                if (error.status !== 404) throw error;
+              });
+            }
             // Dispatch bot.yml instead of commenting `@torchxpubot review`,
             // so each push does not add a trigger comment to the PR.
             await github.rest.actions.createWorkflowDispatch({
