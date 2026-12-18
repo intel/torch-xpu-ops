@@ -10,13 +10,6 @@ PYTORCH_TEST_DIR = "../../../../test"
 
 skip_dict = {
     # torch-xpu-ops tests, not upstreamed yet, must be sorted alphabetically
-    "dynamo/test_aot_autograd_cache_xpu.py": (
-        # CPU-only parametrizations of test_cache_hot_load: not XPU target.
-        # XPU-side hot_load failures: https://github.com/intel/torch-xpu-ops/issues/3539
-        "test_cache_hot_load_device_cpu",
-        # CPU test: https://github.com/intel/torch-xpu-ops/issues/3540
-        "test_cache_lazy_backward_for_compiled_autograd",
-    ),
     "dynamo/test_compiler_bisector_xpu.py": None,
     "dynamo/test_ctx_manager_xpu.py": (
         # Autocast to float64 is CUDA-specific and not supported on XPU.
@@ -24,14 +17,10 @@ skip_dict = {
         "test_autocast_float64",
         "test_cuda_amp_autocast",
     ),
-    "dynamo/test_cudagraphs_xpu.py": None,
     "dynamo/test_deviceguard_xpu.py": None,
     "dynamo/test_export_xpu.py": None,
     "dynamo/test_logging_xpu.py": None,
     "dynamo/test_regional_inductor_xpu.py": None,
-    "dynamo/test_streams_xpu.py": None,
-    "dynamo/test_wrap_inductor_compiled_regions_xpu.py": None,
-    "export/test_export_opinfo_xpu.py": None,
     "profiler/test_cpp_thread_xpu.py": None,
     "profiler/test_profiler_use_cases.py": None,
     "profiler/test_profiler_xpu.py": (
@@ -55,16 +44,6 @@ skip_dict = {
         "test_qrelu_xpu",
         # CPU-only qnnpack backend, not applicable to XPU
         "test_qsoftmax_qnnpack_xpu",
-    ),
-    "quantization/core/test_quantized_tensor_xpu.py": (
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_qtensor_cuda_xpu",
-        "test_qtensor_masked_fill_cuda_xpu",
-        "test_qtensor_index_put_cuda_xpu",
-        "test_qtensor_index_select_cuda_xpu",
-        "test_per_channel_qtensor_creation_cuda_xpu",
-        "test_per_channel_to_device_xpu",
-        "test_per_tensor_to_device_xpu",
     ),
     "quantization/core/test_workflow_module_xpu.py": None,
     "quantization/core/test_workflow_ops_xpu.py": (
@@ -120,9 +99,8 @@ skip_dict = {
     "test_distributions_xpu.py": None,
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_fx_xpu.py": None,
     "test_linalg_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu",
         "test__dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu",
@@ -152,9 +130,8 @@ skip_dict = {
     ),
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::narrow_copy, aten::_histogramdd_bin_edges
+        # skipped due to #2309, unsupported ops: aten::narrow_copy
         "narrow_copy",
-        "histogramdd",
         "_jiterator_",
         # https://github.com/intel/torch-xpu-ops/issues/2285
         "_efficient_attention_forward",
@@ -171,7 +148,6 @@ skip_dict = {
         # crash
         "test_dtypes__refs_nn_functional_pdist_xpu",
         # not implemented
-        "histogramdd",
         "_efficient_attention_",
         # Exception: The supported dtypes for linalg.multi_dot on device type xpu are incorrect!
         "test_dtypes_linalg_multi_dot_xpu",
@@ -201,7 +177,6 @@ skip_dict = {
         "test_scaled_addmm_cudagraph",
     },
     "test_schema_check_xpu.py": None,
-    "test_sort_and_select_xpu.py": None,
     "test_sparse_csr_xpu.py": None,
     "test_sparse_xpu.py": (
         # BMG hang (>10 min) taking down the xdist worker
@@ -225,50 +200,11 @@ skip_dict = {
     ),
     "test_tensor_creation_ops_xpu.py": None,
     "test_torch_xpu.py": None,
-    "test_transformers_xpu.py": (
-        # https://github.com/intel/torch-xpu-ops/issues/3127
-        "test_math_backend_high_precision_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3133#issuecomment-4211942967
-        # https://github.com/intel/torch-xpu-ops/issues/3482
-        "test_fused_kernels_nested_broadcasting_kernel",
-        # https://github.com/intel/torch-xpu-ops/issues/3133
-        "test_scaled_dot_product_attention_fused_kernels_packed_type_nested_is_contiguous_False_xpu",
-        "test_fused_kernels_seq_len_1_inputs_fused_kernel1_xpu",
-        "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel1_xpu",
-        "test_fused_kernels_nested_broadcasting_query_dense_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3129
-        "test_fused_backwards_throws_determinism_warning_fused_kernel1_warn_only_True_xpu",
-        "test_invalid_fused_inputs_dim_3_kernel2_xpu",
-        "test_invalid_last_dim_stride_kernel2_xpu",
-        "test_mask_invalid_last_dim_stride_kernel1_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3128
-        "test_invalid_fused_inputs_invalid_dtype_kernel1_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3126
-        "test_nested_fails_on_padding_head_dim_xpu",
-        "test_fused_kernels_nested_broadcasting_requires_grad_failure_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3137
-        "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_12_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_256_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_False_use_autocast_True_d_model_12_xpu",
-        "test_transformerencoder_fastpath_enable_nested_tensor_True_use_autocast_True_d_model_256_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3136
-        "test_disable_fastpath_xpu",
-        "test_fused_sdp_priority_order_use_compile_False_xpu",
-        "test_fused_sdp_priority_order_use_compile_True_xpu",
-        # https://github.com/intel/torch-xpu-ops/issues/3132
-        "test_cudnn_attention_seqlen1_dropout_heuristic_xpu",
-        "test_scaled_dot_product_attention_fused_kernels_packed_accuracy_type_nested_fused_kernel0_xpu",
-        "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_True_xpu",
-        "test_fused_backwards_throws_determinism_warning_fused_kernel0_warn_only_False_xpu",
-        "test_fused_kernels_seq_len_1_inputs_fused_kernel0_xpu",
-        # Sporadic worker crash on BMG
-        # https://github.com/intel/torch-xpu-ops/issues/3326
-        "test_mem_eff_attention_large_seq_len_uniform_attention_xpu",
-    ),
-    "test_utils_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_aot_autograd_cache.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_cudagraphs.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
         # Worker crash on BMG; no dedicated tracking issue yet
         "test_torch_size_tensor_index_scalar_constant_dynamic_shapes",
@@ -279,6 +215,8 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/dynamo/test_package.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_recompiles.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_repros.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_streams.py": None,
+    f"{PYTORCH_TEST_DIR}/dynamo/test_wrap_inductor_compiled_regions.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_converter.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_cpp_serdes.py": (
         # Order-dependent, not XPU-specific: https://github.com/intel/torch-xpu-ops/issues/5816
@@ -290,6 +228,7 @@ skip_dict = {
         # Order-dependent, not XPU-specific: https://github.com/intel/torch-xpu-ops/issues/5816
         "(test_non_strict_export_distribution_validation and not xpu)",
     ),
+    f"{PYTORCH_TEST_DIR}/export/test_export_opinfo.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_strict.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_training_ir_to_run_decomp.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_hop.py": None,
@@ -323,13 +262,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_invoke_subgraph.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_with_effects.py": None,
     f"{PYTORCH_TEST_DIR}/lazy/test_reuse_ir.py": None,
-    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": (
-        # CPU-only reference tests. Upstream only exercises the tight
-        # rtol=2e-5/atol=5e-6 tolerance when torch.cuda.is_tf32_supported() is
-        # False, so PyTorch CI (CUDA runners) never hits it.
-        "test_conv3d_vs_scipy_mode_same_cpu_float32",
-        "test_conv3d_vs_scipy_mode_valid_cpu_float32",
-    ),
+    f"{PYTORCH_TEST_DIR}/nn/test_convolution.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_dropout.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_embedding.py": None,
     f"{PYTORCH_TEST_DIR}/nn/test_init.py": None,
@@ -400,6 +333,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_flop_counter.py": None,
     f"{PYTORCH_TEST_DIR}/test_foreach.py": None,
     f"{PYTORCH_TEST_DIR}/test_functional_autograd_benchmark.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx.py": None,
     f"{PYTORCH_TEST_DIR}/test_gpu_trace.py": None,
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
@@ -429,10 +363,13 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_segment_reductions.py": None,
     f"{PYTORCH_TEST_DIR}/test_serialization.py": None,
     f"{PYTORCH_TEST_DIR}/test_shape_ops.py": None,
+    f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
+    f"{PYTORCH_TEST_DIR}/test_transformers.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
+    f"{PYTORCH_TEST_DIR}/test_utils.py": None,
     f"{PYTORCH_TEST_DIR}/test_view_ops.py": None,
     f"{PYTORCH_TEST_DIR}/torch_np/test_basic.py": None,
 }
