@@ -279,11 +279,11 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
    **For CI DISABLED issues** (upstream `pytorch/pytorch` `DISABLED`
    tests), you **MUST** find the PR that caused the failure and record
    it in `## Root Cause` (even on `NEEDS_HUMAN`, `SKIPPED`, or when
-   reviewing a fix PR — do not confuse a fix PR with the PR that broke
-   the test). Check recent git history for the test/OpInfo, failing
-   source, and pin files (`third_party/xpu.txt`, `triton*.txt`); resolve
-   the commit to its PR number (`git show -s`), backtick upstream PRs
-   (`` `pytorch/pytorch#197199` ``), or write `unknown` with what was
+   reviewing a fix PR). Check recent git history for the test/OpInfo,
+   failing source, and pin files (`third_party/xpu.txt`, `triton*.txt`);
+   resolve the commit to its PR number (`git show -s`), wrap upstream
+   PRs in backticks (`` `pytorch/pytorch#197199` `` — never bare, URL,
+   or link, to avoid backlinks), or write `unknown` with what was
    checked. If the PR broke XPU by putting CUDA-only code/expectations
    into an all-GPU test (or enabling a CUDA-only test on XPU), flag it
    as a **revert candidate** so maintainers can revert it promptly.
@@ -406,8 +406,8 @@ Before emitting output, confirm all six:
    that leaks into `fix_strategy` becomes wasted Stage 4 (`implement.md`)
    work.
 6. **Guilty PR recorded (CI DISABLED issues)** — `## Root Cause` has
-   `- **Guilty PR:**` with the PR that caused the failure (upstream
-   backticked, distinct from any fix PR; flag if revert candidate), or
+   `- **Guilty PR:**` with the PR that caused the failure (upstream PR
+   in backticks to avoid backlinks; flag if revert candidate), or
    `unknown` naming what was checked.
 
 If any check fails, revise before emitting.
