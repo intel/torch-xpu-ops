@@ -7,6 +7,9 @@ is a judgement.
 {
   "run": {
     "run_id": 12345678,
+    // `linux` or `windows`: one run of the collector reads one platform's UT
+    // jobs. The filing step derives the skip label and title prefix from it.
+    "platform": "linux",
     "created_at": "2026-08-30",
     // Of the case set. Copy it into drafts.json: the filing step refuses
     // drafts written against a different night's failures.
