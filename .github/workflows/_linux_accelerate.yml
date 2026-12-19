@@ -48,7 +48,7 @@ concurrency:
 
 defaults:
   run:
-    shell: bash {0}
+    shell: bash -xe {0}
 env:
   GH_TOKEN: ${{ github.token }}
   # Hub kernel loads in the example scripts hit the per-IP anonymous API rate limit (429).
