@@ -1586,8 +1586,20 @@ void spatial_softmax_forward(
   auto outer_size = input.numel() / (inner_size * dim_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
-  constexpr int INNER_LOOP = max_vec_size * 2;
+  // Unify Half and Float forward launch configs so Half->Half, Half->Float,
+  // and Float->Float share the exact same reduction tree (required by both
+  // test_softmax and test_softmax_half_to_float_matches_half with atol=rtol=0).
+  // Cap per-lane vector width at float4_size / sizeof(accscalar_t) (4 elements,
+  // <=16B/lane to fit a single LSC vector message) while keeping INNER_LOOP=16
+  // elements/WI so the fast path preserves the smaller subgroup count.
+  constexpr bool is_half_or_float =
+      std::is_same_v<inscalar_t, at::Half> || std::is_same_v<inscalar_t, float>;
+  constexpr int max_vec_size = is_half_or_float
+      ? (float4_size / sizeof(accscalar_t))
+      : (float4_size / sizeof(inscalar_t));
+  constexpr int INNER_LOOP = is_half_or_float
+      ? (float4_size / sizeof(at::Half) * 2)
+      : (max_vec_size * 2);
 
   // decide vec_size: max_vec_size or 1
   using vec_t = at::native::memory::aligned_vector<inscalar_t, max_vec_size>;
@@ -1763,7 +1775,10 @@ void spatial_softmax_backward(
   auto outer_size = output.numel() / (dim_size * inner_size);
 
   constexpr int float4_size = sizeof(float) * 4;
-  constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
+  // Size the config by the wider dtype so half_to_float backward reduces in
+  // the same order as the float path and gives bitwise-identical results.
+  constexpr int max_vec_size =
+      float4_size / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr int INNER_LOOP = max_vec_size;
 
   // decide vec_size: max_vec_size or 1
