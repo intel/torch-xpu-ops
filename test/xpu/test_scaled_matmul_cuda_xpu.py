@@ -10,6 +10,13 @@
 
 import unittest
 
+from torch.testing._internal import common_cuda
+
+# Evaluated by upstream decorators at import time; under XPUPatchForImport it
+# indexes torch.xpu.get_device_capability(), which returns a dict (KeyError: 0).
+# cuBLASLt MNK4 is CUDA-only, so it is always False on XPU.
+common_cuda.PLATFORM_SUPPORTS_CUBLASLT_MNK4 = False
+
 import torch
 from torch.nn.functional import ScalingType
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
@@ -41,7 +48,8 @@ with XPUPatchForImport(False):
         scaled_mm_wrap,
         tensor_to_scale,
         tensor_to_scale_block,
-        TestFP8Matmul,
+        TestFP8MatmulCudaOnly,
+        TestFP8MatmulDevice,
         to_fp8_saturated,
     )
 
@@ -65,7 +73,7 @@ def _xpu_test_float8_scale_fast_accum(self, device) -> None:
     self.assertEqual(out_fp8, out_fp8_s)
 
 
-TestFP8Matmul.test_float8_scale_fast_accum = _xpu_test_float8_scale_fast_accum
+TestFP8MatmulDevice.test_float8_scale_fast_accum = _xpu_test_float8_scale_fast_accum
 
 
 def _xpu_test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) -> None:
@@ -94,20 +102,20 @@ def _xpu_test_float8_rowwise_scaling_sanity(self, device, use_fast_accum: bool) 
     )
 
 
-TestFP8Matmul.test_float8_rowwise_scaling_sanity = parametrize(
+TestFP8MatmulDevice.test_float8_rowwise_scaling_sanity = parametrize(
     "use_fast_accum", [True, False]
 )(_xpu_test_float8_rowwise_scaling_sanity)
 
 
 # XPU supports row-wise fp32 output with bias, so skip the upstream error expectation.
-TestFP8Matmul.test_scaled_mm_row_wise_fp32_out_with_bias_errors = skipIfXpu(
+TestFP8MatmulCudaOnly.test_scaled_mm_row_wise_fp32_out_with_bias_errors = skipIfXpu(
     msg="XPU supports row-wise fp32 output with bias"
-)(TestFP8Matmul.test_scaled_mm_row_wise_fp32_out_with_bias_errors)
+)(TestFP8MatmulCudaOnly.test_scaled_mm_row_wise_fp32_out_with_bias_errors)
 
 # Upstream @skipXPU (pytorch #181726) is a no-op under XPUPatchForImport (_skipXPU); re-apply it.
-TestFP8Matmul.test_passed_swizzle_arrays = skipIfXpu(
+TestFP8MatmulCudaOnly.test_passed_swizzle_arrays = skipIfXpu(
     msg="XPU MX scales are unswizzled; omitted swizzle means NO_SWIZZLE"
-)(TestFP8Matmul.test_passed_swizzle_arrays)
+)(TestFP8MatmulCudaOnly.test_passed_swizzle_arrays)
 
 
 @onlyXPU
@@ -161,7 +169,7 @@ def _xpu_test_scaled_mm_row_wise_fp32_out_with_bias(self, wrap_v2, device):
     )
 
 
-TestFP8Matmul.test_scaled_mm_row_wise_fp32_out_with_bias = (
+TestFP8MatmulDevice.test_scaled_mm_row_wise_fp32_out_with_bias = (
     _xpu_test_scaled_mm_row_wise_fp32_out_with_bias
 )
 
@@ -227,7 +235,7 @@ def _xpu_test_scaled_mm_deepseek_error_messages(
         )
 
 
-TestFP8Matmul.test_scaled_mm_deepseek_error_messages = (
+TestFP8MatmulCudaOnly.test_scaled_mm_deepseek_error_messages = (
     _xpu_test_scaled_mm_deepseek_error_messages
 )
 
@@ -307,19 +315,21 @@ def _xpu_test_scaled_mm_vs_emulated(self, base_dtype, x_cm, y_cm, device):
     torch.testing.assert_close(out_scaled_mm, out_emulated, atol=atol, rtol=rtol)
 
 
-TestFP8Matmul.test_scaled_mm_vs_emulated = _xpu_test_scaled_mm_vs_emulated
+TestFP8MatmulDevice.test_scaled_mm_vs_emulated = _xpu_test_scaled_mm_vs_emulated
 
 # Those tests are correctly marked as `@onlyCUDA` in upstream.
-TestFP8Matmul.test_mxfp8_tn_only_on_rocm = onlyCUDA(
-    TestFP8Matmul.test_mxfp8_tn_only_on_rocm
+TestFP8MatmulCudaOnly.test_mxfp8_tn_only_on_rocm = onlyCUDA(
+    TestFP8MatmulCudaOnly.test_mxfp8_tn_only_on_rocm
 )
-TestFP8Matmul.test_rowwise_tn_only_on_rocm = onlyCUDA(
-    TestFP8Matmul.test_rowwise_tn_only_on_rocm
+TestFP8MatmulCudaOnly.test_rowwise_tn_only_on_rocm = onlyCUDA(
+    TestFP8MatmulCudaOnly.test_rowwise_tn_only_on_rocm
 )
 
 
-instantiate_device_type_tests(TestFP8Matmul, globals(), only_for="xpu", allow_xpu=True)
-
+instantiate_device_type_tests(
+    TestFP8MatmulDevice, globals(), only_for="xpu", allow_xpu=True
+)
+del TestFP8MatmulCudaOnly
 
 if __name__ == "__main__":
     run_tests()
