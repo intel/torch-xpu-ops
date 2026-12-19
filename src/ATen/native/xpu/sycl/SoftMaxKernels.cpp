@@ -8,6 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/NumericUtils.h>
@@ -15,15 +16,27 @@
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
-#include <ATen/ops/empty_like.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#include <ATen/NativeFunctions.h>
+#else
 #include <ATen/ops/_softmax_backward_data.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/empty_like_native.h>
 #include <ATen/ops/softmax.h>
+#endif
 
 #include <ATen/native/xpu/sycl/SoftMaxKernels.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 
 namespace at {
 namespace native {
@@ -2247,6 +2260,908 @@ void host_softmax_backward(
   // return gI;
 }
 
+namespace log_softmax_bwd_opt {
+
+// Fixed subgroup size 32 maximizes per-subgroup row coverage for single-pass
+// register-cached kernels and matches the single-subgroup SLM (Shared Local
+// Memory) reduction width (up to 32 subgroups per work-group).
+constexpr int kSubgroupSize = 32;
+constexpr int kVecBytes = 16;
+constexpr int kCacheLineBytes = 64;
+
+// Work-group caps chosen to balance register-file occupancy and SLM reduction
+// overhead: 128 work-items (4 subgroups) for 1-subgroup-per-row and small
+// 1-pass rows, 256 work-items (8 subgroups) for medium 1-pass rows and
+// multi-work-group split passes.
+constexpr int64_t kSg1PassMaxWgSize = 128;
+constexpr int64_t kWg1PassSmallWgSize = 128;
+constexpr int64_t kWg1PassLargeWgSize = 256;
+constexpr int kSplitWorkGroupsPerRow = 4;
+constexpr int64_t kSplitMaxWgSize = 256;
+
+// Last-level cache (LLC) residency budget fractions for Pass-1 grad_output:
+//   - Row-2-pass caps active work-groups once per-Xe-core rows exceed 1/4 LLC.
+//   - Multi-WG chunked split activates when 1 row per Xe-core exceeds 3/4 LLC,
+//     sizing each chunk to at most 1/2 LLC so Pass-1 grad_output stays warm
+//     while leaving headroom for Pass-2 output reads and grad_input writes.
+constexpr int64_t kLlcCapTriggerDiv = 4;
+constexpr int64_t kLlcRowBudgetNum = 3;
+constexpr int64_t kLlcRowBudgetDen = 4;
+constexpr int64_t kLlcChunkBudgetDiv = 2;
+
+inline bool device_supports_subgroup_size(int sg_size) {
+  const auto& supported =
+      at::xpu::getCurrentDeviceProperties()->sub_group_sizes;
+  return std::find(
+             supported.begin(),
+             supported.end(),
+             static_cast<size_t>(sg_size)) != supported.end();
+}
+
+template <typename T>
+inline T* local_scratch_ptr() {
+  auto* raw = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto* local = sycl::address_space_cast<
+                    sycl::access::address_space::local_space,
+                    sycl::access::decorated::no>(raw)
+                    .get();
+  return reinterpret_cast<T*>(local);
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline inscalar_t log_softmax_backward_element(
+    outscalar_t grad_val,
+    outscalar_t out_val,
+    accscalar_t row_sum) {
+  return static_cast<inscalar_t>(
+      static_cast<accscalar_t>(grad_val) -
+      std::exp(static_cast<accscalar_t>(out_val)) * row_sum);
+}
+
+template <typename outscalar_t, typename accscalar_t, int kVec>
+inline accscalar_t sum_vector(
+    const memory::aligned_vector<outscalar_t, kVec>& vec) {
+  accscalar_t sum = accscalar_t(0);
+#pragma unroll
+  for (int k = 0; k < kVec; ++k) {
+    sum += static_cast<accscalar_t>(vec[k]);
+  }
+  return sum;
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+inline void store_eval_vector(
+    inscalar_t* RESTRICT grad_in_base,
+    int64_t vec_idx,
+    const memory::aligned_vector<outscalar_t, kVec>& grad_out_vec,
+    const memory::aligned_vector<outscalar_t, kVec>& out_vec,
+    accscalar_t row_sum) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  in_vec_t result_vec;
+#pragma unroll
+  for (int k = 0; k < kVec; ++k) {
+    result_vec[k] =
+        log_softmax_backward_element<inscalar_t, outscalar_t, accscalar_t>(
+            grad_out_vec[k], out_vec[k], row_sum);
+  }
+  constexpr uintptr_t store_align_mask = sizeof(in_vec_t) - 1;
+  if constexpr (sizeof(inscalar_t) == sizeof(outscalar_t)) {
+    in_vec_t* RESTRICT grad_in_vecs = reinterpret_cast<in_vec_t*>(grad_in_base);
+    grad_in_vecs[vec_idx] = result_vec;
+  } else if (
+      (reinterpret_cast<uintptr_t>(grad_in_base) & store_align_mask) == 0u) {
+    in_vec_t* RESTRICT grad_in_vecs = reinterpret_cast<in_vec_t*>(grad_in_base);
+    grad_in_vecs[vec_idx] = result_vec;
+  } else {
+    inscalar_t* RESTRICT dst = grad_in_base + vec_idx * kVec;
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      dst[k] = result_vec[k];
+    }
+  }
+}
+
+template <typename inscalar_t, typename outscalar_t, int kVec>
+inline bool is_row_vectorizable(
+    const outscalar_t* grad_out_row,
+    const outscalar_t* out_row,
+    const inscalar_t* grad_in_row,
+    uint32_t dim_u32) {
+  constexpr uintptr_t out_align_mask = kVecBytes - 1;
+  constexpr uintptr_t in_align_mask =
+      sizeof(memory::aligned_vector<inscalar_t, kVec>) - 1;
+  return ((reinterpret_cast<uintptr_t>(grad_out_row) & out_align_mask) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(out_row) & out_align_mask) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(grad_in_row) & in_align_mask) == 0u) &&
+      ((dim_u32 % static_cast<uint32_t>(kVec)) == 0u);
+}
+
+template <typename SG, typename Group, typename accscalar_t>
+inline accscalar_t wg_reduce_sum_slm(
+    const SG& sg,
+    const Group& wg,
+    accscalar_t local_sum,
+    accscalar_t* slm_sum,
+    uint32_t num_sgs) {
+  const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
+  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
+  const accscalar_t sg_sum =
+      sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
+  if (sg_lid == 0u) {
+    slm_sum[sg_id] = sg_sum;
+  }
+  sycl::group_barrier(wg);
+  const accscalar_t sg_partial =
+      (sg_lid < num_sgs) ? slm_sum[sg_lid] : accscalar_t(0);
+  return sycl::reduce_over_group(sg, sg_partial, sycl::plus<accscalar_t>());
+}
+
+template <typename inscalar_t, typename outscalar_t>
+inline int64_t compute_pass2_peel(
+    const outscalar_t* grad_out_row,
+    const outscalar_t* out_row,
+    const inscalar_t* grad_in_row,
+    int64_t dim_size) {
+  constexpr bool same_elem_size = (sizeof(inscalar_t) == sizeof(outscalar_t));
+  const uintptr_t addr_go = reinterpret_cast<uintptr_t>(grad_out_row);
+  const uintptr_t addr_out = reinterpret_cast<uintptr_t>(out_row);
+  const uintptr_t addr_gi = reinterpret_cast<uintptr_t>(grad_in_row);
+  if ((addr_go % sizeof(outscalar_t) != 0) ||
+      (addr_out % sizeof(outscalar_t) != 0) ||
+      (addr_gi % sizeof(inscalar_t) != 0)) {
+    return dim_size;
+  }
+  // Prefer peeling to a 64B cache-line boundary so body vector stores write
+  // complete cache lines without read-for-ownership merge traffic.
+  constexpr uint32_t line_mask = kCacheLineBytes - 1;
+  if (((addr_go & line_mask) == (addr_out & line_mask)) &&
+      (!same_elem_size || ((addr_go & line_mask) == (addr_gi & line_mask)))) {
+    const int64_t peel = static_cast<int64_t>(
+        ((kCacheLineBytes - static_cast<uint32_t>(addr_go & line_mask)) &
+         line_mask) /
+        sizeof(outscalar_t));
+    return peel < dim_size ? peel : dim_size;
+  }
+  constexpr uint32_t vec_mask = kVecBytes - 1;
+  if (((addr_go & vec_mask) == (addr_out & vec_mask)) &&
+      (!same_elem_size || ((addr_go & vec_mask) == (addr_gi & vec_mask)))) {
+    const int64_t peel = static_cast<int64_t>(
+        ((kVecBytes - static_cast<uint32_t>(addr_go & vec_mask)) & vec_mask) /
+        sizeof(outscalar_t));
+    return peel < dim_size ? peel : dim_size;
+  }
+  return dim_size;
+}
+
+template <typename outscalar_t, typename accscalar_t, int kVec>
+inline accscalar_t reduce_row_grad_sum_strided(
+    const outscalar_t* RESTRICT grad_out_row,
+    int64_t dim_size,
+    int64_t start_idx,
+    int64_t stride) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  accscalar_t sum = accscalar_t(0);
+  const uintptr_t addr_go = reinterpret_cast<uintptr_t>(grad_out_row);
+  if ((addr_go % sizeof(outscalar_t)) != 0u) {
+    for (int64_t idx = start_idx; idx < dim_size; idx += stride) {
+      sum += static_cast<accscalar_t>(grad_out_row[idx]);
+    }
+    return sum;
+  }
+
+  constexpr uint32_t vec_mask = kVecBytes - 1;
+  const int64_t head_raw = static_cast<int64_t>(
+      ((kVecBytes - static_cast<uint32_t>(addr_go & vec_mask)) & vec_mask) /
+      sizeof(outscalar_t));
+  const int64_t head = head_raw < dim_size ? head_raw : dim_size;
+  const int64_t body_vecs = (dim_size - head) / kVec;
+  const int64_t tail_start = head + body_vecs * kVec;
+
+  for (int64_t idx = start_idx; idx < head; idx += stride) {
+    sum += static_cast<accscalar_t>(grad_out_row[idx]);
+  }
+  const out_vec_t* RESTRICT vec_go =
+      reinterpret_cast<const out_vec_t*>(grad_out_row + head);
+  int64_t vec_idx = start_idx;
+  for (; vec_idx + 3 * stride < body_vecs; vec_idx += 4 * stride) {
+    const out_vec_t v0 = vec_go[vec_idx];
+    const out_vec_t v1 = vec_go[vec_idx + stride];
+    const out_vec_t v2 = vec_go[vec_idx + 2 * stride];
+    const out_vec_t v3 = vec_go[vec_idx + 3 * stride];
+    sum += sum_vector<outscalar_t, accscalar_t, kVec>(v0);
+    sum += sum_vector<outscalar_t, accscalar_t, kVec>(v1);
+    sum += sum_vector<outscalar_t, accscalar_t, kVec>(v2);
+    sum += sum_vector<outscalar_t, accscalar_t, kVec>(v3);
+  }
+  for (; vec_idx < body_vecs; vec_idx += stride) {
+    sum += sum_vector<outscalar_t, accscalar_t, kVec>(vec_go[vec_idx]);
+  }
+  for (int64_t idx = tail_start + start_idx; idx < dim_size; idx += stride) {
+    sum += static_cast<accscalar_t>(grad_out_row[idx]);
+  }
+  return sum;
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+inline void write_row_grad_input_strided(
+    inscalar_t* RESTRICT grad_in_row,
+    const outscalar_t* RESTRICT out_row,
+    const outscalar_t* RESTRICT grad_out_row,
+    int64_t dim_size,
+    int64_t start_idx,
+    int64_t stride,
+    accscalar_t row_sum) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  const int64_t peel = compute_pass2_peel<inscalar_t, outscalar_t>(
+      grad_out_row, out_row, grad_in_row, dim_size);
+  const int64_t body_vecs = (dim_size - peel) / kVec;
+  const int64_t tail_start = peel + body_vecs * kVec;
+
+  for (int64_t idx = start_idx; idx < peel; idx += stride) {
+    grad_in_row[idx] =
+        log_softmax_backward_element<inscalar_t, outscalar_t, accscalar_t>(
+            grad_out_row[idx], out_row[idx], row_sum);
+  }
+  const out_vec_t* RESTRICT vec_go =
+      reinterpret_cast<const out_vec_t*>(grad_out_row + peel);
+  const out_vec_t* RESTRICT vec_out =
+      reinterpret_cast<const out_vec_t*>(out_row + peel);
+  inscalar_t* RESTRICT gi_body = grad_in_row + peel;
+  int64_t vec_idx = start_idx;
+  for (; vec_idx + 3 * stride < body_vecs; vec_idx += 4 * stride) {
+    const out_vec_t vgo0 = vec_go[vec_idx];
+    const out_vec_t vout0 = vec_out[vec_idx];
+    const out_vec_t vgo1 = vec_go[vec_idx + stride];
+    const out_vec_t vout1 = vec_out[vec_idx + stride];
+    const out_vec_t vgo2 = vec_go[vec_idx + 2 * stride];
+    const out_vec_t vout2 = vec_out[vec_idx + 2 * stride];
+    const out_vec_t vgo3 = vec_go[vec_idx + 3 * stride];
+    const out_vec_t vout3 = vec_out[vec_idx + 3 * stride];
+    store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_body, vec_idx, vgo0, vout0, row_sum);
+    store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_body, vec_idx + stride, vgo1, vout1, row_sum);
+    store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_body, vec_idx + 2 * stride, vgo2, vout2, row_sum);
+    store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_body, vec_idx + 3 * stride, vgo3, vout3, row_sum);
+  }
+  for (; vec_idx < body_vecs; vec_idx += stride) {
+    store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_body, vec_idx, vec_go[vec_idx], vec_out[vec_idx], row_sum);
+  }
+  for (int64_t idx = tail_start + start_idx; idx < dim_size; idx += stride) {
+    grad_in_row[idx] =
+        log_softmax_backward_element<inscalar_t, outscalar_t, accscalar_t>(
+            grad_out_row[idx], out_row[idx], row_sum);
+  }
+}
+
+// One subgroup per row, register-cached single pass (no SLM or work-group
+// barrier).
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecs>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_sg_1pass_kernel(
+    inscalar_t* RESTRICT grad_input,
+    const outscalar_t* RESTRICT output,
+    const outscalar_t* RESTRICT grad_output,
+    int64_t dim_size,
+    int64_t outer_size,
+    int rows_per_wg) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  constexpr int max_scalars = kMaxVecs * kVec;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
+  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
+  const int64_t row =
+      static_cast<int64_t>(item.get_group(0)) * rows_per_wg + sg_id;
+  if (row >= outer_size) {
+    return;
+  }
+
+  const int64_t row_off = row * dim_size;
+  const outscalar_t* RESTRICT go_row = grad_output + row_off;
+  const outscalar_t* RESTRICT out_row = output + row_off;
+  inscalar_t* RESTRICT gi_row = grad_input + row_off;
+  const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
+
+  if (is_row_vectorizable<inscalar_t, outscalar_t, kVec>(
+          go_row, out_row, gi_row, dim_u32)) {
+    const out_vec_t* RESTRICT vec_go =
+        reinterpret_cast<const out_vec_t*>(go_row);
+    const out_vec_t* RESTRICT vec_out =
+        reinterpret_cast<const out_vec_t*>(out_row);
+    const uint32_t num_vecs = dim_u32 / static_cast<uint32_t>(kVec);
+    out_vec_t cached_go[kMaxVecs];
+    out_vec_t cached_out[kMaxVecs];
+    accscalar_t local_sum = accscalar_t(0);
+#pragma unroll
+    for (int u = 0; u < kMaxVecs; ++u) {
+      const uint32_t vec_idx =
+          static_cast<uint32_t>(u * kSubgroupSize) + sg_lid;
+      if (vec_idx < num_vecs) {
+        cached_go[u] = vec_go[vec_idx];
+        cached_out[u] = vec_out[vec_idx];
+        local_sum += sum_vector<outscalar_t, accscalar_t, kVec>(cached_go[u]);
+      }
+    }
+    const accscalar_t row_sum =
+        sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
+#pragma unroll
+    for (int u = 0; u < kMaxVecs; ++u) {
+      const uint32_t vec_idx =
+          static_cast<uint32_t>(u * kSubgroupSize) + sg_lid;
+      if (vec_idx < num_vecs) {
+        store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+            gi_row, vec_idx, cached_go[u], cached_out[u], row_sum);
+      }
+    }
+  } else {
+    outscalar_t cached_go[max_scalars];
+    outscalar_t cached_out[max_scalars];
+    accscalar_t local_sum = accscalar_t(0);
+#pragma unroll
+    for (int s = 0; s < max_scalars; ++s) {
+      const uint32_t idx = sg_lid + static_cast<uint32_t>(s * kSubgroupSize);
+      if (idx < dim_u32) {
+        cached_go[s] = go_row[idx];
+        cached_out[s] = out_row[idx];
+        local_sum += static_cast<accscalar_t>(cached_go[s]);
+      }
+    }
+    const accscalar_t row_sum =
+        sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
+#pragma unroll
+    for (int s = 0; s < max_scalars; ++s) {
+      const uint32_t idx = sg_lid + static_cast<uint32_t>(s * kSubgroupSize);
+      if (idx < dim_u32) {
+        gi_row[idx] =
+            log_softmax_backward_element<inscalar_t, outscalar_t, accscalar_t>(
+                cached_go[s], cached_out[s], row_sum);
+      }
+    }
+  }
+}
+
+// One work-group per row, register-cached single pass with one SLM reduction
+// barrier.
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_wg_1pass_kernel(
+    inscalar_t* RESTRICT grad_input,
+    const outscalar_t* RESTRICT output,
+    const outscalar_t* RESTRICT grad_output,
+    int64_t dim_size) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+  const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
+  const uint32_t num_sgs = wg_size / static_cast<uint32_t>(kSubgroupSize);
+  accscalar_t* slm_sum = local_scratch_ptr<accscalar_t>();
+
+  const int64_t row = static_cast<int64_t>(item.get_group(0));
+  const int64_t row_off = row * dim_size;
+  const outscalar_t* RESTRICT go_row = grad_output + row_off;
+  const outscalar_t* RESTRICT out_row = output + row_off;
+  inscalar_t* RESTRICT gi_row = grad_input + row_off;
+  const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
+
+  if (is_row_vectorizable<inscalar_t, outscalar_t, kVec>(
+          go_row, out_row, gi_row, dim_u32)) {
+    const out_vec_t* RESTRICT vec_go =
+        reinterpret_cast<const out_vec_t*>(go_row);
+    const out_vec_t* RESTRICT vec_out =
+        reinterpret_cast<const out_vec_t*>(out_row);
+    const uint32_t num_vecs = dim_u32 / static_cast<uint32_t>(kVec);
+    out_vec_t cached_go{};
+    out_vec_t cached_out{};
+    accscalar_t local_sum = accscalar_t(0);
+    if (local_id < num_vecs) {
+      cached_go = vec_go[local_id];
+      cached_out = vec_out[local_id];
+      local_sum = sum_vector<outscalar_t, accscalar_t, kVec>(cached_go);
+    }
+    const accscalar_t row_sum =
+        wg_reduce_sum_slm(sg, item.get_group(), local_sum, slm_sum, num_sgs);
+    if (local_id < num_vecs) {
+      store_eval_vector<inscalar_t, outscalar_t, accscalar_t, kVec>(
+          gi_row, local_id, cached_go, cached_out, row_sum);
+    }
+  } else {
+    outscalar_t cached_go[kVec];
+    outscalar_t cached_out[kVec];
+    accscalar_t local_sum = accscalar_t(0);
+#pragma unroll
+    for (int s = 0; s < kVec; ++s) {
+      const uint32_t idx = local_id + static_cast<uint32_t>(s) * wg_size;
+      if (idx < dim_u32) {
+        cached_go[s] = go_row[idx];
+        cached_out[s] = out_row[idx];
+        local_sum += static_cast<accscalar_t>(cached_go[s]);
+      }
+    }
+    const accscalar_t row_sum =
+        wg_reduce_sum_slm(sg, item.get_group(), local_sum, slm_sum, num_sgs);
+#pragma unroll
+    for (int s = 0; s < kVec; ++s) {
+      const uint32_t idx = local_id + static_cast<uint32_t>(s) * wg_size;
+      if (idx < dim_u32) {
+        gi_row[idx] =
+            log_softmax_backward_element<inscalar_t, outscalar_t, accscalar_t>(
+                cached_go[s], cached_out[s], row_sum);
+      }
+    }
+  }
+}
+
+// Persistent LLC-capped work-group-per-row 2-pass kernel for medium/wide rows.
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_row_2pass_kernel(
+    inscalar_t* RESTRICT grad_input,
+    const outscalar_t* RESTRICT output,
+    const outscalar_t* RESTRICT grad_output,
+    int64_t dim_size,
+    int64_t outer_size) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
+  const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
+  const int64_t num_wgs = static_cast<int64_t>(item.get_group_range(0));
+
+  for (int64_t row = static_cast<int64_t>(item.get_group(0)); row < outer_size;
+       row += num_wgs) {
+    const int64_t row_off = row * dim_size;
+    const outscalar_t* RESTRICT go_row = grad_output + row_off;
+    const outscalar_t* RESTRICT out_row = output + row_off;
+    inscalar_t* RESTRICT gi_row = grad_input + row_off;
+
+    const accscalar_t local_sum =
+        reduce_row_grad_sum_strided<outscalar_t, accscalar_t, kVec>(
+            go_row, dim_size, local_id, wg_size);
+    const accscalar_t row_sum = sycl::reduce_over_group(
+        item.get_group(), local_sum, sycl::plus<accscalar_t>());
+
+    write_row_grad_input_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
+        gi_row, out_row, go_row, dim_size, local_id, wg_size, row_sum);
+  }
+}
+
+// Deadlock-free, atomic-free two-kernel split for ultra-wide rows whose
+// per-Xe-core working set exceeds LLC capacity. Host dispatches chunks of rows
+// fitting within 1/2 LLC so grad_output read in Pass 1 stays resident for
+// Pass 2 while kSplitWorkGroupsPerRow work-groups cooperate per row.
+template <typename outscalar_t, typename accscalar_t, int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_split_pass1_kernel(
+    const outscalar_t* RESTRICT grad_output,
+    accscalar_t* RESTRICT partials,
+    int64_t dim_size,
+    int64_t row_start) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
+  const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
+  const int64_t group_id = static_cast<int64_t>(item.get_group(0));
+  const int64_t local_row = group_id / kSplitWorkGroupsPerRow;
+  const int64_t split_id = group_id % kSplitWorkGroupsPerRow;
+  const int64_t row_off = (row_start + local_row) * dim_size;
+  const int64_t split_stride =
+      static_cast<int64_t>(kSplitWorkGroupsPerRow) * wg_size;
+
+  const accscalar_t local_sum =
+      reduce_row_grad_sum_strided<outscalar_t, accscalar_t, kVec>(
+          grad_output + row_off,
+          dim_size,
+          split_id * wg_size + local_id,
+          split_stride);
+  const accscalar_t wg_sum = sycl::reduce_over_group(
+      item.get_group(), local_sum, sycl::plus<accscalar_t>());
+  if (local_id == 0) {
+    partials[group_id] = wg_sum;
+  }
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_split_pass2_kernel(
+    inscalar_t* RESTRICT grad_input,
+    const outscalar_t* RESTRICT output,
+    const outscalar_t* RESTRICT grad_output,
+    const accscalar_t* RESTRICT partials,
+    int64_t dim_size,
+    int64_t row_start) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
+  const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
+  const int64_t group_id = static_cast<int64_t>(item.get_group(0));
+  const int64_t local_row = group_id / kSplitWorkGroupsPerRow;
+  const int64_t split_id = group_id % kSplitWorkGroupsPerRow;
+  const int64_t row_off = (row_start + local_row) * dim_size;
+  const int64_t split_stride =
+      static_cast<int64_t>(kSplitWorkGroupsPerRow) * wg_size;
+
+  accscalar_t row_sum = accscalar_t(0);
+  const accscalar_t* RESTRICT row_partials =
+      partials + local_row * kSplitWorkGroupsPerRow;
+#pragma unroll
+  for (int s = 0; s < kSplitWorkGroupsPerRow; ++s) {
+    row_sum += row_partials[s];
+  }
+  write_row_grad_input_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
+      grad_input + row_off,
+      output + row_off,
+      grad_output + row_off,
+      dim_size,
+      split_id * wg_size + local_id,
+      split_stride,
+      row_sum);
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool try_launch_chunked_split(
+    inscalar_t* gi_ptr,
+    const outscalar_t* out_ptr,
+    const outscalar_t* go_ptr,
+    const at::Tensor& grad_output,
+    int64_t outer_size,
+    int64_t dim_size,
+    int64_t num_xe_cores,
+    int64_t llc_bytes) {
+  constexpr int kVec = kVecBytes / sizeof(outscalar_t);
+  const int64_t row_bytes =
+      dim_size * static_cast<int64_t>(sizeof(outscalar_t));
+  const int64_t row_llc_budget =
+      (llc_bytes * kLlcRowBudgetNum) / kLlcRowBudgetDen;
+  if (llc_bytes <= 0 || row_bytes * num_xe_cores <= row_llc_budget ||
+      num_xe_cores < kSplitWorkGroupsPerRow) {
+    return false;
+  }
+
+  constexpr auto pass1_fn =
+      log_softmax_bwd_split_pass1_kernel<outscalar_t, accscalar_t, kVec>;
+  constexpr auto pass2_fn = log_softmax_bwd_split_pass2_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec>;
+  const int64_t max_wg = std::min<int64_t>(
+      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<pass1_fn>()),
+      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<pass2_fn>()));
+  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
+      static_cast<uint64_t>(std::min<int64_t>(kSplitMaxWgSize, max_wg))));
+  if (wg_size < kSubgroupSize) {
+    return false;
+  }
+
+  const int64_t chunk_llc_budget = llc_bytes / kLlcChunkBudgetDiv;
+  const int64_t max_rows_by_llc =
+      std::max<int64_t>(1, chunk_llc_budget / std::max<int64_t>(1, row_bytes));
+  const int64_t wgs_per_core = std::max<int64_t>(
+      1,
+      static_cast<int64_t>(at::xpu::getDeviceMaxWorkItemsPerXeCore()) /
+          wg_size);
+  const int64_t max_rows_by_cores = std::max<int64_t>(
+      1, (num_xe_cores * wgs_per_core) / kSplitWorkGroupsPerRow);
+  const int64_t chunk_rows =
+      std::min<int64_t>({outer_size, max_rows_by_llc, max_rows_by_cores});
+
+  const auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
+  at::Tensor partials = at::empty(
+      {chunk_rows * kSplitWorkGroupsPerRow},
+      grad_output.options().dtype(acc_dtype));
+  accscalar_t* partials_ptr = partials.mutable_data_ptr<accscalar_t>();
+  auto stream = getCurrentXPUStream();
+
+  for (int64_t row_start = 0; row_start < outer_size; row_start += chunk_rows) {
+    const int64_t rows = std::min<int64_t>(chunk_rows, outer_size - row_start);
+    const int64_t global_range = rows * kSplitWorkGroupsPerRow * wg_size;
+    sycl_kernel_submit<pass1_fn>(
+        global_range,
+        wg_size,
+        stream,
+        0,
+        go_ptr,
+        partials_ptr,
+        dim_size,
+        row_start);
+    sycl_kernel_submit<pass2_fn>(
+        global_range,
+        wg_size,
+        stream,
+        0,
+        gi_ptr,
+        out_ptr,
+        go_ptr,
+        partials_ptr,
+        dim_size,
+        row_start);
+  }
+  return true;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool try_launch_sg_1pass(
+    inscalar_t* gi_ptr,
+    const outscalar_t* out_ptr,
+    const outscalar_t* go_ptr,
+    int64_t outer_size,
+    int64_t dim_size) {
+  constexpr int kVec = kVecBytes / sizeof(outscalar_t);
+  constexpr int kSgMaxVecs = (sizeof(outscalar_t) == 2) ? 2 : 1;
+  constexpr int64_t kSgMaxDim =
+      static_cast<int64_t>(kSgMaxVecs) * kSubgroupSize * kVec;
+  if (dim_size > kSgMaxDim) {
+    return false;
+  }
+  constexpr auto sg_fn = log_softmax_bwd_sg_1pass_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec,
+      kSgMaxVecs>;
+  const int64_t max_wg =
+      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<sg_fn>());
+  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
+      static_cast<uint64_t>(std::min<int64_t>(kSg1PassMaxWgSize, max_wg))));
+  if (wg_size < kSubgroupSize) {
+    return false;
+  }
+  const int rows_per_wg = static_cast<int>(wg_size / kSubgroupSize);
+  const int64_t num_wgs = at::ceil_div<int64_t>(outer_size, rows_per_wg);
+  sycl_kernel_submit<sg_fn>(
+      num_wgs * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      gi_ptr,
+      out_ptr,
+      go_ptr,
+      dim_size,
+      outer_size,
+      rows_per_wg);
+  return true;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool try_launch_wg_1pass(
+    inscalar_t* gi_ptr,
+    const outscalar_t* out_ptr,
+    const outscalar_t* go_ptr,
+    int64_t outer_size,
+    int64_t dim_size,
+    int64_t dev_slm_bytes) {
+  constexpr int kVec = kVecBytes / sizeof(outscalar_t);
+  if (dim_size > kWg1PassLargeWgSize * kVec) {
+    return false;
+  }
+  constexpr auto wg_fn = log_softmax_bwd_wg_1pass_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec>;
+  const int64_t max_wg =
+      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<wg_fn>());
+  const int64_t desired_wg = (dim_size <= kWg1PassSmallWgSize * kVec)
+      ? kWg1PassSmallWgSize
+      : kWg1PassLargeWgSize;
+  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
+      static_cast<uint64_t>(std::min<int64_t>(desired_wg, max_wg))));
+  const int64_t slm_bytes =
+      (wg_size / kSubgroupSize) * static_cast<int64_t>(sizeof(accscalar_t));
+  if (wg_size < desired_wg || slm_bytes > dev_slm_bytes) {
+    return false;
+  }
+  sycl_kernel_submit<wg_fn>(
+      outer_size * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      static_cast<size_t>(slm_bytes),
+      gi_ptr,
+      out_ptr,
+      go_ptr,
+      dim_size);
+  return true;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline void dispatch_log_softmax_bwd(
+    at::Tensor& grad_input,
+    const at::Tensor& output,
+    const at::Tensor& grad_output,
+    int64_t outer_size,
+    int64_t dim_size) {
+  constexpr int kVec = kVecBytes / sizeof(outscalar_t);
+
+  inscalar_t* gi_ptr = grad_input.mutable_data_ptr<inscalar_t>();
+  const outscalar_t* out_ptr = output.const_data_ptr<outscalar_t>();
+  const outscalar_t* go_ptr = grad_output.const_data_ptr<outscalar_t>();
+
+  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
+  const int64_t num_xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
+  const int64_t llc_bytes =
+      static_cast<int64_t>(dev_prop->global_mem_cache_size);
+  const int64_t row_bytes =
+      dim_size * static_cast<int64_t>(sizeof(outscalar_t));
+  const bool has_sg32 = device_supports_subgroup_size(kSubgroupSize);
+  const int64_t dev_slm_bytes =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+
+  if (has_sg32 &&
+      try_launch_sg_1pass<inscalar_t, outscalar_t, accscalar_t>(
+          gi_ptr, out_ptr, go_ptr, outer_size, dim_size)) {
+    return;
+  }
+
+  if (has_sg32 &&
+      try_launch_wg_1pass<inscalar_t, outscalar_t, accscalar_t>(
+          gi_ptr, out_ptr, go_ptr, outer_size, dim_size, dev_slm_bytes)) {
+    return;
+  }
+
+  if (try_launch_chunked_split<inscalar_t, outscalar_t, accscalar_t>(
+          gi_ptr,
+          out_ptr,
+          go_ptr,
+          grad_output,
+          outer_size,
+          dim_size,
+          num_xe_cores,
+          llc_bytes)) {
+    return;
+  }
+
+  // Persistent LLC-capped 1-WG-per-row 2-pass kernel.
+  constexpr auto row_fn = log_softmax_bwd_row_2pass_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec>;
+  const int64_t max_wg =
+      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<row_fn>());
+  const int64_t local_size = std::max<int64_t>(
+      1, std::min<int64_t>(at::ceil_div<int64_t>(dim_size, kVec), max_wg));
+  int64_t num_wgs = outer_size;
+  if (llc_bytes > 0 &&
+      row_bytes * num_xe_cores > llc_bytes / kLlcCapTriggerDiv) {
+    const int64_t row_llc_budget =
+        (llc_bytes * kLlcRowBudgetNum) / kLlcRowBudgetDen;
+    const int64_t llc_wgs =
+        std::max<int64_t>(1, row_llc_budget / std::max<int64_t>(1, row_bytes));
+    num_wgs = std::min<int64_t>({outer_size, num_xe_cores, llc_wgs});
+  }
+  sycl_kernel_submit<row_fn>(
+      num_wgs * local_size,
+      local_size,
+      getCurrentXPUStream(),
+      0,
+      gi_ptr,
+      out_ptr,
+      go_ptr,
+      dim_size,
+      outer_size);
+}
+
+inline bool try_log_softmax_backward(
+    const Tensor& grad_output,
+    const Tensor& output,
+    int64_t dim_,
+    bool half_to_float,
+    const Tensor& grad_input) {
+  const int64_t ndim_check = grad_output.dim() == 0 ? 1 : grad_output.dim();
+  const int64_t dim = at::maybe_wrap_dim(dim_, ndim_check);
+  TORCH_CHECK(
+      dim >= 0 && dim < ndim_check,
+      "dim must be non-negative and less than input dimensions");
+  if (output.numel() == 0) {
+    return true;
+  }
+  // Standalone precondition guard (enforced by _log_softmax_backward_kernel
+  // via temporary buffer staging before calling here).
+  if (!at::native::canUse32BitIndexMath(grad_output) ||
+      !at::native::canUse32BitIndexMath(output) ||
+      !at::native::canUse32BitIndexMath(grad_input) ||
+      !grad_input.is_contiguous() || grad_input.is_alias_of(grad_output) ||
+      grad_input.is_alias_of(output)) {
+    return false;
+  }
+  const auto input_dtype = grad_input.scalar_type();
+  if (input_dtype != at::ScalarType::Float &&
+      input_dtype != at::ScalarType::BFloat16 &&
+      input_dtype != at::ScalarType::Half) {
+    return false;
+  }
+  if (half_to_float && input_dtype != at::ScalarType::Half) {
+    return false;
+  }
+  if (grad_output.dim() > 0) {
+    int64_t inner_size = 1;
+    for (int64_t i = dim + 1; i < grad_output.dim(); ++i) {
+      inner_size *= grad_output.size(i);
+    }
+    if (inner_size > 1) {
+      return false;
+    }
+  }
+
+  at::Tensor grad =
+      grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+  at::Tensor out = output.is_contiguous() ? output : output.contiguous();
+  if (grad.dim() == 0) {
+    grad = grad.view(1);
+  }
+  if (out.dim() == 0) {
+    out = out.view(1);
+  }
+
+  int64_t outer_size = 1;
+  for (int64_t i = 0; i < dim; ++i) {
+    outer_size *= grad.size(i);
+  }
+  const int64_t dim_size = grad.size(dim);
+  at::Tensor gi = grad_input;
+
+  switch (input_dtype) {
+    case at::ScalarType::Float: {
+      using accscalar_t = at::acc_type_device<float, kXPU>;
+      dispatch_log_softmax_bwd<float, float, accscalar_t>(
+          gi, out, grad, outer_size, dim_size);
+      return true;
+    }
+    case at::ScalarType::BFloat16: {
+      using accscalar_t = at::acc_type_device<at::BFloat16, kXPU>;
+      dispatch_log_softmax_bwd<at::BFloat16, at::BFloat16, accscalar_t>(
+          gi, out, grad, outer_size, dim_size);
+      return true;
+    }
+    case at::ScalarType::Half: {
+      using accscalar_t = at::acc_type_device<at::Half, kXPU>;
+      if (!half_to_float) {
+        dispatch_log_softmax_bwd<at::Half, at::Half, accscalar_t>(
+            gi, out, grad, outer_size, dim_size);
+      } else {
+        dispatch_log_softmax_bwd<at::Half, accscalar_t, accscalar_t>(
+            gi, out, grad, outer_size, dim_size);
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+} // namespace log_softmax_bwd_opt
+
 void _softmax_kernel(
     const Tensor& input,
     const int64_t dim,
@@ -2279,6 +3194,17 @@ void _log_softmax_backward_kernel(
     int64_t dim,
     bool half_to_float,
     const Tensor& grad_input) {
+  if (!grad_input.is_contiguous() || grad_input.is_alias_of(grad) ||
+      grad_input.is_alias_of(output)) {
+    Tensor tmp = at::empty_like(grad_input, MemoryFormat::Contiguous);
+    _log_softmax_backward_kernel(grad, output, dim, half_to_float, tmp);
+    grad_input.copy_(tmp);
+    return;
+  }
+  if (log_softmax_bwd_opt::try_log_softmax_backward(
+          grad, output, dim, half_to_float, grad_input)) {
+    return;
+  }
   host_softmax_backward<true>(
       grad.contiguous(), output.contiguous(), dim, half_to_float, grad_input);
 }
