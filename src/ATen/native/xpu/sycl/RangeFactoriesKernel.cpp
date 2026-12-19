@@ -253,12 +253,17 @@ Tensor& linspace_kernel(
   } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
         kHalf, kBFloat16, r.scalar_type(), "linspace_xpu", [&]() {
+          // Rounding the step to half or bfloat16 before multiplying it by
+          // the index compounds that rounding across the range, so keep the
+          // step in the opmath type. Matches the CPU and CUDA kernels.
+          using step_t = at::opmath_type<scalar_t>;
           scalar_t scalar_start = start.to<scalar_t>();
           scalar_t scalar_end = end.to<scalar_t>();
-          scalar_t step =
-              (scalar_end - scalar_start) / static_cast<scalar_t>(steps - 1);
+          step_t step = (static_cast<step_t>(scalar_end) -
+                         static_cast<step_t>(scalar_start)) /
+              static_cast<step_t>(steps - 1);
           const int64_t halfway = steps / 2;
-          auto f = LinspaceFunctor<scalar_t, scalar_t>(
+          auto f = LinspaceFunctor<scalar_t, step_t>(
               scalar_start, scalar_end, steps, step, halfway);
 
           gpu_kernel_with_index(r, f);
@@ -355,13 +360,17 @@ Tensor& logspace_kernel(
   } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
         kHalf, kBFloat16, r.scalar_type(), "logspace_xpu", [&]() {
-          scalar_t scalar_base = static_cast<scalar_t>(base);
+          // See linspace_kernel: keep the step, and hence the pow, in the
+          // opmath type.
+          using step_t = at::opmath_type<scalar_t>;
+          step_t scalar_base = static_cast<step_t>(base);
           scalar_t scalar_start = start.to<scalar_t>();
           scalar_t scalar_end = end.to<scalar_t>();
-          scalar_t step =
-              (scalar_end - scalar_start) / static_cast<scalar_t>(steps - 1);
+          step_t step = (static_cast<step_t>(scalar_end) -
+                         static_cast<step_t>(scalar_start)) /
+              static_cast<step_t>(steps - 1);
           const int64_t halfway = steps / 2;
-          auto f = LogspaceFunctor<scalar_t, scalar_t>(
+          auto f = LogspaceFunctor<scalar_t, step_t>(
               scalar_start, scalar_end, scalar_base, steps, step, halfway);
 
           gpu_kernel_with_index(r, f);
