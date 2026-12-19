@@ -100,6 +100,24 @@ class TestSimpleBinary(TestCase):
         c_cpu = a_cpu - b_cpu
         self.assertEqual(c_cpu, c_xpu.to(cpu_device))
 
+    def test_sub_sliced_outer_broadcast(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            # Slicing off one element misaligns both inputs by two bytes.
+            # Widths 8 and 12 exercise 2x8 and 4x4 tiles. Width 13 falls back.
+            for *batch, rows, width in (
+                (64, 8, 8),
+                (64, 8, 12),
+                (64, 8, 13),
+                (264, 8),
+            ):
+                a = torch.randn(*batch, rows + 1, dtype=dtype)
+                b = torch.randn(*batch, width + 1, dtype=dtype)
+                x = a.xpu()[..., 1:, None]
+                y = b.xpu()[..., None, 1:]
+                expected = a[..., 1:, None] - b[..., None, 1:]
+                self.assertEqual((x - y).cpu(), expected)
+                self.assertEqual((y - x).cpu(), -expected)
+
     def test_sub_inner_broadcast_low_precision(self):
         for dtype, broadcast_left, offset in (
             (torch.float16, True, 2),
