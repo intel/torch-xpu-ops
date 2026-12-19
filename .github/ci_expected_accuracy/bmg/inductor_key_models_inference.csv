@@ -1,0 +1,7 @@
+name,float32,bfloat16,float16,amp_bf16,amp_fp16
+MolmoAct2,pass,pass,pass,pass,pass
+Pi0.5,pass,pass,pass,fail_accuracy,pass
+SmolVLA,fail_to_run,pass,fail_to_run,pass,pass
+ACT,pass,pass,pass,pass,pass
+GR00T,pass,pass,pass,pass,pass
+Cosmos,pass,pass,pass,pass,pass
