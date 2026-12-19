@@ -9,16 +9,16 @@
 # Owner(s): ["module: intel"]
 # Regression test for https://github.com/intel/torch-xpu-ops/issues/4184
 #
-# IndexFuncLargeIndexFunctor coalesces index_add_ writes through shared local
+# index_func_large_index_kernel_impl coalesces index_add_ writes through shared local
 # memory using work-group-scope 64-bit floating-point atomics. On BMG that
 # combination hangs the device, so the coalescing path is disabled for double
 # and complex<double> (src/ATen/native/xpu/sycl/Indexing.cpp).
 #
-# Both cases below drive the large-index kernel (numIndex > 16) with heavy
+# The index_add and index_reduce cases drive the large-index kernel with
 # destination-index duplication, which is what forces repeated atomics on the
 # same shared-memory slot. A regression re-introduces a hang, so these tests
 # fail by timing out rather than by a wrong result; the numeric checks guard
-# against the global-memory fallback accumulating incorrectly.
+# against incorrect results.
 
 import torch
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -26,15 +26,42 @@ from torch.testing._internal.common_utils import parametrize, run_tests, TestCas
 
 
 class TestIndexAddFp64(TestCase):
-    @parametrize("dtype", [torch.float64, torch.complex128])
+    @parametrize("dtype", [torch.float32, torch.float64, torch.complex128])
     def test_index_add_duplicate_indices(self, device, dtype):
-        src = torch.randn((65536, 32), dtype=dtype, device=device)
+        if dtype == torch.float32:
+            src = torch.randint(0, 3, (65536, 32), device=device).to(dtype)
+        else:
+            src = torch.randn((65536, 32), dtype=dtype, device=device)
         index = torch.randint(0, 8, (65536,), device=device)
         out = torch.zeros((8, 32), dtype=dtype, device=device)
-        out.index_add_(0, index, src)
+        out.index_add_(0, index, src, alpha=2)
 
         ref = torch.zeros((8, 32), dtype=dtype)
-        ref.index_add_(0, index.cpu(), src.cpu())
+        ref.index_add_(0, index.cpu(), src.cpu(), alpha=2)
+        self.assertEqual(out.cpu(), ref)
+
+    @parametrize("dtype", [torch.float32, torch.float64])
+    @parametrize("reduce", ["prod", "amax", "amin", "mean"])
+    @parametrize("dim", [0, 1])
+    @parametrize("include_self", [True, False])
+    def test_index_reduce_duplicate_indices(
+        self, device, dtype, reduce, dim, include_self
+    ):
+        source_shape = (64, 32) if dim == 0 else (32, 64)
+        output_shape = (8, 32) if dim == 0 else (32, 8)
+        src_cpu = (
+            (torch.arange(64 * 32).remainder_(2) + 1).to(dtype).reshape(source_shape)
+        )
+        index_cpu = torch.arange(64).remainder_(7)
+        src = src_cpu.to(device)
+        index = index_cpu.to(device)
+        out = torch.full(output_shape, 1.5, dtype=dtype, device=device)
+        out.index_reduce_(dim, index, src, reduce=reduce, include_self=include_self)
+
+        ref = torch.full(output_shape, 1.5, dtype=dtype)
+        ref.index_reduce_(
+            dim, index_cpu, src_cpu, reduce=reduce, include_self=include_self
+        )
         self.assertEqual(out.cpu(), ref)
 
     @parametrize("dtype", [torch.float64, torch.complex128])
