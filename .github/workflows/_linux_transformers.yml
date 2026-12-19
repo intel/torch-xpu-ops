@@ -76,7 +76,7 @@ env:
 
 defaults:
   run:
-    shell: bash {0}
+    shell: bash -xe {0}
 
 jobs:
   config:
@@ -247,7 +247,6 @@ jobs:
       - name: Prepare OS environment
         timeout-minutes: 10
         run: |
-          set -e
           # OMIX runs as root without sudo.
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
