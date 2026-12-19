@@ -96,6 +96,18 @@ def fix_branches(root_dir):
     return found
 
 
+def review_enabled():
+    """Return True/False from FIX_REVIEW_ENABLED; reject empty or unknown values."""
+    raw = os.environ.get("FIX_REVIEW_ENABLED")
+    if raw is None or raw == "false":
+        return False
+    if raw == "true":
+        return True
+    raise ValueError(
+        f"invalid FIX_REVIEW_ENABLED={raw!r}; expected 'true' or 'false'"
+    )
+
+
 def export(agent_space, out, root_dir):
     """Export every fix_result unit under `agent_space` into `out`.
 
@@ -108,18 +120,53 @@ def export(agent_space, out, root_dir):
     made = 0
     salvaged = 0
 
+    try:
+        review = review_enabled()
+    except ValueError as e:
+        return made, salvaged, [str(e)]
+
     results = sorted(glob.glob(os.path.join(agent_space, "fix_result*.json")))
     if not results:
         return made, salvaged, errors
 
+    approved = {}
+    review_reasons = {}
+    if review:
+        from bot_fix_review import DEFAULT_MODEL, load_records, verify_ledger
+
+        records = load_records(agent_space)
+        approved, review_reasons = verify_ledger(
+            records,
+            os.environ.get("FIX_REVIEW_LEDGER_DIR", ""),
+            run_id=os.environ.get("GITHUB_RUN_ID", ""),
+            run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+            expected_model=os.environ.get("FIX_REVIEW_MODEL", DEFAULT_MODEL),
+            fixer_model=os.environ.get("FIXER_MODEL", ""),
+            limit=os.environ.get("FIX_REVIEW_MAX_ROUNDS", "3"),
+        )
+
     for fr in results:
+        name = os.path.basename(fr)
         try:
-            d = json.load(open(fr))
+            with open(fr, encoding="utf-8") as handle:
+                d = json.load(handle)
+            if not isinstance(d, dict):
+                raise ValueError("top-level JSON must be an object")
         except Exception as e:
             errors.append(f"{fr}: unparseable ({e})")
             continue
 
         verdict = str(d.get("verdict", "")).upper()
+        # Unlike PENDING_VERIFY (salvaged silently), an unapproved PASSED or
+        # interrupted PENDING_REVIEW under review=true fails the export step so
+        # a missed/bypassed review surfaces loudly while still salvaging to unverified/.
+        if review and verdict in ("PASSED", "PENDING_REVIEW") and name not in approved:
+            why = review_reasons.get(name) or "missing or stale independent approval"
+            errors.append(f"{fr}: independent review gate blocked export ({why})")
+            verdict = "NEEDS_HUMAN"
+            d["verdict"] = verdict
+            with open(fr, "w", encoding="utf-8") as result:
+                json.dump(d, result)
         # A non-PASSED unit carries no verified fix, but it may still point at
         # a real commit -- PENDING_VERIFY means the fix was committed and
         # verification never finished. That branch is local and dies with the
@@ -182,7 +229,8 @@ def export(agent_space, out, root_dir):
                           f"target_repo")
             continue
         os.makedirs(dest)
-        git(repo, "format-patch", f"--base={base}", f"{base}..{branch}", "-o", dest)
+        head = approved[name] if review else branch
+        git(repo, "format-patch", f"--base={base}", f"{base}..{head}", "-o", dest)
         if any(f.endswith(".patch") for f in os.listdir(dest)):
             made += 1
             print(f"{fr}: exported {branch} ({base[:12]}..)")
