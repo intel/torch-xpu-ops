@@ -41,6 +41,8 @@ REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
 SERVER = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
 PYTORCH_REPO = "pytorch/pytorch"
 WORKFLOW = "nightly_ondemand.yml"
+# ut_results.py COUNT_CHECK_CLASS: the new-failure row of a case-count drop.
+COUNT_CHECK_CLASS = "case_count"
 
 # Four states, from comparing a failing case against its category's baseline:
 #   regression        - passed in the baseline, fails now
@@ -420,6 +422,9 @@ def parse_failure_csv(path: Path | None) -> list[Case]:
     for line in read_lines(path):
         parts = line.strip().strip("|").split(" | ")
         if len(parts) < 6:
+            continue
+        # A case-count drop row is covered by H5, not a test case to file.
+        if parts[1].strip() == COUNT_CHECK_CLASS:
             continue
         # Only Message can contain a pipe, so bound it by the fixed columns.
         cases.append(
@@ -1134,7 +1139,8 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
 
     # H6: the CSV is built by grepping ut_failure_list.csv per filtered-log line,
     # so a mismatch means some failures lost their error message.
-    expected_rows = len(read_lines(find_file(root, "new_failures.txt")))
+    expected_rows = len([line for line in read_lines(find_file(root, "new_failures.txt"))
+                         if f",{COUNT_CHECK_CLASS}," not in line])
     if expected_rows and expected_rows != len(cases):
         warn(
             f"{ut_job}: new failure count mismatch: filtered={expected_rows}, "
