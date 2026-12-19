@@ -11,6 +11,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/xpu/XPUContext.h>
 
@@ -388,6 +389,249 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   } else {
     out.set_(out_.t());
   }
+}
+
+// nonzero_static keeps the nonzero count on the device so the host never
+// synchronizes: count per work-group -> scan the counts -> write the first
+// `size` coordinates -> pad the rest with fill_value.
+
+// Matches ITEMS_PER_THREAD of CUDA's nonzero_static flag_kernel.
+constexpr int NONZERO_STATIC_ITEMS_PER_THREAD = 16;
+
+template <typename scalar_t>
+inline bool nonzero_static_is_nonzero(const scalar_t* data, int64_t i) {
+  if constexpr (std::is_same_v<scalar_t, bool>) {
+    volatile int in = static_cast<int>(data[i]);
+    return in != 0;
+  } else {
+    return data[i] != scalar_t(0);
+  }
+}
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void nonzero_static_count_kernel_impl(
+    const scalar_t* data,
+    int64_t N,
+    int64_t seg_size,
+    int64_t* group_counts) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t group_id = item.get_group_linear_id();
+  const int64_t local_id = item.get_local_linear_id();
+  const int64_t wg_size = item.get_local_range(0);
+  const int64_t begin = group_id * seg_size;
+  const int64_t end = std::min(begin + seg_size, N);
+
+  int64_t count = 0;
+  for (int64_t i = begin + local_id; i < end; i += wg_size) {
+    count += nonzero_static_is_nonzero(data, i) ? 1 : 0;
+  }
+  count =
+      sycl::reduce_over_group(item.get_group(), count, sycl::plus<int64_t>());
+  if (local_id == 0) {
+    group_counts[group_id] = count;
+  }
+}
+
+// Single work-group, in-place inclusive scan.
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void nonzero_static_scan_kernel_impl(int64_t* counts, int64_t num_groups) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto group = item.get_group();
+  const int64_t local_id = item.get_local_linear_id();
+  const int64_t wg_size = item.get_local_range(0);
+
+  int64_t carry = 0;
+  for (int64_t base = 0; base < num_groups; base += wg_size) {
+    const int64_t idx = base + local_id;
+    const int64_t val = idx < num_groups ? counts[idx] : 0;
+    const int64_t incl =
+        sycl::inclusive_scan_over_group(group, val, sycl::plus<int64_t>()) +
+        carry;
+    if (idx < num_groups) {
+      counts[idx] = incl;
+    }
+    carry = sycl::group_broadcast(group, incl, wg_size - 1);
+  }
+}
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void nonzero_static_write_kernel_impl(
+    const scalar_t* data,
+    int64_t N,
+    int64_t seg_size,
+    const int64_t* group_offsets,
+    int64_t* out,
+    int64_t size,
+    int64_t num_dim,
+    DivisorSizes divisor_sizes) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto group = item.get_group();
+  const int64_t group_id = item.get_group_linear_id();
+  const int64_t local_id = item.get_local_linear_id();
+  const int64_t wg_size = item.get_local_range(0);
+
+  // offset is uniform within the work-group, so the early exits are too.
+  int64_t offset = group_id == 0 ? 0 : group_offsets[group_id - 1];
+  if (offset >= size) {
+    return;
+  }
+
+  const int64_t begin = group_id * seg_size;
+  const int64_t end = std::min(begin + seg_size, N);
+  for (int64_t tile = begin; tile < end;
+       tile += wg_size * NONZERO_STATIC_ITEMS_PER_THREAD) {
+    const int64_t first = tile + local_id * NONZERO_STATIC_ITEMS_PER_THREAD;
+    bool is_nz[NONZERO_STATIC_ITEMS_PER_THREAD];
+    int count = 0;
+#pragma unroll
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD; j++) {
+      const int64_t i = first + j;
+      is_nz[j] = i < end && nonzero_static_is_nonzero(data, i);
+      count += is_nz[j] ? 1 : 0;
+    }
+    const int rank =
+        sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+    const int tile_count =
+        sycl::group_broadcast(group, rank + count, wg_size - 1);
+
+    int64_t slot = offset + rank;
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD && slot < size; j++) {
+      if (is_nz[j]) {
+        const int64_t i = first + j;
+        int64_t* row = out + slot * num_dim;
+        for (int64_t d = 0; d < num_dim; d++) {
+          row[d] = i / divisor_sizes.divisor[d] % divisor_sizes.sizes[d];
+        }
+        slot++;
+      }
+    }
+
+    offset += tile_count;
+    if (offset >= size) {
+      break;
+    }
+  }
+}
+
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void nonzero_static_fill_kernel_impl(
+    const int64_t* total_ptr,
+    int64_t* out,
+    int64_t size,
+    int64_t num_dim,
+    int64_t fill_value) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t start = std::min(*total_ptr, size) * num_dim;
+  XPU_KERNEL_LOOP_TYPE(item, k, size * num_dim - start, int64_t) {
+    out[start + k] = fill_value;
+  }
+}
+
+template <typename scalar_t>
+void nonzero_static_template(
+    const Tensor& self_,
+    int64_t size,
+    int64_t fill_value,
+    Tensor& out) {
+  Tensor self = self_.contiguous();
+  const int64_t N = self.numel();
+  const int64_t num_dim = self.dim();
+  const scalar_t* self_data = self.const_data_ptr<scalar_t>();
+  int64_t* out_ptr = out.data_ptr<int64_t>();
+
+  // count and write kernels must use the same segmentation.
+  const int64_t wg_size = std::min<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<
+          nonzero_static_count_kernel_impl<scalar_t>>(),
+      at::xpu::getKernelMaxWorkGroupSize<
+          nonzero_static_write_kernel_impl<scalar_t>>());
+  const int64_t tile_size = wg_size * NONZERO_STATIC_ITEMS_PER_THREAD;
+  const int64_t tiles_per_group = at::ceil_div(
+      at::ceil_div(N, tile_size), xpuKernelLoopGroupRange(N, wg_size));
+  const int64_t seg_size = tiles_per_group * tile_size;
+  const int64_t num_groups = at::ceil_div(N, seg_size);
+
+  Tensor group_counts = at::empty({num_groups}, out.options());
+  int64_t* group_counts_ptr = group_counts.data_ptr<int64_t>();
+
+  sycl_kernel_submit<nonzero_static_count_kernel_impl<scalar_t>>(
+      num_groups * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      self_data,
+      N,
+      seg_size,
+      group_counts_ptr);
+
+  const int64_t scan_wg_size =
+      at::xpu::getKernelMaxWorkGroupSize<nonzero_static_scan_kernel_impl>();
+  sycl_kernel_submit<nonzero_static_scan_kernel_impl>(
+      scan_wg_size,
+      scan_wg_size,
+      getCurrentXPUStream(),
+      0,
+      group_counts_ptr,
+      num_groups);
+
+  DivisorSizes divisor_sizes;
+  divisor_sizes.sizes[num_dim - 1] = self.size(num_dim - 1);
+  divisor_sizes.divisor[num_dim - 1] = 1;
+  for (auto d = num_dim - 2; d >= 0; d--) {
+    divisor_sizes.sizes[d] = self.size(d);
+    divisor_sizes.divisor[d] =
+        divisor_sizes.sizes[d + 1] * divisor_sizes.divisor[d + 1];
+  }
+  sycl_kernel_submit<nonzero_static_write_kernel_impl<scalar_t>>(
+      num_groups * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      self_data,
+      N,
+      seg_size,
+      group_counts_ptr,
+      out_ptr,
+      size,
+      num_dim,
+      divisor_sizes);
+
+  const int64_t fill_wg_size =
+      at::xpu::getKernelMaxWorkGroupSize<nonzero_static_fill_kernel_impl>();
+  const int64_t fill_groups =
+      xpuKernelLoopGroupRange(size * num_dim, fill_wg_size);
+  sycl_kernel_submit<nonzero_static_fill_kernel_impl>(
+      fill_groups * fill_wg_size,
+      fill_wg_size,
+      getCurrentXPUStream(),
+      0,
+      group_counts_ptr + num_groups - 1,
+      out_ptr,
+      size,
+      num_dim,
+      fill_value);
+}
+
+void nonzero_static_kernel(
+    const Tensor& self,
+    int64_t size,
+    int64_t fill_value,
+    Tensor& out) {
+  // Requires numel > 0, dim > 0, size > 0 and a contiguous {size, dim} out.
+  AT_DISPATCH_V2(
+      self.scalar_type(),
+      "nonzero_static_xpu",
+      AT_WRAP([&] {
+        nonzero_static_template<scalar_t>(self, size, fill_value, out);
+      }),
+      AT_EXPAND(AT_ALL_TYPES_AND_COMPLEX),
+      kComplexHalf,
+      kBComplex32,
+      kBool,
+      kBFloat16,
+      kHalf);
 }
 
 void nonzero_kernel(const Tensor& self, Tensor& out) {
