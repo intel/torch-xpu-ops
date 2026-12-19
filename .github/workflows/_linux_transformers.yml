@@ -247,28 +247,15 @@ jobs:
       - name: Prepare OS environment
         timeout-minutes: 10
         run: |
+          set -e
           # OMIX runs as root without sudo.
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-          # The default Ubuntu archive is often slow or unreachable from the runners.
-          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' \
-            | ${SUDO} tee /etc/apt/apt.conf.d/80-ci-retries >/dev/null
-          for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            [ -f "${src}" ] && ${SUDO} sed -i -E \
-              's#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://mirrors.edge.kernel.org/ubuntu/#g' "${src}"
-          done
-          start_time=$SECONDS
+          ${SUDO} apt-get update
           # shellcheck disable=SC2086
-          while ! (${SUDO} apt-get update && ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}); do
-            sleep 3
-            if (( SECONDS - start_time > 180 )); then exit 1; fi
-          done
-          start_time=$SECONDS
+          ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}
           # --skip-repo: the workspace root may hold another job's checkout; hooks there break later checkouts without git-lfs.
-          while ! git lfs install --skip-repo; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
-          done
+          git lfs install --skip-repo
       - name: Setup python
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
