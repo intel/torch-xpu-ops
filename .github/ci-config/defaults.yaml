@@ -24,17 +24,17 @@ container:
 
 ut:
   # op UT total per platform
-  op_ut_linux: 274161
-  op_ut_windows: 203310
+  op_ut_linux: 203552
+  op_ut_windows: 117177
   # expected cases: op
-  case_op_extended: 5352
-  case_op_regression: 445
+  case_op_extended: 5738
+  case_op_regression: 1006
   case_op_regression_dev1: 1
   # expected cases: xpu
-  case_test_xpu: 69
+  case_test_xpu: 195
   case_xpu_profiling: 97
-  case_xpu_distributed: 777
+  case_xpu_distributed: 1489
   # expected cases: upstream
-  case_upstream_default: 246540
-  case_upstream_inductor: 50320
-  case_upstream_distributed: 4777
+  case_upstream_default: 126019
+  case_upstream_inductor: 28057
+  case_upstream_distributed: 6308
