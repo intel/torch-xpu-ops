@@ -12,11 +12,20 @@
 #include <c10/util/error.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 
+#include <dlfcn.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
+
+#if __has_include(<level_zero/ze_api.h>)
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#define XPU_SYMM_MEM_FD_IPC 1
+#endif
 
 namespace c10d {
 namespace symmetric_memory {
@@ -30,6 +39,58 @@ thread_local StoreExchange storeExchange = []() {
       store_exchange_nonce.fetch_add(1, std::memory_order_relaxed);
   return StoreExchange("XPUSymmetricMemory_" + std::to_string(nonce));
 }();
+
+// Imports of SYCL IPC handles go through `pidfd_getfd`, which container seccomp
+// profiles block without CAP_SYS_PTRACE.
+bool pidfd_getfd_available() {
+  static const bool available = [] {
+    int pidfd = static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0));
+    if (pidfd < 0) {
+      return false;
+    }
+    int fd = static_cast<int>(syscall(SYS_pidfd_getfd, pidfd, pidfd, 0));
+    close(pidfd);
+    if (fd >= 0) {
+      close(fd);
+    }
+    return fd >= 0;
+  }();
+  return available;
+}
+
+#ifdef XPU_SYMM_MEM_FD_IPC
+#define ZE_CHECK(call)                                                      \
+  TORCH_CHECK(                                                              \
+      (call) == ZE_RESULT_SUCCESS, "Level Zero call failed: ", #call)
+
+// Level Zero entry points are resolved at runtime from the loader that SYCL
+// already loaded, so torch-xpu-ops does not link against it.
+struct ZeIpcApi {
+  decltype(&zeMemGetIpcHandle) get_handle;
+  decltype(&zeMemPutIpcHandle) put_handle;
+  decltype(&zeMemOpenIpcHandle) open_handle;
+
+  static const ZeIpcApi& instance() {
+    static const ZeIpcApi api = [] {
+      void* lib = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_GLOBAL);
+      TORCH_CHECK(lib != nullptr, "Failed to load libze_loader.so.1");
+      auto sym = [&](const char* name) {
+        void* fn = dlsym(lib, name);
+        TORCH_CHECK(fn != nullptr, "Level Zero symbol not found: ", name);
+        return fn;
+      };
+      return ZeIpcApi{
+          reinterpret_cast<decltype(&zeMemGetIpcHandle)>(
+              sym("zeMemGetIpcHandle")),
+          reinterpret_cast<decltype(&zeMemPutIpcHandle)>(
+              sym("zeMemPutIpcHandle")),
+          reinterpret_cast<decltype(&zeMemOpenIpcHandle)>(
+              sym("zeMemOpenIpcHandle"))};
+    }();
+    return api;
+  }
+};
+#endif
 
 } // namespace
 
@@ -299,6 +360,7 @@ struct RendezvousRequest {
   size_t buffer_size;
   size_t signal_pad_offset;
   bool has_multicast_support;
+  bool pidfd_getfd_available;
 };
 
 void validate_rendezvous_requests(
@@ -393,11 +455,11 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
       .block_size = block->block_size,
       .buffer_size = block->buffer_size,
       .signal_pad_offset = block->signal_pad_offset,
-      .has_multicast_support = false};
+      .has_multicast_support = false,
+      .pidfd_getfd_available = pidfd_getfd_available()};
   auto reqs = storeExchange.all_gather(store, rank, world_size, local_req);
   validate_rendezvous_requests(reqs, world_size);
 
-  // Step 1: Get SYCL experimental IPC handle from the allocation base.
   // `ptr` may point into the middle of the block (MemPool case), so the handle
   // and all peer pointers are derived from the block's base address; the
   // per-tensor offset is carried by the XPUSymmetricMemory handle instead.
@@ -405,47 +467,98 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   sycl::context ctx = current_queue.get_context();
   sycl::device dev = current_queue.get_device();
 
+  // Ranks must agree on the import mechanism, so use the fd-passing path as
+  // soon as one rank cannot use `pidfd_getfd`.
+  const bool use_fd_ipc = std::any_of(
+      reqs.begin(), reqs.end(), [](const RendezvousRequest& req) {
+        return !req.pidfd_getfd_available;
+      });
+
+  std::vector<HandleType> handles(world_size);
+  std::vector<void*> buffers(world_size, nullptr);
+  std::vector<void*> signal_pads(world_size, nullptr);
+  auto set_peer = [&](int r, void* base) {
+    handles[r] = base;
+    buffers[r] = base;
+    signal_pads[r] = (void*)((uintptr_t)base + block->signal_pad_offset);
+  };
+
+#ifdef XPU_SYMM_MEM_FD_IPC
+  // Level Zero IPC handles are file descriptors. When `pidfd_getfd` is
+  // blocked, pass them between processes over Unix domain sockets instead.
+  ze_context_handle_t l0_ctx = nullptr;
+  ze_ipc_mem_handle_t local_ipc_handle = {};
+  if (use_fd_ipc) {
+    const auto& ze = ZeIpcApi::instance();
+    l0_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx);
+    auto l0_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+    ZE_CHECK(ze.get_handle(l0_ctx, base_ptr, &local_ipc_handle));
+    std::vector<int> pids(world_size);
+    for (int r = 0; r < world_size; ++r) {
+      pids[r] = reqs[r].pid;
+    }
+    IpcChannel ipc_channel;
+    auto fds = ipc_channel.all_gather_fds(
+        rank, pids, *reinterpret_cast<int*>(&local_ipc_handle));
+    for (int r = 0; r < world_size; ++r) {
+      if (r == rank) {
+        set_peer(r, base_ptr);
+        continue;
+      }
+      ze_ipc_mem_handle_t peer_handle = local_ipc_handle;
+      *reinterpret_cast<int*>(&peer_handle) = fds[r];
+      void* remote_base = nullptr;
+      ZE_CHECK(ze.open_handle(l0_ctx, l0_dev, peer_handle, 0, &remote_base));
+      close(fds[r]);
+      set_peer(r, remote_base);
+    }
+  }
+#else
+  TORCH_CHECK(
+      !use_fd_ipc,
+      "XPUSymmetricMemory::rendezvous: pidfd_getfd is not permitted (for "
+      "example in a container without CAP_SYS_PTRACE) and this build has no "
+      "Level Zero support for the fd-passing fallback.");
+#endif
+
   // ipc_memory is deprecated in favor of ipc::memory since oneAPI 2026.2,
   // which older toolchains lack; keep ipc_memory until 2026.1 is dropped.
   C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
   namespace syclexp = sycl::ext::oneapi::experimental;
-  syclexp::ipc_memory::handle local_handle =
-      syclexp::ipc_memory::get(base_ptr, ctx);
-  syclexp::ipc_memory::handle_data_t local_handle_bytes = local_handle.data();
-  std::vector<uint8_t> local_payload(
-      reinterpret_cast<const uint8_t*>(local_handle_bytes.data()),
-      reinterpret_cast<const uint8_t*>(local_handle_bytes.data()) +
-          local_handle_bytes.size());
+  if (!use_fd_ipc) {
+    syclexp::ipc_memory::handle local_handle =
+        syclexp::ipc_memory::get(base_ptr, ctx);
+    syclexp::ipc_memory::handle_data_t local_handle_bytes =
+        local_handle.data();
+    std::vector<uint8_t> local_payload(
+        reinterpret_cast<const uint8_t*>(local_handle_bytes.data()),
+        reinterpret_cast<const uint8_t*>(local_handle_bytes.data()) +
+            local_handle_bytes.size());
 
-  // Step 2: Exchange IPC-handle bytes via store (variable-length payload).
-  auto peer_handle_payloads =
-      storeExchange.all_gather_bytes(store, rank, world_size, local_payload);
+    // Exchange IPC-handle bytes via store (variable-length payload).
+    auto peer_handle_payloads =
+        storeExchange.all_gather_bytes(store, rank, world_size, local_payload);
 
-  // Step 3: Open peer IPC handles via SYCL API.
-  std::vector<HandleType> handles(world_size);
-  std::vector<void*> buffers(world_size, nullptr);
-  std::vector<void*> signal_pads(world_size, nullptr);
-
-  for (int r = 0; r < world_size; ++r) {
-    if (r == rank) {
-      handles[r] = base_ptr;
-      buffers[r] = base_ptr;
-      signal_pads[r] = (void*)((uintptr_t)base_ptr + block->signal_pad_offset);
-      continue;
+    for (int r = 0; r < world_size; ++r) {
+      if (r == rank) {
+        set_peer(r, base_ptr);
+        continue;
+      }
+      const auto& payload = peer_handle_payloads[r];
+      syclexp::ipc_memory::handle_data_t peer_bytes(
+          reinterpret_cast<const std::byte*>(payload.data()),
+          reinterpret_cast<const std::byte*>(payload.data()) + payload.size());
+      set_peer(r, syclexp::ipc_memory::open(peer_bytes, ctx, dev));
     }
-
-    const auto& payload = peer_handle_payloads[r];
-    syclexp::ipc_memory::handle_data_t peer_bytes(
-        reinterpret_cast<const std::byte*>(payload.data()),
-        reinterpret_cast<const std::byte*>(payload.data()) + payload.size());
-    void* remote_base = syclexp::ipc_memory::open(peer_bytes, ctx, dev);
-
-    handles[r] = remote_base;
-    buffers[r] = remote_base;
-    signal_pads[r] = (void*)((uintptr_t)remote_base + block->signal_pad_offset);
   }
   C10_DIAGNOSTIC_POP()
   storeExchange.barrier(store, rank, world_size);
+#ifdef XPU_SYMM_MEM_FD_IPC
+  // Peers have imported the handle; release the exported fd.
+  if (use_fd_ipc) {
+    ZE_CHECK(ZeIpcApi::instance().put_handle(l0_ctx, local_ipc_handle));
+  }
+#endif
 
   std::vector<c10::intrusive_ptr<AllocationRef>> alloc_refs;
   for (int r = 0; r < world_size; ++r) {
