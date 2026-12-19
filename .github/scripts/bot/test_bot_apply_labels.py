@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parent / "apply_labels.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "apply_labels.py"
 
 HEADER = "label-issue: {target}"
 BODY = """

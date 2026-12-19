@@ -6,10 +6,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/bot.yml'
-      - '.github/scripts/bot_*.py'
-      - '.github/scripts/test_bot_*.py'
-      - '.github/scripts/fold_details.js'
-      - '.github/scripts/test_fold_details.js'
+      - '.github/scripts/bot/bot_*.py'
+      - '.github/scripts/bot/test_bot_*.py'
+      - '.github/scripts/bot/fold_details.js'
+      - '.github/scripts/bot/test_fold_details.js'
 
 env:
   # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
@@ -91,6 +91,9 @@ jobs:
       - name: Parse Command
         id: parse
         uses: actions/github-script@v9
+        env:
+          # Comma-separated logins allowed to `merge -f`. Unset or empty allows no one.
+          FORCE_MERGE_USERS: ${{ vars.FORCE_MERGE_USERS }}
         with:
           script: |
             const body = context.payload.comment.body;
@@ -121,7 +124,7 @@ jobs:
 
             const command = match[1].toLowerCase();
             const args = (match[2] || '').trim();
-            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'dispute', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
+            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'ut-disable', 'disable-ut', 'dispute', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
 
             if (!validCommands.includes(command)) {
               reject('Unknown command. Use `@torchxpubot help` to see available commands.');
@@ -131,6 +134,7 @@ jobs:
             // Normalize command aliases
             const normalizedCommand = (command === 'pr-review') ? 'review'
               : (command === 'check-ut' || command === 'ut') ? 'ut-check'
+              : (command === 'disable-ut') ? 'ut-disable'
               : command;
 
             // Context check: fix, triage and label are issue-only, help works on
@@ -183,9 +187,9 @@ jobs:
             if (command === 'merge') {
               if (args.includes('-f')) {
                 force = 'true';
-                if (!maintainerOnly.includes(assoc)) {
-                  authorized = false;
-                }
+                const forceMergeUsers = (process.env.FORCE_MERGE_USERS || '')
+                  .split(',').map(u => u.trim().toLowerCase()).filter(Boolean);
+                authorized = forceMergeUsers.includes(actor.toLowerCase());
               }
             } else if (command === 'dispute') {
               if (!args) {
@@ -353,6 +357,8 @@ jobs:
     steps:
       - name: Post permission denied message
         uses: actions/github-script@v9
+        env:
+          FORCE_MERGE_USERS: ${{ vars.FORCE_MERGE_USERS }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -361,7 +367,13 @@ jobs:
             let msg = `You do not have permission to use \`@torchxpubot ${cmd}\`. `;
             msg += 'This command requires OWNER, MEMBER, or COLLABORATOR association.';
             if (cmd === 'merge' && force === 'true') {
-              msg = 'Only OWNER or MEMBER can use `@torchxpubot merge -f` (force merge).';
+              // Backticks keep the logins from becoming @-mentions.
+              const users = (process.env.FORCE_MERGE_USERS || '')
+                .split(',').map(u => u.trim()).filter(Boolean).map(u => `\`${u}\``);
+              msg = 'You do not have permission to use `@torchxpubot merge -f`. ';
+              msg += users.length
+                ? `Please ask one of ${users.join(', ')} to force merge this PR.`
+                : 'No one is currently allowed to force merge.';
             } else if (cmd === 'fix') {
               msg = 'Only OWNER or MEMBER can use `@torchxpubot fix`.';
             }
@@ -388,7 +400,7 @@ jobs:
             | Command | Description |
             |---------|-------------|
             | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass) |
-            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
+            | \`@torchxpubot merge -f\` | Force merge (allowlisted users only, skips CI check) |
             | \`@torchxpubot revert -m "reason"\` | Create a revert PR |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push |
@@ -398,6 +410,7 @@ jobs:
             | \`@torchxpubot review\` (or \`pr-review\`) | AI-powered PR code review; on a PR with no gate label, adds \`in progress\` (bot review gate) |
             | \`@torchxpubot review --skip\` | Skip the bot review gate (urgent PR): adds \`no automated review\` |
             | \`@torchxpubot ut-check\` (or \`check-ut\`, \`ut\`) | Analyze UT results: new failures, relevance, coverage |
+            | \`@torchxpubot ut-disable\` (or \`disable-ut\`) | File one dynamic-skip issue for the new UT failures of the latest completed CI run, then rerun its UT check |
             | \`@torchxpubot dispute <reason>\` | PR author: the bot review's blocking findings stop blocking \`ready for review\`; reviewers judge the reason |
             | \`@torchxpubot cherry-pick --onto release/x.xx -c <class>\` | Cherry-pick this merged PR onto a release branch |
             | \`@torchxpubot help\` | Show this help message |
@@ -431,7 +444,7 @@ jobs:
             \`fix\` also updates this issue's body with agent status markers and
             applies stage labels while it runs.
 
-            All other commands (merge, revert, rebase, lint, rerun, review, ut-check)
+            All other commands (merge, revert, rebase, lint, rerun, review, ut-check, ut-disable)
             are only available on pull request comments.`;
 
             const helpText = isPR ? prCommands : issueCommands;
@@ -539,7 +552,7 @@ jobs:
               ].filter(Boolean).join('\n');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`
+                body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (allowlisted users only).`
               });
               core.setFailed('CI checks failed.');
             }
@@ -625,7 +638,7 @@ jobs:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
           REVERT_REASON: ${{ needs.parse-command.outputs.revert_reason }}
         run: |
-          python .github/scripts/bot_revert.py \
+          python .github/scripts/bot/bot_revert.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --reason "$REVERT_REASON" \
             --repo ${{ github.repository }}
@@ -1042,7 +1055,7 @@ jobs:
         if: steps.status.outputs.disputed == 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
+        run: python3 .github/scripts/bot/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
   review:
     needs: parse-command
@@ -1180,7 +1193,7 @@ jobs:
             let foldDetails = (text) => text;
             let parseGate = () => null;
             try {
-              ({ foldDetails, parseGate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
+              ({ foldDetails, parseGate } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot/fold_details.js`));
             } catch (error) {
               core.warning(`fold_details.js unavailable (${error.message}); posting unfolded`);
             }
@@ -1238,7 +1251,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
+        run: python3 .github/scripts/bot/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
       - name: "Verify: AI review succeeded"
         uses: actions/github-script@v9
@@ -1332,7 +1345,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          python3 .github/scripts/bot_ut_check.py \
+          python3 .github/scripts/bot/bot_ut_check.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }} \
             --output /tmp/ut_data.json
@@ -1355,6 +1368,10 @@ jobs:
             Use the /ut-check skill to analyze UT results for
             PR #${{ needs.parse-command.outputs.pr_number }} on ${{ github.repository }}.
             The UT data JSON file is at /tmp/ut_data.json.
+
+            List every new failure in the New Failures table, one row per
+            case. `@torchxpubot ut-disable` only mutes rows whose
+            `Related to PR?` cell is exactly `Unrelated`.
 
             Start your output with a single line `VERDICT: <one sentence>`
             summarising the outcome. Everything after it is folded behind a
@@ -1383,14 +1400,14 @@ jobs:
             const jobUrl = job?.html_url || `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const trigger = context.payload.comment;
             const header = `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n`;
-            const footer = `\n\n---\n_Generated by [\`ut-check\` job](${jobUrl})._`;
+            const footer = `\n\n---\n_Generated by [\`ut-check\` job](${jobUrl})._\n<!-- ut-check:run=${{ steps.collect.outputs.run_id }} -->`;
             // require() reads the tree actions/checkout populated, and that
             // checkout pins no ref -- so on issue_comment it lands on the default
             // branch, and a helper added by a PR is absent until that PR merges.
             // Fall back to raw text: losing the fold beats losing the comment.
             let foldDetails = (text) => text;
             try {
-              ({ foldDetails } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/fold_details.js`));
+              ({ foldDetails } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot/fold_details.js`));
             } catch (error) {
               core.warning(`fold_details.js unavailable (${error.message}); posting unfolded`);
             }
@@ -1476,10 +1493,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          python3 .github/scripts/bot_ut_check.py \
+          python3 .github/scripts/bot/bot_ut_check.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }} \
             --deterministic
+
+  ut-disable:
+    needs: parse-command
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      needs.parse-command.outputs.command == 'ut-disable'
+      && needs.parse-command.outputs.authorized == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: File skip issue and rerun UT check
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+        run: |
+          python3 .github/scripts/bot/bot_ut_disable.py \
+            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
+            --repo ${{ github.repository }} \
+            --actor "${{ needs.parse-command.outputs.actor }}" \
+            --comment-url "${{ github.event.comment.html_url }}"
 
   cherry-pick:
     needs: parse-command
@@ -1505,7 +1543,7 @@ jobs:
           ACTOR: ${{ needs.parse-command.outputs.actor }}
           REPO: ${{ github.repository }}
         run: |
-          python .github/scripts/bot_cherry_pick.py \
+          python .github/scripts/bot/bot_cherry_pick.py \
             --pr-number "$PR_NUMBER" \
             --onto "$ONTO_BRANCH" \
             --classification "$CLASSIFICATION" \
@@ -1749,7 +1787,7 @@ jobs:
           OUT: ${{ runner.temp }}/fixpatch
         run: |
           mkdir -p "$OUT"
-          python3 .github/scripts/bot_export_fix_patch.py
+          python3 .github/scripts/bot/bot_export_fix_patch.py
 
       # Redact known secret values BEFORE anything reads the agent output --
       # the result/cost comments post result.result verbatim to a public issue,
@@ -2561,8 +2599,8 @@ jobs:
       - name: Run bot script tests
         run: |
           pip install pytest
-          python -m pytest .github/scripts/test_bot_*.py -v
-          node .github/scripts/test_fold_details.js
+          python -m pytest .github/scripts/bot/test_bot_*.py -v
+          node .github/scripts/bot/test_fold_details.js
 
   token-permission-test:
     runs-on: ubuntu-latest

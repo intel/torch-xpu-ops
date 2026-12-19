@@ -25,6 +25,9 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
+
+# Ties a posted report to the CI run it analyzed; bot_ut_disable.py reads it.
+UT_CHECK_MARKER = "<!-- ut-check:run={run_id} -->"
 from urllib.parse import quote
 
 
@@ -713,12 +716,13 @@ def main():
         if github_output:
             with open(github_output, "a") as f:
                 f.write("has_data=true\n")
+                f.write(f"run_id={data['run_id']}\n")
         if data["failures"]:
             print(f"::warning::{len(data['failures'])} new UT failure(s) detected")
         return
 
     # Deterministic report (default and --deterministic behave the same).
-    report = build_report(data)
+    report = build_report(data) + "\n" + UT_CHECK_MARKER.format(run_id=data["run_id"])
     post_comment(args.repo, args.pr_number, report)
     print(f"UT check report posted to PR #{args.pr_number}")
     if data["failures"]:

@@ -10,7 +10,7 @@ name: bot-review label
 # `no automated review` opts the PR out: it goes straight to `ready for review`.
 # A maintainer requesting changes on a `ready for review` PR sends it back to
 # `in progress`, which re-runs the review (see bot_review_demote.yml).
-# On promotion, .github/scripts/bot_review_promote.py requests reviewers from
+# On promotion, .github/scripts/bot/bot_review_promote.py requests reviewers from
 # the description's `Reviewers:` line. Authors may also request
 # reviewers themselves at any time; those requests are kept and not re-sent:
 # reviewers check the label themselves.
@@ -95,7 +95,7 @@ jobs:
         if: steps.swap.outputs.promoted == 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ github.event.pull_request.number }} --request-reviewers
+        run: python3 .github/scripts/bot/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ github.event.pull_request.number }} --request-reviewers
 
   # Reviewers requested on a PR outside the gate: tell the author, once, to go
   # through the bot review first or opt out if urgent. The request is kept.
