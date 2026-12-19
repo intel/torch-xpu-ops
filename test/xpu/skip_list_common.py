@@ -142,7 +142,6 @@ skip_dict = {
         # Device-side assert can hang the GPU instead of aborting the subprocess.
         "test_cross_entropy_loss_2d_out_of_bounds_class_index",
     ),
-    "test_numba_integration_xpu.py": None,
     "test_ops_xpu.py": (
         "_jiterator_",
         # crash
