@@ -130,7 +130,7 @@ runs:
           --junitxml=${UT_LOG_DIR}/issue_reproduce/xpu_profiling_test_profiler_correctness.xml \
           test/profiling/test_profiler_correctness.py | \
           tee ${UT_LOG_DIR}/issue_reproduce/test_profiler_correctness.log
-        # Overlapping kernels test (depends on rn50.log.json from RN50 run above)
+        # Overlapping kernels test (profiles its own ResNet50 training steps)
         python -m pytest -s \
           --junitxml=${UT_LOG_DIR}/issue_reproduce/xpu_profiling_test_for_overlapping_kernels.xml \
           test/profiling/test_for_overlapping_kernels.py | \
