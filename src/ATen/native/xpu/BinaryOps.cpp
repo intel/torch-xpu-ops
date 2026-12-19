@@ -12,7 +12,6 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/BinaryOps.h>
 #include <ATen/native/DispatchStub.h>
-#include <ATen/native/TensorIterator.h>
 
 #include <ATen/ops/add_native.h>
 
@@ -117,12 +116,11 @@ REGISTER_XPU_DISPATCH(
     &xpu::shifted_chebyshev_polynomial_w_kernel);
 
 TORCH_IMPL_FUNC(add_out_xpu)
-(const Tensor& self,
- const Tensor& other,
+(const Tensor& /*self*/,
+ const Tensor& /*other*/,
  const Scalar& alpha,
- const Tensor& output) {
-  auto iter = TensorIterator::borrowing_binary_op(output, self, other);
-  xpu::add_kernel(iter, alpha);
+ const Tensor& /*output*/) {
+  xpu::add_kernel(*this, alpha);
 }
 
 } // namespace native
