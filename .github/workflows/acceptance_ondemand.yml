@@ -37,7 +37,7 @@ on:
       torch_xpu_ops:
         type: string
         default: 'pinned'
-        description: 'Base torch-xpu-ops ref, or `pinned`.'
+        description: 'Base torch-xpu-ops ref, or `pinned`. Prebuilt `*_wheel` runs always use `pinned`.'
 
       # ----- Component under test -----
       test_component:

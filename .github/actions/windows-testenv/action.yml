@@ -75,10 +75,21 @@ runs:
       shell: cmd
       run: |
         set PYTORCH_INPUT=${{ inputs.pytorch }}
-        echo %PYTORCH_INPUT% | findstr /C:"_wheel" >nul
-        if errorlevel 1 goto :install_built
-        python -m pip install torch torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/nightly/xpu || exit /b 1
-        goto :installed
+        echo %PYTORCH_INPUT% | findstr /C:"release_wheel" >nul
+        if not errorlevel 1 (
+          python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/xpu || exit /b 1
+          goto :installed
+        )
+        echo %PYTORCH_INPUT% | findstr /C:"test_wheel" >nul
+        if not errorlevel 1 (
+          python -m pip install torch torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/test/xpu || exit /b 1
+          goto :installed
+        )
+        echo %PYTORCH_INPUT% | findstr /C:"nightly_wheel" >nul
+        if not errorlevel 1 (
+          python -m pip install torch torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/nightly/xpu || exit /b 1
+          goto :installed
+        )
         :install_built
         REM A rerun of the build adds one artifact per attempt, each in its own folder;
         REM take the latest attempt, as linux-testenv does. A lone artifact lands in the root.
@@ -95,8 +106,8 @@ runs:
     - name: Prepare PyTorch and torch-xpu-ops Source
       shell: cmd
       run: |
-        REM Test sources must match the installed torch, whether it is a nightly
-        REM wheel or the wheel windows-build made from an earlier main.
+        REM Test sources must match the installed torch, whether it is a prebuilt
+        REM wheel or the wheel windows-build made from source.
         for /f "delims=" %%v in ('python -c "import torch; print(torch.version.git_version)"') do set TORCH_COMMIT_ID=%%v
         if "%TORCH_COMMIT_ID%" == "" exit /b 1
         echo Installed torch commit: %TORCH_COMMIT_ID%
@@ -110,6 +121,13 @@ runs:
         set TORCH_XPU_OPS_COMMIT=%XPU_OPS_INPUT%
         echo %XPU_OPS_INPUT% | findstr /C:"https://" >nul && for /f "tokens=1,2 delims=@" %%a in ("%XPU_OPS_INPUT%") do (set "TORCH_XPU_OPS_REPO=%%a" & set "TORCH_XPU_OPS_COMMIT=%%b")
         if "%TORCH_XPU_OPS_COMMIT%" == "" set TORCH_XPU_OPS_COMMIT=pinned
+        REM Prebuilt wheels were compiled against the torch-xpu-ops their pytorch pins.
+        set PREBUILT=0
+        echo %PYTORCH_INPUT% | findstr /C:"_wheel" >nul && set PREBUILT=1
+        if "%GITHUB_EVENT_NAME%" == "pull_request" set PREBUILT=0
+        if "%PREBUILT%" == "1" if not "%TORCH_XPU_OPS_COMMIT%" == "pinned" echo ::warning::torch_xpu_ops=%XPU_OPS_INPUT% is ignored for %PYTORCH_INPUT%; prebuilt wheels use the pinned torch-xpu-ops
+        if "%PREBUILT%" == "1" set TORCH_XPU_OPS_REPO=https://github.com/intel/torch-xpu-ops.git
+        if "%PREBUILT%" == "1" set TORCH_XPU_OPS_COMMIT=pinned
 
         cd /d "%GITHUB_WORKSPACE%\.."
         if exist pytorch rmdir /s /q pytorch
@@ -123,6 +141,7 @@ runs:
         REM use it for any ref. Published wheels only consult it for `pinned`.
         set BUILT_ARG=--built-wheel
         echo %PYTORCH_INPUT% | findstr /C:"_wheel" >nul && set BUILT_ARG=
+        REM CI tests the PR's own torch-xpu-ops source.
         set SOURCE_ARG=
         if "%GITHUB_EVENT_NAME%" == "pull_request" set SOURCE_ARG=--source "%GITHUB_WORKSPACE%"
         python "%GITHUB_WORKSPACE%\.github\scripts\checkout_torch_xpu_ops.py" --pytorch-dir . --repo %TORCH_XPU_OPS_REPO% --ref %TORCH_XPU_OPS_COMMIT% --prefer-wheel %BUILT_ARG% %SOURCE_ARG% || exit /b 1
