@@ -316,10 +316,45 @@ void onecclAllToAll(
     const size_t* recvcounts,
     const size_t* recvdispls,
     size_t size,
+    bool hasSplitSizes,
     at::ScalarType dataType,
     onecclComm_t& comm,
     at::xpu::XPUStream& stream) {
   auto xcclDataType = getXcclDataType(dataType, false);
+#if ONECCL_VERSION_CODE >= ONECCL_VERSION(2022, 2, 0)
+  // A rank can have uniform counts even when other ranks have uneven splits.
+  // Use the presence of explicit splits to select AllToAllV.
+  if (hasSplitSizes && ::onecclAllToAllV != nullptr &&
+      (sendbuff == nullptr || sendbuff != recvbuff)) {
+    // oneCCL exchanges device handles even for a rank with zero total count.
+    // Allocate on the communication stream without changing any counts.
+    c10::DataPtr emptySend, emptyRecv;
+    if (!sendbuff || !recvbuff) {
+      c10::StreamGuard guard(stream);
+      if (!sendbuff) {
+        emptySend = c10::xpu::XPUCachingAllocator::get()->allocate(size);
+        sendbuff = emptySend.get();
+      }
+      if (!recvbuff) {
+        emptyRecv = c10::xpu::XPUCachingAllocator::get()->allocate(size);
+        recvbuff = emptyRecv.get();
+      }
+    }
+    auto result = ::onecclAllToAllV(
+        sendbuff,
+        sendcounts,
+        recvbuff,
+        recvcounts,
+        xcclDataType,
+        comm,
+        &stream.queue());
+    // An older plugin can lack the operation even with a new oneCCL runtime.
+    if (result != onecclNotImplemented) {
+      C10D_XCCL_CHECK(result, comm);
+      return;
+    }
+  }
+#endif
   int numranks = 0;
   C10D_XCCL_CHECK(onecclCommCount(comm, &numranks), comm);
 

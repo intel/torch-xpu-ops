@@ -2390,6 +2390,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::all_to_all_single(
             recv_lengths.data(),
             recv_offsets.data(),
             input.element_size(),
+            !equalSplit,
             input.scalar_type(),
             comm,
             stream);
