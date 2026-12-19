@@ -11,6 +11,7 @@ Pure Python stdlib. Checks:
 4. Protected CI / gate entry skills exist.
 5. sparse-checkout reference closure in auto_label.yml and ut_refactor_review.yml.
 6. Critical contracts: apply_labels.py LABELS_JSON and domain registry reference files.
+7. issue-handler/feedback/ files, entry caps, provenance tags, and unique IDs/pattern_keys.
 """
 
 from __future__ import annotations
@@ -59,6 +60,20 @@ _REPO_CLAUDE_REF_RE = re.compile(
 _TRAILING_PUNCT = ".,;:)]'\"`"
 _LOCAL_REF_PREFIXES = ("", "./", "torch-xpu-ops/")
 _SELF_REPO_VALUES = ("", "intel/torch-xpu-ops", "${{ github.repository }}")
+
+ISSUE_HANDLER_FEEDBACK_FILES = (
+    "learnings.md",
+    "rules.md",
+    "forbidden.md",
+    "dismissed.md",
+)
+MAX_FEEDBACK_RULES = 25
+MAX_FEEDBACK_FORBIDDEN = 25
+_FEEDBACK_HEADING_RE = re.compile(r"^### \[([A-Z]+-\d{3,})\]\s+\S")
+_FEEDBACK_SOURCE_RE = re.compile(r"\bsource:\s*(human|scan)\b")
+_FEEDBACK_PATTERN_KEY_RE = re.compile(r"\bpattern_key:\s*([a-z0-9][a-z0-9-]*)\b")
+_FEEDBACK_STATUS_RE = re.compile(r"\bstatus:\s*([a-z0-9-]+)\b")
+_VALID_FORBIDDEN_STATUSES = frozenset({"active", "pending-cleanup"})
 
 
 def _iter_non_fenced_lines(text: str):
@@ -563,6 +578,113 @@ def check_contracts(root: Path) -> list[str]:
     return errors
 
 
+def _parse_feedback_entries(text: str) -> list[tuple[str, int, str]]:
+    """Parse `### [ID] Title` entries outside fenced code blocks."""
+    entries: list[tuple[str, int, str]] = []
+    cur_id: str | None = None
+    cur_line = 0
+    cur_body: list[str] = []
+
+    def flush() -> None:
+        nonlocal cur_id, cur_line, cur_body
+        if cur_id is not None:
+            entries.append((cur_id, cur_line, "\n".join(cur_body)))
+            cur_id = None
+            cur_line = 0
+            cur_body = []
+
+    for line_no, line in _iter_non_fenced_lines(text):
+        m = _FEEDBACK_HEADING_RE.match(line)
+        if m:
+            flush()
+            cur_id = m.group(1)
+            cur_line = line_no
+            continue
+        if line.startswith(("## ", "### ")):
+            flush()
+            continue
+        if cur_id is not None:
+            cur_body.append(line)
+    flush()
+    return entries
+
+
+def check_issue_handler_feedback(root: Path) -> list[str]:
+    """Check 7: issue-handler/feedback/ layout, caps, provenance, and uniqueness."""
+    errors: list[str] = []
+    fb_dir = root / ".claude" / "skills" / "issue-handler" / "feedback"
+    if not fb_dir.is_dir():
+        return [f"Missing feedback directory: {fb_dir.relative_to(root)}"]
+
+    for fname in ISSUE_HANDLER_FEEDBACK_FILES:
+        fpath = fb_dir / fname
+        if not fpath.is_file():
+            errors.append(f"Missing feedback file: {fpath.relative_to(root)}")
+    if errors:
+        return errors
+
+    specs = (
+        ("rules.md", "R-", MAX_FEEDBACK_RULES, True, False),
+        ("forbidden.md", "F-", MAX_FEEDBACK_FORBIDDEN, True, True),
+        ("dismissed.md", "D-", None, False, False),
+    )
+    seen_pattern_keys: dict[str, str] = {}
+
+    for fname, prefix, cap, require_source, require_status in specs:
+        fpath = fb_dir / fname
+        rel = fpath.relative_to(root)
+        entries = _parse_feedback_entries(fpath.read_text(encoding="utf-8"))
+
+        if cap is not None and len(entries) > cap:
+            errors.append(f"{rel}: has {len(entries)} entries (cap is {cap})")
+
+        seen_ids: set[str] = set()
+        for entry_id, line_no, body in entries:
+            loc = f"{rel}:{line_no}"
+            if not entry_id.startswith(prefix):
+                errors.append(
+                    f"{loc}: entry ID {entry_id!r} must start with {prefix!r}"
+                )
+            if entry_id in seen_ids:
+                errors.append(f"{loc}: duplicate entry ID {entry_id!r}")
+            seen_ids.add(entry_id)
+
+            if require_source and not _FEEDBACK_SOURCE_RE.search(body):
+                errors.append(
+                    f"{loc}: entry {entry_id!r} missing required `source: human|scan`"
+                )
+
+            if require_status:
+                m_status = _FEEDBACK_STATUS_RE.search(body)
+                if not m_status:
+                    errors.append(
+                        f"{loc}: entry {entry_id!r} missing required "
+                        f"`status: active|pending-cleanup`"
+                    )
+                elif m_status.group(1) not in _VALID_FORBIDDEN_STATUSES:
+                    errors.append(
+                        f"{loc}: entry {entry_id!r} has invalid status "
+                        f"{m_status.group(1)!r}"
+                    )
+
+            m_key = _FEEDBACK_PATTERN_KEY_RE.search(body)
+            if not m_key:
+                errors.append(
+                    f"{loc}: entry {entry_id!r} missing required `pattern_key: <kebab-case>`"
+                )
+            else:
+                pkey = m_key.group(1)
+                if pkey in seen_pattern_keys:
+                    errors.append(
+                        f"{loc}: duplicate pattern_key {pkey!r} "
+                        f"(already used at {seen_pattern_keys[pkey]})"
+                    )
+                else:
+                    seen_pattern_keys[pkey] = f"{loc} ({entry_id})"
+
+    return errors
+
+
 def run_all_checks(root: Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_skills_layout(root))
@@ -571,6 +693,7 @@ def run_all_checks(root: Path) -> list[str]:
     errors.extend(check_protected_skills(root))
     errors.extend(check_sparse_checkout_closure(root))
     errors.extend(check_contracts(root))
+    errors.extend(check_issue_handler_feedback(root))
     return errors
 
 
