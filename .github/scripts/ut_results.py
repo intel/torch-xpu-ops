@@ -530,6 +530,8 @@ class CheckResult:
     total: int = 0
     new_passes: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    # (category name, message) of each case count below the 95% threshold
+    count_alerts: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
@@ -599,13 +601,14 @@ class Checker:
                 return int(m.group(1))
         return 0
 
-    def check_case_counts(self, category: str) -> bool | None:
-        """None when there is no count to read, which is not a verdict."""
+    def check_case_counts(self, category: str) -> tuple[bool | None, list[tuple[str, str]]]:
+        """(None, []) when there is no count to read, which is not a verdict."""
         log = self.path(f"category_{category}.log")
         if not log.is_file():
             print(f"❌ File not found: {log}", file=sys.stderr)
-            return None
+            return None, []
         all_pass = True
+        alerts: list[tuple[str, str]] = []
         current = ""
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             if m := re.match(r"^Category: (\S+)", line):
@@ -631,9 +634,13 @@ class Checker:
                   else "   Status: ❌ Abnormal (>5% reduction)")
             print("-" * 40)
             all_pass = all_pass and healthy
+            if not healthy:
+                alerts.append((name, f"Expected: {expected}, Actual: {actual}, "
+                                     f"Reduction: {(actual / expected - 1) * 100:.2f}% "
+                                     "❌ Abnormal (>5% reduction)"))
             self.record_health(name, expected, actual, healthy,
                                "" if healthy else "below 95% threshold")
-        return all_pass
+        return all_pass, alerts
 
     def report_filtered(self, category: str, failures: list[str]) -> None:
         """The known failures this run hit, which are not news."""
@@ -773,7 +780,7 @@ class Checker:
         print("\n".join(failures) if failures else "✅ No failed cases")
 
         print("\n📊 Test Case Counts:")
-        counts_normal = self.check_case_counts(category)
+        counts_normal, count_alerts = self.check_case_counts(category)
 
         print("\n🔍 Filtered Cases:")
         self.report_filtered(category, failures)
@@ -786,7 +793,8 @@ class Checker:
 
         return self.finish(category, new, len(passed), counts_normal,
                            total=self.total_cases(category) or len(passed) + len(failures),
-                           new_passes=new_passes, failures=failures)
+                           new_passes=new_passes, failures=failures,
+                           count_alerts=count_alerts)
 
     def run_skipped(self) -> CheckResult:
         """Cases skipped on purpose that pass anyway: a review item, not a gate."""
@@ -891,16 +899,20 @@ class Checker:
     def finish(self, category: str, new: list[str], passed_count: int,
                counts_normal: bool | None, total: int = 0,
                new_passes: list[str] | None = None,
-               failures: list[str] | None = None) -> CheckResult:
+               failures: list[str] | None = None,
+               count_alerts: list[tuple[str, str]] | None = None) -> CheckResult:
         """A category passes when it has new failures, no passes, no shrink."""
         print("\n📈 Final Summary:")
         print(f"   Failed: {len(new)}, Passed: {passed_count}, "
               f"All counts normal: {'false' if counts_normal is False else 'true'}")
+        for name, message in count_alerts or []:
+            print(f"   ❌ Case count of {name}: {message}")
         ok = not new and passed_count > 0 and counts_normal is not False
         print(f"{'✅ TEST PASSED' if ok else '❌ TEST FAILED'}: {category}")
         return CheckResult(category=category, passed=ok, new_failures=new,
                            counts_normal=counts_normal, total=total,
-                           new_passes=new_passes or [], failures=failures or [])
+                           new_passes=new_passes or [], failures=failures or [],
+                           count_alerts=count_alerts or [])
 
 
 # --------------------------------------------------------------------------- #
@@ -1095,6 +1107,8 @@ PASS_HEADER = ["Category", "Class name", "Test name"]
 # What a check publishes per UT job; the report reads the same names.
 NEW_FAILURES_TXT = "new_failures.txt"
 NEW_FAILURES_CSV = "new_failures.csv"
+# Class name of the new-failure row that reports a category's case-count drop.
+COUNT_CHECK_CLASS = "case_count"
 KNOWN_FAILURES_CSV = "known_failures.csv"
 NEW_PASSES_CSV = "new_passes.csv"
 PATTERN_RERUNS_CSV = "pattern_reruns.csv"
@@ -1194,6 +1208,7 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         new_lines: list[tuple[str, str]] = []
         known_lines: list[tuple[str, str]] = []
         pass_lines: list[tuple[str, str]] = []
+        alert_rows: list[tuple[str, str, str]] = []
         links: dict[tuple[str, str], str] = {}
         for category in categories_of(meta.ut_job, platform):
             known.write_for(category, meta, job_dir / "Known_issue.log")
@@ -1205,6 +1220,7 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
             new_lines += [(category, line) for line in result.new_failures]
             known_lines += [(category, line) for line in was_known]
             pass_lines += [(category, line) for line in result.new_passes]
+            alert_rows += [(category, name, message) for name, message in result.count_alerts]
             ids = checker.issue_ids
             for line in [*was_known, *result.new_passes]:
                 links[category, line] = issue_links(ids.get(line.strip(), [])) or "-"
@@ -1212,15 +1228,19 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
                 "category": category,
                 "total": result.total,
                 "known": len(was_known),
-                "new": len(result.new_failures),
+                "new": len(result.new_failures) + len(result.count_alerts),
                 "new_passes": len(result.new_passes),
                 "passed": result.passed,
             })
         print("::endgroup::", flush=True)
 
-        write_lines(out_job / NEW_FAILURES_TXT, [line for _, line in new_lines])
+        write_lines(out_job / NEW_FAILURES_TXT, [line for _, line in new_lines] + [
+            f"{category},{COUNT_CHECK_CLASS},{name}: {message}"
+            for category, name, message in alert_rows])
         write_lines(out_job / NEW_FAILURES_CSV,
-                    enrich_failures(job_dir, new_lines, "new"))
+                    enrich_failures(job_dir, new_lines, "new") + [
+                        md_row([category, COUNT_CHECK_CLASS, name, "failed", message, "Count check"])
+                        for category, name, message in alert_rows])
         write_lines(out_job / KNOWN_FAILURES_CSV, [
             f"{row} {links[item]} |" for item, row in
             zip(known_lines, enrich_failures(job_dir, known_lines, "known"))])
