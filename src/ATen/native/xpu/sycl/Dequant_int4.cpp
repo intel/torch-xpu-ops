@@ -46,39 +46,18 @@ void dequant_int4_kernel_fn(
   int g_n = g_idx_n * GroupN;
   int g_k = g_idx_k * GroupK;
 
-  int ld_scale_zp = n * 2;
-  auto sptr = ScaleAndZeros + g_n * 2 + (g_k / blocksize) * ld_scale_zp;
-  auto zptr = ScaleAndZeros + g_n * 2 + (g_k / blocksize) * ld_scale_zp + 1;
-
-  auto bptr = weight_int4 + (g_k + g_n * k) / 2;
-  auto dbptr = weight_dequant + g_k * n + g_n;
-
-  float tmp[TileN];
-  bool high4 = sg_id % 2 != 0;
-  for (int in = 0; in < TileN; in++) {
-    int scale_offset = in * 2 + sg_id * TileK / blocksize * ld_scale_zp;
-    int zp_offset = scale_offset;
-    float scale = *(sptr + scale_offset);
-    float zero_point = *(zptr + zp_offset);
-    uint8_t srcu8 = *(bptr + (sg_id * TileK + in * k) / 2);
-    tmp[in] = high4
-        ? static_cast<int8_t>((srcu8 >> 4) - 8) * scale + zero_point
-        : static_cast<int8_t>((srcu8 & 0x0f) - 8) * scale + zero_point;
-  }
-
-  float tmpT[TileN];
-
-  for (int in = 0; in < TileN; in++) {
-    for (int is = 0; is < SgSize; is++) {
-      auto shlv = select_from_group(sg, tmp[in], is);
-      if (sg_id == in) {
-        tmpT[is] = shlv;
-      }
-    }
-  }
-  // weight(int4)(col_major) -> weight(dequant)(row_major)
-  for (int in = 0; in < TileN; in++) {
-    dbptr[sg_id + in * n] = tmpT[in];
+  const int col = g_n + sg_id;
+  const auto* scales = ScaleAndZeros + ((g_k / blocksize) * n + col) * 2;
+  const float scale = scales[0];
+  const float zero_point = scales[1];
+  const auto* packed = weight_int4 + (g_k + col * k) / 2;
+#pragma unroll
+  for (int i = 0; i < GroupK; i += 2) {
+    const uint8_t pair = packed[i / 2];
+    weight_dequant[(g_k + i) * n + col] =
+        ((pair & 0x0f) - 8) * scale + zero_point;
+    weight_dequant[(g_k + i + 1) * n + col] =
+        ((pair >> 4) - 8) * scale + zero_point;
   }
 }
 
