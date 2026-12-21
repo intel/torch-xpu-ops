@@ -466,7 +466,37 @@ void conv_depthwise2d_forward_kernel(
         const auto bias_a = has_bias
             ? bias.packed_accessor32<const scalar_t, 1>()
             : dummy_packed_accessor32<const scalar_t, 1>();
-        if (kW == 5 && kH == 5) {
+        if (kW == 7 && kH == 7) {
+          constexpr auto kptr =
+              conv_depthwise2d_forward_kernel<7, scalar_t, int>;
+          int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<kptr>();
+          auto global_range = xpuKernelLoopGroupRange(n, local_range);
+          sycl_kernel_submit<kptr>(
+              global_range * local_range,
+              local_range,
+              getCurrentXPUStream(),
+              0,
+              input_a,
+              output_a,
+              weight_a,
+              bias_a,
+              has_bias,
+              n,
+              outputChannels,
+              depthwiseMultiplier,
+              width,
+              height,
+              outputWidth,
+              outputHeight,
+              kW,
+              kH,
+              dW,
+              dH,
+              padW,
+              padH,
+              dilationW,
+              dilationH);
+        } else if (kW == 5 && kH == 5) {
           constexpr auto kptr =
               conv_depthwise2d_forward_kernel<5, scalar_t, int>;
           int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<kptr>();
