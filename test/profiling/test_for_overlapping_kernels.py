@@ -48,7 +48,7 @@ def profile_rn50_training(batch_size=2, num_iterations=20):
             torch.profiler.ProfilerActivity.CPU,
             torch.profiler.ProfilerActivity.XPU,
         ],
-        schedule=torch.profiler.schedule(skip_first=15, wait=1, warmup=3, active=1),
+        schedule=torch.profiler.schedule(skip_first=2, wait=1, warmup=3, active=2),
     ) as prof:
         for _ in range(num_iterations):
             loss = criterion(model(images), target)
