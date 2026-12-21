@@ -314,6 +314,79 @@ class LoopScanConfig {
   size_t wg_range_y_;
 };
 
+template <int Width, typename T, class BinaryFunction>
+inline T subgroup_inclusive_scan(
+    sycl::sub_group group,
+    T value,
+    BinaryFunction combine) {
+  for (uint32_t offset = 1; offset < Width; offset <<= 1) {
+    const auto left = sycl::shift_group_right(group, value, offset);
+    if (group.get_local_linear_id() >= offset) {
+      value = combine(left, value);
+    }
+  }
+  return value;
+}
+
+constexpr int kShortScanLanes = 16;
+
+template <bool Product, bool Full>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kShortScanLanes>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+inline void short_scan_kernel(
+    const int64_t* input,
+    int64_t* output,
+    size_t width) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const auto group = item.get_sub_group();
+  const auto column = 2 * group.get_local_linear_id();
+  const auto lane = item.get_global_linear_id();
+  const auto index = Full ? 2 * lane : lane / kShortScanLanes * width + column;
+  // Keep every lane in the scan and do arithmetic modulo 2^64.
+  constexpr uint64_t identity = Product ? 1 : 0;
+  const uint64_t first = Full || column < width ? input[index] : identity;
+  const uint64_t second =
+      Full || column + 1 < width ? input[index + 1] : identity;
+  using Combine = std::conditional_t<
+      Product,
+      std::multiplies<uint64_t>,
+      std::plus<uint64_t>>;
+  const auto prefix = subgroup_inclusive_scan<kShortScanLanes>(
+      group, Combine{}(first, second), Combine{});
+  // Addition can undo the second element. Products need the previous pair's
+  // prefix because the second factor need not be invertible.
+  uint64_t even;
+  if constexpr (Product) {
+    const auto previous = sycl::shift_group_right(group, prefix, 1);
+    even = column == 0 ? first : previous * first;
+  } else {
+    even = prefix - second;
+  }
+  if (Full || column < width) {
+    output[index] = static_cast<int64_t>(even);
+  }
+  if (Full || column + 1 < width) {
+    output[index + 1] = static_cast<int64_t>(prefix);
+  }
+}
+
+template <bool Product, bool Full>
+static inline void launch_short_scan(
+    const Tensor& input,
+    const Tensor& output,
+    size_t width) {
+  const size_t rows = input.numel() / width;
+  const size_t group_rows = rows % 4 == 0 ? 4 : 1;
+  sycl_kernel_submit<short_scan_kernel<Product, Full>>(
+      rows * kShortScanLanes,
+      group_rows * kShortScanLanes,
+      getCurrentXPUStream(),
+      0,
+      input.const_data_ptr<int64_t>(),
+      output.mutable_data_ptr<int64_t>(),
+      width);
+}
+
 template <typename LSConfig_, bool TrivialOffCal = false>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<32>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
@@ -337,12 +410,7 @@ inline void loop_scan_kernel_func(LSConfig_ cfg_) {
         val = static_cast<T>(cfg_.input_.data[batch * cfg_.problem_ + ix]);
       }
 
-      for (uint32_t offset = 1; offset < sg_size; offset <<= 1) {
-        T tmp = sycl::shift_group_right(sg, val, offset);
-        if (lane >= offset) {
-          val = cfg_.func_(tmp, val);
-        }
-      }
+      val = subgroup_inclusive_scan<sg_size>(sg, val, cfg_.func_);
       val = cfg_.func_(carry, val);
 
       if (ix < cfg_.problem_) {
@@ -1234,6 +1302,26 @@ void scan(
       " out of range");
 
   TORCH_INTERNAL_ASSERT(self.is_contiguous());
+
+  constexpr bool product =
+      std::is_same_v<BinaryFunction, std::multiplies<int64_t>>;
+  if constexpr (
+      Type == INCLUSIVE_TYPE &&
+      std::is_same_v<std::remove_const_t<scalar_t>, int64_t> &&
+      std::is_same_v<oscalar_t, int64_t> &&
+      (product || std::is_same_v<BinaryFunction, std::plus<int64_t>>)) {
+    const size_t width = input_.size(dimension);
+    constexpr size_t capacity = 2 * kShortScanLanes;
+    if (dimension == input_.dim() - 1 && width <= capacity &&
+        init == (product ? 1 : 0)) {
+      if (width == capacity) {
+        launch_short_scan<product, true>(input_, self, width);
+      } else {
+        launch_short_scan<product, false>(input_, self, width);
+      }
+      return;
+    }
+  }
 
   TensorInfo<const scalar_t, int64_t> input_info =
       getTensorInfo<const scalar_t, int64_t>(input_);
