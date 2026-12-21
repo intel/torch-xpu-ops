@@ -1237,7 +1237,7 @@ at::Tensor deform_conv2d_forward_kernel(
        weight_c.size(3)});
 
   // Sample points and perform convolution
-  auto columns = at::zeros(
+  auto columns = at::empty(
       {in_channels * weight_h * weight_w, n_parallel_imgs * out_h * out_w},
       input_c.options());
 
