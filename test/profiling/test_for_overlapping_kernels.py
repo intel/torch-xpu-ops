@@ -26,7 +26,7 @@ OVERLAP_TOLERANCE = 1  # in microseconds
 def profile_rn50_training(batch_size=2, num_iterations=20):
     r"""Profile ResNet50 training steps on XPU and return the trace events.
 
-    Slightly adjusts the profiling schedule and mirrors optimizer settings of the rn50.py 
+    Slightly adjusts the profiling schedule and mirrors optimizer settings of the rn50.py
     reproducer from https://github.com/intel/torch-xpu-ops/issues/2741: skip 2, wait 1,
     warmup 3, active 2 step, on the default (in-order) queue, so kernels must not overlap.
     """
