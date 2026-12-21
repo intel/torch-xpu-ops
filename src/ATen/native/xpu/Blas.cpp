@@ -22,6 +22,7 @@
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/dot_native.h>
 #include <ATen/ops/mm.h>
+#include <ATen/ops/sub.h>
 #include <ATen/ops/vdot_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #endif
@@ -92,8 +93,10 @@ Tensor& mm_complex_fallback(
 
   ConjPhysicalGuard out_guard(out);
   auto out_real = out_guard.real();
-  out_real.select(-1, 0).copy_(P1 - P2);
-  out_real.select(-1, 1).copy_(P3 - P1 - P2);
+  auto real = out_real.select(-1, 0);
+  auto imag = out_real.select(-1, 1);
+  at::sub_out(real, P1, P2);
+  at::sub_out(imag, P3 - P1, P2);
   return out;
 }
 
@@ -120,8 +123,10 @@ Tensor& bmm_complex_fallback(
 
   ConjPhysicalGuard out_guard(out);
   auto out_real = out_guard.real();
-  out_real.select(-1, 0).copy_(P1 - P2);
-  out_real.select(-1, 1).copy_(P3 - P1 - P2);
+  auto real = out_real.select(-1, 0);
+  auto imag = out_real.select(-1, 1);
+  at::sub_out(real, P1, P2);
+  at::sub_out(imag, P3 - P1, P2);
   return out;
 }
 
