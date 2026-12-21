@@ -33,7 +33,7 @@ on:
       ut:
         type: string
         default: ''
-        description: UT scope. 'op_regression,op_extended,op_ut,skipped_ut,xpu_profiling,torch_xpu,op_regression_dev1,xpu_distributed,upstream_distributed,upstream_inductor,upstream_default,microbench,windows'. Delimiter is comma
+        description: UT scope. 'op_regression,op_extended,op_ut,skipped_ut,xpu_profiling,torch_xpu,op_regression_dev1,xpu_distributed,xpu_distributed_weekly,upstream_distributed,upstream_inductor,upstream_default,microbench,windows'. Delimiter is comma
       suite:
         type: string
         default: ''
@@ -135,6 +135,9 @@ jobs:
             # weekly also runs the upstream UT scopes
             if [[ "${test_type}" == *-weekly ]]; then
               ut_list+=",upstream_distributed,upstream_inductor,upstream_default"
+            fi
+            if [[ "${test_type}" == "wheel-weekly" ]]; then
+              ut_list+=",xpu_distributed_weekly"
             fi
             ut="$(to_json "${ut_list}")"
             suite="$(to_json huggingface,timm_models,torchbench)"
