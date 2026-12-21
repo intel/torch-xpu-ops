@@ -1266,11 +1266,10 @@ at::Tensor deform_conv2d_forward_kernel(
 
     columns = columns.view(
         {n_weight_grps, columns.size(0) / n_weight_grps, columns.size(1)});
-    for (int g = 0; g < n_weight_grps; g++) {
-      out_buf[b][g] = out_buf[b][g]
-                          .flatten(1)
-                          .addmm_(weight_c[g].flatten(1), columns[g])
-                          .view_as(out_buf[b][g]);
+    if (n_weight_grps > 1) {
+      out_buf[b].flatten(2).baddbmm_(weight_c.flatten(2), columns);
+    } else {
+      out_buf[b][0].flatten(1).addmm_(weight_c[0].flatten(1), columns[0]);
     }
     columns =
         columns.view({columns.size(0) * columns.size(1), columns.size(2)});
