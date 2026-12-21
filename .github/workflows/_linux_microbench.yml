@@ -25,9 +25,17 @@ on:
         required: true
         description: "pr-vs-base | nightly-vs-reference | nightly-xpu-ops-vs-pytorch | ondemand"
       runner:
+        required: true
         type: string
-        default: 'bmg-b60'
-        description: Runner label of the BMG machines; a job uses the cards of its ZE_AFFINITY_MASK
+        description: Runner label, the `performance` output of .github/actions/ci-config; a job uses the cards of its ZE_AFFINITY_MASK
+      image:
+        required: true
+        type: string
+        description: Test container image, the `<type>_image` output of .github/actions/ci-config
+      container_options:
+        required: true
+        type: string
+        description: Test container docker options, the `container_options` output of .github/actions/ci-config
       python:
         type: string
         default: ''
@@ -103,12 +111,10 @@ jobs:
     # token expires after 24 h); --budget-min leaves room for uploads
     timeout-minutes: ${{ startsWith(inputs.scope, 'pr-') && 120 || 1440 }}
     container:
-      image: ${{ contains(inputs.runner, 'bmg') && 'intelgpu/ubuntu-26.04-rolling:26.18' || 'intelgpu/ubuntu-24.04-lts2:2523.40' }}
+      image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/mem --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
-              -e ZE_AFFINITY_MASK
+      options: ${{ inputs.container_options }}
     outputs:
       need_attribution: ${{ steps.run.outputs.need_attribution }}
       prev_xpu_ops_sha: ${{ steps.prev.outputs.prev_sha }}
@@ -125,6 +131,9 @@ jobs:
           # candidate commits of a nightly regression need the history ('0',
           # not 0: a falsy 0 would make the expression fall through to 1)
           fetch-depth: ${{ inputs.scope == 'nightly-vs-reference' && '0' || '1' }}
+      - name: Set up test user
+        shell: bash -e {0}
+        run: bash .github/scripts/container-user.sh setup
       - name: Setup python
         uses: ./.github/actions/setup-python
         with:
@@ -134,7 +143,6 @@ jobs:
           uv pip install pyyaml numpy
           which gh || (apt-get update -qq && apt-get install -y -qq gh numactl) || true
           which numactl || (apt-get update -qq && apt-get install -y -qq numactl) || true
-          git config --global --add safe.directory "${WS}"
       - name: Download selection
         uses: actions/download-artifact@v8
         with:
@@ -234,10 +242,12 @@ jobs:
       - name: GPU frequency status
         # the runner hosts manage GPU frequency themselves; logged here and
         # recorded in run_meta.json / records.jsonl for the cards of this runner
+        shell: ci-as-user bash -xe {0}
         run: |
           cd test && python -m microbench env status
       - name: Run microbench (${{ inputs.scope }})
         id: run
+        shell: ci-as-user bash -xe {0}
         run: |
           cd test
           ARGS=(--scope "${{ inputs.scope }}" --selection "${WS}/mb_selection/selection.json"
@@ -263,6 +273,7 @@ jobs:
       - name: Case validation and observed ops of this shard (coverage)
         if: ${{ inputs.coverage && !cancelled() }}
         continue-on-error: true
+        shell: ci-as-user bash -xe {0}
         run: |
           cd test
           # one validator per card of this runner, each on a slice of the shard's cases
@@ -281,10 +292,10 @@ jobs:
           cat /tmp/mb_validation_*.jsonl > "${WS}/mb_out/validation_all.jsonl"
           NF=$("${MB_PY}" -c 'import torchgen, os; print(os.path.join(os.path.dirname(torchgen.__file__), "packaged/ATen/native/native_functions.yaml"))')
           cp "$NF" "${WS}/mb_out/native_functions.yaml"
-      - name: Fix workspace ownership
+      - name: Cleanup
         if: ${{ always() }}
         run: |
-          chown 1000:1000 ${{ github.workspace }} -R || true
+          bash ${{ github.workspace }}/.github/scripts/container-user.sh restore
       - name: Upload results, raw data and logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
