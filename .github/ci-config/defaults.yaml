@@ -5,9 +5,9 @@ common:
 
 runner:
   # Linux runner labels per job type
-  runner_ut: bmg
-  runner_accuracy: bmg-b60
-  runner_performance: bmg-b70
+  runner_ut: pvc
+  runner_accuracy: pvc
+  runner_performance: pvc-1550
 
 image:
   # Linux test container image: BMG (CI default) uses OMIX, on-demand PVC runners use LTS2
