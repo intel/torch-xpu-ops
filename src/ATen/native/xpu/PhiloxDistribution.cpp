@@ -31,6 +31,10 @@ Tensor& _philox_uniform_tensor_xpu_(
   return xpu::_philox_uniform_tensor_xpu_(self, key, low, high);
 }
 
+Tensor _philox_dropout_xpu(const Tensor& self, const Tensor& key, double p) {
+  return xpu::_philox_dropout_xpu(self, key, p);
+}
+
 Tensor& _philox_normal_xpu_(
     Tensor& self,
     const Tensor& key,
