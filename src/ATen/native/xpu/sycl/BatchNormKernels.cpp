@@ -34,6 +34,7 @@
 #include <ATen/native/xpu/sycl/BatchNormKernels.h>
 
 #include <cstdint>
+#include <numeric>
 #include <type_traits>
 
 namespace at {
@@ -388,6 +389,26 @@ constexpr int ELEMENTS_PER_WORK_ITEM = 4;
 // path. The per-work-group footprint must also fit in local memory; see the
 // dispatch helpers for that check.
 constexpr int MAX_SLM_STRIDE = 1024;
+
+constexpr int64_t kPairGroupSize = 256;
+
+// Reuse pays off on small activations and on wide, aligned rows where
+// the regular vec2 path would gather parameters directly from memory.
+static bool reuse_channel_pairs(int64_t channels, int64_t rows, bool use_slm) {
+  return rows >= kPairGroupSize && channels <= 8192 && channels % 2 == 0 &&
+      (rows * channels <= 8 * 1024 * 1024 || (!use_slm && channels % 16 == 0));
+}
+
+// One grid step must span whole rows so each work-item keeps its pair.
+// The smallest such grid spans at most wg_size rows, hence the row guard.
+static int64_t whole_row_groups(
+    int64_t channels,
+    int64_t wg_size,
+    int64_t groups) {
+  const int64_t pairs = channels / 2;
+  const int64_t multiple = pairs / std::gcd(pairs, wg_size);
+  return std::max<int64_t>(1, groups / multiple) * multiple;
+}
 
 std::tuple<sycl::range<2>, sycl::range<2>> get_adaptive_launch_config(
     int max_wg_size,
@@ -1351,7 +1372,8 @@ template <
     typename layerscalar_t,
     int VEC_SIZE,
     bool USE_SLM,
-    typename index_t>
+    typename index_t,
+    bool REUSE_PAIR>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void batch_norm_transform_input_channels_last_1d_kernel(
     const scalar_t* RESTRICT input,
@@ -1423,25 +1445,44 @@ void batch_norm_transform_input_channels_last_1d_kernel(
   } else {
     using vec2_t = memory::aligned_vector<scalar_t, 2>;
     const index_t total_vecs = total_elems / 2;
+    accscalar_t m[2], inv[2], w[2], b[2];
+    if constexpr (REUSE_PAIR) {
+      const int channel = divider.divmod(
+          static_cast<unsigned int>(item.get_global_id(0) * 2)).mod;
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        m[k] = mean[channel + k];
+        inv[k] = inv_std[channel + k];
+        w[k] = static_cast<accscalar_t>(weight[channel + k]);
+        b[k] = static_cast<accscalar_t>(shift[channel + k]);
+      }
+    }
     for (index_t id = item.get_global_id(0); id < total_vecs;
          id += global_stride) {
       const index_t flat_pos = id * 2;
-      const int c0 = static_cast<int>(
-          divider.divmod(static_cast<unsigned int>(flat_pos)).mod);
-      const int c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
-
       const vec2_t in_vec = *reinterpret_cast<const vec2_t*>(&input[flat_pos]);
-      vec2_t z_vec;
-      if (z != nullptr) {
-        z_vec = *reinterpret_cast<const vec2_t*>(&z[flat_pos]);
-      } else {
-        z_vec[0] = scalar_t(0);
-        z_vec[1] = scalar_t(0);
-      }
-
       vec2_t out_vec;
-      out_vec[0] = transform(c0, in_vec[0], z_vec[0]);
-      out_vec[1] = transform(c1, in_vec[1], z_vec[1]);
+      if constexpr (REUSE_PAIR) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          out_vec[k] =
+              batch_norm_transform_channels_last_1d_elem<scalar_t, accscalar_t>(
+                  in_vec[k], scalar_t(0), false, m[k], inv[k], w[k], b[k], false);
+        }
+      } else {
+        const int c0 = static_cast<int>(
+            divider.divmod(static_cast<unsigned int>(flat_pos)).mod);
+        const int c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
+        vec2_t z_vec;
+        if (z != nullptr) {
+          z_vec = *reinterpret_cast<const vec2_t*>(&z[flat_pos]);
+        } else {
+          z_vec[0] = scalar_t(0);
+          z_vec[1] = scalar_t(0);
+        }
+        out_vec[0] = transform(c0, in_vec[0], z_vec[0]);
+        out_vec[1] = transform(c1, in_vec[1], z_vec[1]);
+      }
       *reinterpret_cast<vec2_t*>(&out[flat_pos]) = out_vec;
     }
 
@@ -1461,7 +1502,8 @@ template <
     typename layerscalar_t,
     int VEC_SIZE,
     bool USE_SLM,
-    typename index_t>
+    typename index_t,
+    bool REUSE_PAIR = false>
 static void launch_batch_norm_transform_channels_last_1d(
     const scalar_t* input,
     const scalar_t* z,
@@ -1479,16 +1521,21 @@ static void launch_batch_norm_transform_channels_last_1d(
       layerscalar_t,
       VEC_SIZE,
       USE_SLM,
-      index_t>;
+      index_t,
+      REUSE_PAIR>;
 
-  const int64_t wg_size =
-      std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize<kfn>());
+  const int64_t wg_size = std::min<int64_t>(
+      REUSE_PAIR ? kPairGroupSize : 1024,
+      at::xpu::getKernelMaxWorkGroupSize<kfn>());
   const int64_t work_items = reduction_size * stride / VEC_SIZE;
-  const int64_t num_wg = std::max<int64_t>(
+  int64_t num_wg = std::max<int64_t>(
       1,
       std::min<int64_t>(
           at::ceil_div(work_items, wg_size),
           static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems()) / wg_size));
+  if constexpr (REUSE_PAIR) {
+    num_wg = whole_row_groups(stride, wg_size, num_wg);
+  }
   const int slm_sz =
       USE_SLM ? static_cast<int>(4 * stride * sizeof(accscalar_t)) : 0;
   sycl_kernel_submit<kfn>(
@@ -1575,6 +1622,25 @@ static void batch_norm_transform_channels_last_1d(
     const bool use_slm = stride < MAX_SLM_STRIDE &&
         4 * stride * static_cast<int64_t>(sizeof(accscalar_t)) <=
             static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+    if constexpr (std::is_same_v<scalar_t, layerscalar_t> &&
+                  std::is_same_v<index_t, int32_t>) {
+      if (can_vec && weight_ptr && shift_ptr && !z_ptr && !fuse_relu &&
+          reuse_channel_pairs(stride, reduction_size, use_slm)) {
+        launch_batch_norm_transform_channels_last_1d<
+            scalar_t, accscalar_t, layerscalar_t, 2, false, index_t, true>(
+            input_ptr,
+            z_ptr,
+            mean_ptr,
+            inv_std_ptr,
+            weight_ptr,
+            shift_ptr,
+            output_ptr,
+            reduction_size,
+            stride,
+            fuse_relu);
+        return;
+      }
+    }
     if (can_vec && use_slm) {
       LAUNCH_BN_CL_1D(2, true);
       return;
@@ -2995,6 +3061,20 @@ template <typename index_t>
 using bn_bwd_elemt_cl_div_t = std::
     conditional_t<sizeof(index_t) <= sizeof(uint32_t), unsigned int, uint64_t>;
 
+template <typename scalar_t, typename accscalar_t>
+static inline scalar_t apply_bn_bwd_factors(
+    scalar_t go,
+    scalar_t x,
+    accscalar_t mean,
+    accscalar_t m_dy,
+    accscalar_t factor1,
+    accscalar_t factor2) {
+  return static_cast<scalar_t>(
+      (static_cast<accscalar_t>(go) - m_dy -
+       (static_cast<accscalar_t>(x) - mean) * factor1) *
+      factor2);
+}
+
 template <
     typename scalar_t,
     typename accscalar_t,
@@ -3029,10 +3109,7 @@ static inline scalar_t compute_bn_bwd_elemt_channels_last(
                                     : static_cast<accscalar_t>(weight[c])) *
         inv_std_c;
   }
-  return static_cast<scalar_t>(
-      (static_cast<accscalar_t>(go) - m_dy_c -
-       (static_cast<accscalar_t>(x) - m_c) * factor_1_c) *
-      factor_2_c);
+  return apply_bn_bwd_factors(go, x, m_c, m_dy_c, factor_1_c, factor_2_c);
 }
 
 template <
@@ -3043,7 +3120,8 @@ template <
     bool USE_SLM,
     bool USE_COUNTS,
     bool HAS_TAIL,
-    typename index_t>
+    typename index_t,
+    bool REUSE_PAIR = false>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
 void batch_norm_backward_elemt_channels_last_1d_kernel(
@@ -3145,19 +3223,40 @@ void batch_norm_backward_elemt_channels_last_1d_kernel(
   } else {
     using vec2_t = memory::aligned_vector<scalar_t, 2>;
     const index_t total_vecs = total_elems / 2;
+    accscalar_t m[2], m_dy[2], factor1[2], factor2[2];
+    if constexpr (REUSE_PAIR) {
+      const int channel =
+          divider.divmod(static_cast<div_t>(item.get_global_id(0) * 2)).mod;
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int c = channel + k;
+        const accscalar_t inv = inv_std[c];
+        m[k] = mean[c];
+        m_dy[k] = sum_dy[c] * eff_norm_fct;
+        factor1[k] = inv * inv * sum_dy_xmu[c] * eff_norm_fct;
+        factor2[k] = static_cast<accscalar_t>(weight[c]) * inv;
+      }
+    }
     for (index_t id = item.get_global_id(0); id < total_vecs;
          id += global_stride) {
       const index_t flat_pos = id * 2;
-      const index_t c0 = static_cast<index_t>(
-          divider.divmod(static_cast<div_t>(flat_pos)).mod);
-      const index_t c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
-
       const vec2_t go_vec =
           *reinterpret_cast<const vec2_t*>(&grad_output[flat_pos]);
       const vec2_t in_vec = *reinterpret_cast<const vec2_t*>(&input[flat_pos]);
       vec2_t gi_vec;
-      gi_vec[0] = compute(c0, go_vec[0], in_vec[0]);
-      gi_vec[1] = compute(c1, go_vec[1], in_vec[1]);
+      if constexpr (REUSE_PAIR) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          gi_vec[k] = apply_bn_bwd_factors(
+              go_vec[k], in_vec[k], m[k], m_dy[k], factor1[k], factor2[k]);
+        }
+      } else {
+        const index_t c0 = static_cast<index_t>(
+            divider.divmod(static_cast<div_t>(flat_pos)).mod);
+        const index_t c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
+        gi_vec[0] = compute(c0, go_vec[0], in_vec[0]);
+        gi_vec[1] = compute(c1, go_vec[1], in_vec[1]);
+      }
       *reinterpret_cast<vec2_t*>(&grad_input[flat_pos]) = gi_vec;
     }
 
@@ -3181,7 +3280,8 @@ template <
     bool USE_SLM,
     bool USE_COUNTS,
     bool HAS_TAIL,
-    typename index_t>
+    typename index_t,
+    bool REUSE_PAIR = false>
 static void launch_batch_norm_backward_elemt_channels_last_1d(
     const scalar_t* grad_output,
     const scalar_t* input,
@@ -3204,16 +3304,21 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
       USE_SLM,
       USE_COUNTS,
       HAS_TAIL,
-      index_t>;
+      index_t,
+      REUSE_PAIR>;
 
-  const int64_t wg_size =
-      std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize<kptr>());
+  const int64_t wg_size = std::min<int64_t>(
+      REUSE_PAIR ? kPairGroupSize : 1024,
+      at::xpu::getKernelMaxWorkGroupSize<kptr>());
   const int64_t work_items = reduction_size * stride / VEC_SIZE;
-  const int64_t num_wg = std::max<int64_t>(
+  int64_t num_wg = std::max<int64_t>(
       1,
       std::min<int64_t>(
           at::ceil_div(work_items, wg_size),
           at::xpu::getDeviceMaxWorkItems() / wg_size));
+  if constexpr (REUSE_PAIR) {
+    num_wg = whole_row_groups(stride, wg_size, num_wg);
+  }
   const size_t slm_sz =
       USE_SLM ? static_cast<size_t>(4 * stride * sizeof(accscalar_t)) : 0;
   sycl_kernel_submit<kptr, 1>(
@@ -3332,6 +3437,34 @@ static void batch_norm_backward_elemt_channels_last_1d(
           std::max<int64_t>(1, max_items_per_xecore / wg_size);
       use_slm = slm_bytes_per_wg * active_wgs_per_xecore <=
           static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+    }
+    if constexpr (!USE_COUNTS && std::is_same_v<index_t, int32_t> &&
+                  std::is_same_v<scalar_t, layerscalar_t>) {
+      if (can_vec && weight_ptr &&
+          reuse_channel_pairs(stride, reduction_size, use_slm)) {
+        launch_batch_norm_backward_elemt_channels_last_1d<
+            scalar_t,
+            accscalar_t,
+            layerscalar_t,
+            2,
+            false,
+            false,
+            false,
+            index_t,
+            true>(
+            grad_output_ptr,
+            input_ptr,
+            mean_ptr,
+            inv_std_ptr,
+            weight_ptr,
+            sum_dy_ptr,
+            sum_dy_xmu_ptr,
+            grad_input_ptr,
+            norm_fct,
+            reduction_size,
+            stride);
+        return;
+      }
     }
     if (can_vec && use_slm) {
       if (has_tail) {
