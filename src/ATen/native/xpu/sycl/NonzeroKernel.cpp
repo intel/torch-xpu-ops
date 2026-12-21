@@ -478,53 +478,33 @@ void nonzero_static_write_kernel_impl(
     return;
   }
 
-  // Like CUDA's flag_kernel: coalesced striped loads, transposed through SLM
-  // to a blocked layout for the scan, and back to striped for the writes.
-  int* slm = static_cast<int*>(syclexp::get_work_group_scratch_memory());
-  auto pad = [](int64_t e) { return e + (e >> 5); };
-  constexpr int K = NONZERO_STATIC_ITEMS_PER_THREAD;
-
   const int64_t begin = group_id * seg_size;
   const int64_t end = std::min(begin + seg_size, N);
-  for (int64_t tile = begin; tile < end; tile += wg_size * K) {
-#pragma unroll
-    for (int j = 0; j < K; j++) {
-      const int64_t e = j * wg_size + local_id;
-      const int64_t i = tile + e;
-      slm[pad(e)] = i < end && nonzero_static_is_nonzero(data, i) ? 1 : 0;
-    }
-    sycl::group_barrier(group);
-
-    int flags[K];
+  for (int64_t tile = begin; tile < end;
+       tile += wg_size * NONZERO_STATIC_ITEMS_PER_THREAD) {
+    const int64_t first = tile + local_id * NONZERO_STATIC_ITEMS_PER_THREAD;
+    bool is_nz[NONZERO_STATIC_ITEMS_PER_THREAD];
     int count = 0;
 #pragma unroll
-    for (int j = 0; j < K; j++) {
-      flags[j] = slm[pad(local_id * K + j)];
-      count += flags[j];
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD; j++) {
+      const int64_t i = first + j;
+      is_nz[j] = i < end && nonzero_static_is_nonzero(data, i);
+      count += is_nz[j] ? 1 : 0;
     }
     const int rank =
         sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
     const int tile_count =
         sycl::group_broadcast(group, rank + count, wg_size - 1);
-    sycl::group_barrier(group);
 
-    int pos = rank;
-#pragma unroll
-    for (int j = 0; j < K; j++) {
-      slm[pad(local_id * K + j)] = flags[j] ? pos++ : -1;
-    }
-    sycl::group_barrier(group);
-
-#pragma unroll
-    for (int j = 0; j < K; j++) {
-      const int64_t e = j * wg_size + local_id;
-      const int p = slm[pad(e)];
-      if (p >= 0 && offset + p < size) {
-        const int64_t i = tile + e;
-        int64_t* row = out + (offset + p) * num_dim;
+    int64_t slot = offset + rank;
+    for (int j = 0; j < NONZERO_STATIC_ITEMS_PER_THREAD && slot < size; j++) {
+      if (is_nz[j]) {
+        const int64_t i = first + j;
+        int64_t* row = out + slot * num_dim;
         for (int64_t d = 0; d < num_dim; d++) {
           row[d] = i / divisor_sizes.divisor[d] % divisor_sizes.sizes[d];
         }
+        slot++;
       }
     }
 
@@ -532,7 +512,6 @@ void nonzero_static_write_kernel_impl(
     if (offset >= size) {
       break;
     }
-    sycl::group_barrier(group);
   }
 }
 
@@ -562,9 +541,10 @@ void nonzero_static_template(
   const scalar_t* self_data = self.const_data_ptr<scalar_t>();
   int64_t* out_ptr = out.data_ptr<int64_t>();
 
-  // 512 matches BLOCK_THREADS of CUDA's flag_kernel and bounds the SLM tile.
+  // count and write kernels must use the same segmentation.
   const int64_t wg_size = std::min<int64_t>(
-      512,
+      at::xpu::getKernelMaxWorkGroupSize<
+          nonzero_static_count_kernel_impl<scalar_t>>(),
       at::xpu::getKernelMaxWorkGroupSize<
           nonzero_static_write_kernel_impl<scalar_t>>());
   const int64_t tile_size = wg_size * NONZERO_STATIC_ITEMS_PER_THREAD;
@@ -572,15 +552,13 @@ void nonzero_static_template(
       at::ceil_div(N, tile_size), xpuKernelLoopGroupRange(N, wg_size));
   const int64_t seg_size = tiles_per_group * tile_size;
   const int64_t num_groups = at::ceil_div(N, seg_size);
-  const int64_t count_wg_size = at::xpu::getKernelMaxWorkGroupSize<
-      nonzero_static_count_kernel_impl<scalar_t>>();
 
   Tensor group_counts = at::empty({num_groups}, out.options());
   int64_t* group_counts_ptr = group_counts.data_ptr<int64_t>();
 
   sycl_kernel_submit<nonzero_static_count_kernel_impl<scalar_t>>(
-      num_groups * count_wg_size,
-      count_wg_size,
+      num_groups * wg_size,
+      wg_size,
       getCurrentXPUStream(),
       0,
       self_data,
@@ -610,7 +588,7 @@ void nonzero_static_template(
       num_groups * wg_size,
       wg_size,
       getCurrentXPUStream(),
-      (tile_size + tile_size / 32) * sizeof(int),
+      0,
       self_data,
       N,
       seg_size,
