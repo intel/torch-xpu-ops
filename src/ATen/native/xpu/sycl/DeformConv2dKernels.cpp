@@ -1048,13 +1048,12 @@ at::Tensor backward_gradient_parameters(
         use_mask,
         columns);
 
-    for (int g = 0; g < n_weight_grps; g++) {
-      grad_weight[g] =
-          grad_weight[g]
-              .flatten(1)
-              .addmm_(
-                  grad_out_buf[elt][g].flatten(1), columns[g].transpose(1, 0))
-              .view_as(grad_weight[g]);
+    if (n_weight_grps > 1) {
+      grad_weight.flatten(2).baddbmm_(
+          grad_out_buf[elt].flatten(2), columns.transpose(1, 2));
+    } else {
+      grad_weight[0].flatten(1).addmm_(
+          grad_out_buf[elt][0].flatten(1), columns[0].transpose(1, 0));
     }
   }
 
