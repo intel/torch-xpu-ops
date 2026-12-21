@@ -109,8 +109,17 @@ runs:
           TORCH_XPU_OPS_REPO="https://github.com/intel/torch-xpu-ops.git"
           TORCH_XPU_OPS_COMMIT="${{ inputs.torch_xpu_ops }}"
         fi
+        # Prebuilt wheels were compiled against the torch-xpu-ops their pytorch pins.
+        if [[ "${{ inputs.pytorch }}" == *"_wheel" && "${{ github.event_name }}" != "pull_request" ]];then
+          if [[ -n "${TORCH_XPU_OPS_COMMIT}" && "${TORCH_XPU_OPS_COMMIT}" != "pinned" ]];then
+            echo "::warning::torch_xpu_ops=${{ inputs.torch_xpu_ops }} is ignored for ${{ inputs.pytorch }}; prebuilt wheels use the pinned torch-xpu-ops"
+          fi
+          TORCH_XPU_OPS_REPO="https://github.com/intel/torch-xpu-ops.git"
+          TORCH_XPU_OPS_COMMIT="pinned"
+        fi
         SOURCE_ARG=()
         if [ "${{ github.event_name }}" == "pull_request" ];then
+          # CI tests the PR's own torch-xpu-ops source.
           SOURCE_ARG=(--source "${{ github.workspace }}/torch-xpu-ops")
         fi
         # A wheel built in this run records the exact commit it compiled

@@ -124,8 +124,8 @@ is a judgement.
   // here recorded no command: then the draft's own `reproduce` is used, which
   // SKILL.md says how to write.
   "reproduce": {
-    "op_extended": { "file_path": "cd pytorch/third_party/torch-xpu-ops/test/xpu/extended",
-                     "command_template": "pytest -sv failed_case" }
+    "op_extended": { "file_path": "cd pytorch/third_party/torch-xpu-ops/test",
+                     "command_template": "pytest -sv xpu/extended/failed_case" }
   },
 
   // Full <failure> text from the JUnit XML, keyed by case line, one case per

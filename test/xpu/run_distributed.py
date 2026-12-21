@@ -87,7 +87,10 @@ os.environ["PYTEST_ADDOPTS"] = shlex.join(
 )
 
 pipelining = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "../../../../test/distributed/pipelining")
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "../../../../test/distributed/pipelining",
+    )
 )
 os.environ["PYTHONPATH"] = os.pathsep.join(
     p for p in (os.environ.get("PYTHONPATH"), pipelining) if p

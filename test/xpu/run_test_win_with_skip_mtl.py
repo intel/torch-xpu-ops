@@ -6,7 +6,7 @@
 #
 # http://www.apache.org/licenses/LICENSE-2.0
 
-import re
+import os
 import sys
 from io import StringIO
 
@@ -22,18 +22,21 @@ for skip_case in skip_list[1:]:
     skip_option = " and not " + skip_case
     skip_options += skip_option
 
-original_stdout = sys.stdout
-sys.stdout = StringIO()
-
-test_command = ["-k", skip_options, "../../../../test/test_xpu.py", "-v"]
-test_command.extend(["--junit-xml", "./test_xpu.xml"])
-res = pytest.main(test_command)
-
-output = sys.stdout.getvalue()
-sys.stdout = original_stdout
-
-cleaned_output = re.sub(
-    r"\.\.(\/|\\)\.\.(\/|\\)\.\.(\/|\\)\.\.(\/|\\)test(\/|\\)", "", output
+xml_path = os.path.abspath("./test_xpu.xml")
+pytorch_test_dir = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../test")
 )
-print(cleaned_output, end="")
+original_cwd = os.getcwd()
+original_stdout = sys.stdout
+captured_stdout = StringIO()
+sys.stdout = captured_stdout
+try:
+    os.chdir(pytorch_test_dir)
+    test_command = ["-k", skip_options, "test_xpu.py", "-v", "--junit-xml", xml_path]
+    res = pytest.main(test_command)
+finally:
+    sys.stdout = original_stdout
+    os.chdir(original_cwd)
+
+print(captured_stdout.getvalue(), end="")
 sys.exit(res)
