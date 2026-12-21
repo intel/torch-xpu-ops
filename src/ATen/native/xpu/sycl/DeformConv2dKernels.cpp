@@ -93,6 +93,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/Functions.h>
 #else
 #include <ATen/ops/empty.h>
+#include <ATen/ops/mm.h>
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/zeros.h>
 #include <ATen/ops/zeros_like.h>
@@ -1215,7 +1216,7 @@ at::Tensor deform_conv2d_forward_kernel(
          out_w});
   }
 
-  at::Tensor out_buf = at::zeros(
+  at::Tensor out_buf = at::empty(
       {batch_sz / n_parallel_imgs,
        out_channels,
        n_parallel_imgs * out_h,
@@ -1267,10 +1268,8 @@ at::Tensor deform_conv2d_forward_kernel(
     columns = columns.view(
         {n_weight_grps, columns.size(0) / n_weight_grps, columns.size(1)});
     for (int g = 0; g < n_weight_grps; g++) {
-      out_buf[b][g] = out_buf[b][g]
-                          .flatten(1)
-                          .addmm_(weight_c[g].flatten(1), columns[g])
-                          .view_as(out_buf[b][g]);
+      auto result = out_buf[b][g].flatten(1);
+      at::mm_out(result, weight_c[g].flatten(1), columns[g]);
     }
     columns =
         columns.view({columns.size(0) * columns.size(1), columns.size(2)});
