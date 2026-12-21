@@ -1183,19 +1183,11 @@ at::Tensor deform_conv2d_forward_kernel(
       " out_w: ",
       out_w);
 
-  auto out =
-      at::zeros({batch_sz, out_channels, out_h, out_w}, input_c.options());
   if (batch_sz == 0) {
-    return out;
+    return at::empty({0, out_channels, out_h, out_w}, input_c.options());
   }
 
   // Separate batches into blocks
-  out = out.view(
-      {batch_sz / n_parallel_imgs,
-       n_parallel_imgs,
-       out_channels,
-       out_h,
-       out_w});
   input_c = input_c.view(
       {batch_sz / n_parallel_imgs, n_parallel_imgs, in_channels, in_h, in_w});
 
@@ -1220,7 +1212,7 @@ at::Tensor deform_conv2d_forward_kernel(
        out_channels,
        n_parallel_imgs * out_h,
        out_w},
-      out.options());
+      input_c.options());
 
   // Separate channels into convolution groups
   out_buf = out_buf.view(
@@ -1283,8 +1275,7 @@ at::Tensor deform_conv2d_forward_kernel(
        out_h,
        out_w});
   out_buf.transpose_(1, 2);
-  out.copy_(out_buf);
-  out = out.view({batch_sz, out_channels, out_h, out_w});
+  auto out = out_buf.contiguous().view({batch_sz, out_channels, out_h, out_w});
 
   return out + bias_c.view({1, out_channels, 1, 1});
 }
