@@ -39,6 +39,14 @@ Tensor& _philox_normal_xpu_(
   return xpu::_philox_normal_xpu_(self, key, mean, stddev);
 }
 
+Tensor& _philox_normal_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& mean,
+    const Tensor& std) {
+  return xpu::_philox_normal_tensor_xpu_(self, key, mean, std);
+}
+
 Tensor& _philox_randint_xpu_(
     Tensor& self,
     const Tensor& key,
