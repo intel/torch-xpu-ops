@@ -72,16 +72,14 @@ class TestIndexAddFp64(TestCase):
     ):
         source_shape = (64, 1024)
         output_shape = (8, 1024)
-        src_cpu = (
-            torch.arange(64 * 1024).remainder_(3).add_(1).to(dtype)
-        ).reshape(source_shape)
+        src_cpu = (torch.arange(64 * 1024).remainder_(3).add_(1).to(dtype)).reshape(
+            source_shape
+        )
         index_cpu = torch.arange(64).remainder_(7)
         src = src_cpu.to(device)
         index = index_cpu.to(device)
         out = torch.full(output_shape, 2, dtype=dtype, device=device)
-        out.index_reduce_(
-            0, index, src, reduce=reduce, include_self=include_self
-        )
+        out.index_reduce_(0, index, src, reduce=reduce, include_self=include_self)
 
         ref = torch.full(output_shape, 2, dtype=dtype)
         ref.index_reduce_(
