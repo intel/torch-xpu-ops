@@ -19,6 +19,7 @@
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/DepthwiseConv2dKernels.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
+#include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
@@ -51,12 +52,12 @@ void conv_depthwise2d_forward_generic_kernel(
     const PackedTensorAccessor32<const scalar_t, 1, DefaultPtrTraits> bias,
     bool biasEnabled,
     index_t totalElements,
-    const int outputChannels,
+    const at::detail::IntDivider<uint32_t> div_channels,
     const int depthwiseMultiplier,
     const int inputWidth,
     const int inputHeight,
-    const int outputWidth,
-    const int outputHeight,
+    const at::detail::IntDivider<uint32_t> div_width,
+    const at::detail::IntDivider<uint32_t> div_height,
     const int kernelWidth,
     const int kernelHeight,
     const int strideWidth,
@@ -69,17 +70,16 @@ void conv_depthwise2d_forward_generic_kernel(
   using acc_t = at::acc_type<scalar_t, true>;
 
   XPU_KERNEL_LOOP_TYPE(item, linearIndex, totalElements, index_t) {
-    int indtmp1 = linearIndex / outputWidth;
-    const int w = linearIndex - indtmp1 * outputWidth;
-    int indtmp2 = indtmp1 / outputHeight;
-    const int h = indtmp1 - indtmp2 * outputHeight;
-    indtmp1 = indtmp2;
-    indtmp2 = indtmp1 / outputChannels;
-    const int c = indtmp1 - indtmp2 * outputChannels;
-    const int n = indtmp2;
+    const auto col = div_width.divmod(linearIndex);
+    const auto row = div_height.divmod(col.div);
+    const auto channel = div_channels.divmod(row.div);
+    const int w = col.mod;
+    const int h = row.mod;
+    const int c = channel.mod;
+    const int n = channel.div;
 
     int inputChannel = c;
-    int inputChannels = outputChannels;
+    int inputChannels = div_channels.divisor;
     if (depthwiseMultiplier != 1) {
       inputChannel /= depthwiseMultiplier;
       inputChannels /= depthwiseMultiplier;
@@ -557,6 +557,9 @@ void conv_depthwise2d_forward_kernel(
               dilationW,
               dilationH);
         } else {
+          if (n == 0) {
+            return;
+          }
           constexpr auto kptr =
               conv_depthwise2d_forward_generic_kernel<scalar_t, int>;
           int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<kptr>();
@@ -572,12 +575,12 @@ void conv_depthwise2d_forward_kernel(
               bias_a,
               has_bias,
               n,
-              outputChannels,
+              at::detail::IntDivider<uint32_t>(outputChannels),
               depthwiseMultiplier,
               width,
               height,
-              outputWidth,
-              outputHeight,
+              at::detail::IntDivider<uint32_t>(outputWidth),
+              at::detail::IntDivider<uint32_t>(outputHeight),
               kW,
               kH,
               dW,
