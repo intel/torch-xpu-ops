@@ -64,6 +64,35 @@ class TestIndexAddFp64(TestCase):
         )
         self.assertEqual(out.cpu(), ref)
 
+    @parametrize("dtype", [torch.bfloat16, torch.float16, torch.int32])
+    @parametrize("reduce", ["prod", "amax", "amin"])
+    @parametrize("include_self", [True, False])
+    def test_index_reduce_large_output_cas_local_atomics(
+        self, device, dtype, reduce, include_self
+    ):
+        source_shape = (64, 1024)
+        output_shape = (8, 1024)
+        src_cpu = (
+            torch.arange(64 * 1024).remainder_(3).add_(1).to(dtype)
+        ).reshape(source_shape)
+        index_cpu = torch.arange(64).remainder_(7)
+        src = src_cpu.to(device)
+        index = index_cpu.to(device)
+        out = torch.full(output_shape, 2, dtype=dtype, device=device)
+        out.index_reduce_(
+            0, index, src, reduce=reduce, include_self=include_self
+        )
+
+        ref = torch.full(output_shape, 2, dtype=dtype)
+        ref.index_reduce_(
+            0,
+            index_cpu,
+            src_cpu,
+            reduce=reduce,
+            include_self=include_self,
+        )
+        self.assertEqual(out.cpu(), ref)
+
     @parametrize("dtype", [torch.float64, torch.complex128])
     def test_sparse_index_select_to_dense(self, device, dtype):
         t = torch.randn((100, 50, 3, 3), dtype=dtype, device=device)
