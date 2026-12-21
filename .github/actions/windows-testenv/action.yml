@@ -146,3 +146,22 @@ runs:
         python -c "import torch; print(torch.__config__.parallel_info())"
         python -c "import torch; print(torch.xpu.device_count())"
         python -c "import importlib.util as u; print('triton', __import__('triton').__version__ if u.find_spec('triton') else 'not installed')"
+    # Same files linux-testenv lands in ut_log/env: ut_collect_evidence.py reads
+    # them for the issue body and the baseline..current compare links.
+    - name: Record environment
+      shell: cmd
+      run: |
+        REM Cleared here, before anything writes to it, so the artifact holds this run's logs only.
+        if exist "%GITHUB_WORKSPACE%\ut_log" rmdir /s /q "%GITHUB_WORKSPACE%\ut_log"
+        if exist "%GITHUB_WORKSPACE%\ut_log" echo ::error::could not clear %GITHUB_WORKSPACE%\ut_log
+        if exist "%GITHUB_WORKSPACE%\ut_log" exit /b 1
+        mkdir "%GITHUB_WORKSPACE%\ut_log\env"
+        cd /d "%TEMP%"
+        python -c "from torch.utils import collect_env; collect_env.main()" > "%GITHUB_WORKSPACE%\ut_log\env\collect_env.log" 2>&1
+        for /f "delims=" %%v in ('python -c "import torch; print(torch.version.git_version)"') do set TORCH_SHA=%%v
+        set XPU_OPS_SHA=unknown
+        for /f "delims=" %%v in ('git -C "%GITHUB_WORKSPACE%\..\pytorch\third_party\torch-xpu-ops" rev-parse HEAD 2^>nul') do set XPU_OPS_SHA=%%v
+        > "%GITHUB_WORKSPACE%\ut_log\env\versions.txt" echo torch=%TORCH_SHA%
+        >> "%GITHUB_WORKSPACE%\ut_log\env\versions.txt" echo torch_xpu_ops=%XPU_OPS_SHA%
+        type "%GITHUB_WORKSPACE%\ut_log\env\versions.txt"
+        exit /b 0

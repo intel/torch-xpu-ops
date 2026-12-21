@@ -16,18 +16,20 @@ fetch_open() {
   local label_scope="${3:-all}"
   local labels=()
 
-  # extra-only skips the base 'skipped' label so callers can snapshot runner/category
-  # specific labels separately from the shared list.
-  if [[ "${label_scope}" != "extra-only" ]]; then
-    labels+=("skipped")
-  fi
-  # skipped_bmg is a BMG-only known failure; honor it only on BMG runners.
-  if [[ "${runner}" == *"bmg"* ]]; then
-    labels+=("skipped_bmg")
-  fi
-  # skipped_windows likewise: a case muted on Windows still has to pass on Linux.
+  # Windows honors skipped_windows only, and the rest only Linux: a case muted on
+  # one platform still has to pass on the other.
   if [[ "${runner}" == *"windows"* ]]; then
     labels+=("skipped_windows")
+  else
+    # extra-only skips the base 'skipped' label so callers can snapshot runner/category
+    # specific labels separately from the shared list.
+    if [[ "${label_scope}" != "extra-only" ]]; then
+      labels+=("skipped")
+    fi
+    # skipped_bmg is a BMG-only known failure; honor it only on BMG runners.
+    if [[ "${runner}" == *"bmg"* ]]; then
+      labels+=("skipped_bmg")
+    fi
   fi
   if [[ "${category}" == "dpclang" ]]; then
     labels+=("skipped_dpclang")
