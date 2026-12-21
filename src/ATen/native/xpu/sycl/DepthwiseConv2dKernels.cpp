@@ -94,45 +94,22 @@ void conv_depthwise2d_forward_generic_kernel(
     // actual data fetch. Therefore computing boundaries ahead of the loop
     // showed significant performance boost.
 
-    int kHmin = 0, kHmax = kernelHeight, kWmin = 0, kWmax = kernelWidth;
-
-    // Top
-    int h_in_min = -padHeight + h * strideHeight;
-    if (h_in_min < 0) {
-      kHmin = -h_in_min / dilationHeight;
-      if ((-h_in_min) % dilationHeight > 0) {
-        kHmin++;
+    const auto trim = [](int excess, int dilation) {
+      if (dilation == 1) {
+        return sycl::max(0, excess);
       }
-    }
-
-    // Bottom
-    int h_in_max =
+      return excess > 0 ? 1 + (excess - 1) / dilation : 0;
+    };
+    const int h_in_min = -padHeight + h * strideHeight;
+    const int w_in_min = -padWidth + w * strideWidth;
+    const int h_in_max =
         h_in_min + (kernelHeight - 1) * dilationHeight - inputHeight + 1;
-    if (h_in_max >= 0) {
-      kHmax = kernelHeight - h_in_max / dilationHeight;
-      if (h_in_max % dilationHeight > 0) {
-        kHmax--;
-      }
-    }
-
-    // Left
-    int w_in_min = -padWidth + w * strideWidth;
-    if (w_in_min < 0) {
-      kWmin = -w_in_min / dilationWidth;
-      if ((-w_in_min) % dilationWidth > 0) {
-        kWmin++;
-      }
-    }
-
-    // Right
-    int w_in_max =
+    const int w_in_max =
         w_in_min + (kernelWidth - 1) * dilationWidth - inputWidth + 1;
-    if (w_in_max >= 0) {
-      kWmax = kernelWidth - w_in_max / dilationWidth;
-      if (w_in_max % dilationWidth > 0) {
-        kWmax--;
-      }
-    }
+    const int kHmin = trim(-h_in_min, dilationHeight);
+    const int kWmin = trim(-w_in_min, dilationWidth);
+    const int kHmax = kernelHeight - trim(h_in_max, dilationHeight);
+    const int kWmax = kernelWidth - trim(w_in_max, dilationWidth);
 
     acc_t value = biasEnabled ? static_cast<acc_t>(bias.data()[c]) : acc_t(0);
     const index_t offset0 =
