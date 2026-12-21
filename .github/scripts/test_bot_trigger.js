@@ -50,6 +50,13 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.ok(parseIf.includes(`(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))`));
   const group = bot.split('\nconcurrency:\n  group: ')[1].split('\n')[0];
   assert.ok(group.includes("|| inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && '-auto-review' ||"));
+  assert.ok(group.includes("startsWith(github.event.comment.body, '@torchxpubot review')"));
+  assert.ok(group.includes("startsWith(github.event.comment.body, '@torchxpubot pr-review')"));
+  assert.match(bot, /\nrun-name: >-\n[\s\S]*?bot review PR #\{0\}/);
+  const parsePerms = bot.split('\n  parse-command:')[1].split('\n    outputs:')[0];
+  assert.match(parsePerms, /\n      actions: read\b/);
+  const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
+  assert.match(reviewJob, /\n    concurrency:\n      group: bot-review-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\b/);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
@@ -171,4 +178,59 @@ test('demotion retries transient errors, notifies on failed removal, and tolerat
   };
   await assert.rejects(demote(context, github, { warning: msg => warnings.push(msg) }, run), { status: 500 });
   assert.equal(warnings.length, 1);
+});
+
+test('manual review rejects when a review for the PR is already queued or running', async () => {
+  const runParse = async ({ body = '@torchxpubot review', assoc = 'MEMBER', runId = 200, runs = [], jobsByRun = {} }) => {
+    const outputs = {};
+    const github = { rest: {
+      pulls: { get: async () => ({ data: { ...pr, labels: [progress] } }) },
+      actions: {
+        listWorkflowRuns: async ({ status }) => ({ data: { workflow_runs: runs.filter(r => r.status === status) } }),
+        listJobsForWorkflowRun: async ({ run_id }) => ({ data: { jobs: jobsByRun[run_id] || [] } }),
+      },
+    } };
+    await parse({
+      repo, runId, eventName: 'issue_comment',
+      payload: {
+        comment: { body, user: { login: 'dev' }, author_association: assoc },
+        issue: { number: 42, state: 'open', pull_request: {}, labels: [progress], user: { login: 'dev' } },
+      },
+    }, github, { setOutput: (k, v) => { outputs[k] = v; } });
+    return outputs;
+  };
+  const running = { id: 100, status: 'in_progress', display_title: 'bot review PR #42', html_url: 'https://example/run/100' };
+  const queued = { id: 150, status: 'queued', display_title: 'bot review PR #42', html_url: 'https://example/run/150' };
+
+  // Active review job -> rejected with link to the active run.
+  let out = await runParse({ runs: [running], jobsByRun: { 100: [{ name: 'review', status: 'in_progress' }] } });
+  assert.equal(out.command, 'invalid');
+  assert.match(out.invalid_reason, /already in progress.*example\/run\/100/);
+
+  // Queued review run -> rejected without needing jobs.
+  out = await runParse({ runs: [queued] });
+  assert.equal(out.command, 'invalid');
+  assert.match(out.invalid_reason, /already in progress.*example\/run\/150/);
+
+  // Self, newer concurrent run, other PR, or an earlier rejected run do not block.
+  out = await runParse({
+    runs: [
+      { id: 200, status: 'in_progress', display_title: 'bot review PR #42', html_url: 'https://example/run/200' },
+      { id: 201, status: 'in_progress', display_title: 'bot review PR #42', html_url: 'https://example/run/201' },
+      { id: 10, status: 'in_progress', display_title: 'bot review PR #99', html_url: 'https://example/run/10' },
+      { id: 50, status: 'in_progress', display_title: 'bot review PR #42', html_url: 'https://example/run/50' },
+    ],
+    jobsByRun: { 50: [{ name: 'parse-command', status: 'completed' }, { name: 'invalid-command', status: 'in_progress' }] },
+  });
+  assert.equal(out.command, 'review');
+  assert.equal(out.authorized, 'true');
+
+  // `--skip` and unauthorized comments are not turned into already-in-progress rejections.
+  out = await runParse({ body: '@torchxpubot review --skip', runs: [queued] });
+  assert.equal(out.command, 'review');
+  assert.equal(out.skip_review, 'true');
+
+  out = await runParse({ assoc: 'CONTRIBUTOR', runs: [queued] });
+  assert.equal(out.command, 'review');
+  assert.equal(out.authorized, 'false');
 });
