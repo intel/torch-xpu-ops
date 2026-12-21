@@ -244,13 +244,26 @@ Tensor prepare_result_tensor(
     const Tensor& self,
     const Tensor& mat1,
     const Tensor& mat2,
+    const Scalar& beta,
+    Tensor& out,
     bool is_batched = false) {
-  Tensor result = self.contiguous().resolve_conj().clone().detach();
-
   std::vector<int64_t> expected_output_size = is_batched
       ? std::vector<int64_t>{mat1.size(0), mat1.size(1), mat2.size(2)}
       : std::vector<int64_t>{mat1.size(0), mat2.size(1)};
 
+  if (out.sizes() == expected_output_size && out.is_contiguous() &&
+      !out.is_conj() && !out.is_neg() && !out.is_alias_of(mat1) &&
+      !out.is_alias_of(mat2) && (out.is_same(self) || !out.is_alias_of(self))) {
+    if (!out.is_same(self)) {
+      auto expanded = broadcast_to(self, expected_output_size);
+      if (beta.toComplexDouble() != 0.0) {
+        out.copy_(expanded);
+      }
+    }
+    return out;
+  }
+
+  Tensor result = self.contiguous().resolve_conj().clone().detach();
   if (result.sizes() != expected_output_size) {
     result = broadcast_to(result, expected_output_size).contiguous();
   }
@@ -296,7 +309,7 @@ Tensor& addmm_complex_out_xpu_mkl(
         using T = get_mkl_type<scalar_t>::type;
         perform_blas_matmul<T>(
             out,
-            prepare_result_tensor(self, mat1, mat2, false),
+            prepare_result_tensor(self, mat1, mat2, beta, out, false),
             mat1,
             mat2,
             static_cast<T>(alpha.toComplexDouble()),
@@ -318,7 +331,7 @@ Tensor& baddbmm_complex_out_xpu_mkl(
         using T = get_mkl_type<scalar_t>::type;
         perform_blas_matmul<T>(
             out,
-            prepare_result_tensor(self, batch1, batch2, true),
+            prepare_result_tensor(self, batch1, batch2, beta, out, true),
             batch1,
             batch2,
             static_cast<T>(alpha.toComplexDouble()),
