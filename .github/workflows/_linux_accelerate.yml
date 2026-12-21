@@ -194,8 +194,8 @@ jobs:
           python "${ut_results}" issue-cases --ut accelerate \
             --runner "${{ needs.config.outputs.runner }}" --out ut-ci/issue_cases.txt
           rc=0
-          python "${ut_results}" junit-check --ut accelerate --known ut-ci/issue_cases.txt \
-            --out ut-ci/check reports/accelerate.xml || rc=$?
+          python "${ut_results}" junit-check --ut accelerate --runner "${{ needs.config.outputs.runner }}" \
+            --known ut-ci/issue_cases.txt --out ut-ci/check reports/accelerate.xml || rc=$?
           python "${ut_results}" summary --title "Accelerate UT Report" --checks ut-ci/check --out ut-ci/report
           cat ut-ci/report/ut_report.md >> $GITHUB_STEP_SUMMARY
           exit "${rc}"
