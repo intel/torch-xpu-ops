@@ -38,6 +38,37 @@ def _over_threshold_rows(device=xpu_device):
 
 @instantiate_parametrized_tests
 class TestLayerNorm(TestCase):
+    @parametrize("rms_norm", [False, True])
+    def test_bfloat16_backward_partial_tile(self, rms_norm):
+        # Paired rows cancel exactly. Only the last row contributes, even
+        # when the reduction tile is taller than the original 1024 rows.
+        rows, width = 131073, 24
+        opts = dict(device=xpu_device, dtype=torch.bfloat16)
+        x = torch.ones(rows, width, **opts)
+        x[:, 1::2] = -1
+        dy = torch.ones_like(x)
+        dy[1::2] = -1
+        dy[-1] = 3
+        weight = torch.ones(width, **opts)
+        rstd = torch.ones(rows, 1, device=xpu_device, dtype=torch.float32)
+        if rms_norm:
+            _, dw = torch.ops.aten._fused_rms_norm_backward(
+                dy, x, [width], rstd, weight, [False, True]
+            )
+        else:
+            _, dw, db = torch.ops.aten.native_layer_norm_backward(
+                dy,
+                x,
+                [width],
+                torch.zeros_like(rstd),
+                rstd,
+                weight,
+                torch.zeros_like(weight),
+                [False, True, True],
+            )
+            self.assertEqual(db, dy[-1], atol=0, rtol=0)
+        self.assertEqual(dw, x[-1] * dy[-1], atol=0, rtol=0)
+
     def test_layer_norm_no_nan(self, dtype=torch.float):
         dim = [5]
         x_cpu = torch.tensor([[1e15, 1e15 + 1, 1e15 + 2, 1e15 + 3, 1e15 + 4]])
