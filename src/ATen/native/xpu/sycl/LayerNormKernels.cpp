@@ -1495,6 +1495,7 @@ void launch_gamma_beta_reduce_kernel(
   }
 }
 
+// TODO: Determine the optimal maximum N for fused layer norm backward kernel.
 constexpr int kLayerNormBwdFusedMaxN = 1024;
 
 // dX and per-work-group dgamma / dbeta partials from a single read of x and dY.
