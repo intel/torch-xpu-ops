@@ -53,7 +53,8 @@ inline bool is_row_major(
 
 std::pair<Tensor, bool> process_result_matrix(
     const Tensor& result,
-    IntArrayRef result_sizes) {
+    IntArrayRef result_sizes,
+    bool read_result) {
   const auto result_strides = result.strides();
   const int64_t ndim = result_strides.size();
   const int64_t last_dim = ndim - 1;
@@ -63,6 +64,9 @@ std::pair<Tensor, bool> process_result_matrix(
       ? result_strides[0] == (result_sizes[1] * result_sizes[2])
       : true;
 
+  if (!read_result && result.is_conj()) {
+    return {at::empty(result_sizes, result.options()), true};
+  }
   Tensor c = result.resolve_conj();
 
   if (is_column_major(
@@ -81,6 +85,10 @@ std::pair<Tensor, bool> process_result_matrix(
           result_sizes[last_dim],
           contiguous_batch)) {
     return {c, true};
+  }
+
+  if (!read_result) {
+    return {at::empty(result_sizes, result.options()), true};
   }
 
   // Matrix is not contiguous - make it contiguous while preserving layout
@@ -181,7 +189,8 @@ void perform_blas_matmul(
   const int64_t ndim = mat1.dim();
 
   const auto result_sizes = result.sizes();
-  auto [c, transpose_c] = process_result_matrix(result, result_sizes);
+  auto [c, transpose_c] =
+      process_result_matrix(result, result_sizes, self.has_value());
   // For cases when C matrix is transposed we need to switch m1 and m2 to use
   // column_major implementation.
   const Tensor& m1 = transpose_c ? mat2 : mat1;
