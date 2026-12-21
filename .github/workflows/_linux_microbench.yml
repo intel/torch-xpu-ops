@@ -192,8 +192,8 @@ jobs:
           PREV=""
           for id in $IDS; do
             rm -rf "${WS}/mb_prev"/*
-            gh run download "$id" --repo ${{ github.repository }} -p 'Torch-XPU-Wheel-*' -D "${WS}/mb_prev/wheels" >/dev/null 2>&1 || continue
             gh run download "$id" --repo ${{ github.repository }} -n "microbench-selection-$id" -D "${WS}/mb_prev/sel" >/dev/null 2>&1 || continue
+            gh run download "$id" --repo ${{ github.repository }} -p 'Torch-XPU-Wheel-*' -D "${WS}/mb_prev/wheels" >/dev/null 2>&1 || continue
             if find "${WS}/mb_prev/wheels" -path '*baseline*' -prune -o -name 'torch-*.whl' -print | grep -q .; then PREV="$id"; break; fi
           done
           if [ -n "$PREV" ]; then
