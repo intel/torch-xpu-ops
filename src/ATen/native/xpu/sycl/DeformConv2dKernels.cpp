@@ -617,33 +617,20 @@ void deformable_col2im_coord_kernel(
     const index_t offset_c = c - offset_grp * 2 * weight_h * weight_w;
     const bool is_y_direction = offset_c % 2 == 0;
 
+    const index_t mask_idx = offset_c / 2;
+    const index_t offset_pos = (2 * mask_idx * out_h + h) * out_w + w;
+    const scalar_t offset_h = local_offset_ptr[offset_pos];
+    const scalar_t offset_w = local_offset_ptr[offset_pos + out_h * out_w];
+    const scalar_t mask_value = use_mask
+        ? local_mask_ptr[(mask_idx * out_h + h) * out_w + w]
+        : scalar_t(1);
+    const scalar_t y = (h * stride_h - pad_h) + w_h * dilation_h + offset_h;
+    const scalar_t x = (w * stride_w - pad_w) + w_w * dilation_w + offset_w;
+
     const index_t c_bound = c_per_offset_grp * weight_h * weight_w;
-    for (index_t col_c = (offset_c / 2); col_c < c_bound; col_c += col_step) {
+    for (index_t col_c = mask_idx; col_c < c_bound; col_c += col_step) {
       const index_t col_pos =
           (((col_c * batch_sz + b) * out_h) + h) * out_w + w;
-
-      index_t out_x = col_pos % out_w;
-      index_t out_y = (col_pos / out_w) % out_h;
-      index_t j = (col_pos / (out_w * out_h * batch_sz)) % weight_w;
-      index_t i = (col_pos / (out_w * out_h * batch_sz * weight_w)) % weight_h;
-
-      const index_t mask_idx = i * weight_w + j;
-
-      const index_t offset_h_ptr =
-          (((2 * mask_idx) * out_h + out_y) * out_w + out_x);
-      const index_t offset_w_ptr =
-          (((2 * mask_idx + 1) * out_h + out_y) * out_w + out_x);
-      const scalar_t offset_h = local_offset_ptr[offset_h_ptr];
-      const scalar_t offset_w = local_offset_ptr[offset_w_ptr];
-
-      scalar_t mask_value = 1;
-      if (use_mask) {
-        mask_value = local_mask_ptr[(mask_idx * out_h + out_y) * out_w + out_x];
-      }
-
-      scalar_t y = (out_y * stride_h - pad_h) + i * dilation_h + offset_h;
-      scalar_t x = (out_x * stride_w - pad_w) + j * dilation_w + offset_w;
-
       const scalar_t weight = get_coordinate_weight(
           local_im_ptr, height, width, y, x, is_y_direction);
       grad_offset_val += mask_value * weight * local_col_ptr[col_pos];
