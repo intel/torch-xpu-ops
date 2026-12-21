@@ -77,7 +77,6 @@ skip_dict = {
         # Slow test case: it takes more than 10 minutes to run on XPU.
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
-    "test_distributions_xpu.py": None,
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
     "test_matmul_cuda_xpu.py": None,
@@ -154,6 +153,7 @@ skip_dict = {
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
+    f"{PYTORCH_TEST_DIR}/distributions/test_distributions.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_aot_autograd_cache.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_cudagraphs.py": None,
     f"{PYTORCH_TEST_DIR}/dynamo/test_dynamic_shapes.py": (
