@@ -93,6 +93,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/Functions.h>
 #else
 #include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/zeros.h>
 #include <ATen/ops/zeros_like.h>
@@ -977,10 +978,10 @@ at::Tensor backward_gradient_parameters(
   long out_h = grad_out.size(2);
   long out_w = grad_out.size(3);
 
-  auto grad_weight = at::zeros_like(weight);
   if (batch_sz == 0) {
-    return grad_weight;
+    return at::zeros_like(weight);
   }
+  auto grad_weight = at::empty_like(weight);
 
   at::Tensor grad_out_buf = grad_out
                                 .reshape(
@@ -1049,12 +1050,13 @@ at::Tensor backward_gradient_parameters(
         columns);
 
     for (int g = 0; g < n_weight_grps; g++) {
-      grad_weight[g] =
-          grad_weight[g]
-              .flatten(1)
-              .addmm_(
-                  grad_out_buf[elt][g].flatten(1), columns[g].transpose(1, 0))
-              .view_as(grad_weight[g]);
+      grad_weight[g] = grad_weight[g]
+                           .flatten(1)
+                           .addmm_(
+                               grad_out_buf[elt][g].flatten(1),
+                               columns[g].transpose(1, 0),
+                               /*beta=*/elt == 0 ? 0 : 1)
+                           .view_as(grad_weight[g]);
     }
   }
 
