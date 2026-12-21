@@ -65,16 +65,30 @@ void checkSingleTensor(
 
 ReduceOp applyPreMulSumIfNeeded(
     const at::Tensor& input,
-    const ReduceOp& reduceOp) {
+    const ReduceOp& reduceOp,
+    at::xpu::XPUStream& stream) {
   // Although premul_sum is supported in oneCCL, it is only for scale-up,
   // not scale-out, and there is no foolproof way to detect scale-out scenario,
   // so we always apply premul sum here to be safe.
   bool applyScaleoutPreMulSum = reduceOp == ReduceOp::PREMUL_SUM;
   auto newOp = applyScaleoutPreMulSum ? ReduceOp(ReduceOp::SUM) : reduceOp;
   if (applyScaleoutPreMulSum) {
+    // Run the multiply on the collective (XCCL) stream so it is ordered
+    // against any preceding pre-collective copy and the collective call
+    // itself. Without this guard, the multiply runs on the caller's current
+    // stream, which is not synchronized with the XCCL stream and races with
+    // the surrounding copy/collective, silently dropping the factor.
+    c10::StreamGuard guard(stream);
     const auto* preMulSupplement =
         reinterpret_cast<NCCLPreMulSumSupplement*>(reduceOp.supplement_.get());
     if (preMulSupplement->tensor_factor.defined()) {
+      // The factor tensor may have been allocated/used on another stream;
+      // record the XCCL stream with the caching allocator so its memory
+      // isn't reused by the allocator while this multiply is still running.
+      if (preMulSupplement->tensor_factor.is_xpu()) {
+        c10::xpu::XPUCachingAllocator::recordStream(
+            preMulSupplement->tensor_factor.storage().data_ptr(), stream);
+      }
       input.mul_(preMulSupplement->tensor_factor);
     } else {
       input.mul_(preMulSupplement->double_factor);
@@ -1682,7 +1696,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allreduce_impl(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclAllReduce(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -1759,7 +1774,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allreduce_coalesced(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclAllReduce(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -2127,7 +2143,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter(
             at::Tensor& output,
             onecclComm_t& comm,
             at::xpu::XPUStream& stream) {
-          auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+          auto actualReduceOp =
+              applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
           xccl::onecclReduceScatter(
               input, output, comm, actualReduceOp, stream);
           return;
@@ -2206,7 +2223,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter_single(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclReduceScatter(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -2247,7 +2265,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter_single_coalesced(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclReduceScatter(input, output, comm, actualReduceOp, stream);
         return;
       },
