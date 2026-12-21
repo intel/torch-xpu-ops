@@ -100,8 +100,11 @@ std::pair<Tensor, bool> process_matrix(
   const int64_t last_stride = m_strides[ndim - 1];
   const int64_t second_last_stride = m_strides[ndim - 2];
 
-  const bool contiguous_batch =
-      ndim > 2 ? m_strides[0] == (m.sizes()[1] * m.sizes()[2]) : true;
+  const bool contiguous_batch = ndim == 2 ||
+      m_strides[0] == m.size(1) * m.size(2) ||
+      (!m.is_conj() && !m.is_neg() && m_strides[0] > m.size(1) * m.size(2) &&
+       ((last_stride == 1 && second_last_stride == m.size(2)) ||
+        (second_last_stride == 1 && last_stride == m.size(1))));
 
   const int64_t stride_inner = transpose_c ? last_stride : second_last_stride;
   const int64_t stride_outer = transpose_c ? second_last_stride : last_stride;
