@@ -45,6 +45,7 @@ runs:
         python: ${{ inputs.python }}
     - name: Upgrade Intel GPU Compute Runtime in PVC container
       if: contains(inputs.image, 'intelgpu/ubuntu-24.04-lts2')
+      shell: bash -xe {0}
       run: |
         dpkg -l | grep -E "intel-opencl-icd|libze1|libze-intel-gpu1|libigc2|xpu-smi"
         apt-get update && apt-get install -y gnupg wget
