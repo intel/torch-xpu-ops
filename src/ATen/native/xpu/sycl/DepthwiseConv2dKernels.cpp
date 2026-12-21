@@ -140,6 +140,7 @@ void conv_depthwise2d_forward_generic_kernel(
 
     for (int kH = kHmin; kH < kHmax; ++kH) {
       const int h_in = -padHeight + h * strideHeight + kH * dilationHeight;
+#pragma unroll 4
       for (int kW = kWmin; kW < kWmax; ++kW) {
         const int w_in = -padWidth + w * strideWidth + kW * dilationWidth;
         const index_t offset = offset0 + h_in * inputWidth + w_in;
