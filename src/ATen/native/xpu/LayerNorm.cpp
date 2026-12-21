@@ -57,6 +57,13 @@ namespace native {
       input, normalized_shape, weight, bias);
   auto M = M_N.first;
   auto N = M_N.second;
+  if (normalized_shape.size() == 1) {
+    Tensor y, mean, rstd;
+    if (xpu::try_cached_layer_norm(
+            input, weight, bias, M, N, epsilon, y, mean, rstd)) {
+      return std::make_tuple(std::move(y), std::move(mean), std::move(rstd));
+    }
+  }
   auto X = input.expect_contiguous();
   auto gamma = weight.expect_contiguous();
   auto beta = bias.expect_contiguous();

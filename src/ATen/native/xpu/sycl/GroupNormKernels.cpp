@@ -13,6 +13,7 @@
 #include <ATen/OpMathType.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
+#include <ATen/native/xpu/sycl/CachedRowNorm.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/Loops.h>
@@ -1030,7 +1031,8 @@ void group_norm_kernel_impl(
     T eps,
     Tensor& Y,
     Tensor& mean,
-    Tensor& rstd) {
+    Tensor& rstd,
+    bool channels_last) {
   TORCH_CHECK(X.numel() == N * C * HxW);
   TORCH_CHECK(!gamma.defined() || gamma.numel() == C);
   TORCH_CHECK(!beta.defined() || beta.numel() == C);
@@ -1048,6 +1050,38 @@ void group_norm_kernel_impl(
   // --- Fused forward path: single kernel for Welford + normalization ---
   constexpr int FUSED_VEC_SIZE = 4;
   int64_t DS = D * HxW;
+  // A contiguous group is a row of D * HxW values. Power-of-two
+  // dimensions let each lane find its affine channel by mask and shift.
+  if constexpr (std::is_same_v<T, at::Half>) {
+    if (!channels_last && simd == 32 && DS > 0 && DS <= 512 && DS % 8 == 0 &&
+        G > 0 && G <= 65536 && (G & (G - 1)) == 0 &&
+        (HxW & (HxW - 1)) == 0 && gamma.defined() && beta.defined() &&
+        gamma.scalar_type() == kHalf && beta.scalar_type() == kHalf &&
+        gamma.is_contiguous() && beta.is_contiguous() &&
+        row_norm::aligned(X) && row_norm::aligned(Y) &&
+        row_norm::aligned(gamma) && row_norm::aligned(beta)) {
+      int shift = 0;
+      for (auto size = HxW; size > 1; size >>= 1) {
+        ++shift;
+      }
+      auto launch = [&]<int K, int L>() {
+        row_norm::launch<T, K, L, row_norm::Layout::ChannelAffine>(
+            X, gamma, beta, Y, mean, rstd, N * G, DS / 8, eps, G, shift);
+      };
+      if (DS <= 16) {
+        launch.template operator()<1, 2>();
+      } else if (DS <= 32) {
+        launch.template operator()<1, 4>();
+      } else if (DS <= 64) {
+        launch.template operator()<1, 8>();
+      } else if (DS <= 128) {
+        launch.template operator()<1, 16>();
+      } else {
+        launch.template operator()<2, 32>();
+      }
+      return;
+    }
+  }
   bool can_use_int32 = canUse32BitIndexMath(X);
   constexpr int64_t kElemsPerWorkItem = 16;
 
@@ -1425,7 +1459,8 @@ void group_norm_kernel(
             static_cast<scalar_t>(eps),
             Y_,
             mean,
-            rstd);
+            rstd,
+            is_channels_last);
       });
 
   if (is_channels_last) {

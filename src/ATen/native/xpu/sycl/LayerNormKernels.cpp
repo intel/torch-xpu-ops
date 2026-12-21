@@ -13,6 +13,7 @@
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/Math.h>
 #include <ATen/native/TensorIterator.h>
+#include <ATen/native/xpu/sycl/CachedRowNorm.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/ops/empty.h>
@@ -949,6 +950,91 @@ void layer_norm_kernel_impl(
     launch_layer_norm_forward_kernel<T, T_ACC, rms_norm>(
         N, M, X_data, mean_data, rstd_data, gamma_data, beta_data, Y_data);
   }
+}
+
+// Flatten the leading dimensions only when advancing one logical row
+// always advances by the same physical pitch.
+static bool has_regular_rows(const Tensor& x, int64_t rows) {
+  const int64_t pitch = x.stride(-2);
+  if (x.stride(-1) != 1 || pitch % 8 || pitch < x.size(-1) ||
+      pitch > std::numeric_limits<int64_t>::max() / rows) {
+    return false;
+  }
+  int64_t stride = pitch;
+  for (int64_t i = x.dim() - 3; i >= 0; --i) {
+    stride *= x.size(i + 1);
+    if (x.size(i) > 1 && x.stride(i) != stride) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool try_cached_layer_norm(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias,
+    int64_t M,
+    int64_t N,
+    double eps,
+    Tensor& y,
+    Tensor& mean,
+    Tensor& rstd) {
+  using row_norm::Layout;
+  const auto dtype = input.scalar_type();
+  if (M == 0 || N == 0 || N > 4096 || N % 8 || input.dim() < 2 ||
+      (dtype != kHalf && dtype != kBFloat16) || !weight.defined() ||
+      !bias.defined() || weight.scalar_type() != dtype ||
+      bias.scalar_type() != dtype || !weight.is_contiguous() ||
+      !bias.is_contiguous() || !row_norm::aligned(input) ||
+      !row_norm::aligned(weight) || !row_norm::aligned(bias) ||
+      at::xpu::getDeviceMaxSubGroupSize() != 32) {
+    return false;
+  }
+  const bool transposed = input.dim() == 3 && N <= 32 &&
+      input.stride(1) == 1 && input.stride(2) == input.size(1) &&
+      input.stride(0) == input.size(1) * N;
+  if (!transposed && !has_regular_rows(input, M)) {
+    return false;
+  }
+
+  y = at::empty(input.sizes(), input.options());
+  auto shape = input.sizes().vec();
+  shape.back() = 1;
+  mean = at::empty(shape, input.options().dtype(kFloat));
+  rstd = at::empty(shape, input.options().dtype(kFloat));
+
+  auto run = [&]<typename T>() {
+    auto launch = [&]<int K, int L, Layout layout = Layout::RowMajor>() {
+      row_norm::launch<T, K, L, layout>(
+          input, weight, bias, y, mean, rstd, M, N / 8, eps);
+    };
+    // Prefer a subgroup reduction for small batches. Larger batches
+    // benefit from the lower register pressure of one vector per lane.
+    if (transposed) {
+      launch.template operator()<1, 4, Layout::Transposed>();
+    } else if (N <= 64) {
+      launch.template operator()<1, 8>();
+    } else if (N <= 128) {
+      launch.template operator()<1, 16>();
+    } else if (M <= 4096 && N <= 256) {
+      launch.template operator()<1, 32>();
+    } else if (N > 256 && N < 512) {
+      launch.template operator()<2, 32>();
+    } else if (M <= 4096 && N <= 1024) {
+      launch.template operator()<4, 32>();
+    } else if (M <= 4096) {
+      launch.template operator()<2, 0>();
+    } else {
+      launch.template operator()<1, 0>();
+    }
+  };
+  if (dtype == kHalf) {
+    run.template operator()<at::Half>();
+  } else {
+    run.template operator()<at::BFloat16>();
+  }
+  return true;
 }
 
 // Each work-item loads vec contiguous columns per row; a work-group covers
