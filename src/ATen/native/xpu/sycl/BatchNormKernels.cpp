@@ -1999,16 +1999,29 @@ inline void merge_group_vertical_backward(
   }
 }
 
+// Use the dense index for X and dX, skipping padding only on dY loads.
+// Vec2 requires both the channel count and the physical pitch to be even.
+struct PitchedGrad {
+  const at::BFloat16* data;
+  at::detail::IntDivider<unsigned> channels;
+  unsigned padding;
+
+  const at::BFloat16& operator[](unsigned i) const {
+    return data[i + channels.div(i) * padding];
+  }
+};
+
 template <
     int PARALLEL_LOADS,
     int VEC_SIZE,
     typename scalar_t,
     typename accscalar_t,
-    typename layerscalar_t>
+    typename layerscalar_t,
+    typename Grad = const scalar_t*>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
 void batch_norm_backward_reduce_channels_last_kernel(
     const scalar_t* RESTRICT input,
-    const scalar_t* RESTRICT grad_output,
+    Grad grad_output,
     const accscalar_t* RESTRICT mean,
     const accscalar_t* RESTRICT inv_std,
     accscalar_t* RESTRICT sum_dy_o,
@@ -2224,6 +2237,7 @@ void batch_norm_backward_reduce_channels_last_kernel(
   }
 }
 
+template <bool Pitched = false>
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 batch_norm_backward_reduce_channels_last_template(
     const at::Tensor& grad_output,
@@ -2257,6 +2271,7 @@ batch_norm_backward_reduce_channels_last_template(
        0) &&
       slm_fits;
 
+  TORCH_INTERNAL_ASSERT(!Pitched || use_vec2);
   at::Tensor sumn_dy = at::empty({stride}, mean.options());
   at::Tensor sum_dy_xmu = at::empty({stride}, mean.options());
 
@@ -2381,13 +2396,24 @@ batch_norm_backward_reduce_channels_last_template(
               nwg_y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr;
           if constexpr (sizeof(scalar_t) == 2) {
             if (use_vec2) {
+              auto dy = [&]() {
+                if constexpr (Pitched) {
+                  return PitchedGrad{
+                      grad_output.const_data_ptr<at::BFloat16>(),
+                      at::detail::IntDivider<unsigned>(stride),
+                      static_cast<unsigned>(grad_output.stride(3) - stride)};
+                } else {
+                  return grad_output.const_data_ptr<scalar_t>();
+                }
+              }();
               constexpr auto kfn =
                   batch_norm_backward_reduce_channels_last_kernel<
                       VEC_LOADS,
                       VEC_SIZE,
                       scalar_t,
                       accscalar_t,
-                      scalar_t>;
+                      scalar_t,
+                      decltype(dy)>;
               auto wg_size = wg_size_y * wg_size_x;
               sycl_kernel_submit<kfn>(
                   global_range,
@@ -2395,7 +2421,7 @@ batch_norm_backward_reduce_channels_last_template(
                   getCurrentXPUStream(),
                   sizeof(accscalar_t) * 2 * wg_size * VEC_SIZE + sizeof(bool),
                   input.const_data_ptr<scalar_t>(),
-                  grad_output.const_data_ptr<scalar_t>(),
+                  dy,
                   mean.const_data_ptr<accscalar_t>(),
                   inv_std.const_data_ptr<accscalar_t>(),
                   sumn_dy.mutable_data_ptr<accscalar_t>(),
@@ -3043,11 +3069,12 @@ template <
     bool USE_SLM,
     bool USE_COUNTS,
     bool HAS_TAIL,
-    typename index_t>
+    typename index_t,
+    typename Grad = const scalar_t*>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
 void batch_norm_backward_elemt_channels_last_1d_kernel(
-    const scalar_t* RESTRICT grad_output,
+    Grad grad_output,
     const scalar_t* RESTRICT input,
     const accscalar_t* RESTRICT mean,
     const accscalar_t* RESTRICT inv_std,
@@ -3181,9 +3208,10 @@ template <
     bool USE_SLM,
     bool USE_COUNTS,
     bool HAS_TAIL,
-    typename index_t>
+    typename index_t,
+    typename Grad = const scalar_t*>
 static void launch_batch_norm_backward_elemt_channels_last_1d(
-    const scalar_t* grad_output,
+    Grad grad_output,
     const scalar_t* input,
     const accscalar_t* mean,
     const accscalar_t* inv_std,
@@ -3204,7 +3232,8 @@ static void launch_batch_norm_backward_elemt_channels_last_1d(
       USE_SLM,
       USE_COUNTS,
       HAS_TAIL,
-      index_t>;
+      index_t,
+      Grad>;
 
   const int64_t wg_size =
       std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize<kptr>());
@@ -4821,11 +4850,66 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
     batch_norm_calc_invstd(invstd, *running_var, epsilon);
   }
 
+  // Both training passes can use channels-last if we adapt dY to X.
+  const bool adapt_grad = train && grad_input_mask[0] && grad_input_mask[1] &&
+      grad_input_mask[2] && input.dim() == 4 && input.numel() > 0 &&
+      input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+      !grad_out.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+      input.scalar_type() == kBFloat16 && grad_out.scalar_type() == kBFloat16 &&
+      grad_out.sizes() == input.sizes() && canUse32BitIndexMath(input) &&
+      canUse32BitIndexMath(grad_out) && weight->defined() &&
+      weight->scalar_type() == kBFloat16 && weight->is_contiguous() &&
+      mean.scalar_type() == kFloat && invstd.scalar_type() == kFloat &&
+      mean.is_contiguous() && invstd.is_contiguous();
+  if (adapt_grad && grad_out.stride(1) == 1 &&
+      grad_out.stride(3) > input.size(1) &&
+      grad_out.stride(3) <= INT32_MAX &&
+      grad_out.stride(2) == grad_out.stride(3) * input.size(3) &&
+      grad_out.stride(0) == grad_out.stride(2) * input.size(2) &&
+      input.size(1) % 2 == 0 && grad_out.stride(3) % 2 == 0 &&
+      (reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 4 == 0) &&
+      (reinterpret_cast<uintptr_t>(grad_out.const_data_ptr()) % 4 == 0) &&
+      input.numel() < (1LL << 30) &&
+      8 * at::xpu::getDeviceMaxSubGroupSize() *
+              at::xpu::getDeviceEUCountPerXeCore() * 2 * sizeof(float) <=
+          at::xpu::getDeviceLocalMemSize()) {
+    using B = at::BFloat16;
+    const int c = input.size(1);
+    const int m = input.numel() / c;
+    auto [sum_dy, sum_dy_xmu, dw, db] =
+        batch_norm_backward_reduce_channels_last_template<true>(
+            grad_out, input, mean, invstd, *weight, true, true, true);
+    auto dx = at::empty_like(input);
+    PitchedGrad go{
+        grad_out.const_data_ptr<B>(),
+        at::detail::IntDivider<unsigned>(c),
+        static_cast<unsigned>(grad_out.stride(3) - c)};
+    launch_batch_norm_backward_elemt_channels_last_1d<
+        B, float, B, 2, false, false, false, int>(
+        go,
+        input.const_data_ptr<B>(),
+        mean.const_data_ptr<float>(),
+        invstd.const_data_ptr<float>(),
+        weight->const_data_ptr<B>(),
+        sum_dy.const_data_ptr<float>(),
+        sum_dy_xmu.const_data_ptr<float>(),
+        dx.mutable_data_ptr<B>(),
+        1.f / m,
+        m,
+        c);
+    return std::make_tuple(dx, dw, db);
+  }
+  // Nonuniform gaps and NCHW need a single copy shared by both passes.
+  const Tensor packed = adapt_grad
+      ? grad_out.contiguous(at::MemoryFormat::ChannelsLast)
+      : Tensor();
+  const Tensor& dy = adapt_grad ? packed : grad_out;
+
   Tensor sum_dy, sum_dy_xmu, grad_weight, grad_bias;
   if (needs_reduction) {
     std::tie(sum_dy, sum_dy_xmu, grad_weight, grad_bias) =
         batch_norm_backward_reduce_kernel(
-            grad_out,
+            dy,
             input,
             mean,
             invstd,
@@ -4841,7 +4925,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
       // NOTE: sum_dy and sum_dy_xmy are defined, as train implies
       // needs_reduction
       grad_input = batch_norm_elementwise_backward_train(
-          grad_out, input, mean, invstd, *weight, sum_dy, sum_dy_xmu);
+          dy, input, mean, invstd, *weight, sum_dy, sum_dy_xmu);
     } else {
       grad_input = batch_norm_elementwise_backward_eval(
           grad_out, input, invstd, *weight);
