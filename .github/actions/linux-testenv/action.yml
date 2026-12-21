@@ -39,6 +39,19 @@ runs:
         dpkg -l |grep -E 'libigc-dev|libze-dev|level-zero-dev|intel-opencl-icd' || true
         rm -rf ~/.triton /tmp/*inductor* /tmp/tmp*
         rm -rf Torch-XPU-Wheel-*
+    - name: Upgrade Intel GPU Compute Runtime in PVC container
+      if: contains(inputs.image, 'intelgpu/ubuntu-24.04-lts2')
+      run: |
+        wget -qO - https://repositories.intel.com/gpu/intel-graphics.key | \
+          gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg
+        echo "deb [arch=amd64,i386 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble unified" \
+          > /etc/apt/sources.list.d/intel-gpu-noble.list
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+          intel-opencl-icd libze-intel-gpu1 libze1 libze-dev \
+          intel-igc-core-2 intel-igc-opencl-2 libigdgmm12 || \
+        DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y
+        dpkg-query -W intel-opencl-icd libze-intel-gpu1 intel-igc-core-2
     - name: Setup python
       uses: ./.github/actions/setup-python
       with:
