@@ -141,21 +141,34 @@ test('opt-out resumes a partial label swap on retry', async () => {
   assert.deepEqual(outputs, [['promoted', 'true']]);
 });
 
-test('demotion adds before removing and only tolerates an already removed label', async () => {
+test('demotion retries transient errors, notifies on failed removal, and tolerates 404', async () => {
+  assert.match(gate.split('\n  demote:')[1], /\n\s+retries:\s+[1-9]/);
   const run = { env: { RUN_TITLE: 'bot-review demote PR 42' } };
   const github = client({ ...pr, user: { login: 'author' }, labels: [ready] });
   github.paginate = async () => [{ user: { login: 'reviewer' }, state: 'CHANGES_REQUESTED' }];
   github.rest.repos = { getCollaboratorPermissionLevel: async () => ({ data: { role_name: 'write' } }) };
   for (const status of [404, 500]) {
     const calls = [];
+    const comments = [];
     github.rest.issues = {
       addLabels: async ({ labels }) => calls.push(...labels),
       removeLabel: async ({ name }) => { calls.push(name); throw Object.assign(new Error(), { status }); },
-      createComment: async () => calls.push('comment'),
+      createComment: async ({ body }) => { calls.push('comment'); comments.push(body); },
     };
-    const result = demote(context, github, {}, run);
+    const result = demote(context, github, { warning() {} }, run);
     if (status === 500) await assert.rejects(result, { status });
     else await result;
-    assert.deepEqual(calls, status === 500 ? [progress.name, ready.name] : [progress.name, ready.name, 'comment']);
+    assert.deepEqual(calls, [progress.name, ready.name, 'comment']);
+    assert.equal(comments.length, 1);
+    if (status === 500) assert.match(comments[0], /removing `ready for review` failed/);
+    else assert.match(comments[0], /Address the requested changes and push/);
   }
+  const warnings = [];
+  github.rest.issues = {
+    addLabels: async () => {},
+    removeLabel: async () => { throw Object.assign(new Error('boom'), { status: 500 }); },
+    createComment: async () => { throw new Error('comment failed'); },
+  };
+  await assert.rejects(demote(context, github, { warning: msg => warnings.push(msg) }, run), { status: 500 });
+  assert.equal(warnings.length, 1);
 });
