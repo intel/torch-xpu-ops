@@ -303,7 +303,5 @@ runs:
       shell: bash -xe {0}
       run: |
         uv pip uninstall torch || true
-        uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu
-        uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu \
-          --index-strategy unsafe-best-match || ${{ github.workspace }}uv pip install --no-deps ${{ github.workspace }}/wheels/torch-*.whl
+        uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu --index-strategy unsafe-best-match
         uv pip list |grep -E 'intel|torch|triton'
