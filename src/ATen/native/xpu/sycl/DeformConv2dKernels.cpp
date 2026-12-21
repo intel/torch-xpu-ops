@@ -92,6 +92,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #else
+#include <ATen/ops/bmm.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/zeros.h>
@@ -883,11 +884,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> backward_gradient_inputs(
   columns = columns.view(
       {n_weight_grps, columns.size(0) / n_weight_grps, columns.size(1)});
   for (int elt = 0; elt < batch_sz / n_parallel_imgs; elt++) {
-    columns.zero_();
-    // Separate into weight groups
-    for (int g = 0; g < n_weight_grps; g++) {
-      columns[g] = columns[g].addmm_(
-          weight[g].flatten(1).transpose(0, 1), grad_out[elt][g].flatten(1));
+    if (n_weight_grps > 1) {
+      at::bmm_out(
+          columns, weight.flatten(2).transpose(1, 2), grad_out[elt].flatten(2));
+    } else {
+      columns.zero_();
+      columns[0].addmm_(
+          weight[0].flatten(1).transpose(0, 1), grad_out[elt][0].flatten(1));
     }
 
     compute_grad_offset_and_mask(
