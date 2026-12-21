@@ -325,14 +325,10 @@ jobs:
           # Cases of open `skipped` issues (`transformers,<class>,<test>`) are known failures.
           python "${ut_results}" issue-cases --ut transformers \
             --runner "${{ needs.config.outputs.runner }}" --out "transformers/logs/issue_cases-${TEST_CASE}.txt"
-          rc=0
+          # The step summary only carries the report job's merged report.
           python "${ut_results}" junit-check --ut transformers --runner "${{ needs.config.outputs.runner }}" \
             --known "transformers/logs/issue_cases-${TEST_CASE}.txt" --out "${check_dir}/check" \
-            "transformers/reports/${TEST_CASE}.xml" || rc=$?
-          python "${ut_results}" summary --title "Transformers UT: ${TEST_CASE}" \
-            --checks "${check_dir}/check" --out "${check_dir}/report"
-          cat "${check_dir}/report/ut_report.md" >> "$GITHUB_STEP_SUMMARY"
-          exit "${rc}"
+            "transformers/reports/${TEST_CASE}.xml"
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./torch-xpu-ops/.github/actions/print-environment
@@ -395,6 +391,7 @@ jobs:
             --runner "${{ needs.config.outputs.runner }}" --out issue_cases.txt
           # New failures already fail their tests shard; here they only go into the report.
           python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" \
             --known issue_cases.txt --out ut-ci/check transformers/reports/*.xml || true
           python torch-xpu-ops/.github/scripts/ut_results.py summary --title "Transformers UT Report" \
             --checks ut-ci/check --out ut-ci/report
