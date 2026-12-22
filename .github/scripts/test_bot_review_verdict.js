@@ -1,0 +1,201 @@
+// Copyright 2026 Intel Corporation
+// Licensed under the Apache License, Version 2.0
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const {
+  sanitizeVerdict, formatDiffForStageB, mergeExecutions,
+  composeReviewBody, inlineComments,
+} = require('./bot_review_verdict');
+
+const sha = 'a'.repeat(40);
+const summary = 'Fix integer overflow before merging. Recommendation: Request Changes.';
+const cleanSummary = 'Looks good, no blocking issues. Recommendation: Approve.';
+const finding = { path: 'a.cpp', line: 11, severity: 'major', message: 'Use int64.' };
+const files = [
+  { filename: 'a.cpp', status: 'modified', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' },
+  { filename: 'old.cpp', status: 'removed', patch: '@@ -1,2 +0,0 @@\n-gone1\n-gone2' },
+];
+
+test('formatDiffForStageB annotates HEAD lines for modified files and deleted lines for removed files', () => {
+  const { diff, filesList } = formatDiffForStageB(files);
+  assert.equal(filesList, 'a.cpp\nold.cpp\n');
+  assert.match(diff, /\[line 10\]  ctx/);
+  assert.match(diff, /\[-\] -old/);
+  assert.match(diff, /\[line 11\] \+new/);
+  assert.match(diff, /\[deleted line 1\] -gone1/);
+  assert.match(diff, /\[deleted line 2\] -gone2/);
+});
+
+const approve = `${cleanSummary}\nBOT_VERDICT: approve\n`;
+const requestChanges = `${summary}\nBOT_VERDICT: request_changes\n`;
+const ready = { verdict: 'ready_for_human_review', summary: cleanSummary, findings: [], previous_findings: [] };
+
+test('sanitizeVerdict requires one exact final Stage A marker and checks the raw Stage B decision', () => {
+  for (const text of [undefined, '', cleanSummary, `${approve}more`, approve + approve, requestChanges + approve,
+    ' BOT_VERDICT: approve', 'BOT_VERDICT: approve ', 'BOT_VERDICT: unknown']) {
+    assert.equal(sanitizeVerdict(ready, files, 'success', text).status, 'schema_invalid');
+  }
+  for (const text of [approve, 'Review\r\nBOT_VERDICT: needs_discussion\r\n']) {
+    assert.equal(sanitizeVerdict(ready, files, 'success', text).verdict, ready.verdict);
+  }
+  for (const findings of [[], [finding]]) {
+    assert.equal(sanitizeVerdict({ ...ready, findings }, files, 'success', requestChanges).verdict, null);
+  }
+});
+
+test('sanitizeVerdict CLI reads Stage A after stepOutcome and fails closed without it', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-sanitize-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [diff, raw, out, markdown] = ['files.json', 'raw.json', 'out.json', 'review.md'].map(p => path.join(dir, p));
+  fs.writeFileSync(diff, JSON.stringify(files));
+  fs.writeFileSync(raw, JSON.stringify(ready));
+  const run = (...args) => {
+    require('node:child_process').execFileSync(process.execPath, [
+      require.resolve('./bot_review_verdict'), '--sanitize', diff, raw, out, 'success', ...args,
+    ]);
+    return JSON.parse(fs.readFileSync(out, 'utf8')).status;
+  };
+  assert.equal(run(), 'schema_invalid');
+  assert.equal(run(markdown), 'schema_invalid');
+  fs.writeFileSync(markdown, approve);
+  assert.equal(run(markdown), 'succeeded');
+});
+
+test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentions/refs, and prioritizes major', () => {
+  const raw = JSON.stringify({
+    verdict: 'changes_requested',
+    summary: 'Ping @alice and @torchxpubot about #123 and intel/torch-xpu-ops#456, mail dev@intel.com.',
+    findings: [
+      { path: 'a.cpp', line: 10, severity: 'minor', message: 'Context line nit.' },
+      { path: 'a.cpp', line: 11, severity: 'major', message: 'Fix overflow @bob #99.' },
+      { path: 'old.cpp', line: 2, severity: 'info', message: 'Deleted line note.' },
+      { path: 'a.cpp', line: 999, severity: 'major', message: 'Invalid line.' },
+      { path: 'missing.cpp', line: 1, severity: 'major', message: 'Missing file.' },
+    ],
+  });
+  const out = sanitizeVerdict(raw, files, 'success', requestChanges);
+  assert.equal(out.status, 'succeeded');
+  assert.equal(out.verdict, 'changes_requested');
+  assert.equal(out.findings.length, 5);
+  assert.equal(out.findings[0].severity, 'major');
+  assert.equal(out.findings[0].line, 11);
+  assert.deepEqual(out.findings.slice(1, 3), [
+    { unanchored: true, severity: 'major', message: 'Invalid line.' },
+    { unanchored: true, severity: 'major', message: 'Missing file.' },
+  ]);
+  assert.equal(out.findings[4].path, 'old.cpp');
+  assert.equal(out.findings[4].removed, true);
+  // Mentions and issue refs are defused, emails stay intact.
+  assert.match(out.summary, /@ alice/);
+  assert.match(out.summary, /@ torchxpubot/);
+  assert.match(out.summary, /# 123/);
+  assert.match(out.summary, /intel\/torch-xpu-ops# 456/);
+  assert.match(out.summary, /dev@intel\.com/);
+  assert.match(out.findings[0].message, /@ bob # 99/);
+});
+
+test('sanitizeVerdict major always blocks, even with missing or malformed coordinates', () => {
+  for (const anchor of [{}, { path: [], line: '11' }, { path: 'a.cpp', line: 999 }]) {
+    const item = { ...anchor, severity: 'major', message: 'Fix @bob #99.' };
+    const out = sanitizeVerdict({ ...ready, findings: [item] }, files, 'success', approve);
+    assert.equal(out.verdict, 'changes_requested');
+    assert.deepEqual(out.findings, [{ unanchored: true, severity: 'major', message: 'Fix @ bob # 99.' }]);
+  }
+  assert.equal(sanitizeVerdict({ ...ready, findings: [finding] }, files, 'success', approve).verdict, 'changes_requested');
+});
+
+test('sanitizeVerdict rejects invalid schema and requests without actionable major findings', () => {
+  assert.equal(sanitizeVerdict(ready, files, 'failure').status, 'model_error');
+  for (const raw of ['', '{bad', { ...ready, verdict: 'approve' }, { ...ready, summary: ' ' },
+    { ...ready, findings: [finding, null] }, { ...ready, findings: [{ ...finding, severity: 'high' }] },
+    { ...ready, findings: [{ ...finding, message: '\x00' }] }]) {
+    assert.equal(sanitizeVerdict(raw, files, 'success', approve).status, 'schema_invalid');
+  }
+  for (const findings of [[], [{ ...finding, severity: 'minor' }]]) {
+    const raw = { verdict: 'changes_requested', summary, findings };
+    assert.equal(sanitizeVerdict(raw, files, 'success', requestChanges).status, 'schema_invalid');
+  }
+});
+
+test('sanitizeVerdict caps inline anchors only, keeping overflow and prioritizing major', () => {
+  const many = [{ ...finding, severity: 'info' }, { severity: 'major', message: 'Missing test.' },
+    ...Array.from({ length: 26 }, (_, i) => ({ ...finding, message: `Finding ${i}` }))];
+  const capped = sanitizeVerdict({ verdict: 'changes_requested', summary, findings: many }, files, 'success', requestChanges);
+  assert.equal(capped.findings.length, 28);
+  assert.equal(capped.findings[0].severity, 'major');
+  assert.equal(capped.findings.filter(f => f.severity === 'major' && !f.body_only && !f.unanchored).length, 25);
+  assert.deepEqual(capped.findings[26], { ...many.at(-1), body_only: true });
+});
+
+test('sanitizeVerdict validates previous decisions and only links still-present blockers', () => {
+  const previous = ['fixed', 'still_present', 'accepted_explanation', 'downgraded', 'unverified'].map((resolution, i) =>
+    ({ thread_id: `T${i}`, resolution, reason: 'See @alice #42.' }));
+  const linked = { ...finding, previous_thread_id: 'T1' };
+  const raw = { verdict: 'changes_requested', summary, findings: [linked], previous_findings: previous };
+  const out = sanitizeVerdict(raw, files, 'success', requestChanges);
+  assert.deepEqual(out.previous_findings, previous.map(p => ({ ...p, reason: 'See @ alice # 42.' })));
+  assert.deepEqual(out.findings, [linked]);
+  for (const previous_findings of [null, {}, [null], [...previous, previous[0]],
+    [{ ...previous[1], reason: ' ' }], [{ ...previous[1], resolution: 'unknown' }], [{ ...previous[1], thread_id: 1 }]]) {
+    assert.equal(sanitizeVerdict({ ...raw, previous_findings }, files, 'success', requestChanges).status, 'schema_invalid');
+  }
+  for (const previous_thread_id of [1, '', 'T0', 'unknown']) {
+    const findings = [{ ...finding, previous_thread_id }];
+    assert.equal(sanitizeVerdict({ ...raw, findings }, files, 'success', requestChanges).status, 'schema_invalid');
+  }
+  assert.equal(sanitizeVerdict({ ...ready, previous_findings: previous }, files, 'success', approve).verdict, null);
+});
+
+test('mergeExecutions sums Stage A and Stage B costs and propagates errors', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-exec-'));
+  const aPath = path.join(dir, 'a.json');
+  const bPath = path.join(dir, 'b.json');
+  fs.writeFileSync(aPath, JSON.stringify([{
+    type: 'result', subtype: 'success', is_error: false, result: 'md',
+    total_cost_usd: 0.4, modelUsage: { m: { inputTokens: 100, outputTokens: 20 } },
+  }]));
+  fs.writeFileSync(bPath, JSON.stringify([{
+    type: 'result', subtype: 'success', is_error: false, result: '{}',
+    total_cost_usd: 0.1, modelUsage: { m: { inputTokens: 50, outputTokens: 10 } },
+  }]));
+  const [ok] = mergeExecutions(aPath, bPath);
+  assert.equal(ok.is_error, false);
+  assert.equal(ok.subtype, 'success');
+  assert.ok(Math.abs(ok.total_cost_usd - 0.5) < 1e-9);
+  assert.equal(ok.modelUsage.m.inputTokens, 150);
+  assert.equal(ok.modelUsage.m.outputTokens, 30);
+
+  const [missingB] = mergeExecutions(aPath, '');
+  assert.equal(missingB.is_error, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+
+test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', () => {
+  const big = Array.from({ length: 60 }, (_, i) => ({
+    path: 'a.cpp', line: 11, severity: 'minor', message: `M${i} ` + 'x'.repeat(1400),
+  }));
+  const body = composeReviewBody({
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: big, inline: false,
+  });
+  assert.ok(body.length <= 60000);
+  assert.match(body, /omitted due to GitHub body size limit/);
+});
+
+test('only new anchored blockers open threads; all other findings stay in the body', () => {
+  const findings = [finding, { ...finding, removed: true },
+    { ...finding, severity: 'minor', message: 'Suggestion' },
+    { ...finding, unanchored: true, message: 'No anchor' },
+    { ...finding, body_only: true, message: 'Overflow' },
+    { ...finding, discussion: 'https://example.org/thread', message: 'Still present' }];
+  assert.deepEqual(inlineComments(findings).map(c => c.side), ['RIGHT', 'LEFT']);
+  const body = composeReviewBody({ owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    verdict: 'changes_requested', summary, findings, inline: true });
+  assert.ok(!body.includes(finding.message));
+  for (const f of findings.slice(2)) assert.ok(body.includes(f.message));
+});
