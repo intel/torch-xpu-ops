@@ -8,8 +8,7 @@ const MARKER = '<!-- bot:review -->';
 const PREFIX = `${MARKER}\n`;
 
 const VERDICTS = new Set(['ready_for_human_review', 'changes_requested']);
-const SEVERITIES = new Set(['info', 'minor', 'major']);
-const SEVERITY_RANK = { major: 0, minor: 1, info: 2 };
+const SEVERITIES = new Set(['blocking', 'non_blocking']);
 
 const MAX_FINDINGS = 25;
 const MAX_MESSAGE = 1500;
@@ -38,10 +37,15 @@ function neutralize(text, limit) {
   // Defuse @mentions and #123 cross-references so untrusted PR prose cannot
   // notify maintainers or link unrelated issues.
   out = out.replace(/(?<![\w/])([A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._-]{1,64})#(\d+)/g, '$1# $2');
-  out = out.replace(/(?<![0-9A-Za-z])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g, '@ $1');
+  // Leave quoted decorators intact while neutralizing mentions in prose.
+  out = out.replace(/`[^`\n]+`|(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, token => token === '@' ? '@ ' : token);
   out = out.replace(/(?<![0-9A-Za-z])#(\d+)/g, '# $1');
   out = defuseBotCommands(out);
-  if (out.length > limit) out = `${out.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
+  if (out.length > limit) {
+    // Truncation can remove a closing backtick, exposing a mention.
+    const clipped = out.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ');
+    out = `${clipped.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
+  }
   return out;
 }
 
@@ -144,7 +148,7 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
   }
 
   if (rawFindings.some(item => !SEVERITIES.has(item?.severity))) return invalid();
-  const ordered = [...rawFindings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+  const ordered = [...rawFindings].sort((a, b) => Number(b.severity === 'blocking') - Number(a.severity === 'blocking'));
   const seen = new Set();
   const findings = [];
   let anchored = 0;
@@ -154,7 +158,7 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
     if (!message) return invalid();
     const entry = { severity, message };
     if (previous_thread_id !== undefined) {
-      if (severity !== 'major' || previous.get(previous_thread_id)?.resolution !== 'still_present') return invalid();
+      if (severity !== 'blocking' || previous.get(previous_thread_id)?.resolution !== 'still_present') return invalid();
       entry.previous_thread_id = previous_thread_id;
     }
     const diff = typeof path === 'string' && path.length <= MAX_PATH && diffByPath.get(path);
@@ -173,7 +177,7 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
     findings.push(entry);
   }
   const previous_findings = [...previous.values()];
-  const blocking = findings.some(f => f.severity === 'major');
+  const blocking = findings.some(f => f.severity === 'blocking');
   if ((!blocking && verdict === 'changes_requested') || previous_findings.some(p =>
       p.resolution === 'still_present' && !findings.some(f => f.previous_thread_id === p.thread_id))) {
     return invalid();
@@ -193,7 +197,6 @@ function mergeExecutions(stageAPath, stageBPath) {
   const a = readLastResult(stageAPath);
   const b = readLastResult(stageBPath);
   if (!a && !b) return [];
-  const primary = a || b;
   const usage = {};
   for (const entry of [a, b]) {
     for (const [model, u] of Object.entries(entry?.modelUsage || {})) {
@@ -215,14 +218,13 @@ function mergeExecutions(stageAPath, stageBPath) {
     type: 'result',
     subtype,
     is_error: isError,
-    result: primary.result || '',
     total_cost_usd: (a?.total_cost_usd || 0) + (b?.total_cost_usd || 0),
     modelUsage: usage,
   }];
 }
 
 function inlineFinding(f) {
-  return f.severity === 'major' && !f.unanchored && !f.body_only && !f.discussion;
+  return f.severity === 'blocking' && !f.unanchored && !f.body_only && !f.discussion;
 }
 
 function inlineComments(findings) {
@@ -233,7 +235,8 @@ function inlineComments(findings) {
 }
 
 function contained(text) {
-  return (text || '').replace(/`{3,}|~{3,}/g, m => [...m].map(c => '\\' + c).join('')).split('\n');
+  return (text || '').replace(/`[^`\n]+`|</g, token => token === '<' ? '&lt;' : token)
+    .replace(/`{3,}|~{3,}/g, m => [...m].map(c => '\\' + c).join('')).split('\n');
 }
 
 function marked(mark, lines) {
@@ -274,9 +277,9 @@ function composeReviewBody({
   owner, repo, pull_number, sha, verdict, summary, findings,
   inline, header = '', jobUrl = '', inGate = true, author = '',
 }) {
-  const blocking = findings.filter(f => f.severity === 'major');
+  const blocking = findings.filter(f => f.severity === 'blocking');
   const inBody = blocking.filter(f => !inline || !inlineFinding(f));
-  const folded = findings.filter(f => f.severity !== 'major');
+  const folded = findings.filter(f => f.severity !== 'blocking');
   const nInline = blocking.length - inBody.length;
 
   let keepBody = inBody.length;

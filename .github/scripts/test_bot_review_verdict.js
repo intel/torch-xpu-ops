@@ -14,7 +14,7 @@ const {
 const sha = 'a'.repeat(40);
 const summary = 'Fix integer overflow before merging. Recommendation: Request Changes.';
 const cleanSummary = 'Looks good, no blocking issues. Recommendation: Approve.';
-const finding = { path: 'a.cpp', line: 11, severity: 'major', message: 'Use int64.' };
+const finding = { path: 'a.cpp', line: 11, severity: 'blocking', message: 'Use int64.' };
 const files = [
   { filename: 'a.cpp', status: 'modified', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' },
   { filename: 'old.cpp', status: 'removed', patch: '@@ -1,2 +0,0 @@\n-gone1\n-gone2' },
@@ -65,27 +65,27 @@ test('sanitizeVerdict CLI reads Stage A after stepOutcome and fails closed witho
   assert.equal(run(markdown), 'succeeded');
 });
 
-test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentions/refs, and prioritizes major', () => {
+test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentions/refs, and prioritizes blockers', () => {
   const raw = JSON.stringify({
     verdict: 'changes_requested',
     summary: 'Ping @alice and @torchxpubot about #123 and intel/torch-xpu-ops#456, mail dev@intel.com.',
     findings: [
-      { path: 'a.cpp', line: 10, severity: 'minor', message: 'Context line nit.' },
-      { path: 'a.cpp', line: 11, severity: 'major', message: 'Fix overflow @bob #99.' },
-      { path: 'old.cpp', line: 2, severity: 'info', message: 'Deleted line note.' },
-      { path: 'a.cpp', line: 999, severity: 'major', message: 'Invalid line.' },
-      { path: 'missing.cpp', line: 1, severity: 'major', message: 'Missing file.' },
+      { path: 'a.cpp', line: 10, severity: 'non_blocking', message: 'Context line nit.' },
+      { path: 'a.cpp', line: 11, severity: 'blocking', message: 'Fix overflow @bob #99.' },
+      { path: 'old.cpp', line: 2, severity: 'non_blocking', message: 'Deleted line note.' },
+      { path: 'a.cpp', line: 999, severity: 'blocking', message: 'Invalid line.' },
+      { path: 'missing.cpp', line: 1, severity: 'blocking', message: 'Missing file.' },
     ],
   });
   const out = sanitizeVerdict(raw, files, 'success', requestChanges);
   assert.equal(out.status, 'succeeded');
   assert.equal(out.verdict, 'changes_requested');
   assert.equal(out.findings.length, 5);
-  assert.equal(out.findings[0].severity, 'major');
+  assert.equal(out.findings[0].severity, 'blocking');
   assert.equal(out.findings[0].line, 11);
   assert.deepEqual(out.findings.slice(1, 3), [
-    { unanchored: true, severity: 'major', message: 'Invalid line.' },
-    { unanchored: true, severity: 'major', message: 'Missing file.' },
+    { unanchored: true, severity: 'blocking', message: 'Invalid line.' },
+    { unanchored: true, severity: 'blocking', message: 'Missing file.' },
   ]);
   assert.equal(out.findings[4].path, 'old.cpp');
   assert.equal(out.findings[4].removed, true);
@@ -98,36 +98,36 @@ test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentio
   assert.match(out.findings[0].message, /@ bob # 99/);
 });
 
-test('sanitizeVerdict major always blocks, even with missing or malformed coordinates', () => {
+test('sanitizeVerdict blockers retain severity, even with missing or malformed coordinates', () => {
   for (const anchor of [{}, { path: [], line: '11' }, { path: 'a.cpp', line: 999 }]) {
-    const item = { ...anchor, severity: 'major', message: 'Fix @bob #99.' };
+    const item = { ...anchor, severity: 'blocking', message: 'Fix @bob #99.' };
     const out = sanitizeVerdict({ ...ready, findings: [item] }, files, 'success', approve);
     assert.equal(out.verdict, 'changes_requested');
-    assert.deepEqual(out.findings, [{ unanchored: true, severity: 'major', message: 'Fix @ bob # 99.' }]);
+    assert.deepEqual(out.findings, [{ unanchored: true, severity: 'blocking', message: 'Fix @ bob # 99.' }]);
   }
   assert.equal(sanitizeVerdict({ ...ready, findings: [finding] }, files, 'success', approve).verdict, 'changes_requested');
 });
 
-test('sanitizeVerdict rejects invalid schema and requests without actionable major findings', () => {
+test('sanitizeVerdict rejects invalid schema and requests without actionable blocking findings', () => {
   assert.equal(sanitizeVerdict(ready, files, 'failure').status, 'model_error');
   for (const raw of ['', '{bad', { ...ready, verdict: 'approve' }, { ...ready, summary: ' ' },
     { ...ready, findings: [finding, null] }, { ...ready, findings: [{ ...finding, severity: 'high' }] },
     { ...ready, findings: [{ ...finding, message: '\x00' }] }]) {
     assert.equal(sanitizeVerdict(raw, files, 'success', approve).status, 'schema_invalid');
   }
-  for (const findings of [[], [{ ...finding, severity: 'minor' }]]) {
+  for (const findings of [[], [{ ...finding, severity: 'non_blocking' }]]) {
     const raw = { verdict: 'changes_requested', summary, findings };
     assert.equal(sanitizeVerdict(raw, files, 'success', requestChanges).status, 'schema_invalid');
   }
 });
 
-test('sanitizeVerdict caps inline anchors only, keeping overflow and prioritizing major', () => {
-  const many = [{ ...finding, severity: 'info' }, { severity: 'major', message: 'Missing test.' },
+test('sanitizeVerdict caps inline anchors only, keeping overflow and prioritizing blockers', () => {
+  const many = [{ ...finding, severity: 'non_blocking' }, { severity: 'blocking', message: 'Missing test.' },
     ...Array.from({ length: 26 }, (_, i) => ({ ...finding, message: `Finding ${i}` }))];
   const capped = sanitizeVerdict({ verdict: 'changes_requested', summary, findings: many }, files, 'success', requestChanges);
   assert.equal(capped.findings.length, 28);
-  assert.equal(capped.findings[0].severity, 'major');
-  assert.equal(capped.findings.filter(f => f.severity === 'major' && !f.body_only && !f.unanchored).length, 25);
+  assert.equal(capped.findings[0].severity, 'blocking');
+  assert.equal(capped.findings.filter(f => f.severity === 'blocking' && !f.body_only && !f.unanchored).length, 25);
   assert.deepEqual(capped.findings[26], { ...many.at(-1), body_only: true });
 });
 
@@ -150,8 +150,9 @@ test('sanitizeVerdict validates previous decisions and only links still-present 
   assert.equal(sanitizeVerdict({ ...ready, previous_findings: previous }, files, 'success', approve).verdict, null);
 });
 
-test('mergeExecutions sums Stage A and Stage B costs and propagates errors', () => {
+test('mergeExecutions keeps status and usage without raw review text', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-exec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const aPath = path.join(dir, 'a.json');
   const bPath = path.join(dir, 'b.json');
   fs.writeFileSync(aPath, JSON.stringify([{
@@ -163,6 +164,8 @@ test('mergeExecutions sums Stage A and Stage B costs and propagates errors', () 
     total_cost_usd: 0.1, modelUsage: { m: { inputTokens: 50, outputTokens: 10 } },
   }]));
   const [ok] = mergeExecutions(aPath, bPath);
+  assert.equal(ok.type, 'result');
+  assert.ok(!Object.hasOwn(ok, 'result'));
   assert.equal(ok.is_error, false);
   assert.equal(ok.subtype, 'success');
   assert.ok(Math.abs(ok.total_cost_usd - 0.5) < 1e-9);
@@ -171,13 +174,20 @@ test('mergeExecutions sums Stage A and Stage B costs and propagates errors', () 
 
   const [missingB] = mergeExecutions(aPath, '');
   assert.equal(missingB.is_error, true);
-  fs.rmSync(dir, { recursive: true, force: true });
+  assert.ok(!Object.hasOwn(missingB, 'result'));
 });
 
+test('quoted decorators survive while prose cannot hide later review content', () => {
+  const { summary } = sanitizeVerdict({ ...ready,
+    summary: 'Use `@parametrize` and `@torch._dynamo.config.patch`, @alice. <!-- </details>',
+  }, files, 'success', approve);
+  const body = composeReviewBody({ ...ready, sha, summary });
+  assert.ok(body.includes('`@parametrize` and `@torch._dynamo.config.patch`, @ alice. &lt;!-- &lt;/details>'));
+});
 
 test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', () => {
   const big = Array.from({ length: 60 }, (_, i) => ({
-    path: 'a.cpp', line: 11, severity: 'minor', message: `M${i} ` + 'x'.repeat(1400),
+    path: 'a.cpp', line: 11, severity: 'non_blocking', message: `M${i} ` + 'x'.repeat(1400),
   }));
   const body = composeReviewBody({
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
@@ -189,7 +199,7 @@ test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', (
 
 test('only new anchored blockers open threads; all other findings stay in the body', () => {
   const findings = [finding, { ...finding, removed: true },
-    { ...finding, severity: 'minor', message: 'Suggestion' },
+    { ...finding, severity: 'non_blocking', message: 'Suggestion' },
     { ...finding, unanchored: true, message: 'No anchor' },
     { ...finding, body_only: true, message: 'Overflow' },
     { ...finding, discussion: 'https://example.org/thread', message: 'Still present' }];
