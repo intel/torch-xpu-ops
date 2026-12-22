@@ -122,6 +122,10 @@ TORCH_IMPL_FUNC(add_out_xpu)
  const Scalar& alpha,
  const Tensor& output) {
   auto iter = TensorIterator::borrowing_binary_op(output, self, other);
+  if (output.is_same(self) && alpha.isIntegral(false) && !alpha.isSymbolic() &&
+      alpha.equal(1) && xpu::try_packed_add_inplace(iter)) {
+    return;
+  }
   xpu::add_kernel(iter, alpha);
 }
 

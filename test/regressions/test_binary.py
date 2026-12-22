@@ -20,6 +20,39 @@ xpu_device = torch.device("xpu")
 
 class TestBinaryLayout(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("scalar_rhs", [True, False])
+    def test_add_inplace_packs(self, device, dtype, scalar_rhs):
+        tile = 256 if scalar_rhs else 2048
+        for n in (tile - 1, tile, tile + 1, 3 * tile):
+            for offset, alpha in ((0, 1), (1, 1), (0, 2)):
+                with self.subTest(n=n, offset=offset, alpha=alpha):
+                    storage = torch.randn(n + 2, dtype=dtype)
+                    other = torch.randn(1 if scalar_rhs else n, dtype=dtype)
+                    actual = storage.to(device)
+                    rhs = other.to(device)
+                    view = actual.narrow(0, offset, n)
+                    expected = storage.narrow(0, offset, n)
+                    expected.copy_(expected.float() + alpha * other.float())
+                    self.assertIs(view.add_(rhs, alpha=alpha), view)
+                    self.assertEqual(actual.cpu(), storage, atol=0, rtol=0)
+                    self.assertEqual(rhs.cpu(), other, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_add_inplace_alias_and_layout(self, device, dtype):
+        x = torch.randn(2, 16, 8, 8, dtype=dtype).to(memory_format=torch.channels_last)
+        y = torch.randn_like(x)
+        dst = x.to(device)
+        dst.add_(y.to(device))
+        expected = (x.float() + y.float()).to(dtype)
+        self.assertEqual(dst.cpu(), expected, atol=0, rtol=0)
+        self.assertTrue(dst.is_contiguous(memory_format=torch.channels_last))
+        dst.add_(dst)
+        self.assertEqual(dst.cpu(), expected * 2, atol=0, rtol=0)
+        data = torch.arange(2056, dtype=torch.float32, device=device).to(dtype)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            data[:2048].add_(data[8:])
+
+    @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
         "batches,rows,cols,pitch,broadcast,offset",
         [

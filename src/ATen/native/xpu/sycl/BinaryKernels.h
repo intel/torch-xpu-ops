@@ -16,6 +16,8 @@ namespace at::native::xpu {
 
 TORCH_XPU_API void add_kernel(TensorIteratorBase& iter, const Scalar& alpha);
 
+TORCH_XPU_API bool try_packed_add_inplace(const TensorIteratorBase& iter);
+
 TORCH_XPU_API void sub_kernel(TensorIteratorBase& iter, const Scalar& alpha);
 
 TORCH_XPU_API void mul_kernel(TensorIteratorBase& iter);
