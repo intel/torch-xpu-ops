@@ -35,14 +35,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ut_create_issues import AUTO_ISSUE_MARK, DEDUP_LABELS, parse_cases_block
-from ut_results import EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
+from ut_results import COUNT_CHECK_CLASS, EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
 SERVER = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
 PYTORCH_REPO = "pytorch/pytorch"
 WORKFLOW = "nightly_ondemand.yml"
-# ut_results.py COUNT_CHECK_CLASS: the new-failure row of a case-count drop.
-COUNT_CHECK_CLASS = "case_count"
 
 # Four states, from comparing a failing case against its category's baseline:
 #   regression        - passed in the baseline, fails now
@@ -387,8 +385,8 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
     """(complete|truncated|absent, actual, expected).
 
     `absent` means the category never ran - a quiet skip, not an error. The
-    fallback counts passes + failures: EXPECTED_CASES is passes + known
-    failures, and the known list is not in the artifact.
+    fallback counts passes + known failures like the gate; without
+    known_failures.csv (UT-Data only) it counts passes alone.
     """
     rec = read_run_health(root).get(category)
     if rec is not None:
@@ -397,8 +395,9 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
 
     if find_file(root, f"category_{category}.log") is None:
         return "absent", 0, EXPECTED_CASES.get(category, 0)
-    actual = sum(len(read_lines(find_file(root, f"{kind}_{category}.log")))
-                 for kind in ("passed", "failures"))
+    known = [row for row in read_lines(find_file(root, "known_failures.csv"))
+             if row.strip("| ").split(" | ")[0] == category]
+    actual = len(read_lines(find_file(root, f"passed_{category}.log"))) + len(known)
     expected = EXPECTED_CASES.get(category)
     if not expected:
         return "complete", actual, 0
@@ -1136,7 +1135,7 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
     # H6: the CSV is built by grepping ut_failure_list.csv per filtered-log line,
     # so a mismatch means some failures lost their error message.
     expected_rows = len([line for line in read_lines(find_file(root, "new_failures.txt"))
-                         if f",{COUNT_CHECK_CLASS}," not in line])
+                         if line.split(",", 2)[1:2] != [COUNT_CHECK_CLASS]])
     if expected_rows and expected_rows != len(cases):
         warn(
             f"{ut_job}: new failure count mismatch: filtered={expected_rows}, "
