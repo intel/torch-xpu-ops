@@ -361,7 +361,7 @@ jobs:
           [ -z "$SPEC" ] && SPEC=$([ "$FLOW" == "nightly" ] && echo all || echo core)
           ARGS=(--flow "$FLOW" --spec "$SPEC" --out ../selection.json --summary "${GITHUB_STEP_SUMMARY}"
                 --pytorch-sha "${{ needs.config.outputs.microbench_pytorch_sha }}" --head "${B_SHA:-HEAD}"
-                --shards "$([ "$FLOW" == "nightly" ] && echo "${{ vars.MICROBENCH_NIGHTLY_SHARDS || 4 }}" || echo 1)")
+                --shards "$([ "$FLOW" == "nightly" ] && echo "${{ vars.MICROBENCH_NIGHTLY_SHARDS || 1 }}" || echo 1)")
           [ -n "$BASE_SHA" ] && ARGS+=(--base "$BASE_SHA")
           python -m microbench select "${ARGS[@]}"
           if [ "${{ github.event_name }}" != "schedule" ]; then

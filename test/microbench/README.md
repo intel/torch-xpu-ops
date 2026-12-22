@@ -253,7 +253,7 @@ python -m microbench noise calibrate out_aa_* --out microbench/config/history.js
 `nightly_ondemand.yml`, build-nightly and build-weekly:
 
 1. `microbench / microbench-run (nightly-vs-reference)`, one job per shard
-   (`MICROBENCH_NIGHTLY_SHARDS`, default 4): every case of this nightly wheel
+   (`MICROBENCH_NIGHTLY_SHARDS`, default 1): every case of this nightly wheel
    N (3 processes), A/A of a seventh of the PR-tier cases (the slice after
    the previous nightly's, so seven nightlies cover them all), the
    case validator (coverage), detection against the reference state, recheck
