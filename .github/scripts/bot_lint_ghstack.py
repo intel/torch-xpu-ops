@@ -18,7 +18,6 @@ on PATH and GH_TOKEN.
 
 import argparse
 import os
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -39,18 +38,24 @@ def comment(repo, number, body):
 
 def lint_stack(repo, pr):
     stack = get_ghstack_prs(repo, pr)
-    if not stack:
-        raise RuntimeError(f"PR #{pr['number']} has no open PRs to lint")
     user, number = GHSTACK_HEAD_RE.match(pr["headRefName"]).groups()
     orig_ref = f"origin/gh/{user}/{number}/orig"
+    base = f"{stack[0][1]}^"
+    old = run(f"git rev-list --reverse {base}..{orig_ref}").split()
     run(f"git checkout -B bot-lint {orig_ref}")
     try:
-        run(f"git rebase --exec {shlex.quote(LINT_AND_AMEND)} {stack[0][1]}^")
+        # On a conflict with a lint fix below, keep the picked commit's lines; its own lint run fixes them.
+        run(f"git rebase -X theirs --exec {shlex.quote(LINT_AND_AMEND)} {base}")
     except RuntimeError:
         run("git rebase --abort || true")
         raise
-    if run("git rev-parse HEAD") == run(f"git rev-parse {orig_ref}"):
-        return None
+    new = run(f"git rev-list --reverse {base}..HEAD").split()
+    if len(new) != len(old):
+        raise RuntimeError(f"Fixing lint dropped commits from {orig_ref}: {len(old)} -> {len(new)}")
+    rewritten = dict(zip(old, new))
+    updated = [p["number"] for p, rev in stack if run(f"git diff --name-only {rev} {rewritten[rev]}")]
+    if not updated:
+        return []
 
     bot = run("gh api user --jq .login").strip()
     Path.home().joinpath(".ghstackrc").write_text(
@@ -60,9 +65,8 @@ def lint_stack(repo, pr):
         f"github_oauth = {os.environ['GH_TOKEN']}\n"
         "remote_name = origin\n"
     )
-    out = run("ghstack submit")
-    print(out)
-    return [int(n) for n in re.findall(rf"^ - Updated https://github.com/{repo}/pull/(\d+)$", out, re.M)]
+    print(run("ghstack submit"))
+    return updated
 
 
 def main():
