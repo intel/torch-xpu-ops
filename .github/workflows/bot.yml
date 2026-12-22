@@ -580,7 +580,6 @@ jobs:
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
-            core.setOutput('mergeable', String(pr.data.mergeable));
 
             // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
             // so the open part of its stack is landed bottom-up.
@@ -718,60 +717,32 @@ jobs:
               core.setFailed('CI checks failed.');
             }
 
-      # A ghstack PR is only checked against main after it is retargeted in Merge PR.
-      - name: Check Merge Conflicts
-        if: steps.prinfo.outputs.ghstack != 'true'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            let mergeable = '${{ steps.prinfo.outputs.mergeable }}';
-            if (mergeable === 'null') {
-              await new Promise(r => setTimeout(r, 5000));
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber
-              });
-              mergeable = String(pr.data.mergeable);
-            }
-            if (mergeable === 'false') {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'This PR has conflicts with the target branch. Please resolve the conflicts before merging.'
-              });
-              core.setFailed('PR has merge conflicts.');
-            }
-
-      # Runs even with `-f`: rechecks against the current base, not the last CI run.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Check Mergeability
-        id: mergeability
+      # Runs even with `-f`: rechecks against the current base, not the last CI run.
+      - name: Check Merge Conflicts
+        uses: actions/github-script@v9
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUM: ${{ needs.parse-command.outputs.pr_number }}
-        run: |
-          set -o pipefail
-          git config --global user.email "torchxpubot@users.noreply.github.com"
-          git config --global user.name "torchxpubot"
-          python3 .github/scripts/check_mergeability.py --pr-number "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" 2>&1 \
-            | tee "${RUNNER_TEMP}/mergeability.log"
-
-      - name: Report Mergeability Failure
-        if: failure() && steps.mergeability.outcome == 'failure'
-        uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
-            const log = require('fs').readFileSync(`${process.env.RUNNER_TEMP}/mergeability.log`, 'utf8');
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: `Mergeability check failed, so this PR cannot be merged, even with \`-f\`.\n\n\`\`\`\n${log.replace(/^::error::/m, '').trim()}\n\`\`\``
-            });
+            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
+            await exec.exec('git', ['config', '--global', 'user.email', 'torchxpubot@users.noreply.github.com']);
+            await exec.exec('git', ['config', '--global', 'user.name', 'torchxpubot']);
+            const { exitCode, stdout, stderr } = await exec.getExecOutput('python3', [
+              '.github/scripts/check_mergeability.py', '--pr-number', String(prNumber), '--repo', process.env.GITHUB_REPOSITORY
+            ], { ignoreReturnCode: true });
+            if (exitCode !== 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
+                body: `This PR cannot be merged, even with \`-f\`.\n\n\`\`\`\n${(stdout + stderr).replace(/^::error::/m, '').trim()}\n\`\`\``
+              });
+              core.setFailed('PR is not mergeable.');
+            }
 
       - name: Merge PR
         if: success()
