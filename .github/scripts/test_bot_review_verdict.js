@@ -185,6 +185,18 @@ test('quoted decorators survive while prose cannot hide later review content', (
   assert.ok(body.includes('`@parametrize` and `@torch._dynamo.config.patch`, @ alice. &lt;!-- &lt;/details>'));
 });
 
+test('escaped or mismatched backticks do not exempt mentions or HTML', () => {
+  for (const message of ['\\`@alice </details>\\`', 'x ```@alice </details>` y', '`@alice </details>``']) {
+    const data = sanitizeVerdict({ ...ready, summary: message, findings: [{ ...finding, message }] },
+      files, 'success', approve);
+    assert.ok(data.summary.includes('@ alice'));
+    assert.ok(inlineComments(data.findings)[0].body.includes('@ alice'));
+    const body = composeReviewBody({ ...data, sha, inline: false });
+    assert.ok(!body.includes('</details>'));
+    assert.ok(body.includes('&lt;/details>'));
+  }
+});
+
 test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', () => {
   const big = Array.from({ length: 60 }, (_, i) => ({
     path: 'a.cpp', line: 11, severity: 'non_blocking', message: `M${i} ` + 'x'.repeat(1400),
