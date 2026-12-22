@@ -115,7 +115,7 @@ def test_commit_message_without_body_or_coauthors():
 
 
 @pytest.mark.parametrize(
-    "state,labels,expected",
+    ("state", "labels", "expected"),
     [
         ("MERGED", (), True),
         ("CLOSED", ("Merged",), True),
@@ -163,7 +163,33 @@ def test_landed_sha_of_ghstack_pr_is_searched_on_main(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "labels,expected",
+    ("below", "error"),
+    [
+        (pr(1, "CLOSED", ("Merged",), head="gh/alice/1/head", base="gh/alice/1/base"), None),
+        (pr(1, "MERGED", head="gh/alice/1/head", base="gh/alice/1/base"), "merged on GitHub into gh/alice/1/base"),
+        (pr(1, "CLOSED", head="gh/alice/1/head", base="gh/alice/1/base"), "closed without being merged"),
+    ],
+)
+def test_ghstack_prs_skips_only_prs_landed_on_main(tmp_path, monkeypatch, below, error):
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))
+    orig1 = commit(repo, f"PR 1\n\nPull Request resolved: {URL}/1", "1.txt", "x")
+    orig2 = commit(repo, f"PR 2\n\nPull Request resolved: {URL}/2", "2.txt", "x")
+    for ref, sha in (("orig", orig2), ("head", orig2), ("base", orig1)):
+        git(repo, "update-ref", f"refs/remotes/origin/gh/alice/2/{ref}", sha)
+    top = pr(2, head="gh/alice/2/head", base="gh/alice/2/base")
+    monkeypatch.setattr(bm, "get_pr", lambda repo, n: below)
+    monkeypatch.chdir(repo)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            bm.get_ghstack_prs("intel/torch-xpu-ops", top)
+    else:
+        assert bm.get_ghstack_prs("intel/torch-xpu-ops", top) == [(top, orig2)]
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
     [
         ((), "Merged"),
         (("Merged",), "MergedX1"),
