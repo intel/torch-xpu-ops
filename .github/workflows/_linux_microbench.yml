@@ -35,7 +35,7 @@ on:
       container_options:
         required: true
         type: string
-        description: Test container docker options, the `container_options` output of .github/actions/ci-config
+        description: Test container docker options, the `container_options_sysfs` output of .github/actions/ci-config (the job locks the GPU frequency)
       python:
         type: string
         default: ''
@@ -239,8 +239,14 @@ jobs:
           elif [ "${{ inputs.scope }}" == "nightly-xpu-ops-vs-pytorch" ]; then
             infra "previous nightly wheel (P) not found"
           fi
+      - name: Lock GPU frequency
+        # min = max = 2533 MHz on every card of this runner (a GT whose RP0 is
+        # lower, the media GT, at its RP0); Cleanup restores the saved state
+        run: |
+          cd test
+          python -m microbench env status > "${RUNNER_TEMP}/mb_freq_before.jsonl"
+          python -m microbench env lock --mhz 2533
       - name: GPU frequency status
-        # the runner hosts manage GPU frequency themselves; logged here and
         # recorded in run_meta.json / records.jsonl for the cards of this runner
         shell: ci-as-user bash -xe {0}
         run: |
@@ -295,6 +301,9 @@ jobs:
       - name: Cleanup
         if: ${{ always() }}
         run: |
+          if [ -s "${RUNNER_TEMP}/mb_freq_before.jsonl" ]; then
+            (cd ${{ github.workspace }}/test && python -m microbench env unlock --restore "${RUNNER_TEMP}/mb_freq_before.jsonl") || true
+          fi
           bash ${{ github.workspace }}/.github/scripts/container-user.sh restore
       - name: Upload results, raw data and logs
         if: ${{ !cancelled() }}

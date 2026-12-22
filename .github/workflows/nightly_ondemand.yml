@@ -395,7 +395,7 @@ jobs:
       scope: nightly-vs-reference
       runner: ${{ needs.config.outputs.runner_performance }}
       image: ${{ needs.config.outputs.image_performance }}
-      container_options: ${{ needs.config.outputs.container_options }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       python: ${{ needs.config.outputs.python }}
       selection_artifact: microbench-selection-${{ github.run_id }}
       artifact_id: ${{ github.run_id }}
@@ -451,7 +451,7 @@ jobs:
       scope: ${{ fromJSON('{"nightly":"nightly-xpu-ops-vs-pytorch","ab":"pr-vs-base","aa":"ondemand"}')[needs.config.outputs.microbench_flow] }}
       runner: ${{ needs.config.outputs.runner_performance }}
       image: ${{ needs.config.outputs.image_performance }}
-      container_options: ${{ needs.config.outputs.container_options }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       python: ${{ needs.config.outputs.python }}
       selection_artifact: microbench-selection-${{ github.run_id }}
       artifact_id: ${{ github.run_id }}

@@ -75,9 +75,9 @@ machines:
     # pre-run checks (python -m microbench env check)
     limits:
       require_idle: true
-      # the CI hosts set the frequency range themselves, not min == max; the
-      # range is recorded in run_meta.json and the report. Enable on dedicated
-      # machines with a fixed frequency.
+      # the CI job locks the frequency itself (env lock) and fails when the
+      # lock does not hold; the range is recorded in run_meta.json and the
+      # report. Enable to refuse running without a lock.
       require_freq_lock: false
       # the CPU governor of shared CI hosts is not ours to set; it is
       # still recorded in run_meta.json. Enable on dedicated machines.

@@ -212,10 +212,18 @@ def lock_gpu(drm, ratio=0.95, mhz=None):
         target = mhz or int((dom["rp0"] or 0) * ratio // 50 * 50)
         if not target:
             raise RuntimeError(f"{drm}: cannot determine RP0 in {dom['dir']}")
+        # a GT that cannot reach the target (the media GT) runs at its maximum
+        target = min(target, dom["rp0"] or target)
         # raise max first when going up, lower min first when going down
         order = ("max", "min") if target > (dom["max"] or 0) else ("min", "max")
         for k in order:
             _write(os.path.join(dom["dir"], names[k]), target)
+        got = {k: _read(os.path.join(dom["dir"], names[k])) for k in ("min", "max")}
+        # the driver rounds to its frequency step (50/3 MHz)
+        if got["min"] != got["max"] or abs(int(got["min"] or 0) - target) > 17:
+            raise RuntimeError(
+                f"{drm}: lock at {target} MHz gave {got} in {dom['dir']}"
+            )
         done.append({"dir": dom["dir"], "target": target})
     return done
 
@@ -226,6 +234,19 @@ def unlock_gpu(drm):
         for key, src in (("max", "rp0"), ("min", "rpn")):
             if dom[src]:
                 _write(os.path.join(dom["dir"], names[key]), dom[src])
+
+
+def restore_gpu(doms):
+    """Set min/max back to the values of ``doms`` (``read_freq`` before a lock)."""
+    for dom in doms:
+        if dom.get("min") is None or dom.get("max") is None:
+            continue
+        names = FREQ_FILES[dom["kind"]]
+        cur_min = _read(os.path.join(dom["dir"], names["min"]))
+        # max first unless it would go below the current min
+        up = not cur_min or dom["max"] >= int(cur_min)
+        for k in ("max", "min") if up else ("min", "max"):
+            _write(os.path.join(dom["dir"], names[k]), dom[k])
 
 
 def card_busy_pids(drm):
@@ -325,6 +346,10 @@ def run_env(args):
                     }
                 )
             )
+    elif args.action == "unlock" and args.restore:
+        with open(args.restore) as f:
+            for line in f:
+                restore_gpu(json.loads(line).get("freq") or [])
     elif args.action == "unlock":
         for c in cards:
             unlock_gpu(c["drm"])
@@ -347,6 +372,11 @@ def add_env_parser(sub):
     )
     p.add_argument("--ratio", type=float, default=0.95, help="lock at ratio * RP0")
     p.add_argument("--mhz", type=int, default=None, help="lock at this frequency")
+    p.add_argument(
+        "--restore",
+        default=None,
+        help="unlock: restore the frequencies of this `env status` output instead of RPn-RP0",
+    )
     p.set_defaults(func=lambda a: sys.exit(run_env(a)))
 
 
