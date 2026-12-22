@@ -1607,20 +1607,26 @@ void layer_norm_bwd_fused_kernel(
       const accscalar_t dy = static_cast<accscalar_t>(cur.dy[v]);
       x_hat[v] = (static_cast<accscalar_t>(cur.x[v]) - mean_val) * rstd_val;
       g_dy[v] = dy * gamma_val[v];
-      sum1 += g_dy[v];
       sum2 += g_dy[v] * x_hat[v];
       dg_sum[v] += dy * x_hat[v];
-      db_sum[v] += dy;
+      if constexpr (!rms_norm) {
+        sum1 += g_dy[v];
+        db_sum[v] += dy;
+      }
     }
 #pragma unroll
     for (int mask = 1; mask < kLanesInSg; mask <<= 1) {
-      sum1 += sycl::permute_group_by_xor(sg, sum1, mask);
+      if constexpr (!rms_norm) {
+        sum1 += sycl::permute_group_by_xor(sg, sum1, mask);
+      }
       sum2 += sycl::permute_group_by_xor(sg, sum2, mask);
     }
     if (sgs_per_row > 1) {
       accscalar_t* row_sums = local_dg + parity * 2 * sg_per_wg;
       if (sg.get_local_linear_id() == 0) {
-        row_sums[sg_id] = sum1;
+        if constexpr (!rms_norm) {
+          row_sums[sg_id] = sum1;
+        }
         row_sums[sg_per_wg + sg_id] = sum2;
       }
       sycl::group_barrier(item.get_group());
@@ -1628,7 +1634,9 @@ void layer_norm_bwd_fused_kernel(
       sum1 = accscalar_t(0);
       sum2 = accscalar_t(0);
       for (int s = first_sg; s < first_sg + sgs_per_row; ++s) {
-        sum1 += row_sums[s];
+        if constexpr (!rms_norm) {
+          sum1 += row_sums[s];
+        }
         sum2 += row_sums[sg_per_wg + s];
       }
     }
@@ -1654,7 +1662,9 @@ void layer_norm_bwd_fused_kernel(
 #pragma unroll
   for (int v = 0; v < kVec; ++v) {
     local_dg[v * wg_size + lid] = dg_sum[v];
-    local_db[v * wg_size + lid] = db_sum[v];
+    if constexpr (!rms_norm) {
+      local_db[v * wg_size + lid] = db_sum[v];
+    }
   }
   sycl::group_barrier(item.get_group());
 
@@ -1671,15 +1681,19 @@ void layer_norm_bwd_fused_kernel(
       accscalar_t db = accscalar_t(0);
       for (int r = 0; r < rows_per_wg; ++r) {
         dg += local_dg[base + r * lanes_per_row];
-        db += local_db[base + r * lanes_per_row];
+        if constexpr (!rms_norm) {
+          db += local_db[base + r * lanes_per_row];
+        }
       }
       const int n = lane * kVec + c / lanes_per_row;
       if (n < N) {
         if (dg_partials != nullptr) {
           dg_partials[out_row + n] = dg;
         }
-        if (db_partials != nullptr) {
-          db_partials[out_row + n] = db;
+        if constexpr (!rms_norm) {
+          if (db_partials != nullptr) {
+            db_partials[out_row + n] = db;
+          }
         }
       }
     }
@@ -1692,11 +1706,15 @@ void layer_norm_bwd_fused_kernel(
     accscalar_t db = accscalar_t(0);
     for (int r = lid / num_cols; r < rows_per_wg; r += threads_per_col) {
       dg += local_dg[base + r * lanes_per_row];
-      db += local_db[base + r * lanes_per_row];
+      if constexpr (!rms_norm) {
+        db += local_db[base + r * lanes_per_row];
+      }
     }
     sycl::group_barrier(item.get_group());
     local_dg[lid] = dg;
-    local_db[lid] = db;
+    if constexpr (!rms_norm) {
+      local_db[lid] = db;
+    }
     sycl::group_barrier(item.get_group());
     if (lid < N) {
       const int slot = lid % kVec * lanes_per_row + lid / kVec;
@@ -1704,13 +1722,17 @@ void layer_norm_bwd_fused_kernel(
       db = accscalar_t(0);
       for (int s = 0; s < threads_per_col; ++s) {
         dg += local_dg[s * num_cols + slot];
-        db += local_db[s * num_cols + slot];
+        if constexpr (!rms_norm) {
+          db += local_db[s * num_cols + slot];
+        }
       }
       if (dg_partials != nullptr) {
         dg_partials[out_row + lid] = dg;
       }
-      if (db_partials != nullptr) {
-        db_partials[out_row + lid] = db;
+      if constexpr (!rms_norm) {
+        if (db_partials != nullptr) {
+          db_partials[out_row + lid] = db;
+        }
       }
     }
   }
@@ -1789,7 +1811,7 @@ void launch_layer_norm_bwd_fused_kernel(
   using accscalar_t = acc_type_device<scalar_t, kXPU>;
   const int64_t rows_per_wg = wg_size / lanes_per_row;
   const size_t slm_bytes =
-      2 * wg_size * vec_size<scalar_t> * sizeof(accscalar_t);
+      (rms_norm ? 1 : 2) * wg_size * vec_size<scalar_t> * sizeof(accscalar_t);
   const int64_t max_num_wg = layer_norm_bwd_fused_max_resident_work_groups<
       scalar_t,
       mean_t,
