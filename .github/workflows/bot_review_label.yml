@@ -119,6 +119,11 @@ jobs:
          contains(github.event.pull_request.labels.*.name, 'no automated review') &&
          !contains(github.event.pull_request.labels.*.name, 'ready for review'))
       )
+    permissions:
+      contents: read
+    concurrency:
+      group: bot-review-opt-out-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

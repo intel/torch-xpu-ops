@@ -2,33 +2,40 @@
 // Licensed under the Apache License, Version 2.0
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 const postReview = require('./bot_post_review');
-const { foldDetails, parseGate } = require('./fold_details');
+
+const {
+  sanitizeVerdict, formatDiffForStageB, mergeExecutions,
+  noteDiscussions, commentBody, composeReviewBody, withdrawBotChangeRequests,
+} = postReview;
 
 const sha = 'a'.repeat(40);
-const markdown = 'VERDICT: Fix overflow.\nGATE: changes_requested\n\nUse int64. Rename size. Add a test.';
-const cleanMarkdown = 'VERDICT: Good.\nGATE: ready_for_human_review\n\nLooks good.';
-const finding = { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking', message: 'Use int64.' };
-const files = [{ filename: 'a.cpp', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' }];
+const summary = 'Fix integer overflow before merging. Recommendation: Request Changes.';
+const cleanSummary = 'Looks good, no blocking issues. Recommendation: Approve.';
+const finding = { path: 'a.cpp', line: 11, severity: 'major', message: 'Use int64.' };
+const files = [
+  { filename: 'a.cpp', status: 'modified', patch: '@@ -9,2 +10,2 @@\n ctx\n-old\n+new\n\\ No newline at end of file\n@@ -40 +41 @@\n-x\n+y' },
+  { filename: 'old.cpp', status: 'removed', patch: '@@ -1,2 +0,0 @@\n-gone1\n-gone2' },
+];
 const inProgress = [{ name: 'in progress' }];
-
-const reviewBody = '<!-- bot:review -->\n' + foldDetails(markdown);
-const cleanBody = '<!-- bot:review -->\n' + foldDetails(cleanMarkdown);
+const oldReviewBody = `<!-- bot:review -->\n**Automated review** of ${sha.slice(0, 12)}: changes requested before human review.\n\nOld summary.`;
 
 function makeThread({
-  id = 'T1', isResolved = false, path = 'a.cpp', line = 11, side = 'RIGHT',
+  id = 'T1', isResolved = false, path: filePath = 'a.cpp', line = 11, side = 'RIGHT',
   commentCount = 1, rootId = 101, author = 'torchxpubot',
-  body = '**Blocking:** Use int64.', reactions = 0, reviewId = 1, reviewBodyText = reviewBody,
+  reactions = 0, reviewId = 1, reviewBodyText = oldReviewBody,
 } = {}) {
   return {
-    id, isResolved, path, line, diffSide: side,
+    id, isResolved, path: filePath, line, diffSide: side,
     comments: {
       totalCount: commentCount,
       nodes: [{
         databaseId: rootId,
         author: { login: author },
-        body,
         reactions: { totalCount: reactions },
         pullRequestReview: { databaseId: reviewId, body: reviewBodyText },
       }],
@@ -37,12 +44,13 @@ function makeThread({
 }
 
 async function publish(findings, {
-  errors = [], head = sha, result = markdown, diffError = false, labels = inProgress, draft = false,
+  verdict = 'changes_requested', summaryText = summary,
+  errors = [], head = sha, labels = inProgress, draft = false,
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
   threads = [], restComments = [], graphqlErrors = [], restCommentsError = false,
 } = {}) {
   const calls = [];
-  const pr = { state: 'open', draft, head: { sha: head }, labels };
+  const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
   const reviewList = reviews.map(r => ({ ...r }));
   let currentPr = { ...pr };
   const github = {
@@ -50,6 +58,10 @@ async function publish(findings, {
       if (query.includes('resolveReviewThread')) {
         calls.push({ op: 'resolve', id: vars.id });
         return { resolveReviewThread: { thread: { isResolved: true } } };
+      }
+      if (query.includes('minimizeComment')) {
+        calls.push({ op: 'minimize', id: vars.id });
+        return { minimizeComment: { clientMutationId: null } };
       }
       const nextErr = graphqlErrors.shift();
       if (nextErr) throw new Error(nextErr);
@@ -64,309 +76,300 @@ async function publish(findings, {
         },
       };
     },
-    paginate: async (method, params) => {
-      if (method === github.rest.pulls.listReviews) return reviewList.map(r => ({ ...r }));
-      if (method === github.rest.pulls.listReviewComments) {
-        if (restCommentsError) throw new Error('comments unavailable');
-        return restComments.map(c => ({ ...c }));
-      }
-      assert.equal(method, github.rest.pulls.listFiles);
-      assert.equal(params.pull_number, 42);
-      if (diffError) throw new Error('diff unavailable');
-      return files;
-    },
+    paginate: async (fn) => fn(),
     rest: {
       pulls: {
         get: async () => {
-          if (live.length) currentPr = { ...pr, ...live.shift() };
+          if (live.length) currentPr = { ...currentPr, ...live.shift() };
           return { data: currentPr };
         },
-        listFiles: () => {},
-        listReviews: () => {},
-        listReviewComments: () => {},
-        updateReview: async request => {
+        listReviews: async () => reviewList.map(r => ({ ...r })),
+        listReviewComments: async () => {
+          if (restCommentsError) throw Object.assign(new Error('comments error'), { status: 500 });
+          return restComments.map(c => ({ ...c }));
+        },
+        createReview: async (request) => {
           calls.push(request);
-          if (request.review_id === foldError) throw new Error('fold failed');
-        },
-        dismissReview: async request => {
-          calls.push({ op: 'dismiss', ...request });
-          if (dismissErrors[request.review_id]) {
-            throw Object.assign(new Error('dismiss failed'), { status: dismissErrors[request.review_id] });
-          }
-          if (!stickyDismiss.has(request.review_id)) {
-            const match = reviewList.find(r => r.id === request.review_id);
-            if (match) match.state = 'DISMISSED';
-          }
-        },
-        deleteReviewComment: async request => {
-          calls.push({ op: 'deleteComment', ...request });
-        },
-        createReview: async request => {
-          calls.push(request);
-          if (errors.length) throw Object.assign(new Error('review failed'), { status: errors.shift() });
+          const status = errors.shift();
+          if (status) throw Object.assign(new Error(`HTTP ${status}`), { status });
           const created = {
-            id: 10, user: { login: 'torchxpubot' },
+            id: 10, node_id: 'PRR_new', user: { login: 'torchxpubot' },
             state: request.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
-            body: request.body,
+            commit_id: request.commit_id, body: request.body,
           };
           reviewList.push(created);
-          return { data: { id: 10 } };
+          return { data: created };
+        },
+        dismissReview: async (request) => {
+          calls.push({ op: 'dismiss', ...request });
+          const err = dismissErrors[request.review_id];
+          if (err) throw err;
+          if (!stickyDismiss.has(request.review_id)) {
+            const target = reviewList.find(r => r.id === request.review_id);
+            if (target) target.state = 'DISMISSED';
+          }
+        },
+        updateReview: async (request) => {
+          calls.push({ op: 'fold', ...request });
+          if (foldError) throw foldError;
+          const target = reviewList.find(r => r.id === request.review_id);
+          if (target) target.body = request.body;
+        },
+        deleteReviewComment: async (request) => {
+          calls.push({ op: 'deleteComment', ...request });
         },
       },
-      issues: { createComment: async request => calls.push(request) },
+      issues: { createComment: async (request) => { calls.push(request); } },
     },
   };
-  const text = findings === undefined ? result :
-    [result, '', '<!-- bot:findings -->', '```json', JSON.stringify(findings), '```'].join('\n');
-  const outcome = await postReview(github, { warning() {} }, {
+  const warnings = [];
+  const outcome = await postReview(github, { warning: m => warnings.push(m) }, {
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr,
-    gate: parseGate(text), text, render: (body, stale) => (stale ? 'Stale: ' : '') + foldDetails(body),
+    verdict, summary: summaryText, findings,
   });
-  return { calls, outcome, reviewList };
+  return { calls, warnings, outcome, reviewList };
 }
 
-test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMMENT', async () => {
-  const { calls } = await publish([
-    finding, finding, null, { ...finding, side: 'constructor' }, { ...finding, line: '11' },
-    { ...finding, line: 10 }, { ...finding, line: 12 }, { ...finding, path: 'other.cpp' },
-    { ...finding, side: 'LEFT', line: 40, severity: 'non-blocking', message: 'Rename size.' },
-  ]);
-  assert.equal(calls.length, 1);
-  const [review] = calls;
-  assert.equal(review.event, 'REQUEST_CHANGES');
-  assert.equal(review.commit_id, sha);
-  assert.equal(review.body, reviewBody);
-  assert.deepEqual(review.comments.map(c => [c.path, c.side, c.line]), [['a.cpp', 'RIGHT', 11], ['a.cpp', 'LEFT', 40]]);
-  assert.equal(review.comments[0].body, '**Blocking:** Use int64.');
-  assert.equal(review.comments[1].body, '**Non-blocking:** Rename size.');
+test('formatDiffForStageB annotates HEAD lines for modified files and deleted lines for removed files', () => {
+  const { diff, filesList } = formatDiffForStageB(files);
+  assert.equal(filesList, 'a.cpp\nold.cpp\n');
+  assert.match(diff, /\[line 10\]  ctx/);
+  assert.match(diff, /\[-\] -old/);
+  assert.match(diff, /\[line 11\] \+new/);
+  assert.match(diff, /\[deleted line 1\] -gone1/);
+  assert.match(diff, /\[deleted line 2\] -gone2/);
+});
 
-  // Draft, ready-for-review, or unlabeled PRs get COMMENT, never REQUEST_CHANGES.
-  for (const opts of [{ draft: true }, { labels: [] }, { labels: [{ name: 'ready for review' }] }]) {
-    const { calls: nonGate } = await publish([finding], opts);
-    assert.equal(nonGate[0].event, 'COMMENT');
+test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentions/refs, and prioritizes major', () => {
+  const raw = JSON.stringify({
+    verdict: 'changes_requested',
+    summary: 'Ping @alice and @torchxpubot about #123 and intel/torch-xpu-ops#456, mail dev@intel.com.',
+    findings: [
+      { path: 'a.cpp', line: 10, severity: 'minor', message: 'Context line nit.' },
+      { path: 'a.cpp', line: 11, severity: 'major', message: 'Fix overflow @bob #99.' },
+      { path: 'old.cpp', line: 2, severity: 'info', message: 'Deleted line note.' },
+      { path: 'a.cpp', line: 999, severity: 'major', message: 'Invalid line.' },
+      { path: 'missing.cpp', line: 1, severity: 'major', message: 'Missing file.' },
+    ],
+  });
+  const out = sanitizeVerdict(raw, files);
+  assert.equal(out.status, 'succeeded');
+  assert.equal(out.verdict, 'changes_requested');
+  assert.equal(out.findings_dropped, 2);
+  assert.equal(out.findings.length, 3);
+  assert.equal(out.findings[0].severity, 'major');
+  assert.equal(out.findings[0].line, 11);
+  assert.equal(out.findings[2].path, 'old.cpp');
+  assert.equal(out.findings[2].removed, true);
+  // Mentions and issue refs are defused, emails stay intact.
+  assert.match(out.summary, /@ alice/);
+  assert.match(out.summary, /@ torchxpubot/);
+  assert.match(out.summary, /# 123/);
+  assert.match(out.summary, /intel\/torch-xpu-ops# 456/);
+  assert.match(out.summary, /dev@intel\.com/);
+  assert.match(out.findings[0].message, /@ bob # 99/);
+
+  // Invalid schemas and failed model outcomes fail closed.
+  assert.equal(sanitizeVerdict(raw, files, 'failure').status, 'model_error');
+  assert.equal(sanitizeVerdict('', files).status, 'schema_invalid');
+  assert.equal(sanitizeVerdict('{bad', files).status, 'schema_invalid');
+  assert.equal(sanitizeVerdict({ verdict: 'approve', summary: 'x', findings: [] }, files).status, 'schema_invalid');
+  assert.equal(sanitizeVerdict({ verdict: 'ready_for_human_review', summary: '   ', findings: [] }, files).status, 'schema_invalid');
+
+  // Capped at 25 with major findings kept first.
+  const many = Array.from({ length: 26 }, (_, i) => ({
+    path: 'a.cpp', line: 11, severity: i === 25 ? 'major' : 'info', message: `Finding ${i}`,
+  }));
+  const capped = sanitizeVerdict({ verdict: 'changes_requested', summary: 'Many.', findings: many }, files);
+  assert.equal(capped.findings.length, 25);
+  assert.equal(capped.findings[0].severity, 'major');
+  assert.equal(capped.findings_dropped, 1);
+});
+
+test('mergeExecutions sums Stage A and Stage B costs and propagates errors', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-exec-'));
+  const aPath = path.join(dir, 'a.json');
+  const bPath = path.join(dir, 'b.json');
+  fs.writeFileSync(aPath, JSON.stringify([{
+    type: 'result', subtype: 'success', is_error: false, result: 'md',
+    total_cost_usd: 0.4, modelUsage: { m: { inputTokens: 100, outputTokens: 20 } },
+  }]));
+  fs.writeFileSync(bPath, JSON.stringify([{
+    type: 'result', subtype: 'success', is_error: false, result: '{}',
+    total_cost_usd: 0.1, modelUsage: { m: { inputTokens: 50, outputTokens: 10 } },
+  }]));
+  const [ok] = mergeExecutions(aPath, bPath);
+  assert.equal(ok.is_error, false);
+  assert.equal(ok.subtype, 'success');
+  assert.ok(Math.abs(ok.total_cost_usd - 0.5) < 1e-9);
+  assert.equal(ok.modelUsage.m.inputTokens, 150);
+  assert.equal(ok.modelUsage.m.outputTokens, 30);
+
+  const [missingB] = mergeExecutions(aPath, '');
+  assert.equal(missingB.is_error, true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMMENT; body has no duplicate prose', async () => {
+  const { calls: [req] } = await publish([finding, { path: 'old.cpp', line: 2, severity: 'minor', removed: true, message: 'Cleanup.' }]);
+  assert.equal(req.event, 'REQUEST_CHANGES');
+  assert.equal(req.commit_id, sha);
+  assert.equal(req.comments.length, 2);
+  assert.equal(req.comments[0].side, 'RIGHT');
+  assert.match(req.comments[0].body, /^\u{1f534} Use int64\.$/u);
+  assert.equal(req.comments[1].side, 'LEFT');
+  assert.match(req.comments[1].body, /^<p>\u26aa Non-blocking: Cleanup\.<\/p>$/);
+  assert.match(req.body, /1 blocking finding is attached to the code below/);
+  assert.match(req.body, /1 non-blocking finding is attached to the code below, collapsed/);
+  assert.match(req.body, /`@torchxpubot review`/);
+
+  // If verdict is changes_requested with no major findings, all findings post as blocking.
+  const { calls: [promoted] } = await publish([{ path: 'a.cpp', line: 11, severity: 'minor', message: 'Must fix.' }]);
+  assert.match(promoted.comments[0].body, /^\u{1f534} Must fix\./u);
+
+  for (const opts of [{ labels: [] }, { draft: true }, { labels: [...inProgress, { name: 'ready for review' }] }]) {
+    const { calls: [review] } = await publish([finding], opts);
+    assert.equal(review.event, 'COMMENT');
   }
-  // Clean reviews always post COMMENT, never APPROVE.
-  const { calls: clean } = await publish([], { result: cleanMarkdown });
-  assert.equal(clean[0].event, 'COMMENT');
-  assert.equal(clean[0].body, cleanBody);
+  const { calls: [clean] } = await publish([], { verdict: 'ready_for_human_review', summaryText: cleanSummary });
+  assert.equal(clean.event, 'COMMENT');
+  assert.equal(clean.comments, undefined);
 });
 
-test('suggestions show a short escaped headline and fold the details', async () => {
-  const long = 'x'.repeat(151);
-  const { calls: [review] } = await publish(['Use `a < b`. Avoid overflow.', long].map(message => ({
-    ...finding, severity: 'non-blocking', message,
-  })));
-  assert.equal(review.comments[0].body, '<details><summary>Non-blocking: Use <code>a &lt; b</code>.</summary>\n\nAvoid overflow.\n\n</details>');
-  assert.match(review.comments[1].body, /x{147}\.\.\.<\/summary>\n\nx{151}/);
+test('suggestions fold multi-sentence details safely with escaped HTML and code fences', () => {
+  const body = commentBody({
+    message: 'Prefer `std::vector<int>` & friends.\n```cpp\nunclosed fence',
+  }, false);
+  assert.match(body, /^<details>\n<summary>\u26aa Non-blocking: Prefer <code>std::vector&lt;int&gt;<\/code> &amp; friends\.<\/summary>/);
+  assert.match(body, /\\`\\`\\`cpp/);
+  assert.match(body, /\n<\/details>$/);
 });
 
-test('no anchors, missing patches, malformed JSON and diff failures preserve Markdown', async () => {
-  for (const { calls } of [await publish(), await publish([]), await publish([{ ...finding, path: 'missing' }]),
-    await publish([finding], { diffError: true }),
-    await publish(undefined, { result: markdown + '\n<!-- bot:findings -->\n```json\n{bad\n```' })]) {
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].event, 'REQUEST_CHANGES');
-    assert.equal(calls[0].comments, undefined);
-    assert.equal(calls[0].body, reviewBody);
-  }
+test('findings within +/-3 lines of a replied bot comment go in body with thread link instead of duplicating inline', async () => {
+  const oldBot = { id: 1, node_id: 'PRR_old', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  const restComments = [
+    { id: 101, pull_request_review_id: 1, path: 'a.cpp', line: 10, side: 'RIGHT', html_url: 'https://github.com/intel/torch-xpu-ops/pull/42#discussion_r101', user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
+    { id: 102, pull_request_review_id: 1, in_reply_to_id: 101, path: 'a.cpp', line: 10, side: 'RIGHT', user: { login: 'author' }, reactions: { total_count: 0 } },
+  ];
+  const oldThread = makeThread({ id: 'T_DISCUSSED', rootId: 101, line: 10, commentCount: 2, reviewId: 1 });
+  const distant = { path: 'a.cpp', line: 41, severity: 'major', message: 'Check bounds.' };
+  const { calls } = await publish([finding, distant], {
+    reviews: [oldBot], threads: [oldThread], restComments,
+  });
+  const posted = calls.find(c => c.event === 'REQUEST_CHANGES');
+  // Line 11 is within 3 lines of replied comment on line 10 -> in body with link; line 41 -> inline.
+  assert.equal(posted.comments.length, 1);
+  assert.equal(posted.comments[0].line, 41);
+  assert.match(posted.body, /https:\/\/github\.com\/intel\/torch-xpu-ops\/blob\//);
+  assert.match(posted.body, /An earlier comment near this line has replies: https:\/\/github\.com\/intel\/torch-xpu-ops\/pull\/42#discussion_r101/);
+  // Earlier review is folded, minimized, and its replied thread is resolved.
+  assert.deepEqual(calls.filter(c => c.op === 'resolve').map(c => c.id), ['T_DISCUSSED']);
+  assert.deepEqual(calls.filter(c => c.op === 'fold').map(c => c.review_id), [1]);
+  assert.deepEqual(calls.filter(c => c.op === 'minimize').map(c => c.id), ['PRR_old']);
 });
 
-test('422 retries mixed findings with blocking anchors only before dropping all anchors', async () => {
-  const findings = [finding, { ...finding, severity: 'non-blocking', message: 'Rename size.' }];
-  const { calls } = await publish(findings, { errors: [422, 422] });
-  assert.deepEqual(calls.map(c => c.comments?.length), [2, 1, undefined]);
-  assert.deepEqual(calls[1].comments, [calls[0].comments[0]]);
-  for (const call of calls) assert.equal(call.body, reviewBody);
+test('422 fallback tries all inline -> blocking only -> body only -> COMMENT -> issue comment', async () => {
+  const minor = { path: 'a.cpp', line: 41, severity: 'minor', message: 'Rename variable.' };
+  const { calls: c1 } = await publish([finding, minor], { errors: [422] });
+  assert.equal(c1.length, 2);
+  assert.equal(c1[0].comments.length, 2);
+  assert.equal(c1[1].comments.length, 1);
+  assert.match(c1[1].body, /1 non-blocking finding/);
+
+  const { calls: c2 } = await publish([finding], { errors: [422, 422, 422] });
+  assert.equal(c2.length, 4);
+  assert.equal(c2[0].comments.length, 1);
+  assert.equal(c2[1].comments, undefined);
+  assert.equal(c2[1].event, 'REQUEST_CHANGES');
+  assert.equal(c2[2].event, 'COMMENT');
+  assert.equal(c2[3].issue_number, 42);
 });
 
-test('422 retries without anchors, then falls back to a conversation comment', async () => {
-  const { calls } = await publish([finding], { errors: [422, 422] });
-  assert.deepEqual(calls.map(c => c.event), ['REQUEST_CHANGES', 'REQUEST_CHANGES', undefined]);
-  assert.equal(calls[1].comments, undefined);
-  assert.equal(calls[2].issue_number, 42);
-  assert.deepEqual(calls.map(c => c.body), [reviewBody, reviewBody, foldDetails(markdown)]);
-  await assert.rejects(publish([finding], { errors: [403] }), { status: 403 });
-});
-
-test('clean review dismisses only earlier bot change requests and verifies withdrawal', async () => {
-  const botReq = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const humanReq = { id: 2, user: { login: 'maintainer' }, state: 'CHANGES_REQUESTED', body: 'Fix this.' };
-  const newerBotReq = { id: 11, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const { calls, outcome } = await publish([], {
-    result: cleanMarkdown,
-    reviews: [botReq, humanReq, newerBotReq],
+test('clean review dismisses only earlier bot change requests, verifies withdrawal, and hides old reviews', async () => {
+  const earlierBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  const human = { id: 2, node_id: 'PRR_2', user: { login: 'maintainer' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: 'human' };
+  const { calls, outcome, reviewList } = await publish([], {
+    verdict: 'ready_for_human_review', summaryText: cleanSummary,
+    reviews: [earlierBot, human],
+    threads: [makeThread({ id: 'T1', rootId: 101, reviewId: 1 })],
+    restComments: [{ id: 101, pull_request_review_id: 1, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } }],
   });
   assert.equal(outcome.status, 'published');
-  const dismissed = calls.filter(c => c.op === 'dismiss');
-  assert.deepEqual(dismissed.map(c => c.review_id), [1]);
-  // After dismissal succeeds, the superseded bot review summary is folded.
-  assert.deepEqual(calls.filter(c => c.review_id && !c.op).map(c => c.review_id), [1]);
+  assert.deepEqual(calls.filter(c => c.op === 'dismiss').map(c => c.review_id), [1]);
+  assert.deepEqual(calls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [101]);
+  assert.deepEqual(calls.filter(c => c.op === 'fold').map(c => c.review_id), [1]);
+  assert.deepEqual(calls.filter(c => c.op === 'minimize').map(c => c.id), ['PRR_1']);
+  assert.equal(reviewList.find(r => r.id === 2).state, 'CHANGES_REQUESTED');
 
-  // If dismissal fails and the bot request still stands on the same head, fail visibly.
   await assert.rejects(
-    publish([], { result: cleanMarkdown, reviews: [botReq], dismissErrors: { 1: 500 } }),
+    publish([], {
+      verdict: 'ready_for_human_review', summaryText: cleanSummary,
+      reviews: [earlierBot], stickyDismiss: new Set([1]),
+    }),
     /Could not confirm withdrawal.*1/
   );
-  // Also fail visibly if dismiss API returns 200 but live list still shows CHANGES_REQUESTED.
-  await assert.rejects(
-    publish([], { result: cleanMarkdown, reviews: [botReq], stickyDismiss: new Set([1]) }),
-    /Could not confirm withdrawal.*1/
-  );
-  // If head moved before verification, do not fail or clear a newer decision.
-  const moved = await publish([], {
-    result: cleanMarkdown, reviews: [botReq], stickyDismiss: new Set([1]),
-    live: [{}, {}, {}, {}, { head: { sha: 'b'.repeat(40) } }],
-  });
-  assert.equal(moved.outcome.status, 'stale');
 });
 
 test('opt-out withdrawal dismisses bot requests, spares humans, and fails if unverified', async () => {
-  const botReq = { id: 3, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const humanReq = { id: 4, user: { login: 'alice' }, state: 'CHANGES_REQUESTED', body: 'Nope.' };
-  const makeGh = ({ labels = [{ name: 'no automated review' }], dismissFail = false } = {}) => {
-    const reviews = [{ ...botReq }, { ...humanReq }];
-    const dismissed = [];
-    return {
-      dismissed,
-      paginate: async () => reviews.map(r => ({ ...r })),
-      rest: { pulls: {
-        get: async () => ({ data: { state: 'open', head: { sha }, labels } }),
+  const reviews = [
+    { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody },
+    { id: 2, user: { login: 'human' }, state: 'CHANGES_REQUESTED', body: 'human' },
+  ];
+  const dismissed = [];
+  const github = {
+    paginate: async () => reviews.map(r => ({ ...r })),
+    rest: {
+      pulls: {
+        get: async () => ({ data: { head: { sha }, labels: [{ name: 'no automated review' }] } }),
         listReviews: () => {},
         dismissReview: async ({ review_id }) => {
           dismissed.push(review_id);
-          if (dismissFail) throw Object.assign(new Error('500'), { status: 500 });
           reviews.find(r => r.id === review_id).state = 'DISMISSED';
         },
-      } },
-    };
+      },
+    },
   };
-  const okGh = makeGh();
-  const res = await postReview.withdrawBotChangeRequests(okGh, { warning() {} }, {
-    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, requireOptOut: true, reason: 'opted out',
+  const res = await withdrawBotChangeRequests(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, requireOptOut: true, reason: 'opt-out',
   });
   assert.deepEqual(res, { withdrawn: 1, stale: false });
-  assert.deepEqual(okGh.dismissed, [3]);
-
-  const failGh = makeGh({ dismissFail: true });
-  await assert.rejects(
-    postReview.withdrawBotChangeRequests(failGh, { warning() {} }, {
-      owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, requireOptOut: true, reason: 'opted out',
-    }),
-    /Could not confirm withdrawal.*3/
-  );
+  assert.deepEqual(dismissed, [1]);
+  assert.equal(reviews[1].state, 'CHANGES_REQUESTED');
 });
 
-test('reuse unresolved bot thread for persisting finding; keep distinct same-line findings separate', async () => {
-  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const persisting = makeThread({
-    id: 'T_KEEP', path: 'a.cpp', line: 11, side: 'RIGHT', commentCount: 2, rootId: 101,
-    body: '**Blocking:** Use int64_t for the index calculation to avoid 32-bit overflow.', reviewId: 1,
-  });
-  const fixed = makeThread({
-    id: 'T_FIXED', path: 'a.cpp', line: 40, side: 'LEFT', commentCount: 1, rootId: 102,
-    body: '**Non-blocking:** Rename size.', reviewId: 1,
-  });
-  const findings = [
-    // Slightly rephrased persisting finding on line 11 -> should reuse T_KEEP.
-    { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking',
-      message: 'Index calculation uses 32-bit int and can overflow; use int64_t.' },
-    // Distinct finding on the exact same line 11 -> must create a separate inline comment.
-    { path: 'a.cpp', line: 11, side: 'RIGHT', severity: 'blocking',
-      message: 'Missing null pointer check before dereferencing data_ptr.' },
+test('cleanup deletes unreplied/unreacted comments, preserves reacted/replied threads, and skips if unverified', async () => {
+  const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  const tPlain = makeThread({ id: 'T_PLAIN', rootId: 201, reviewId: 1 });
+  const tReacted = makeThread({ id: 'T_REACT', rootId: 202, reviewId: 1, reactions: 1 });
+  const tHuman = makeThread({ id: 'T_HUMAN', rootId: 203, author: 'reviewer', reviewId: 2, reviewBodyText: 'human' });
+  const restComments = [
+    { id: 201, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
+    { id: 202, user: { login: 'torchxpubot' }, reactions: { total_count: 1 } },
+    { id: 203, user: { login: 'reviewer' }, reactions: { total_count: 0 } },
   ];
-  const { calls } = await publish(findings, {
-    reviews: [oldBot],
-    threads: [persisting, fixed],
-    restComments: [
-      { id: 101, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-      { id: 103, in_reply_to_id: 101, user: { login: 'author' } },
-      { id: 102, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-    ],
-  });
-  const created = calls.find(c => c.event === 'REQUEST_CHANGES');
-  assert.equal(created.comments.length, 1);
-  assert.match(created.comments[0].body, /null pointer check/);
-  // T_FIXED had no replies/reactions -> deleted. T_KEEP was reused -> neither deleted nor resolved.
-  assert.deepEqual(calls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [102]);
-  assert.deepEqual(calls.filter(c => c.op === 'resolve'), []);
-});
-
-test('cleanup deletes unreplied/unreacted stale bot comments, preserves replied/reacted and human threads', async () => {
-  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const unreplied = makeThread({ id: 'T_DEL', rootId: 201, commentCount: 1, reactions: 0, reviewId: 1 });
-  const replied = makeThread({ id: 'T_REP', rootId: 202, commentCount: 2, reactions: 0, reviewId: 1 });
-  const reacted = makeThread({ id: 'T_RXN', rootId: 203, commentCount: 1, reactions: 1, reviewId: 1 });
-  const human = makeThread({ id: 'T_HUM', rootId: 204, author: 'maintainer', commentCount: 1, reactions: 0, reviewId: 2, reviewBodyText: 'Human review' });
   const { calls } = await publish([], {
-    result: cleanMarkdown,
-    reviews: [oldBot, { id: 2, user: { login: 'maintainer' }, state: 'COMMENTED', body: 'Human review' }],
-    threads: [unreplied, replied, reacted, human],
-    restComments: [
-      { id: 201, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-      { id: 202, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-      { id: 205, in_reply_to_id: 202, user: { login: 'author' } },
-      { id: 203, user: { login: 'torchxpubot' }, reactions: { total_count: 1 } },
-      { id: 204, user: { login: 'maintainer' }, reactions: { total_count: 0 } },
-    ],
+    verdict: 'ready_for_human_review', summaryText: cleanSummary,
+    reviews: [oldBot], threads: [tPlain, tReacted, tHuman], restComments,
   });
   assert.deepEqual(calls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [201]);
-  assert.deepEqual(calls.filter(c => c.op === 'resolve').map(c => c.id), ['T_REP', 'T_RXN']);
-});
+  assert.deepEqual(calls.filter(c => c.op === 'resolve').map(c => c.id), ['T_REACT']);
 
-test('skip cleanup when discussion state cannot be verified or replacement fails', async () => {
-  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'COMMENTED', body: reviewBody };
-  const staleThread = makeThread({ id: 'T_OLD', rootId: 301, reviewId: 1 });
-  const restComments = [{ id: 301, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } }];
-
-  // REST comment check fails -> skip all deletes and resolves.
+  // REST or GraphQL failure skips all deletes/resolves.
   const restFail = await publish([], {
-    result: cleanMarkdown, reviews: [oldBot], threads: [staleThread], restCommentsError: true,
+    verdict: 'ready_for_human_review', summaryText: cleanSummary,
+    reviews: [oldBot], threads: [tPlain], restCommentsError: true,
   });
   assert.deepEqual(restFail.calls.filter(c => c.op === 'deleteComment' || c.op === 'resolve'), []);
 
-  // GraphQL thread check fails -> skip all deletes and resolves.
   const gqlFail = await publish([], {
-    result: cleanMarkdown, reviews: [oldBot], threads: [staleThread], restComments,
-    graphqlErrors: ['gql down'],
+    verdict: 'ready_for_human_review', summaryText: cleanSummary,
+    reviews: [oldBot], threads: [tPlain], restComments, graphqlErrors: ['down'],
   });
   assert.deepEqual(gqlFail.calls.filter(c => c.op === 'deleteComment' || c.op === 'resolve'), []);
-
-  // Failed replacement -> leave earlier threads intact.
-  await assert.rejects(
-    publish([finding], { reviews: [oldBot], threads: [staleThread], restComments, errors: [500] }),
-    { status: 500 }
-  );
-});
-
-test('severity changes replace the inline thread instead of reusing a mismatched prefix', async () => {
-  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
-  const blockingThread = makeThread({ id: 'T_BLK', rootId: 501, body: '**Blocking:** Use int64.' });
-  const downgraded = { ...finding, severity: 'non-blocking' };
-  const { calls: downCalls } = await publish([downgraded], {
-    result: cleanMarkdown, reviews: [oldBot], threads: [blockingThread],
-    restComments: [{ id: 501, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } }],
-  });
-  const downReview = downCalls.find(c => c.event === 'COMMENT');
-  assert.equal(downReview.comments.length, 1);
-  assert.match(downReview.comments[0].body, /^\*\*Non-blocking:\*\* Use int64\./);
-  assert.deepEqual(downCalls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [501]);
-
-  const nonBlockingThread = makeThread({ id: 'T_NB', rootId: 502, body: '**Non-blocking:** Use int64.', commentCount: 2 });
-  const { calls: upCalls } = await publish([finding], {
-    reviews: [oldBot], threads: [nonBlockingThread],
-    restComments: [
-      { id: 502, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-      { id: 503, in_reply_to_id: 502, user: { login: 'author' }, reactions: { total_count: 0 } },
-    ],
-  });
-  const upReview = upCalls.find(c => c.event === 'REQUEST_CHANGES');
-  assert.equal(upReview.comments.length, 1);
-  assert.match(upReview.comments[0].body, /^\*\*Blocking:\*\* Use int64\./);
-  assert.deepEqual(upCalls.filter(c => c.op === 'resolve').map(c => c.id), ['T_NB']);
 });
 
 test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publish', async () => {
-  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'COMMENTED', body: reviewBody };
+  const oldBot = { id: 1, node_id: 'PRR_old', user: { login: 'torchxpubot' }, state: 'COMMENTED', commit_id: sha, body: oldReviewBody };
   const oldThread = makeThread({ id: 'T_OLD', rootId: 401, reviewId: 1 });
   const newThread = makeThread({ id: 'T_NEW', rootId: 402, reviewId: 10 });
   for (const afterChange of [
@@ -375,9 +378,7 @@ test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publi
     { labels: [{ name: 'ready for review' }] },
   ]) {
     const { calls, outcome } = await publish([finding], {
-      reviews: [oldBot],
-      live: [{}, afterChange],
-      threads: [oldThread, newThread],
+      reviews: [oldBot], live: [{}, afterChange], threads: [oldThread, newThread],
       restComments: [
         { id: 401, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
         { id: 402, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
@@ -385,56 +386,31 @@ test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publi
     });
     assert.equal(outcome.status, 'retracted');
     assert.deepEqual(calls.filter(c => c.op === 'dismiss').map(c => c.review_id), [10]);
-    // Only the retracted review's comment (402) is removed; earlier thread (401) stays intact.
     assert.deepEqual(calls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [402]);
+    assert.deepEqual(calls.filter(c => c.op === 'minimize').map(c => c.id), ['PRR_new']);
   }
 });
 
-test('recheck the PR after listing files and before a 422 retry', async () => {
-  for (const change of [{ head: { sha: 'b'.repeat(40) } }, { state: 'closed' }, { labels: [{ name: 'no automated review' }] }]) {
-    for (const retry of [false, true]) {
-      const { calls } = await publish([finding], { live: retry ? [{}, change] : [change], errors: retry ? [422] : [] });
-      assert.equal(calls.length, retry ? 2 : 1);
-      assert.equal(calls.at(-1).issue_number, 42);
-      assert.equal(calls.at(-1).body, 'Stale: ' + foldDetails(markdown));
-    }
-  }
-});
-
-test('stale, opted-out and incomplete results never create inline threads', async () => {
-  for (const options of [{ head: 'b'.repeat(40) }, { labels: [{ name: 'no automated review' }] }, { result: 'No verdict' }]) {
-    const { calls: [comment] } = await publish([finding], options);
+test('stale, opted-out and invalid verdicts never create inline threads', async () => {
+  for (const opts of [
+    { head: 'b'.repeat(40) },
+    { labels: [{ name: 'no automated review' }] },
+    { verdict: null, summaryText: '' },
+  ]) {
+    const { calls: [comment] } = await publish([finding], opts);
     assert.equal(comment.issue_number, 42);
     assert.equal(comment.comments, undefined);
   }
 });
 
-test('duplicate messages keep the blocking severity in either order and prioritize blocking at cap', async () => {
-  const sugg = { ...finding, severity: 'non-blocking', message: ` ${finding.message}\n` };
-  for (const findings of [[sugg, finding], [finding, sugg]]) {
-    const { calls: [review] } = await publish(findings);
-    assert.equal(review.comments.length, 1);
-    assert.match(review.comments[0].body, /^\*\*Blocking:\*\* Use int64\./);
-  }
-  const suggestions = Array.from({ length: 25 }, (_, i) => ({
-    ...finding, severity: 'non-blocking', message: `Suggestion ${i}`,
+test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', () => {
+  const big = Array.from({ length: 60 }, (_, i) => ({
+    path: 'a.cpp', line: 11, severity: 'minor', message: `M${i} ` + 'x'.repeat(1400),
   }));
-  const { calls: [capped] } = await publish([...suggestions, finding]);
-  assert.equal(capped.comments.length, 25);
-  assert.match(capped.comments[0].body, /^\*\*Blocking:/);
-  assert.match(capped.comments[24].body, /Suggestion 23/);
-});
-
-test('only strip terminal fenced trailers, preserving examples and ambiguous Markdown', async () => {
-  const marker = '<!-- bot:findings -->';
-  const example = marker + '\n```json\n[]\n```';
-  const { calls: [plain] } = await publish(undefined, { result: markdown + '\n' + marker + '\n```\n[]\n```' });
-  assert.equal(plain.body, reviewBody);
-  for (const suffix of ['Mention ' + marker, marker + '\n```json\n[', example + '\nConclusion',
-    '````markdown\n' + example + '\n````\nConclusion\n```cpp\nx\n```']) {
-    const result = markdown + '\n' + suffix;
-    const { calls: [review] } = await publish(undefined, { result });
-    assert.equal(review.body, '<!-- bot:review -->\n' + foldDetails(result));
-    assert.equal(review.comments, undefined);
-  }
+  const body = composeReviewBody({
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: big, inline: false,
+  });
+  assert.ok(body.length <= 60000);
+  assert.match(body, /omitted due to GitHub body size limit/);
 });

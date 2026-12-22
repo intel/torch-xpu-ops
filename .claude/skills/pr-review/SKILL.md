@@ -247,32 +247,6 @@ Recommend **Request Changes** only for a blocking point. Recommend **Needs Discu
 [Brief justification — focus on what blocks approval. IMPORTANT: Do NOT use `#N` (e.g., #1, #2, #3) to reference findings — GitHub auto-links these to real issues/PRs. Instead use descriptive references like "the step numbering issue", "the stale path in auto-labeling", or inline the file path.]
 ```
 
-### Inline Findings JSON (Automated Bot Review Only)
-
-**Only include this block when the calling workflow explicitly asks for `<!-- bot:findings -->`.** Omit it in local CLI reviews.
-
-Keep the full review in Markdown, including every finding. Append a single fenced JSON array at the very end, one entry per finding with a changed line (use `[]` if none):
-
-````markdown
-<!-- bot:findings -->
-```json
-[
-  {
-    "path": "src/ATen/native/xpu/Foo.cpp",
-    "line": 42,
-    "side": "RIGHT",
-    "severity": "blocking",
-    "message": "Concise actionable explanation of the problem and requested fix."
-  }
-]
-```
-````
-
-- `path`: repo-relative file path from the PR diff.
-- `line`: 1-based line number at HEAD for additions (`side: "RIGHT"`) or in the pre-PR file for deletions (`side: "LEFT"`). Keep findings without a relevant changed line in Markdown only. Never invent an anchor.
-- `severity`: `"blocking"` or `"non-blocking"` as in the Markdown review. The `GATE` line covers all findings, including ones without an inline anchor.
-- `message`: self-contained actionable comment (concise, no `#N` shorthand).
-
 ### Specific Comments (Detailed Review Only)
 
 **Only include this section if the user requests a "detailed" or "in depth" review.**

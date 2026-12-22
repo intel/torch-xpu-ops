@@ -68,6 +68,13 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.match(parsePerms, /\n      actions: read\b/);
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
   assert.match(reviewJob, /\n    concurrency:\n      group: bot-review-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\b/);
+  assert.match(reviewJob, /--json-schema /);
+  assert.match(reviewJob, /--sanitize .*review-output\/verdict\.json/);
+  const reviewPost = bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0];
+  assert.match(reviewPost, /review-output\/verdict\.json/);
+  assert.doesNotMatch(reviewPost, /parseGate/);
+  const skill = fs.readFileSync(`${__dirname}/../../.claude/skills/pr-review/SKILL.md`, 'utf8');
+  assert.doesNotMatch(skill, /<!-- bot:findings -->/);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
@@ -144,6 +151,9 @@ test('dual-label events neither change labels nor dispatch a review', async () =
 });
 
 test('opt-out withdraws bot change requests before promoting and resumes partial swaps', async () => {
+  const optOutJob = gate.split('\n  opt-out:\n')[1].split('\n  remind-gate:\n')[0];
+  assert.match(optOutJob, /\n    permissions:\n      contents: read\b/);
+  assert.match(optOutJob, /\n    concurrency:\n      group: bot-review-opt-out-\$\{\{ github\.event\.pull_request\.number \}\}\n      cancel-in-progress: false\b/);
   const labels = [progress, optOut];
   const reviews = [
     { id: 7, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nblocking' },
