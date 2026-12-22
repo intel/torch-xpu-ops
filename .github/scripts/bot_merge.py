@@ -37,7 +37,9 @@ RE_GHSTACK_DESC = re.compile(r"Stack.*:\r?\n(\* [^\r\n]+\r?\n)+", re.MULTILINE)
 RE_PR_CC_LINE = re.compile(r"^cc:? @\w+.*\r?\n?$", re.MULTILINE)
 PULL_REQUEST_RESOLVED = "Pull Request resolved: "
 # A landed PR is closed and labeled `Merged`, then `MergedX<n>` on a re-land.
+# Keep in sync with the same regex in the merge job's Get PR Info step in bot.yml.
 MERGED_LABEL_RE = re.compile(r"^Merged(X\d+)?$")
+PUSH_ATTEMPTS = 3
 
 
 def run(cmd):
@@ -180,12 +182,14 @@ def commit_message(pr, approved_by, ghstack_deps):
 def land(repo, pr, head_sha, approved_by, ghstack_prs):
     """Commit and push pr, or its open stack, onto its landing branch. Return [(pr, sha)]."""
     branch = landing_branch(pr)
+    fetch_branch = f"git fetch origin {shlex.quote(f'+refs/heads/{branch}:refs/remotes/origin/{branch}')}"
     run('git config user.name "torchxpubot"')
     run('git config user.email "torchxpubot@users.noreply.github.com"')
-    run(f"git fetch origin {shlex.quote(f'+refs/heads/{branch}:refs/remotes/origin/{branch}')}")
-    run(f"git checkout -f -B {shlex.quote(branch)} {shlex.quote(f'origin/{branch}')}")
-    landed = []
-    if is_ghstack(pr):
+    run(fetch_branch)
+    ghstack = is_ghstack(pr)
+    if ghstack:
+        if run(f"git rev-parse {shlex.quote('origin/' + pr['headRefName'])}").strip() != head_sha:
+            raise RuntimeError("PR has been updated since CI checks were run. Please rerun the merge command.")
         stack = get_ghstack_prs(repo, pr)
         numbers = [stacked["number"] for stacked, _ in stack]
         if sorted(numbers) != sorted(map(int, approved_by)):
@@ -193,18 +197,12 @@ def land(repo, pr, head_sha, approved_by, ghstack_prs):
                 f"The stack to land is {numbers}, but the PR description lists {list(approved_by)}. "
                 "Resubmit the stack with `ghstack`."
             )
+        commits = []
         for stacked, rev in stack:
             details = get_pr_details(repo, stacked["number"])
             n = details["number"]
             msg = commit_message(details, approved_by[str(n)], ghstack_prs[: ghstack_prs.index(n)])
-            try:
-                run(f"git cherry-pick {rev}")
-            except RuntimeError as e:
-                raise RuntimeError(
-                    f"PR #{n} ({rev}) does not apply cleanly onto {branch}, please rebase the stack: {e}"
-                ) from None
-            run(f"git commit --amend -m {shlex.quote(msg)}")
-            landed.append((details, run("git rev-parse HEAD").strip()))
+            commits.append((details, rev, msg))
     else:
         n = pr["number"]
         head = f"origin/pr/{n}"
@@ -212,17 +210,45 @@ def land(repo, pr, head_sha, approved_by, ghstack_prs):
         if run(f"git rev-parse {head}").strip() != head_sha:
             raise RuntimeError("PR has been updated since CI checks were run. Please rerun the merge command.")
         details = get_pr_details(repo, n)
-        authors = get_authors(details)
-        author = authors.get(details["author"]["login"]) or next(iter(authors.values()))
-        msg = commit_message(details, approved_by[str(n)], [])
+        commits = [(details, head, commit_message(details, approved_by[str(n)], []))]
+
+    # Like pytorchbot, redo the commits on the new tip when the branch moves before the push.
+    for attempt in range(1, PUSH_ATTEMPTS + 1):
+        run(f"git checkout -f -B {shlex.quote(branch)} {shlex.quote(f'origin/{branch}')}")
+        landed = []
+        for details, rev, msg in commits:
+            n = details["number"]
+            if ghstack:
+                try:
+                    run(f"git cherry-pick {rev}")
+                except RuntimeError as e:
+                    raise RuntimeError(
+                        f"PR #{n} ({rev}) does not apply cleanly onto {branch}, please rebase the stack: {e}"
+                    ) from None
+                run(f"git commit --amend -m {shlex.quote(msg)}")
+            else:
+                authors = get_authors(details)
+                author = authors.get(details["author"]["login"]) or next(iter(authors.values()))
+                try:
+                    run(f"git merge --squash {rev}")
+                except RuntimeError as e:
+                    raise RuntimeError(f"PR #{n} has conflicts with {branch}, please rebase it: {e}") from None
+                run(f"git commit --author={shlex.quote(author)} -m {shlex.quote(msg)}")
+            landed.append((details, run("git rev-parse HEAD").strip()))
         try:
-            run(f"git merge --squash {head}")
+            run(f"git push origin {shlex.quote(branch)}")
+            return landed
         except RuntimeError as e:
-            raise RuntimeError(f"PR #{n} has conflicts with {branch}, please rebase it: {e}") from None
-        run(f"git commit --author={shlex.quote(author)} -m {shlex.quote(msg)}")
-        landed.append((details, run("git rev-parse HEAD").strip()))
-    run(f"git push origin {shlex.quote(branch)}")
-    return landed
+            # `[remote rejected]` (branch protection, permissions) will not go away on retry.
+            if "[rejected]" not in str(e):
+                raise RuntimeError(f"Failed to push to {branch}: {e}") from None
+            if attempt == PUSH_ATTEMPTS:
+                raise RuntimeError(
+                    f"{branch} kept moving while landing, gave up after {PUSH_ATTEMPTS} push attempts. "
+                    f"Please rerun the merge command.\n{e}"
+                ) from None
+            print(f"{branch} moved since it was fetched, retrying ({attempt}/{PUSH_ATTEMPTS})")
+            run(fetch_branch)
 
 
 def main():
@@ -258,12 +284,18 @@ def main():
                 body = f"Merged in {sha} as part of the ghstack landed from #{args.pr_number} by @{args.actor}."
             comment(args.repo, n, body)
             add_numbered_label(args.repo, details, "Merged")
-            # GitHub may have closed it through its `Pull Request resolved:` line.
+            # `resolved` in `Pull Request resolved:` is a closing keyword; like pytorchbot, close it if GitHub did not.
             if get_pr(args.repo, n)["state"] == "OPEN":
                 run(f"gh pr close {n} --repo {args.repo}")
     except Exception as e:
         print(f"::warning::{e}", file=sys.stderr)
-        comment(args.repo, args.pr_number, f"The merge landed, but a step after it failed:\n```\n{e}\n```")
+        commits = ", ".join(f"#{details['number']} in {sha}" for details, sha in landed)
+        comment(
+            args.repo,
+            args.pr_number,
+            f"The merge landed ({commits}), but a step after it failed. Do not rerun the merge; "
+            f"add the `Merged` label to these PRs and close them manually:\n```\n{e}\n```",
+        )
 
 
 if __name__ == "__main__":
