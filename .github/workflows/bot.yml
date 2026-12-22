@@ -606,6 +606,7 @@ jobs:
             for (const n of ordered) {
               const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
               // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub.
+              // Keep the label regex in sync with MERGED_LABEL_RE in .github/scripts/bot_merge.py.
               if (p.data.merged || (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)))) continue;
               if (p.data.state !== 'open') {
                 return fail(`#${n} in this stack is closed without being merged.`);
