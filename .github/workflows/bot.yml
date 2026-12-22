@@ -1814,9 +1814,15 @@ jobs:
   # session comment and merges BMG carryover into ONE canonical artifact set.
   fix-pvc:
     needs: [parse-command, fix]
+    # Use always() so a late BMG step failure (e.g. cost report or cleanup)
+    # after needs_pvc_fallback=true does not strand the run or lose BMG's
+    # 1-day handoff artifact, while still respecting cancelled runs.
     if: >-
-      needs.parse-command.outputs.command == 'fix'
+      always()
+      && needs.parse-command.result == 'success'
+      && needs.parse-command.outputs.command == 'fix'
       && needs.parse-command.outputs.authorized == 'true'
+      && needs.fix.result != 'cancelled'
       && needs.fix.outputs.needs_pvc_fallback == 'true'
     uses: ./.github/workflows/_bot_fix.yml
     with:

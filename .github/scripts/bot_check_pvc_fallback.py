@@ -110,6 +110,15 @@ def _is_retryable_batch_item(item):
     return False
 
 
+def _dir_has_files(path):
+    if not path or not os.path.isdir(path):
+        return False
+    for _, _, files in os.walk(path):
+        if files:
+            return True
+    return False
+
+
 def _copy_tree_contents(src, dst, *, overwrite=True):
     """Recursively copy files from `src` into `dst`."""
     if not src or not os.path.isdir(src):
@@ -123,6 +132,49 @@ def _copy_tree_contents(src, dst, *, overwrite=True):
             d = os.path.join(target_dir, fname)
             if overwrite or not os.path.exists(d):
                 shutil.copy2(s, d)
+
+
+def _copy_non_conflicting_patch_dirs(src, dst):
+    """Copy per-branch patch dirs from `src` into `dst`, skipping dirs PVC already populated."""
+    if not src or not os.path.isdir(src):
+        return
+    for root, _, files in os.walk(src):
+        if not files:
+            continue
+        rel = os.path.relpath(root, src)
+        target_dir = dst if rel == "." else os.path.join(dst, rel)
+        # Never mix BMG and PVC patch files inside the same branch directory.
+        if os.path.isdir(target_dir) and any(
+            os.path.isfile(os.path.join(target_dir, f)) for f in os.listdir(target_dir)
+        ):
+            continue
+        os.makedirs(target_dir, exist_ok=True)
+        for fname in files:
+            shutil.copy2(os.path.join(root, fname), os.path.join(target_dir, fname))
+
+
+def _truncate_markdown_safely(body, max_chars):
+    """Truncate markdown and close any unclosed code fences or <details> tags."""
+    if len(body) <= max_chars:
+        return body
+    trimmed = body[:max_chars].rstrip()
+    # Close an unclosed triple-backtick fence if truncation cut inside one.
+    fence_lines = sum(
+        1 for line in trimmed.splitlines() if line.lstrip().startswith("```")
+    )
+    closers = []
+    if fence_lines % 2 == 1:
+        closers.append("```")
+    # Close any nested <details> opened inside the BMG body so the outer
+    # </details> cannot swallow PVC's subsequent comment blocks.
+    open_details = len(re.findall(r"<details\b[^>]*>", trimmed, re.IGNORECASE))
+    close_details = len(re.findall(r"</details\s*>", trimmed, re.IGNORECASE))
+    for _ in range(max(0, open_details - close_details)):
+        closers.append("</details>")
+    suffix = ("\n" + "\n".join(closers) if closers else "") + (
+        "\n\n_(BMG attempt truncated; full log in transcript artifact)_"
+    )
+    return trimmed + suffix
 
 
 def _stage_handoff(handoff_dir, *, agent_space, patch_dir, execution_file, meta):
@@ -169,8 +221,7 @@ def build_bmg_handoff_comment(
     # Demote BMG's summary marker so PVC writes the single final `agent:summary`.
     body = re.sub(r"<!--\s*agent:summary\s*-->", "<!-- agent:bmg-summary -->", body)
 
-    if len(body) > _MAX_FOLDED_BMG_CHARS:
-        body = body[:_MAX_FOLDED_BMG_CHARS].rstrip() + "\n\n_(BMG attempt truncated; full log in transcript artifact)_"
+    body = _truncate_markdown_safely(body, _MAX_FOLDED_BMG_CHARS)
 
     retry_note = ""
     if retry_items:
@@ -392,33 +443,70 @@ def merge_handoff(
     merged_transcripts_dir="",
 ):
     """Merge BMG handoff bundle with PVC outputs into unified artifact dirs."""
-    # 1. Patches: keep BMG patches for sub-items not overwritten by PVC.
+    meta = {}
+    meta_path = os.path.join(handoff_dir, "bmg_meta.json") if handoff_dir else ""
+    if meta_path and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, ValueError):
+            meta = {}
+
+    bmg_results = os.path.join(handoff_dir, "results") if handoff_dir else ""
+    bmg_batch_path = os.path.join(bmg_results, "batch_summary.json") if bmg_results else ""
+    pvc_batch_path = os.path.join(agent_space, "batch_summary.json") if agent_space else ""
+    bmg_batch = None
+    pvc_batch = None
+    if bmg_batch_path and os.path.isfile(bmg_batch_path):
+        with open(bmg_batch_path, encoding="utf-8") as f:
+            bmg_batch = json.load(f)
+    if pvc_batch_path and os.path.isfile(pvc_batch_path):
+        with open(pvc_batch_path, encoding="utf-8") as f:
+            pvc_batch = json.load(f)
+
+    mode = str(meta.get("mode") or "").lower()
+    is_single = mode == "single" or (not mode and not bmg_batch and not pvc_batch)
+
+    # 1. Patches:
+    # - Single-bug mode: PVC's attempt supersedes BMG's. Never mix BMG and PVC
+    #   patch series into the same branch directory or ship stale BMG patches
+    #   alongside PVC patches; only preserve BMG carryover under `bmg/` if PVC
+    #   produced no patches at all.
+    # - Batch mode: keep BMG patches for sub-items not populated by PVC, without
+    #   mixing files inside any branch directory PVC wrote to.
     bmg_patches = os.path.join(handoff_dir, "patches") if handoff_dir else ""
     if patch_dir:
         os.makedirs(patch_dir, exist_ok=True)
-        _copy_tree_contents(bmg_patches, patch_dir, overwrite=False)
+        if is_single:
+            if not _dir_has_files(patch_dir) and _dir_has_files(bmg_patches):
+                _copy_tree_contents(bmg_patches, os.path.join(patch_dir, "bmg"), overwrite=True)
+        else:
+            _copy_non_conflicting_patch_dirs(bmg_patches, patch_dir)
 
     # 2. Results: combine fix_result*.json and merge batch_summary.json.
+    # If PVC overwrites a BMG fix_result file with the same name (e.g. single-bug
+    # `fix_result.json`), preserve BMG's record as `<stem>-bmg.json` so nothing
+    # is silently lost while PVC's file stays authoritative.
     if merged_results_dir:
         os.makedirs(merged_results_dir, exist_ok=True)
-        bmg_results = os.path.join(handoff_dir, "results") if handoff_dir else ""
+        pvc_result_names = set()
+        if agent_space and os.path.isdir(agent_space):
+            for path in sorted(glob.glob(os.path.join(agent_space, "fix_result*.json"))):
+                pvc_result_names.add(os.path.basename(path))
         if bmg_results and os.path.isdir(bmg_results):
             for path in sorted(glob.glob(os.path.join(bmg_results, "fix_result*.json"))):
-                shutil.copy2(path, os.path.join(merged_results_dir, os.path.basename(path)))
+                bname = os.path.basename(path)
+                if bname in pvc_result_names:
+                    stem, ext = os.path.splitext(bname)
+                    dst_name = f"{stem}-bmg{ext}"
+                else:
+                    dst_name = bname
+                shutil.copy2(path, os.path.join(merged_results_dir, dst_name))
         if agent_space and os.path.isdir(agent_space):
             for path in sorted(glob.glob(os.path.join(agent_space, "fix_result*.json"))):
                 shutil.copy2(path, os.path.join(merged_results_dir, os.path.basename(path)))
-
-        bmg_batch_path = os.path.join(bmg_results, "batch_summary.json") if bmg_results else ""
-        pvc_batch_path = os.path.join(agent_space, "batch_summary.json") if agent_space else ""
-        bmg_batch = None
-        pvc_batch = None
-        if bmg_batch_path and os.path.isfile(bmg_batch_path):
-            with open(bmg_batch_path, encoding="utf-8") as f:
-                bmg_batch = json.load(f)
-        if pvc_batch_path and os.path.isfile(pvc_batch_path):
-            with open(pvc_batch_path, encoding="utf-8") as f:
-                pvc_batch = json.load(f)
 
         out_batch_path = os.path.join(merged_results_dir, "batch_summary.json")
         if bmg_batch and pvc_batch:
