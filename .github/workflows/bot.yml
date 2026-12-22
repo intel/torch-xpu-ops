@@ -571,19 +571,47 @@ jobs:
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
+            core.setOutput('mergeable', String(pr.data.mergeable));
 
             // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
             // so the open part of its stack is landed bottom-up.
             const ghstackHead = /^gh\/[^/]+\/\d+\/head$/;
             const isGhstack = ghstackHead.test(pr.data.head.ref);
-            if (!isGhstack) {
-              core.setOutput('stack', JSON.stringify([prNumber]));
-              return;
-            }
+            core.setOutput('ghstack', String(isGhstack));
             const fail = async (msg) => {
               await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: msg });
               core.setFailed(msg);
             };
+            if (pr.data.state !== 'open') {
+              return fail(`Can't merge closed PR #${prNumber}`);
+            }
+            if (!isGhstack) {
+              // Like pytorchbot, land only the head the merge command was posted against. It skips
+              // this for ghstack PRs, as pushing gh/* branches already needs write access.
+              let headAtComment = null;
+              let found = false;
+              const timeline = github.paginate.iterator(github.rest.issues.listEventsForTimeline,
+                { owner, repo, issue_number: prNumber, per_page: 100 });
+              for await (const { data } of timeline) {
+                for (const ev of data) {
+                  if (ev.event === 'committed') headAtComment = ev.sha;
+                  else if (ev.event === 'head_ref_force_pushed') headAtComment = ev.commit_id;
+                  else if (ev.event === 'commented' && ev.id === context.payload.comment.id) {
+                    found = true;
+                    break;
+                  }
+                }
+                if (found) break;
+              }
+              if (!found) {
+                return fail('Cannot find the merge command in the PR timeline. Please rerun the merge command.');
+              }
+              if (headAtComment !== pr.data.head.sha) {
+                return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
+              }
+              core.setOutput('stack', JSON.stringify([prNumber]));
+              return;
+            }
             const treeOf = async (branch) =>
               (await github.rest.repos.getBranch({ owner, repo, branch })).data.commit.commit.tree.sha;
             // ghstack lists the stack newest first and marks this PR with `__->__`.
@@ -599,6 +627,10 @@ jobs:
               const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
               // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub.
               // Keep the label regex in sync with MERGED_LABEL_RE in .github/scripts/bot_merge.py.
+              // The GitHub merge button lands a ghstack PR on its gh/<user>/<N>/base, not main.
+              if (p.data.merged && p.data.base.ref !== 'main') {
+                return fail(`#${n} was merged on GitHub into \`${p.data.base.ref}\`, so it is not on main. Remove its \`Pull-Request\` trailer and resubmit the stack with \`ghstack\` to land it in a new PR.`);
+              }
               if (p.data.merged || (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)))) continue;
               if (p.data.state !== 'open') {
                 return fail(`#${n} in this stack is closed without being merged.`);
@@ -709,33 +741,35 @@ jobs:
               core.setFailed('CI checks failed.');
             }
 
+      # A ghstack PR is checked against main when Merge PR cherry-picks its stack.
+      - name: Check Merge Conflicts
+        if: steps.prinfo.outputs.ghstack != 'true'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
+            let mergeable = '${{ steps.prinfo.outputs.mergeable }}';
+            if (mergeable === 'null') {
+              await new Promise(r => setTimeout(r, 5000));
+              const pr = await github.rest.pulls.get({
+                owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber
+              });
+              mergeable = String(pr.data.mergeable);
+            }
+            if (mergeable === 'false') {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
+                body: 'This PR has conflicts with the target branch. Please resolve the conflicts before merging.'
+              });
+              core.setFailed('PR has merge conflicts.');
+            }
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.MERGE_TOKEN }}
-
-      # Runs even with `-f`: rechecks against the current base, not the last CI run.
-      - name: Check Merge Conflicts
-        uses: actions/github-script@v9
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            await exec.exec('git', ['config', '--global', 'user.email', 'torchxpubot@users.noreply.github.com']);
-            await exec.exec('git', ['config', '--global', 'user.name', 'torchxpubot']);
-            const { exitCode, stdout, stderr } = await exec.getExecOutput('python3', [
-              '.github/scripts/check_mergeability.py', '--pr-number', String(prNumber), '--repo', process.env.GITHUB_REPOSITORY
-            ], { ignoreReturnCode: true });
-            if (exitCode !== 0) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `This PR cannot be merged, even with \`-f\`.\n\n\`\`\`\n${(stdout + stderr).replace(/^::error::/m, '').trim()}\n\`\`\``
-              });
-              core.setFailed('PR is not mergeable.');
-            }
 
       # Like pytorchbot, push the commits to the branch rather than merging through GitHub.
       - name: Merge PR
@@ -812,12 +846,23 @@ jobs:
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
+            const { owner, repo } = context.repo;
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber
+            // Like pytorchbot, announce the job, then refuse closed PRs.
+            const onto = (await github.rest.repos.getBranch({ owner, repo, branch: 'main' })).data.commit.sha;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: prNumber,
+              body: `@torchxpubot started a rebase job onto [refs/remotes/origin/main](https://github.com/${owner}/${repo}/commit/${onto}). Check the current status [here](${runUrl})`
             });
+            const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.data.state !== 'open') {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber, body: `PR #${prNumber} is closed, won't rebase`
+              });
+              core.setFailed('PR is closed');
+              return;
+            }
             const isFork = pr.data.head.repo.full_name !== pr.data.base.repo.full_name;
             if (isFork && !pr.data.maintainer_can_modify) {
               await github.rest.issues.createComment({
@@ -853,15 +898,15 @@ jobs:
         if: env.PR_GHSTACK == 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git config --global user.name "torchxpubot"
-          git config --global user.email "torchxpubot@users.noreply.github.com"
           pipx install ghstack
           python3 .github/scripts/bot_ghstack.py rebase \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }}
 
       - name: Rebase and push
+        id: rebase
         if: env.PR_GHSTACK != 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
@@ -900,7 +945,7 @@ jobs:
             });
 
       - name: Post failure
-        if: failure() && env.PR_GHSTACK != 'true'
+        if: failure() && steps.rebase.outcome == 'failure'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}

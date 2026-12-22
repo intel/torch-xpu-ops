@@ -20,7 +20,6 @@ needs the `lint` venv from lintrunner.sh.
 
 import argparse
 import os
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -41,22 +40,39 @@ def comment(repo, number, body):
 
 def update_stack(command, repo, pr):
     stack = get_ghstack_prs(repo, pr)
-    if not stack:
-        raise RuntimeError(f"PR #{pr['number']} is not open")
     user, number = GHSTACK_HEAD_RE.match(pr["headRefName"]).groups()
     orig_ref = f"origin/gh/{user}/{number}/orig"
     bottom = f"{stack[0][1]}^"
+    onto = bottom if command == "lint" else f"origin/{DEFAULT_BRANCH}"
+    old = run(f"git rev-list --reverse {bottom}..{orig_ref}").split()
     run(f"git checkout -B bot-ghstack {orig_ref}")
+    if command == "rebase":
+        # Like pytorchbot, commit the rebase and the ghstack branches as the author of the stack.
+        for key, fmt in (("name", "%an"), ("email", "%ae")):
+            value = run(f"git log -1 --format={fmt} {orig_ref}").strip()
+            run(f"git config --global user.{key} {shlex.quote(value)}")
     try:
         if command == "lint":
-            run(f"git rebase --exec {shlex.quote(LINT_AND_AMEND)} {bottom}")
+            # On a conflict with a lint fix below, keep the picked commit's lines; its own lint run fixes them.
+            run(f"git rebase -X theirs --exec {shlex.quote(LINT_AND_AMEND)} {bottom}")
         else:
-            run(f"git rebase --onto origin/{DEFAULT_BRANCH} {bottom}")
+            run(f"git rebase --onto {onto} {bottom}")
     except RuntimeError:
         run("git rebase --abort || true")
         raise
-    if run("git rev-parse HEAD") == run(f"git rev-parse {orig_ref}"):
-        return None
+    new = run(f"git rev-list --reverse {onto}..HEAD").split()
+    if len(new) != len(old):
+        if command == "rebase":
+            raise RuntimeError(
+                f"Aborting rebase because some commits of {orig_ref} are already on {DEFAULT_BRANCH}. "
+                "This usually happens because the PR has already been merged. "
+                "Please rebase locally and resubmit with `ghstack`."
+            )
+        raise RuntimeError(f"Fixing lint dropped commits from {orig_ref}: {len(old)} -> {len(new)}")
+    rewritten = dict(zip(old, new))
+    updated = [p["number"] for p, rev in stack if run(f"git diff --name-only {rev} {rewritten[rev]}")]
+    if not updated:
+        return []
 
     bot = run("gh api user --jq .login").strip()
     Path.home().joinpath(".ghstackrc").write_text(
@@ -66,9 +82,65 @@ def update_stack(command, repo, pr):
         f"github_oauth = {os.environ['GH_TOKEN']}\n"
         "remote_name = origin\n"
     )
-    out = run("ghstack submit")
-    print(out)
-    return [int(n) for n in re.findall(rf"^ - Updated https://github.com/{repo}/pull/(\d+)$", out, re.M)]
+    print(run("ghstack submit"))
+    return updated
+
+
+def checkout(repo, n):
+    return f"`ghstack checkout https://github.com/{repo}/pull/{n}`"
+
+
+def lint(repo, pr):
+    number = pr["number"]
+    try:
+        updated = update_stack("lint", repo, pr)
+    except RuntimeError as e:
+        print(f"::error::{e}", file=sys.stderr)
+        comment(repo, number, f"Failed to fix lint:\n```\n{e}\n```")
+        sys.exit(1)
+    if not updated:
+        comment(repo, number, "No lint issues found. Code is clean.")
+        return
+    comment(
+        repo,
+        number,
+        f"Lint fixes have been applied and pushed with ghstack to {', '.join(f'#{n}' for n in updated)}. "
+        f"Pull them before making more changes ({checkout(repo, number)}). "
+        "Any PRs above this one in the stack must be resubmitted with `ghstack`.",
+    )
+    for n in updated:
+        if n != number:
+            comment(
+                repo,
+                n,
+                f"Lint fixes were pushed to this PR because `@torchxpubot lint` ran on #{number}. "
+                f"Pull it before making more changes ({checkout(repo, n)}).",
+            )
+
+
+# The comments follow rebase_ghstack_onto in pytorch's tryrebase.py.
+def rebase(repo, pr):
+    number = pr["number"]
+    orig_ref = GHSTACK_HEAD_RE.sub(r"gh/\1/\2/orig", pr["headRefName"])
+    onto = f"refs/remotes/origin/{DEFAULT_BRANCH}"
+    try:
+        updated = update_stack("rebase", repo, pr)
+    except RuntimeError as e:
+        print(f"::error::{e}", file=sys.stderr)
+        comment(repo, number, f"Rebase failed due to\n```\n{e}\n```\nRaised by {os.environ['GH_RUN_URL']}")
+        sys.exit(1)
+    if not updated:
+        comment(repo, number, f"Tried to rebase and push PR #{number}, but it was already up to date.")
+        return
+    for n in updated:
+        done = "Successfully rebased" if n == number else "Rebased"
+        why = "" if n == number else f" because #{number} was rebased"
+        comment(
+            repo,
+            n,
+            f"{done} `{orig_ref}` onto `{onto}`{why}, please pull locally before adding more changes "
+            f"(for example, via {checkout(repo, n)})",
+        )
 
 
 def main():
@@ -79,41 +151,11 @@ def main():
     args = parser.parse_args()
     if not REPO_RE.match(args.repo):
         raise SystemExit(f"invalid --repo: {args.repo}")
-    lint = args.command == "lint"
-
-    try:
-        updated = update_stack(args.command, args.repo, get_pr(args.repo, args.pr_number))
-    except RuntimeError as e:
-        print(f"::error::{e}", file=sys.stderr)
-        what = "fix lint" if lint else f"rebase onto `{DEFAULT_BRANCH}`"
-        comment(args.repo, args.pr_number, f"Failed to {what}:\n```\n{e}\n```")
-        sys.exit(1)
-
-    if not updated:
-        noop = "No lint issues found. Code is clean." if lint else f"Already up to date with `{DEFAULT_BRANCH}`."
-        comment(args.repo, args.pr_number, noop)
-        return
-
-    def checkout(n):
-        return f"`ghstack checkout https://github.com/{args.repo}/pull/{n}`"
-
-    done = "Lint fixes have been applied" if lint else f"Rebased onto `{DEFAULT_BRANCH}`"
-    comment(
-        args.repo,
-        args.pr_number,
-        f"{done} and pushed with ghstack to {', '.join(f'#{n}' for n in updated)}. "
-        f"Pull them before making more changes ({checkout(args.pr_number)}). "
-        "Any PRs above this one in the stack must be resubmitted with `ghstack`.",
-    )
-    why = "Lint fixes were pushed to this PR" if lint else f"This PR was rebased onto `{DEFAULT_BRANCH}`"
-    for n in updated:
-        if n != args.pr_number:
-            comment(
-                args.repo,
-                n,
-                f"{why} because `@torchxpubot {args.command}` ran on #{args.pr_number}. "
-                f"Pull it before making more changes ({checkout(n)}).",
-            )
+    pr = get_pr(args.repo, args.pr_number)
+    if args.command == "lint":
+        lint(args.repo, pr)
+    else:
+        rebase(args.repo, pr)
 
 
 if __name__ == "__main__":
