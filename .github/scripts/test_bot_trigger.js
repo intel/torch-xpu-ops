@@ -50,7 +50,7 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
     assert.ok(events.includes(event), event);
   }
   const auto = gate.split('\n  auto-enter:')[1].split('\n    concurrency:')[0];
-  assert.ok(auto.includes(`contains(fromJSON('["opened", "ready_for_review"]'), github.event.action)`));
+  assert.ok(auto.includes(`contains(fromJSON('["opened", "ready_for_review", "synchronize", "reopened"]'), github.event.action)`));
   assert.ok(!auto.includes('author_association'), 'auto-enter if must not rely on webhook author_association');
   assert.match(bot, /\n  workflow_dispatch:\s+inputs:\s+pr_number:/);
   const parseIf = bot.split('\n  parse-command:')[1].split('\n    permissions:')[0];

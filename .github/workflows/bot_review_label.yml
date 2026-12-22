@@ -1,8 +1,8 @@
 name: bot-review label
 
 # Bot review gate, triggered like pytorch's hardened-pr-review.yml:
-#   - opening a non-draft PR or marking a draft ready automatically adds
-#     `in progress` (unless it already carries a gate label),
+#   - opening, reopening, pushing to or marking an eligible PR ready adds
+#     `in progress` unless the PR is a draft or already carries a gate label,
 #   - someone adds `in progress`, or comments `@torchxpubot review` on a PR
 #     with no gate label (bot.yml adds `in progress`), or
 #   - the author pushes / reopens / marks ready while `in progress` is on and
@@ -40,7 +40,7 @@ jobs:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
-      contains(fromJSON('["opened", "ready_for_review"]'), github.event.action) &&
+      contains(fromJSON('["opened", "ready_for_review", "synchronize", "reopened"]'), github.event.action) &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'in progress') &&
       !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
