@@ -804,6 +804,7 @@ void reflection_pad2d_backward_kernel(
   int64_t input_h = input.size(dim_h);
   int64_t input_w = input.size(dim_w);
 
+  at::native::padding::check_valid_input(input, padding, 2);
   at::native::padding::pad_backward_shape_check(
       grad_output_, input, padding, /*dim=*/2);
 
