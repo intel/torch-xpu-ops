@@ -555,7 +555,7 @@ void replication_pad2d_backward_kernel(
 
         replication_pad2d_backward_template<scalar_t>(
             grad_input_packed, grad_output_packed, padT, padL);
-      });
+     });
 }
 
 void replication_pad3d_kernel(
