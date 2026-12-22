@@ -365,7 +365,7 @@ jobs:
               const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
                 .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
               omixNote = `OMIX ${ver}${omix === 'latest' ? ' (`latest`)' : ''} · PyTorch CI: OMIX ${ci} · ${ver === ci ? 'same as CI' : '**differs from CI**'}`;
-            } else if (command === 'rebase' || command === 'lint') {
+            } else if (command === 'rebase') {
               // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
               const { owner, repo } = context.repo;
               const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
@@ -503,9 +503,9 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass); on a ghstack PR, also merges the open PRs below it |
             | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
-            | \`@torchxpubot revert -m "reason"\` | Create a revert PR |
+            | \`@torchxpubot revert -m "reason"\` | Revert this PR on its base branch, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
-            | \`@torchxpubot lint\` | Auto-fix lint errors and push |
+            | \`@torchxpubot lint\` | Auto-fix lint errors and push; on a ghstack PR, also fixes the open PRs below it and resubmits them with ghstack |
             | \`@torchxpubot rerun\` | Re-trigger full CI |
             | \`@torchxpubot rerun failed\` | Re-run only failed CI jobs |
             | \`@torchxpubot rerun -b <branch_or_commit>\` | Rerun CI against a pytorch ref |
@@ -565,6 +565,7 @@ jobs:
       && needs.parse-command.outputs.authorized == 'true'
     permissions:
       checks: read
+      contents: read
       issues: read
       pull-requests: read
       statuses: read
@@ -579,7 +580,6 @@ jobs:
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
-            core.setOutput('mergeable', String(pr.data.mergeable));
 
             // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
             // so the open part of its stack is landed bottom-up.
@@ -717,28 +717,31 @@ jobs:
               core.setFailed('CI checks failed.');
             }
 
-      # A ghstack PR is only checked against main after it is retargeted in Merge PR.
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Runs even with `-f`: rechecks against the current base, not the last CI run.
       - name: Check Merge Conflicts
-        if: steps.prinfo.outputs.ghstack != 'true'
         uses: actions/github-script@v9
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            let mergeable = '${{ steps.prinfo.outputs.mergeable }}';
-            if (mergeable === 'null') {
-              await new Promise(r => setTimeout(r, 5000));
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber
-              });
-              mergeable = String(pr.data.mergeable);
-            }
-            if (mergeable === 'false') {
+            await exec.exec('git', ['config', '--global', 'user.email', 'torchxpubot@users.noreply.github.com']);
+            await exec.exec('git', ['config', '--global', 'user.name', 'torchxpubot']);
+            const { exitCode, stdout, stderr } = await exec.getExecOutput('python3', [
+              '.github/scripts/check_mergeability.py', '--pr-number', String(prNumber), '--repo', process.env.GITHUB_REPOSITORY
+            ], { ignoreReturnCode: true });
+            if (exitCode !== 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'This PR has conflicts with the target branch. Please resolve the conflicts before merging.'
+                body: `This PR cannot be merged, even with \`-f\`.\n\n\`\`\`\n${(stdout + stderr).replace(/^::error::/m, '').trim()}\n\`\`\``
               });
-              core.setFailed('PR has merge conflicts.');
+              core.setFailed('PR is not mergeable.');
             }
 
       - name: Merge PR
@@ -846,11 +849,16 @@ jobs:
         if: needs.parse-command.outputs.revert_reason != ''
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REVERT_REASON: ${{ needs.parse-command.outputs.revert_reason }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
+          COMMENT_NODE_ID: ${{ github.event.comment.node_id }}
         run: |
           python .github/scripts/bot_revert.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --reason "$REVERT_REASON" \
+            --actor "$ACTOR" \
+            --comment-node-id "$COMMENT_NODE_ID" \
             --repo ${{ github.repository }}
 
   rebase:
@@ -988,6 +996,7 @@ jobs:
             core.exportVariable('PR_HEAD_REF', headRef);
             core.exportVariable('PR_HEAD_REPO', pr.data.head.repo.clone_url);
             core.exportVariable('PR_IS_FORK', String(isFork));
+            core.exportVariable('PR_GHSTACK', String(!isFork && /^gh\/[^/]+\/\d+\/head$/.test(headRef)));
 
       - name: Checkout PR branch
         uses: actions/checkout@v7
@@ -996,7 +1005,23 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.parse-command.outputs.pr_number && format('refs/pull/{0}/head', needs.parse-command.outputs.pr_number) || '' }}
 
+      # Pushing to a ghstack head breaks its sync with orig, so the stack is resubmitted with ghstack.
+      - name: Fix lint in the ghstack stack
+        if: env.PR_GHSTACK == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+        run: |
+          git config --global user.name "torchxpubot"
+          git config --global user.email "torchxpubot@users.noreply.github.com"
+          # Only sets up the `lint` venv; the script applies the fixes commit by commit.
+          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE --all-files" bash .github/scripts/lintrunner.sh || true
+          pipx install ghstack
+          python3 .github/scripts/bot_lint_ghstack.py \
+            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
+            --repo ${{ github.repository }}
+
       - name: Checkout correct branch for push
+        if: env.PR_GHSTACK != 'true'
         run: |
           git config user.name "torchxpubot"
           git config user.email "torchxpubot@users.noreply.github.com"
@@ -1010,6 +1035,7 @@ jobs:
           fi
 
       - name: Run lintrunner
+        if: env.PR_GHSTACK != 'true'
         run: |
           # CLANGFORMAT excluded: requires PyTorch headers checkout.
           # PR CI handles clang formatting; bot only fixes Python linters.
@@ -1017,6 +1043,7 @@ jobs:
           bash .github/scripts/lintrunner.sh || true
 
       - name: Commit and push lint fixes
+        if: env.PR_GHSTACK != 'true'
         id: push
         run: |
           if git diff --quiet && git diff --cached --quiet; then
@@ -1033,6 +1060,7 @@ jobs:
           fi
 
       - name: Post result
+        if: env.PR_GHSTACK != 'true'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
