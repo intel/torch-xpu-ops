@@ -190,12 +190,24 @@ test('mergeExecutions keeps status and usage without raw review text', t => {
   assert.ok(!Object.hasOwn(missingB, 'result'));
 });
 
-test('quoted decorators survive while prose cannot hide later review content', () => {
+test('quoted decorators and C++ templates use the same escaping as prose', () => {
   const { summary } = sanitizeVerdict({ ...ready,
-    summary: 'Use `@parametrize` and `@torch._dynamo.config.patch`, @alice. <!-- </details>',
+    summary: 'Use `@parametrize` and `std::vector<int>`, @alice. <!-- </details>',
   }, files, 'success', approve);
   const body = composeReviewBody({ ...ready, sha, summary });
-  assert.ok(body.includes('`@parametrize` and `@torch._dynamo.config.patch`, @ alice. &lt;!-- &lt;/details>'));
+  assert.ok(body.includes('`@ parametrize` and `std::vector&lt;int>`, @ alice. &lt;!-- &lt;/details>'));
+});
+
+test('multiline code spans do not exempt mentions or HTML', () => {
+  const message = 'x `y\nz` @alice <!-- `w';
+  const data = sanitizeVerdict({ ...ready, summary: message, findings: [{ ...finding, message }],
+    previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: message }],
+  }, files, 'success', approve);
+  for (const text of [data.summary, data.previous_findings[0].reason, inlineComments(data.findings)[0].body,
+    composeReviewBody({ ...data, sha, inline: false })]) {
+    assert.ok(text.includes('@ alice &lt;!--'));
+    assert.ok(!text.includes('@alice') && !text.includes('<!-- `w'));
+  }
 });
 
 test('escaped or mismatched backticks do not exempt mentions or HTML', () => {
@@ -219,7 +231,7 @@ test('raw HTML stays inert in inline comments, review bodies and reply reasons',
   }, files, 'success', approve);
   for (const text of [inlineComments(data.findings)[0].body, data.previous_findings[0].reason,
     composeReviewBody({ ...data, sha, inline: false })]) {
-    assert.ok(text.includes('&lt;div>`@alice`&lt;/div>\n&lt;!-- hidden'));
+    assert.ok(text.includes('&lt;div>`@ alice`&lt;/div>\n&lt;!-- hidden'));
   }
 });
 

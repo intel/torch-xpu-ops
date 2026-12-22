@@ -28,16 +28,6 @@ function defuseBotCommands(text) {
   return (text || '').replace(/@(?=torchxpubot\b)/gi, '@ ');
 }
 
-function mapProse(text, transform) {
-  // Only exempt simple, balanced code spans. Treat ambiguous Markdown as prose.
-  if (/\\`|``/.test(text)) return transform(text);
-  return text.split('\n').map(line => {
-    const parts = line.split('`');
-    if (parts.length % 2 === 0) return transform(line);
-    return parts.map((part, i) => i % 2 ? part : transform(part)).join('`');
-  }).join('\n');
-}
-
 function neutralize(text, limit) {
   if (typeof text !== 'string') return '';
   let out = text
@@ -47,15 +37,12 @@ function neutralize(text, limit) {
   // Defuse @mentions and #123 cross-references so untrusted PR prose cannot
   // notify maintainers or link unrelated issues.
   out = out.replace(/(?<![\w/])([A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._-]{1,64})#(\d+)/g, '$1# $2');
-  const defuseMentions = s => s.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ');
-  // Thread replies use this text directly, without the review body renderer.
-  out = mapProse(out, s => defuseMentions(s).replaceAll('<', '&lt;'));
+  // Code spans can cross lines, so do not infer Markdown context from backticks.
+  out = out.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ').replaceAll('<', '&lt;');
   out = out.replace(/(?<![0-9A-Za-z])#(\d+)/g, '# $1');
   out = defuseBotCommands(out);
   if (out.length > limit) {
-    // Truncation can remove a closing backtick, exposing a mention.
-    const clipped = defuseMentions(out);
-    out = `${clipped.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
+    out = `${out.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
   }
   return out;
 }
@@ -248,7 +235,7 @@ function inlineComments(findings) {
 }
 
 function contained(text) {
-  return mapProse(text || '', s => s.replaceAll('<', '&lt;'))
+  return (text || '').replaceAll('<', '&lt;')
     .replace(/`{3,}|~{3,}/g, m => [...m].map(c => '\\' + c).join('')).split('\n');
 }
 
