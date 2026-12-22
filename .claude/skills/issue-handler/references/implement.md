@@ -231,12 +231,12 @@ still returns `REQUEST_CHANGES`, unstage the offending change and
 return `NEEDS_HUMAN(reason=skip_guard_rejected)` — that is a signal the
 fix cannot be produced without a workaround and a human should take it.
 
-This step is intentionally narrower than the orchestrator's Stage 5.5
-review. Stage 5.5 checks the entire diff for correctness, minimalism,
-and root-cause alignment; Step 3.5 checks only for the specific class of
-"hide the failure instead of fixing it" workarounds that
-`allow_skip=false` is meant to forbid. Both run; they do not replace
-each other.
+This step is intentionally narrower than the orchestrator's Stage 5
+independent review (when enabled). Stage 5 independent review checks the
+entire diff for correctness, minimalism, and root-cause alignment; Step 3.5
+checks only for the specific class of "hide the failure instead of fixing it"
+workarounds that `allow_skip=false` is meant to forbid. Both run when
+independent review is enabled; they do not replace each other.
 
 ## Output
 
