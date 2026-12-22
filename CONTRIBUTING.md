@@ -30,7 +30,7 @@ Pull Requests go through an automated review by `@torchxpubot` before maintainer
 
 For an urgent PR, comment `@torchxpubot review --skip` (or add `no automated review`) instead: the PR skips the bot review and moves straight to `ready for review`.
 
-The bot review never blocks merging; a merge still needs two maintainer approvals.
+Bot review does not block merging; a merge still needs two maintainer approvals.
 
 
 ## Developing Torch XPU Operators project on XPU
