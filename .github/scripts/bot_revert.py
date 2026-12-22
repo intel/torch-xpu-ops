@@ -2,126 +2,260 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Create a revert PR for a merged pull request.
+"""Revert a merged pull request on its base branch, like pytorchbot revert.
+
+The revert commits are pushed to the base branch directly. For a ghstack PR,
+the merged PRs stacked above it are reverted with it, top of the stack first.
 
 Usage:
-    python bot_revert.py --pr-number 123 --reason "broke nightly" --repo owner/repo
+    python bot_revert.py --pr-number 123 --reason "broke nightly" \
+        --actor someone --comment-node-id IC_xxx --repo owner/repo
+
+The calling workflow must check out with `fetch-depth: 0`: the stack is read
+from the `gh/<user>/<N>/orig` branches.
 """
 
 import argparse
 import json
+import os
+import re
+import shlex
 import subprocess
 import sys
-import tempfile
+
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+GHSTACK_HEAD_RE = re.compile(r"^gh/([A-Za-z0-9-]+)/(\d+)/head$")
+# Same as pytorch/.github/scripts/trymerge.py.
+RE_PULL_REQUEST_RESOLVED = re.compile(
+    r"(Pull Request resolved|Pull-Request-resolved|Pull-Request): "
+    r"https://github.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/(?P<number>[0-9]+)",
+    re.MULTILINE,
+)
 
 
-def run(cmd, check=True, capture=True):
-    """Run a shell command and return stdout."""
+class CommandError(Exception):
+    def __init__(self, cmd, stderr):
+        super().__init__(f"Command failed: {cmd}\n{stderr.strip()}")
+        self.stderr = stderr
+
+
+class RevertError(Exception):
+    """A refusal reported to the user as is."""
+
+
+def run(cmd, check=True, env=None):
+    """Run a shell command and return stdout. Raise CommandError on failure."""
     result = subprocess.run(
-        cmd, shell=True, capture_output=capture, text=True, check=False
+        cmd, shell=True, capture_output=True, text=True, check=False, env=env
     )
     if check and result.returncode != 0:
-        print(f"Command failed: {cmd}", file=sys.stderr)
-        print(result.stderr, file=sys.stderr)
-        sys.exit(1)
-    return result.stdout.strip() if capture else None
+        raise CommandError(cmd, result.stderr)
+    return result.stdout.strip()
+
+
+def comment_on_pr(repo, pr_number, body):
+    run(f"gh pr comment {pr_number} --repo {repo} --body {shlex.quote(body)}")
+
+
+def get_pr(repo, pr_number):
+    return json.loads(
+        run(
+            f"gh pr view {pr_number} --repo {repo} "
+            "--json number,url,state,mergeCommit,headRefName,baseRefName,author,labels"
+        )
+    )
+
+
+def get_merge_sha(pr):
+    # GitHub reports a merged PR with mergeCommit: null in some states.
+    if not pr.get("mergeCommit"):
+        raise RevertError(f"Cannot revert: PR #{pr['number']} has no merge commit on record.")
+    return pr["mergeCommit"]["oid"]
+
+
+def get_comment(node_id):
+    """Return (url, edited) of the revert command's comment."""
+    query = "query($id: ID!) { node(id: $id) { ... on IssueComment { url editor { login } } } }"
+    node = json.loads(
+        run(
+            f"gh api graphql -f query={shlex.quote(query)} -f id={shlex.quote(node_id)} "
+            "--jq .data.node"
+        )
+    )
+    return node["url"], node["editor"] is not None
+
+
+def revlist(revision_range):
+    rc = run(f"git rev-list {shlex.quote(revision_range)} -- .")
+    return rc.split("\n") if rc else []
+
+
+def get_ghstack_dependent_prs(repo, pr):
+    """The merged PRs of pr's stack, from the top down to pr, as (sha, pr) pairs.
+
+    Mirrors pytorchbot: the stack above pr is the longest orig branch that
+    contains pr's orig commit.
+    """
+    user, number = GHSTACK_HEAD_RE.match(pr["headRefName"]).groups()
+    orig_ref = f"origin/gh/{user}/{number}/orig"
+    base = f"origin/{pr['baseRefName']}"
+    rev_list = revlist(f"{base}..{orig_ref}")
+    if not rev_list:
+        raise RuntimeError(f"PR {pr['number']} does not have any revisions associated with it")
+    skip_len = len(rev_list) - 1
+    for branch in run(f"git branch --remote --contains {shlex.quote(orig_ref)}").split("\n"):
+        branch = branch.strip()
+        if not branch:
+            continue
+        candidate = revlist(f"{base}..{branch}")
+        if len(candidate) > len(rev_list):
+            candidate, rev_list = rev_list, candidate
+        if rev_list[-len(candidate) :] != candidate:
+            raise RuntimeError(
+                f"Branch {branch} revlist {', '.join(candidate)} is not a subset of {', '.join(rev_list)}"
+            )
+    # Drop the PRs below pr
+    if skip_len > 0:
+        rev_list = rev_list[:-skip_len]
+
+    owner, name = repo.split("/")
+    rc = []
+    for rev in rev_list:
+        matches = list(RE_PULL_REQUEST_RESOLVED.finditer(run(f"git log -1 --format=%B {rev}")))
+        if len(matches) != 1:
+            raise RuntimeError(f"Found {len(matches)} PRs mentioned in commit {rev}, expected 1")
+        m = matches[0]
+        if (m.group("owner"), m.group("repo")) != (owner, name):
+            raise RuntimeError(f"PR {m.group('number')} resolved to wrong owner/repo pair")
+        number = int(m.group("number"))
+        stacked = pr if number == pr["number"] else get_pr(repo, number)
+        if stacked["state"] != "MERGED":
+            continue
+        rc.append((get_merge_sha(stacked), stacked))
+    return rc
+
+
+def revert_commit(sha, revert_msg):
+    """Revert sha on the current branch and append revert_msg to the message."""
+    # LC_ALL=C because the merge-commit retry below matches on git's message.
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        try:
+            run(f"git revert --no-edit {sha}", env=env)
+        except CommandError as error:
+            if "is a merge" not in error.stderr:
+                raise
+            run(f"git revert --no-edit -m 1 {sha}", env=env)
+    except CommandError:
+        run("git revert --abort", check=False)
+        raise
+    msg = RE_PULL_REQUEST_RESOLVED.sub("", run("git log -1 --format=%B")).rstrip()
+    msg += "\n" + revert_msg
+    run(f"git commit --amend -m {shlex.quote(msg)}")
+
+
+def add_numbered_label(repo, pr, label_base):
+    """Add `reverted`, or `revertedX<n>` if the PR was already reverted n times."""
+    numbered = re.compile(rf"{re.escape(label_base)}X\d+")
+    count = sum(
+        1
+        for label in pr["labels"]
+        if label["name"] == label_base or numbered.fullmatch(label["name"])
+    )
+    full_label = f"{label_base}X{count}" if count else label_base
+    # The labels endpoint creates the label if the repo does not have it yet.
+    run(f"gh api repos/{repo}/issues/{pr['number']}/labels -f {shlex.quote(f'labels[]={full_label}')}")
+
+
+def notify_reverted(repo, original_pr, shas_and_prs, revert_msg):
+    # Unlike pytorchbot, the PRs are not reopened: GitHub cannot reopen a merged PR.
+    for sha, pr in shas_and_prs:
+        creator = pr["author"]["login"]
+        if pr["number"] == original_pr["number"]:
+            body = f"@{creator} your PR has been successfully reverted."
+        else:
+            body = (
+                f"@{creator} your PR has been reverted as part of the stack under "
+                f"#{original_pr['number']}."
+            )
+        comment_on_pr(repo, pr["number"], body)
+        add_numbered_label(repo, pr, "reverted")
+        run(f"gh api repos/{repo}/commits/{sha}/comments -f body={shlex.quote(revert_msg.strip())}")
+
+
+def try_revert(args):
+    repo = args.repo
+    comment_url, edited = get_comment(args.comment_node_id)
+    if edited:
+        raise RevertError("Halting the revert as the revert comment has been edited.")
+
+    pr = get_pr(repo, args.pr_number)
+    # `merged` is not a gh pr view field; state is OPEN, CLOSED, or MERGED.
+    if pr["state"] != "MERGED":
+        raise RevertError(f"Cannot revert: PR #{args.pr_number} is not merged.")
+    shas_and_prs = [(get_merge_sha(pr), pr)]
+    if GHSTACK_HEAD_RE.match(pr["headRefName"]):
+        try:
+            shas_and_prs = get_ghstack_dependent_prs(repo, pr)
+            print(f"About to revert stack of PRs: {' '.join(p['url'] for _, p in shas_and_prs)}")
+        except Exception as e:
+            print(f"Failed to fetch dependent PRs: {e}, fall over to single revert")
+
+    base = pr["baseRefName"]
+    run('git config user.name "torchxpubot"')
+    run('git config user.email "torchxpubot@users.noreply.github.com"')
+    run(f"git fetch origin {shlex.quote(base)}")
+    run(f"git checkout -B {shlex.quote(base)} {shlex.quote(f'origin/{base}')}")
+    extra_msg = f" due to {args.reason} ([comment]({comment_url}))\n"
+    for sha, stacked in shas_and_prs:
+        revert_msg = f"\nReverted {stacked['url']} on behalf of https://github.com/{args.actor}{extra_msg}"
+        revert_commit(sha, revert_msg)
+    run(f"git push origin {shlex.quote(base)}")
+
+    # The revert landed: a failure after this point must not report it as failed.
+    try:
+        notify_reverted(repo, pr, shas_and_prs, revert_msg)
+    except Exception as e:
+        print(f"::warning::{e}", file=sys.stderr)
+        try:
+            comment_on_pr(
+                repo,
+                args.pr_number,
+                f"## The revert landed, but a step after it failed\n**Reason**: {e}\n{run_link()}",
+            )
+        except CommandError as error:
+            print(f"Could not comment on #{args.pr_number}: {error}", file=sys.stderr)
+
+
+def run_link():
+    run_url = os.getenv("GH_RUN_URL")
+    return f"\nRaised by [workflow job]({run_url})\n" if run_url else ""
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Create a revert PR")
+    parser = argparse.ArgumentParser(description="Revert a merged PR")
     parser.add_argument("--pr-number", type=int, required=True)
     parser.add_argument("--reason", type=str, required=True)
+    parser.add_argument("--actor", type=str, required=True)
+    parser.add_argument("--comment-node-id", type=str, required=True)
     parser.add_argument("--repo", type=str, required=True)
     args = parser.parse_args()
 
-    # Get PR info
-    pr_json = run(
-        f"gh pr view {args.pr_number} --repo {args.repo} "
-        f"--json title,mergeCommit,state,baseRefName,headRefName"
-    )
-    pr = json.loads(pr_json)
+    if not REPO_RE.match(args.repo):
+        raise SystemExit(f"invalid --repo: {args.repo}")
 
-    # `merged` is not a gh pr view field; state is MERGED once the PR lands.
-    if pr["state"] != "MERGED":
-        print(f"::error::PR #{args.pr_number} is not merged. Cannot revert.")
-        # Post comment via gh
-        run(
-            f"gh pr comment {args.pr_number} --repo {args.repo} "
-            f'--body "Cannot revert: PR #{args.pr_number} is not merged."'
+    try:
+        try_revert(args)
+    except Exception as e:
+        print(f"::error::{e}", file=sys.stderr)
+        msg = str(e) if isinstance(e, RevertError) else (
+            f"## Reverting PR {args.pr_number} failed\n**Reason**: {e}\n{run_link()}"
         )
+        try:
+            comment_on_pr(args.repo, args.pr_number, msg)
+        except CommandError as error:
+            print(f"Could not comment on #{args.pr_number}: {error}", file=sys.stderr)
         sys.exit(1)
-
-    merge_sha = pr["mergeCommit"]["oid"]
-    base_branch = pr["baseRefName"]
-    original_title = pr["title"]
-    revert_branch = f"revert-pr-{args.pr_number}"
-
-    # Configure git identity
-    run('git config user.name "torchxpubot"')
-    run('git config user.email "torchxpubot@users.noreply.github.com"')
-
-    # Fetch and create revert branch
-    run(f"git fetch origin {base_branch}")
-    run(f"git checkout -b {revert_branch} origin/{base_branch}")
-
-    # Revert the merge commit
-    # -m 1 is needed for merge commits to specify the mainline parent
-    revert_result = subprocess.run(
-        f"git revert --no-edit -m 1 {merge_sha}",
-        shell=True,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if revert_result.returncode != 0:
-        # Try without -m 1 (for squash merges which are not merge commits)
-        revert_result = subprocess.run(
-            f"git revert --no-edit {merge_sha}",
-            shell=True,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if revert_result.returncode != 0:
-            print(f"::error::git revert failed: {revert_result.stderr}")
-            run(
-                f"gh pr comment {args.pr_number} --repo {args.repo} "
-                f'--body "Failed to revert merge commit `{merge_sha[:10]}`. '
-                f'Manual revert may be needed."'
-            )
-            sys.exit(1)
-
-    # Push the revert branch
-    run(f"git push origin {revert_branch}")
-
-    # Create the revert PR (use temp files to avoid shell injection)
-    revert_title = f'Revert "{original_title}"'
-    revert_body = (
-        f"Reverts #{args.pr_number}\n\n"
-        f"**Reason:** {args.reason}\n\n"
-        f"Original PR: #{args.pr_number}"
-    )
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
-        tf.write(revert_title)
-        title_file = tf.name
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as bf:
-        bf.write(revert_body)
-        body_file = bf.name
-
-    pr_url = run(
-        f"gh pr create --repo {args.repo} "
-        f"--base {base_branch} --head {revert_branch} "
-        f"--title-file {title_file} "
-        f"--body-file {body_file}"
-    )
-
-    # Comment on the original PR (use --body-file to avoid injection)
-    comment_body = f"Revert PR created: {pr_url}\nReason: {args.reason}"
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as cf:
-        cf.write(comment_body)
-        comment_file = cf.name
-    run(f"gh pr comment {args.pr_number} --repo {args.repo} --body-file {comment_file}")
-    print(f"Revert PR created: {pr_url}")
 
 
 if __name__ == "__main__":

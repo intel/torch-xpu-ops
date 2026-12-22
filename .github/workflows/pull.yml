@@ -300,8 +300,14 @@ jobs:
               - '.github/scripts/build_windows.py'
               - '.github/scripts/windows_env_check.ps1'
 
+  mergeability:
+    if: ${{ github.repository_owner == 'intel' }}
+    uses: ./.github/workflows/check_mergeability.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
+
   linux-build:
-    needs: preci-lint-check
+    needs: [preci-lint-check, mergeability]
     if: ${{ !github.event.pull_request.draft && needs.preci-lint-check.outputs.skip_all != 'true' }}
     secrets: inherit
     strategy:
@@ -398,7 +404,7 @@ jobs:
 
   windows-build:
     name: windows-build
-    needs: preci-lint-check
+    needs: [preci-lint-check, mergeability]
     if: >-
       ${{ !github.event.pull_request.draft
       && needs.preci-lint-check.outputs.skip_all != 'true'
