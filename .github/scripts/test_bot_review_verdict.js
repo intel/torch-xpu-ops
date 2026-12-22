@@ -190,10 +190,23 @@ test('escaped or mismatched backticks do not exempt mentions or HTML', () => {
     const data = sanitizeVerdict({ ...ready, summary: message, findings: [{ ...finding, message }] },
       files, 'success', approve);
     assert.ok(data.summary.includes('@ alice'));
-    assert.ok(inlineComments(data.findings)[0].body.includes('@ alice'));
+    const inline = inlineComments(data.findings)[0].body;
+    assert.ok(inline.includes('@ alice'));
+    assert.ok(inline.includes('&lt;/details>'));
     const body = composeReviewBody({ ...data, sha, inline: false });
     assert.ok(!body.includes('</details>'));
     assert.ok(body.includes('&lt;/details>'));
+  }
+});
+
+test('raw HTML stays inert in inline comments, review bodies and reply reasons', () => {
+  const message = 'Quoted PR text:\n<div>`@alice`</div>\n<!-- hidden';
+  const data = sanitizeVerdict({ ...ready, findings: [{ ...finding, message }],
+    previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: message }],
+  }, files, 'success', approve);
+  for (const text of [inlineComments(data.findings)[0].body, data.previous_findings[0].reason,
+    composeReviewBody({ ...data, sha, inline: false })]) {
+    assert.ok(text.includes('&lt;div>`@alice`&lt;/div>\n&lt;!-- hidden'));
   }
 });
 

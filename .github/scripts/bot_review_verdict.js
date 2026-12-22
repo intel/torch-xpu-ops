@@ -48,7 +48,8 @@ function neutralize(text, limit) {
   // notify maintainers or link unrelated issues.
   out = out.replace(/(?<![\w/])([A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._-]{1,64})#(\d+)/g, '$1# $2');
   const defuseMentions = s => s.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ');
-  out = mapProse(out, defuseMentions);
+  // Thread replies use this text directly, without the review body renderer.
+  out = mapProse(out, s => defuseMentions(s).replaceAll('<', '&lt;'));
   out = out.replace(/(?<![0-9A-Za-z])#(\d+)/g, '# $1');
   out = defuseBotCommands(out);
   if (out.length > limit) {
@@ -240,7 +241,7 @@ function inlineFinding(f) {
 function inlineComments(findings) {
   return findings.filter(inlineFinding).map(f => ({
     path: f.path, line: f.line, side: f.removed ? 'LEFT' : 'RIGHT',
-    body: defuseBotCommands(marked(BLOCKING_MARK, f.message.split('\n')).join('\n')),
+    body: defuseBotCommands(marked(BLOCKING_MARK, contained(f.message)).join('\n')),
   }));
 }
 
