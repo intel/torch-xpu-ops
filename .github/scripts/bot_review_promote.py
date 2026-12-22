@@ -5,8 +5,7 @@
 """Bot review gate: move a PR from `in progress` to `ready for review`.
 
 Promotes once the bot review passed on the PR's head commit (`bot-review`
-commit status is success). A review the author disputed also counts; the
-promotion comment flags it to reviewers.
+commit status is success) and no automated bot change request still stands.
 
 CI does not gate promotion: human reviewers judge CI. Comparing failures with
 nightly could not tell flaky or crashed jobs from real regressions, so it held
@@ -24,7 +23,6 @@ import urllib.parse
 
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
-DISPUTED = "Author disputed"  # `bot-review` description set by `@torchxpubot dispute`
 MAINTAINER_ROLES = {"triage", "write", "maintain", "admin"}
 UNKNOWN_ROLE = "unknown"  # permission lookup failed
 BOT_LOGINS = {"torchxpubot"}
@@ -54,6 +52,16 @@ def reviewers_to_request(body, reviews, author):
         if u != author and u not in BOT_LOGINS and u.lower() not in {o.lower() for o in out}:
             out.append(u)
     return out
+
+
+def has_standing_bot_change_request(reviews):
+    """Whether any automated bot review still stands as CHANGES_REQUESTED."""
+    return any(
+        (r.get("user") or {}).get("login") in BOT_LOGINS
+        and r.get("state") == "CHANGES_REQUESTED"
+        and "<!-- bot:review -->" in (r.get("body") or "")
+        for r in reviews
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -86,9 +94,10 @@ class Repo:
         return r.stdout.strip() if r.returncode == 0 else UNKNOWN_ROLE
 
 
-def request_reviewers(repo, pr):
+def request_reviewers(repo, pr, reviews=None):
     """Ask reviewers now that the PR is ready; only collaborators who can review."""
-    reviews = api_items(f"repos/{repo.name}/pulls/{pr['number']}/reviews?per_page=100")
+    if reviews is None:
+        reviews = api_items(f"repos/{repo.name}/pulls/{pr['number']}/reviews?per_page=100")
     candidates = reviewers_to_request(pr.get("body"), reviews, pr["user"]["login"])
     logins = [u for u in candidates[:MAX_REVIEWERS] if repo.role(u) in MAINTAINER_ROLES]
     if logins:
@@ -119,14 +128,14 @@ def promote(repo, pr_number):
     if not status or status["state"] != "success":
         print(f"bot review has not passed on {sha}")
         return
+    reviews = api_items(f"repos/{repo.name}/pulls/{pr_number}/reviews?per_page=100")
+    if has_standing_bot_change_request(reviews):
+        sys.exit("automated bot change request still stands; refusing to promote")
     gh("api", f"repos/{repo.name}/issues/{pr_number}/labels", "-f", f"labels[]={READY}")
     gh("api", "-X", "DELETE",
        f"repos/{repo.name}/issues/{pr_number}/labels/{urllib.parse.quote(IN_PROGRESS)}", check=False)
-    asked = request_reviewers(repo, pr)
+    asked = request_reviewers(repo, pr, reviews)
     note = f" Requested review from {', '.join('@' + u for u in asked)}." if asked else ""
-    if (status.get("description") or "").startswith(DISPUTED):
-        note += ("\n\n**Reviewers, please check:** the author disputed the bot review's blocking findings "
-                 "(`@torchxpubot dispute`); the bot did not judge the reason.")
     comment_once(repo, pr_number, sha, "promoted",
                  f"Bot review passed: moved to `{READY}` for maintainers.{note}")
     print("promoted")

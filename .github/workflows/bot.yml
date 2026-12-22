@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/bot.yml'
+      - '.github/workflows/bot_review_demote.yml'
       - '.github/workflows/bot_review_label.yml'
       - '.github/scripts/test_bot_trigger.js'
       - '.github/scripts/bot_post_review.js'
@@ -158,7 +159,11 @@ jobs:
 
             const command = match[1].toLowerCase();
             const args = (match[2] || '').trim();
-            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'dispute', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
+            if (command === 'dispute') {
+              reject('`@torchxpubot dispute` has been replaced: reply on the inline finding with your reasoning, then comment `@torchxpubot review` to re-evaluate without pushing.');
+              return;
+            }
+            const validCommands = ['merge', 'revert', 'rebase', 'lint', 'rerun', 'review', 'pr-review', 'ut-check', 'check-ut', 'ut', 'cherry-pick', 'fix', 'triage', 'label', 'help'];
 
             if (!validCommands.includes(command)) {
               reject('Unknown command. Use `@torchxpubot help` to see available commands.');
@@ -198,9 +203,7 @@ jobs:
               // fix drives an autonomous agent with write access, so it is
               // gated like `merge -f` rather than like the read-only commands.
               authorized = maintainerOnly.includes(assoc);
-            } else if (!privileged.includes(assoc)
-                       && !(command === 'dispute' && actor === context.payload.issue.user.login)) {
-              // `dispute` is also for the PR author, who may lack write access.
+            } else if (!privileged.includes(assoc)) {
               authorized = false;
             }
 
@@ -223,11 +226,6 @@ jobs:
                 if (!maintainerOnly.includes(assoc)) {
                   authorized = false;
                 }
-              }
-            } else if (command === 'dispute') {
-              if (!args) {
-                reject('`dispute` needs a reason: `@torchxpubot dispute <why the blocking findings do not apply>`.');
-                return;
               }
             } else if (command === 'revert') {
               const reasonMatch = args.match(/-m\s+["']([^"']+)["']/);
@@ -465,7 +463,6 @@ jobs:
             | \`@torchxpubot review\` (or \`pr-review\`) | AI-powered PR code review; on a PR with no gate label, adds \`in progress\` (bot review gate) |
             | \`@torchxpubot review --skip\` | Skip the bot review gate (urgent PR): adds \`no automated review\` |
             | \`@torchxpubot ut-check\` (or \`check-ut\`, \`ut\`) | Analyze UT results: new failures, relevance, coverage |
-            | \`@torchxpubot dispute <reason>\` | PR author: the bot review's blocking findings stop blocking \`ready for review\`; reviewers judge the reason |
             | \`@torchxpubot cherry-pick --onto release/x.xx -c <class>\` | Cherry-pick this merged PR onto a release branch |
             | \`@torchxpubot help\` | Show this help message |
 
@@ -1040,7 +1037,7 @@ jobs:
               'Added `in progress`, so the bot review starts now. From here:\n' +
               '- Every push is reviewed again automatically. Comment `@torchxpubot review` only to re-run without pushing.\n' +
               '- When the review finds no blocking issues, the PR moves to `ready for review`.\n' +
-              '- If a finding is wrong, reply in a comment naming it and saying why. The next review reads it.\n' +
+              '- If a finding is wrong, reply on the inline thread explaining why, then comment `@torchxpubot review` to re-evaluate without pushing.\n' +
               '- Put `Reviewers: @alice @bob` in the PR description. The bot requests them at `ready for review`; do not request them yourself before that.\n' +
               '- Urgent PR: comment `@torchxpubot review --skip` to skip the bot review.' });
 
@@ -1066,50 +1063,6 @@ jobs:
               'Added `no automated review`: this PR skips the bot review and goes straight to `ready for review` ' +
               '(once it is no longer a draft). Reviewers come from the `Reviewers: @alice @bob` line in the PR description. ' +
               'Merging still needs two maintainer approvals.' });
-
-  # `@torchxpubot dispute <reason>`: the author overrides the blocking verdict
-  # of the bot review on the current commit. The bot does not judge the reason;
-  # the promotion comment asks the human reviewers to. A push re-reviews.
-  dispute:
-    needs: parse-command
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: >-
-      needs.parse-command.outputs.command == 'dispute'
-      && needs.parse-command.outputs.authorized == 'true'
-    steps:
-      - uses: actions/checkout@v7
-      - id: status
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const { owner, repo } = context.repo;
-            const issue_number = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
-            const sha = pr.head.sha;
-            const reply = (body) => github.rest.issues.createComment({ owner, repo, issue_number, body });
-            if (pr.state !== 'open' || !pr.labels.some(l => l.name === 'in progress')) {
-              return reply('Nothing to dispute: this PR is not `in progress` in the bot review gate.');
-            }
-            const review = (await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha }))
-              .data.statuses.find(s => s.context === 'bot-review');
-            if (!review || review.state !== 'failure' || !review.description?.startsWith('Blocking issues found')) {
-              return reply(`Nothing to dispute: the bot review of ${sha.slice(0, 7)} did not report blocking issues.`);
-            }
-            await github.rest.repos.createCommitStatus({
-              owner, repo, sha, context: 'bot-review', state: 'success',
-              target_url: context.payload.comment.html_url,
-              description: review.description.replace('Blocking issues found', 'Author disputed findings')
-            });
-            await reply(`The blocking findings of the bot review on ${sha.slice(0, 7)} no longer block \`ready for review\`. ` +
-              'The bot did not judge the reason; the reviewers are asked to. A new push is reviewed again.');
-            core.setOutput('disputed', 'true');
-      - name: Promote to ready for review
-        if: steps.status.outputs.disputed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}
 
   review:
     needs: parse-command
@@ -1273,12 +1226,29 @@ jobs:
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
             const inGate = pr.state === 'open' && !pr.draft
-              && labels.includes('in progress') && !labels.includes('no automated review');
-            // Per-commit record of the verdict, read by bot_review_promote.py
-            // together with the review start time. Not a required check: it
-            // never blocks merging.
-            if (!inGate) {
-              core.info('PR is not in the bot review gate; no bot-review status');
+              && labels.includes('in progress') && !labels.includes('ready for review')
+              && !labels.includes('no automated review');
+            // Promotion (labels, reviewers) is bot_review_promote.py, run next.
+            const banner = !gate
+              ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
+              : !ready
+              ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
+                `If you disagree with a finding, reply on its inline thread explaining why, then comment \`@torchxpubot review\` to re-evaluate against the current head without pushing.\n\n`
+              : !inGate
+              ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
+              : '**Bot review: no blocking issues.** The PR moves to `ready for review`; reviewers check CI.\n\n';
+            const footer = `\n\n---\n_Generated by [\`review\` job](${jobUrl})._`;
+            const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
+            const published = await postReview(github, core, {
+              owner, repo, pull_number: issue_number, sha, pr, gate, text: result.result,
+              render: (text, stale) => header + (stale
+                ? `**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.\n\n`
+                : banner) + foldDetails(text, core.warning) + footer
+            });
+            // Record the per-commit verdict only after publishing and withdrawal
+            // verification succeed, and never for a stale or retracted result.
+            if (!inGate || published?.status === 'stale' || published?.status === 'retracted') {
+              core.info('PR is not in the bot review gate or review was stale; no bot-review status');
             } else if (/^[0-9a-f]{40}$/.test(sha)) {
               await github.rest.repos.createCommitStatus({
                 owner, repo, sha, context: 'bot-review', target_url: jobUrl,
@@ -1288,29 +1258,9 @@ jobs:
             } else {
               core.warning(`no valid head sha (${sha}); skipping bot-review status`);
             }
-            // Promotion (labels, reviewers) is bot_review_promote.py, run next.
-            const banner = !gate
-              ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
-              : !ready
-              ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
-                `If, after careful consideration, you are confident a finding is wrong, comment \`@torchxpubot dispute <reason>\` with a concrete technical reason: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
-              : !inGate
-              ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
-              : pr.head.sha !== sha
-              ? `**Bot review: no blocking issues** in ${sha.slice(0, 7)}, but new commits were pushed since; they are reviewed next.\n\n`
-              : '**Bot review: no blocking issues.** The PR moves to `ready for review`; reviewers check CI.\n\n';
-            const footer = `\n\n---\n_Generated by [\`review\` job](${jobUrl})._`;
-            const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
-            await postReview(github, core, {
-              owner, repo, pull_number: issue_number, sha, pr, gate, text: result.result,
-              render: (text, stale) => header + (stale
-                ? `**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.\n\n`
-                : banner) + foldDetails(text, core.warning) + footer
-            });
             if (!gate) core.setFailed('The review output has no readable VERDICT/GATE lines.');
 
       - name: Promote to ready for review
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: python3 .github/scripts/bot_review_promote.py --repo ${{ github.repository }} --pr ${{ needs.parse-command.outputs.pr_number }}

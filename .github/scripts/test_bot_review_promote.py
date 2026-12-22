@@ -8,6 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import pytest
+
 import bot_review_promote as p  # noqa: E402
 
 
@@ -16,13 +18,13 @@ class FakeRepo(p.Repo):
         return "write"
 
 
-def run_promote(monkeypatch, labels, status):
+def run_promote(monkeypatch, labels, status, reviews=None):
     calls = []
     pr = {"number": 7, "state": "open", "draft": False, "labels": [{"name": n} for n in labels],
           "head": {"sha": "s" * 40}, "base": {"ref": "main"}, "user": {"login": "author"},
           "body": "Reviewers: @alice"}
     monkeypatch.setattr(p, "api", lambda path: pr if "/pulls/" in path else {"statuses": status})
-    monkeypatch.setattr(p, "api_items", lambda path, jq=".[]": [])
+    monkeypatch.setattr(p, "api_items", lambda path, jq=".[]": (reviews or []) if "/reviews" in path else [])
     monkeypatch.setattr(p, "gh", lambda *a, **k: calls.append(a) or "")
     p.promote(FakeRepo("o/r"), 7)
     return calls
@@ -49,12 +51,13 @@ def test_promote_holds_on_review_or_labels(monkeypatch):
     assert run_promote(monkeypatch, ["in progress", "no automated review"], PASSED) == []
 
 
-def test_disputed_review_promotes_and_flags_reviewers(monkeypatch):
-    disputed = [{"context": "bot-review", "state": "success",
-                 "description": "Author disputed findings (review started 2026-11-20T07:00:00Z)"}]
-    calls = run_promote(monkeypatch, ["in progress"], disputed)
-    assert "dispute" in calls[-1][-1] and "Reviewers, please check" in calls[-1][-1]
-    assert "Reviewers, please check" not in run_promote(monkeypatch, ["in progress"], PASSED)[-1][-1]
+def test_standing_bot_change_request_blocks_promotion(monkeypatch):
+    standing = [{"user": {"login": "torchxpubot"}, "state": "CHANGES_REQUESTED", "body": "<!-- bot:review -->\nx"}]
+    with pytest.raises(SystemExit, match="still stands"):
+        run_promote(monkeypatch, ["in progress"], PASSED, reviews=standing)
+    dismissed = [{"user": {"login": "torchxpubot"}, "state": "DISMISSED", "body": "<!-- bot:review -->\nx"}]
+    calls = run_promote(monkeypatch, ["in progress"], PASSED, reviews=dismissed)
+    assert ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=ready for review") in calls
 
 
 def test_reviewers_from_description_and_change_requests():

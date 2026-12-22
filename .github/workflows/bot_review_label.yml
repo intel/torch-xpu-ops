@@ -106,16 +106,19 @@ jobs:
               inputs: { pr_number: String(issue_number) }
             });
 
-  # Opted out of automated review (with or without `in progress`): skip straight
-  # to human review, like pytorch.
+  # Opted out of automated review (with or without `in progress`): withdraw any
+  # standing bot change requests and skip straight to human review, like pytorch.
   opt-out:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
-      contains(fromJSON('["opened", "labeled", "reopened", "ready_for_review"]'), github.event.action) &&
-      !github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'no automated review') &&
-      !contains(github.event.pull_request.labels.*.name, 'ready for review')
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'no automated review') ||
+        (contains(fromJSON('["opened", "labeled", "reopened", "ready_for_review"]'), github.event.action) &&
+         !github.event.pull_request.draft &&
+         contains(github.event.pull_request.labels.*.name, 'no automated review') &&
+         !contains(github.event.pull_request.labels.*.name, 'ready for review'))
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -129,7 +132,14 @@ jobs:
             // The event snapshot can be stale; act on live state only.
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || !labels.includes('no automated review')) return;
+            if (pr.state !== 'open' || !labels.includes('no automated review')) return;
+            // Dismiss and verify withdrawal of bot change requests before promoting.
+            const { withdrawBotChangeRequests } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
+            const withdrawn = await withdrawBotChangeRequests(github, core, {
+              owner, repo, pull_number: issue_number, requireOptOut: true,
+              reason: 'Withdrawn: PR opted out of automated review (`no automated review`).',
+            });
+            if (withdrawn.stale || pr.draft) return;
             // A retry can resume after adding the ready label but before removing the old one.
             if (!labels.includes('ready for review')) {
               await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['ready for review'] });
@@ -213,7 +223,7 @@ jobs:
             }
             let by = null;
             for (const [username, state] of latest) {
-              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login) continue;
+              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login || username === 'torchxpubot') continue;
               // Fail closed: an unknown role still demotes (a re-review is cheap).
               const role = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
                 r => r.data.role_name,
