@@ -21,10 +21,12 @@ Once you implement and test your feature or bug-fix, submit a Pull Request to ht
 
 Pull Requests go through an automated review by `@torchxpubot` before maintainers are asked to review:
 
-1. Comment `@torchxpubot review` (any org member or collaborator) or add the `in progress` label. The bot reviews the PR and re-reviews on every push.
+1. Opening a non-draft PR or marking a draft ready automatically adds `in progress` for owners, members and collaborators. For external contributions, a maintainer can add `in progress` or comment `@torchxpubot review`. The bot reviews the latest head on each push while the PR is `in progress`. If a review is already in progress for the PR, `@torchxpubot review` is rejected until it finishes.
 2. Once the review finds no blocking issues, the bot moves the PR to `ready for review`. CI does not gate this step; reviewers check CI failures.
 3. The bot then requests reviewers listed in the PR description, e.g. a line `Reviewers: @alice @bob`. You can also request reviewers yourself at any time; the request is not withdrawn or re-sent, so reviewers check for `ready for review` themselves before reviewing.
-4. If a maintainer requests changes, the PR goes back to `in progress` and the bot review runs again.
+4. If a maintainer requests changes, the PR goes back to `in progress`. The bot waits for the next push or an explicit `@torchxpubot review` command instead of reviewing the unchanged commit.
+
+`ready for review` pauses automatic reviews even when `in progress` is also present. To restart, remove `ready for review` first, then add `in progress`. If `in progress` is already present, push or comment `@torchxpubot review` after removing `ready for review`.
 
 For an urgent PR, comment `@torchxpubot review --skip` (or add `no automated review`) instead: the PR skips the bot review and moves straight to `ready for review`.
 
