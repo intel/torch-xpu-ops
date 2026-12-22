@@ -1163,11 +1163,16 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
 }
 
 template <typename output_t>
-constexpr int mixed_broadcast_vec_size = sizeof(output_t) <= 2 ? 8 : 4;
+constexpr int mixed_broadcast_vec_size =
+    sizeof(output_t) <= 2 ? 8 : 16 / sizeof(output_t);
+
+// Limit additional kernel instantiations to operations that opt in.
+template <typename func_t>
+constexpr bool enable_mixed_double_broadcast = false;
 
 template <typename low_t, int float_mask, typename func_t>
 struct MixedDtypeScalarBroadcastKernel {
-  static constexpr int work_group_size = 256;
+  static constexpr int work_group_size = std::is_same_v<low_t, double> ? 64 : 256;
   using traits = function_traits<func_t>;
   using output_t = typename traits::result_type;
   static constexpr int arity = traits::arity;
@@ -1283,7 +1288,7 @@ struct MixedDtypeArgs<std::tuple<args_t...>> {
 };
 
 // In a coalesced 1D iterator, broadcast every FP32 operand and vectorize
-// the dense FP16 or BF16 operands and the output.
+// the dense FP16, BF16 or opted-in FP64 operands and the output.
 template <typename func_t>
 static inline bool try_launch_mixed_scalar_broadcast(
     TensorIteratorBase& iter,
@@ -1292,9 +1297,11 @@ static inline bool try_launch_mixed_scalar_broadcast(
   using output_t = typename traits::result_type;
   using args = MixedDtypeArgs<typename traits::ArgsTuple>;
   constexpr int arity = traits::arity;
-  if constexpr (
-      (arity == 2 || arity == 3) && args::supported &&
-      (is_mixed_float_type<output_t> || std::is_same_v<output_t, bool>)) {
+  constexpr bool use_double = enable_mixed_double_broadcast<func_t> &&
+      std::is_same_v<output_t, double> && args::template all<double>;
+  constexpr bool use_low = args::supported &&
+      (is_mixed_float_type<output_t> || std::is_same_v<output_t, bool>);
+  if constexpr ((arity == 2 || arity == 3) && (use_double || use_low)) {
     if (iter.ndim() != 1 || iter.numel() < 4 ||
         iter.dtype(0) != c10::CppTypeToScalarType<output_t>::value) {
       return false;
@@ -1319,7 +1326,8 @@ static inline bool try_launch_mixed_scalar_broadcast(
         }
         float_mask |= 1 << (i - 1);
       } else {
-        if ((dtype != kHalf && dtype != kBFloat16) ||
+        if ((use_double ? dtype != kDouble
+                        : dtype != kHalf && dtype != kBFloat16) ||
             (low_dtype != ScalarType::Undefined && low_dtype != dtype) ||
             !aligned_dense(i)) {
           return false;
@@ -1330,7 +1338,10 @@ static inline bool try_launch_mixed_scalar_broadcast(
     if (float_mask == 0 || low_dtype == ScalarType::Undefined) {
       return false;
     }
-    if (low_dtype == kHalf) {
+    if constexpr (use_double) {
+      launch_mixed_scalar_broadcast<double>(iter, f, float_mask);
+      return true;
+    } else if (low_dtype == kHalf) {
       if constexpr (!args::template all<BFloat16>) {
         launch_mixed_scalar_broadcast<Half>(iter, f, float_mask);
         return true;
