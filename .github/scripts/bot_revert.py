@@ -25,6 +25,7 @@ import sys
 
 from bot_merge import (
     GHSTACK_HEAD_RE,
+    PUSH_ATTEMPTS,
     RE_PULL_REQUEST_RESOLVED,
     REPO_RE,
     add_numbered_label,
@@ -71,6 +72,14 @@ def get_merge_sha(pr):
     sha = get_landed_sha(pr)
     if not sha:
         raise RevertError(f"Cannot revert: PR #{pr['number']} has no merge commit on record.")
+    # A ghstack PR merged with the GitHub button lands on its gh/<user>/<N>/base, not main.
+    branch = landing_branch(pr)
+    try:
+        run(f"git merge-base --is-ancestor {shlex.quote(sha)} {shlex.quote(f'origin/{branch}')}")
+    except CommandError:
+        raise RevertError(
+            f"Cannot revert: commit {sha} of PR #{pr['number']} is not on {branch}."
+        ) from None
     return sha
 
 
@@ -170,7 +179,13 @@ def notify_reverted(repo, original_pr, shas_and_prs, revert_msg):
         run(f"gh api repos/{repo}/commits/{sha}/comments -f body={shlex.quote(revert_msg.strip())}")
         # GitHub cannot reopen a PR merged through it.
         if pr["state"] == "CLOSED":
-            run(f"gh pr reopen {pr['number']} --repo {repo}")
+            try:
+                run(f"gh api -X PATCH repos/{repo}/pulls/{pr['number']} -f state=open")
+            except CommandError as e:
+                # Like pytorchbot: 422 means the head branch was deleted.
+                if "HTTP 422" not in e.stderr:
+                    raise
+                print(f"::warning::Could not reopen #{pr['number']}: {e}", file=sys.stderr)
 
 
 def try_revert(args):
@@ -182,6 +197,8 @@ def try_revert(args):
     pr = get_pr(repo, args.pr_number)
     if not is_landed(pr):
         raise RevertError(f"Cannot revert: PR #{args.pr_number} is not merged.")
+    base = landing_branch(pr)
+    run(f"git fetch origin {shlex.quote(base)}")
     shas_and_prs = [(get_merge_sha(pr), pr)]
     if GHSTACK_HEAD_RE.match(pr["headRefName"]):
         try:
@@ -190,16 +207,24 @@ def try_revert(args):
         except Exception as e:
             print(f"Failed to fetch dependent PRs: {e}, fall over to single revert")
 
-    base = landing_branch(pr)
     run('git config user.name "torchxpubot"')
     run('git config user.email "torchxpubot@users.noreply.github.com"')
-    run(f"git fetch origin {shlex.quote(base)}")
     run(f"git checkout -B {shlex.quote(base)} {shlex.quote(f'origin/{base}')}")
     extra_msg = f" due to {args.reason} ([comment]({comment_url}))\n"
     for sha, stacked in shas_and_prs:
         revert_msg = f"\nReverted {stacked['url']} on behalf of https://github.com/{args.actor}{extra_msg}"
         revert_commit(sha, revert_msg)
-    run(f"git push origin {shlex.quote(base)}")
+    # Like pytorchbot, rebase the reverts onto the new tip when the push fails.
+    for attempt in range(1, PUSH_ATTEMPTS + 1):
+        try:
+            run(f"git push origin {shlex.quote(base)}")
+            break
+        except CommandError as e:
+            print(f"Push attempt {attempt} failed: {e}")
+            if attempt == PUSH_ATTEMPTS:
+                raise
+            run(f"git fetch origin {shlex.quote(f'+refs/heads/{base}:refs/remotes/origin/{base}')}")
+            run(f"git rebase {shlex.quote(f'origin/{base}')}")
 
     # The revert landed: a failure after this point must not report it as failed.
     try:

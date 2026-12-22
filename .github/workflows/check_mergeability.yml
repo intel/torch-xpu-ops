@@ -1,19 +1,17 @@
-name: Check mergeability
+name: Check mergeability of ghstack PR
 
 on:
-  workflow_call:
-    inputs:
-      pr_number:
-        description: PR to check; empty skips the check
-        required: true
-        type: string
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches-ignore: [main, 'release/**']
 
 permissions:
   contents: read
   pull-requests: read
 
 jobs:
-  check:
+  ghstack-mergeability-check:
+    if: github.repository_owner == 'intel'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -22,23 +20,15 @@ jobs:
           fetch-depth: 0
 
       - name: Setup git
-        id: setup
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUM: ${{ inputs.pr_number }}
         run: |
           git config --global user.email "torchxpubot@users.noreply.github.com"
           git config --global user.name "torchxpubot"
           git fetch origin main
-          if [ -n "${PR_NUM}" ]; then
-            BASE_REF=$(gh pr view "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" --json baseRefName --jq .baseRefName)
-            echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Wait for orig branch
-        if: startsWith(steps.setup.outputs.base_ref, 'gh/')
+        if: startsWith(github.base_ref, 'gh/') && endsWith(github.base_ref, '/base')
         env:
-          BASE_REF: ${{ steps.setup.outputs.base_ref }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           PREFIX="${BASE_REF%/base}"
           ORIG="origin/${PREFIX}/orig"
@@ -82,9 +72,12 @@ jobs:
           done
 
       - name: Verify mergeability
-        if: inputs.pr_number != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUM: ${{ inputs.pr_number }}
+          PR_NUM: ${{ github.event.pull_request.number }}
         run: |
           python3 .github/scripts/check_mergeability.py --pr-number "${PR_NUM}" --repo "${GITHUB_REPOSITORY}"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
