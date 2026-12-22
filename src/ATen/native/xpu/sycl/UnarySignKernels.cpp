@@ -16,6 +16,7 @@
 #include <ATen/native/xpu/sycl/Loops.h>
 
 #include <ATen/native/xpu/sycl/UnarySignKernels.h>
+#include <ATen/native/xpu/sycl/UnarySpan.h>
 
 namespace at::native::xpu {
 
@@ -139,7 +140,9 @@ void neg_kernel(TensorIteratorBase& iter) {
     AT_DISPATCH_V2(
         dtype,
         "neg_xpu",
-        AT_WRAP([&]() { gpu_kernel(iter, NegFunctor<scalar_t>()); }),
+        AT_WRAP([&]() {
+          gpu_kernel_with_spans<scalar_t>(iter, NegFunctor<scalar_t>());
+        }),
         AT_EXPAND(AT_ALL_TYPES),
         kHalf,
         kBFloat16);

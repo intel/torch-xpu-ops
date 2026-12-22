@@ -25,6 +25,7 @@
 #include <sycl/ext/oneapi/experimental/complex/complex.hpp>
 
 #include <ATen/native/xpu/sycl/UnaryKernels.h>
+#include <ATen/native/xpu/sycl/UnarySpan.h>
 
 namespace at::native::xpu {
 
@@ -174,7 +175,7 @@ void exp_kernel(TensorIteratorBase& iter) {
         "exp_xpu",
         AT_WRAP([&]() {
           auto caller = ExpFunctor<scalar_t>();
-          gpu_kernel(iter, caller);
+          gpu_kernel_with_spans<scalar_t>(iter, caller);
         }),
         AT_EXPAND(AT_FLOATING_TYPES),
         at::ScalarType::Half,
