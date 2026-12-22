@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+from bot_merge import get_landed_sha, is_landed, landing_branch
+
 
 def run(cmd, check=True, capture=True):
     """Run a shell command and return stdout."""
@@ -37,12 +39,12 @@ def main():
     # Get PR info
     pr_json = run(
         f"gh pr view {args.pr_number} --repo {args.repo} "
-        f"--json title,mergeCommit,state,baseRefName,headRefName"
+        f"--json number,title,url,mergeCommit,state,baseRefName,headRefName,isCrossRepository,labels"
     )
     pr = json.loads(pr_json)
 
-    # `merged` is not a gh pr view field; state is MERGED once the PR lands.
-    if pr["state"] != "MERGED":
+    merge_sha = get_landed_sha(pr) if is_landed(pr) else None
+    if not merge_sha:
         print(f"::error::PR #{args.pr_number} is not merged. Cannot revert.")
         # Post comment via gh
         run(
@@ -51,8 +53,7 @@ def main():
         )
         sys.exit(1)
 
-    merge_sha = pr["mergeCommit"]["oid"]
-    base_branch = pr["baseRefName"]
+    base_branch = landing_branch(pr)
     original_title = pr["title"]
     revert_branch = f"revert-pr-{args.pr_number}"
 
