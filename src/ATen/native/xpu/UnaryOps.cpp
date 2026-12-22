@@ -41,9 +41,16 @@
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/real.h>
+#include <torch/library.h>
 
 namespace at {
 namespace native {
+TORCH_LIBRARY_IMPL(aten, XPU, m) {
+  m.impl(
+      TORCH_SELECTIVE_NAME("aten::nan_to_num"),
+      TORCH_FN(xpu::nan_to_num_xpu));
+}
+
 REGISTER_XPU_DISPATCH(abs_stub, &xpu::abs_kernel);
 REGISTER_XPU_DISPATCH(sin_stub, &xpu::sin_kernel);
 REGISTER_XPU_DISPATCH(cos_stub, &xpu::cos_kernel);
