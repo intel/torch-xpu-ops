@@ -317,8 +317,10 @@ one PR per fixed sub-item.
 
 When `PLATFORM_FALLBACK=true` and `FALLBACK_ITEMS` is a non-empty JSON
 array, restrict this fan-out to **only** the sub-items named in
-`FALLBACK_ITEMS` (BMG already settled the other sub-items, and the
-workflow merges BMG + PVC patches and `batch_summary.json` automatically).
+`FALLBACK_ITEMS` (each entry has `seq`, `slug`, `upstream`, `outcome`; match
+sub-items by `slug`, falling back to `upstream` or `seq`). BMG already
+settled the other sub-items, and the workflow merges BMG + PVC patches and
+`batch_summary.json` automatically.
 
 Parse the parent body into a list of sub-items. Each is either:
 

@@ -201,3 +201,144 @@ def test_batch_partial_fallback_and_merge(tmp_path):
     # Both transcripts present in unified transcript dir.
     assert (merged_transcripts / "bmg-execution.json").is_file()
     assert (merged_transcripts / "pvc-execution.json").is_file()
+
+
+def test_single_bug_merge_does_not_mix_unverified_patches_and_keeps_bmg_result(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_patch_dir = tmp_path / "bmg_patch"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    merged_results = tmp_path / "merged_results"
+    merged_transcripts = tmp_path / "merged_transcripts"
+    bmg_space.mkdir()
+    pvc_space.mkdir()
+
+    # BMG produces an unverified patch series and fix_result.json under the same branch name.
+    (bmg_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops").mkdir(parents=True)
+    (bmg_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops" / "0001-bmg-attempt.patch").write_text("bmg1")
+    (bmg_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops" / "0002-bmg-attempt.patch").write_text("bmg2")
+    (bmg_space / "fix_result.json").write_text(json.dumps({"verdict": "CANNOT_VERIFY", "platform": "bmg"}))
+    bmg_exec = tmp_path / "bmg.json"
+    bmg_exec.write_text('{"run": "bmg"}')
+
+    dec = fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        execution_file=str(bmg_exec),
+        session_comment="**Outcome:** `NEEDS_HUMAN(cannot_verify)`",
+        patch_dir=str(bmg_patch_dir),
+        handoff_dir=str(handoff),
+    )
+    assert dec["needs_pvc_fallback"] is True
+    assert dec["mode"] == "single"
+
+    # PVC produces its own unverified patch series in the same directory and its own fix_result.json.
+    (pvc_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops").mkdir(parents=True)
+    (pvc_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops" / "0001-pvc-attempt.patch").write_text("pvc1")
+    (pvc_space / "fix_result.json").write_text(json.dumps({"verdict": "CANNOT_VERIFY", "platform": "pvc"}))
+    pvc_exec = tmp_path / "pvc.json"
+    pvc_exec.write_text('{"run": "pvc"}')
+
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+        pvc_execution_file=str(pvc_exec),
+        merged_results_dir=str(merged_results),
+        merged_transcripts_dir=str(merged_transcripts),
+    )
+
+    # Same branch directory contains ONLY PVC's patch series (never mixed with BMG's).
+    unv_files = sorted(
+        p.name for p in (pvc_patch_dir / "unverified" / "fix-issue-99-torch-xpu-ops").iterdir()
+    )
+    assert unv_files == ["0001-pvc-attempt.patch"]
+
+    # PVC's fix_result.json is authoritative and BMG's record is preserved separately.
+    assert json.loads((merged_results / "fix_result.json").read_text())["platform"] == "pvc"
+    assert json.loads((merged_results / "fix_result-bmg.json").read_text())["platform"] == "bmg"
+
+
+def test_single_bug_merge_verified_pvc_drops_stale_bmg_patch(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_patch_dir = tmp_path / "bmg_patch"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    merged_results = tmp_path / "merged_results"
+    bmg_space.mkdir()
+    pvc_space.mkdir()
+
+    (bmg_patch_dir / "unverified" / "fix-issue-100-torch-xpu-ops").mkdir(parents=True)
+    (bmg_patch_dir / "unverified" / "fix-issue-100-torch-xpu-ops" / "0001-bmg.patch").write_text("stale")
+    (bmg_space / "fix_result.json").write_text(json.dumps({"verdict": "CANNOT_VERIFY"}))
+
+    fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        session_comment="**Outcome:** `NEEDS_HUMAN(cannot_verify)`",
+        patch_dir=str(bmg_patch_dir),
+        handoff_dir=str(handoff),
+    )
+
+    # PVC succeeds and emits a verified patch; stale BMG unverified patch must not ship alongside it.
+    (pvc_patch_dir / "fix-issue-100-torch-xpu-ops").mkdir(parents=True)
+    (pvc_patch_dir / "fix-issue-100-torch-xpu-ops" / "0001-pvc-verified.patch").write_text("good")
+    (pvc_space / "fix_result.json").write_text(json.dumps({"verdict": "PASSED"}))
+
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+        merged_results_dir=str(merged_results),
+    )
+
+    assert (pvc_patch_dir / "fix-issue-100-torch-xpu-ops" / "0001-pvc-verified.patch").is_file()
+    assert not (pvc_patch_dir / "unverified").exists()
+    assert not (pvc_patch_dir / "bmg").exists()
+    assert json.loads((merged_results / "fix_result.json").read_text())["verdict"] == "PASSED"
+    assert json.loads((merged_results / "fix_result-bmg.json").read_text())["verdict"] == "CANNOT_VERIFY"
+
+
+def test_single_bug_merge_isolates_bmg_patch_when_pvc_emits_none(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_patch_dir = tmp_path / "bmg_patch"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    bmg_space.mkdir()
+    pvc_space.mkdir()
+
+    (bmg_patch_dir / "unverified" / "fix-issue-101-torch-xpu-ops").mkdir(parents=True)
+    (bmg_patch_dir / "unverified" / "fix-issue-101-torch-xpu-ops" / "0001-bmg.patch").write_text("bmg")
+
+    fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        session_comment="**Outcome:** `NEEDS_HUMAN(cannot_verify)`",
+        patch_dir=str(bmg_patch_dir),
+        handoff_dir=str(handoff),
+    )
+
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+    )
+
+    assert (pvc_patch_dir / "bmg" / "unverified" / "fix-issue-101-torch-xpu-ops" / "0001-bmg.patch").is_file()
+
+
+def test_bmg_handoff_comment_truncation_closes_fence_and_details():
+    huge = "<details><summary>log</summary>\n```python\n" + ("x = 1\n" * 5000) + "\n```\n</details>"
+    out = fb.build_bmg_handoff_comment(huge)
+    assert out.count("<details>") == out.count("</details>")
+    fence_lines = sum(1 for line in out.splitlines() if line.lstrip().startswith("```"))
+    assert fence_lines % 2 == 0

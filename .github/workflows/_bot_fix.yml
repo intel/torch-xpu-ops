@@ -408,8 +408,13 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           comment_file="$RUNNER_TEMP/session_comment.md"
+          comment_fetched="false"
           if [ "$FIX_PLATFORM" = "bmg" ] && [ "$FALLBACK_ALLOWED" = "true" ] && [ -n "$SESSION_COMMENT_ID" ]; then
-            gh api "/repos/${{ github.repository }}/issues/comments/$SESSION_COMMENT_ID" --jq .body > "$comment_file" || true
+            if gh api "/repos/${{ github.repository }}/issues/comments/$SESSION_COMMENT_ID" --jq .body > "$comment_file"; then
+              comment_fetched="true"
+            else
+              rm -f "$comment_file"
+            fi
           fi
           handoff_dir="$RUNNER_TEMP/bmg_handoff"
           prep_comment="$RUNNER_TEMP/bmg_handoff_comment.md"
@@ -434,7 +439,7 @@ jobs:
           echo "fallback_items=$fb_items" >> "$GITHUB_OUTPUT"
           if [ "$needs_fb" = "true" ]; then
             echo "handoff_artifact=fix-issue-${ISSUE_NUMBER}-bmg-handoff" >> "$GITHUB_OUTPUT"
-            if [ -n "$SESSION_COMMENT_ID" ] && [ -s "$prep_comment" ]; then
+            if [ "$comment_fetched" = "true" ] && [ -n "$SESSION_COMMENT_ID" ] && [ -s "$prep_comment" ]; then
               gh api --method PATCH "/repos/${{ github.repository }}/issues/comments/$SESSION_COMMENT_ID" -F "body=@$prep_comment" >/dev/null
             fi
           else

@@ -98,7 +98,8 @@ stage completes, and never creates a second one:
   comment; otherwise create one at Stage 1.
 - Stage 1 (triage) **fills** the comment: the `<!-- agent:session -->`
   marker followed by the triage block, replacing whatever placeholder
-  text it held.
+  text it held (except under `PLATFORM_FALLBACK=true`; see below to
+  preserve `<!-- agent:bmg-attempt -->`).
 - Stages 3-5 (root-cause, implement, verify) each **append** their block
   to that same comment.
 - Stage 6 **appends** the closing summary: verdict, branch, caveats. Its
