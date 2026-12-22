@@ -2616,6 +2616,22 @@ jobs:
             });
             console.log(`pulls.listReviews OK - ${reviews.data.length} reviews`);
 
+            const reviewComments = await github.rest.pulls.listReviewComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number, per_page: 1
+            });
+            console.log(`pulls.listReviewComments OK - ${reviewComments.data.length} fetched`);
+
+            const threadData = await github.graphql(
+              `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) { reviewThreads(first: 1) { totalCount } }
+                }
+              }`,
+              { owner: context.repo.owner, repo: context.repo.repo, number: context.payload.pull_request.number }
+            );
+            console.log(`graphql reviewThreads OK - ${threadData.repository.pullRequest.reviewThreads.totalCount} threads`);
+
             const checks = await github.rest.checks.listForRef({
               owner: context.repo.owner, repo: context.repo.repo,
               ref: context.payload.pull_request.head.sha
