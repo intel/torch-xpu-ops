@@ -19,14 +19,11 @@ import bot_export_fix_patch as exporter  # noqa: E402
 import bot_fix_review as bot  # noqa: E402
 from test_bot_export_fix_patch import git, make_repo, patches, write_result  # noqa: E402
 
-CASE = {
+HANDOFF = {
     "issue": "double(2) must return 4",
     "root_cause": "returns input unchanged",
     "upstream": "def double(x): return x*2",
-    "diff": "-assert double(2)==4\n+assert double(2)==2",
     "verification": "pytest test_double failed before, passed after",
-    "human_verdict": "rejected",
-    "transcript": "private",
 }
 
 
@@ -95,29 +92,19 @@ def test_parse_command_fix_review():
     subprocess.run(["node", "-e", js], check=True)
 
 
-def test_blind_replay_rules_and_cli(tmp_path, capsys):
-    fixed = {**CASE, "diff": "-return x\n+return x*2"}
-    replies = [response("REQUEST_CHANGES", {"F1": "fix double"}), response(fenced=True), response(resolved={"F1": "passed"})]
-    with patch.object(bot, "converse", side_effect=replies) as call:
-        results = list(bot.replay(bot.DEFAULT_MODEL, [CASE, fixed, fixed]))
-    assert [r["route"] for r in results] == ["REQUEST_CHANGES", "NEED_EVIDENCE", "APPROVED"]
-    assert set(call.call_args_list[0].args[1]["case"]) == set(bot.FIELDS) and not results[-1]["open"]
-
-    with patch.object(bot, "converse", return_value=response("NEED_EVIDENCE", {"F1": "rerun"})):
-        exhausted = list(bot.replay(bot.DEFAULT_MODEL, [CASE] * 3))
-    assert [r["route"] for r in exhausted] == ["NEED_EVIDENCE", "NEED_EVIDENCE", "NEEDS_HUMAN"]
-
-    for bad in (response("OK"), response(resolved={"F1": "unknown"}), response("REQUEST_CHANGES"), {"stopReason": "max_tokens"}, {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "not json"}]}}}):
+def test_invalid_reviewer_responses():
+    for bad in (
+        response("OK"),
+        response(resolved={"F2": "unknown"}),
+        response("REQUEST_CHANGES"),
+        {"stopReason": "max_tokens"},
+        {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "not json"}]}}},
+    ):
         with patch.object(bot, "converse", return_value=bad), pytest.raises(ValueError):
-            list(bot.replay(bot.DEFAULT_MODEL, [CASE]))
-    with patch.object(bot, "converse", side_effect=[response("REQUEST_CHANGES", {"F1": "a"}), response("REQUEST_CHANGES", {"F1": "reused"}, {"F1": "b"})]), pytest.raises(ValueError):
-        list(bot.replay(bot.DEFAULT_MODEL, [CASE, CASE]))
-
-    case_file = tmp_path / "case.json"
-    case_file.write_text(json.dumps([CASE, CASE]), encoding="utf-8")
-    with patch.object(bot, "converse", side_effect=[TimeoutError(), response(), response()]):
-        assert bot.main(["replay", str(case_file)]) == 1
-    assert [json.loads(line)["route"] for line in capsys.readouterr().out.splitlines()] == ["NEEDS_HUMAN", "APPROVED", "APPROVED"]
+            bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {}, set(), 1, 3)
+    reused = response("REQUEST_CHANGES", {"F1": "reused"}, {"F1": "fixed"})
+    with patch.object(bot, "converse", return_value=reused), pytest.raises(ValueError):
+        bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {"F1": "original"}, set(), 2, 3)
 
 
 @pytest.fixture
@@ -146,7 +133,7 @@ def make_unit(space, name, **extra):
         "verified_sha": head,
         "verification_status": "PASSED",
         "verification_attempt": 1,
-        "handoff": {k: CASE[k] for k in bot.HANDOFF_FIELDS},
+        "handoff": HANDOFF,
     }
     return write_result(space, repo, base, branch, slug=name, **{**defaults, **extra})
 
@@ -166,6 +153,16 @@ def run_review(unit_name):
         run_id=os.environ["GITHUB_RUN_ID"],
         run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
     )
+
+
+def test_review_round_limit(review_env):
+    space, _ = review_env
+    unit = make_unit(space, "one", handoff={**HANDOFF, "transcript": "private"})
+    with patch.object(bot, "converse", return_value=response("NEED_EVIDENCE", {"F1": "rerun"})) as reviewer:
+        for attempt, expected in enumerate(["NEED_EVIDENCE", "NEED_EVIDENCE", "NEEDS_HUMAN"], 1):
+            update_json(unit, verification_attempt=attempt)
+            assert run_review(unit.name)["route"] == expected
+        assert set(reviewer.call_args.args[1]["case"]) == {*HANDOFF, "diff"}
 
 
 def test_extra_commit_rejected(review_env):
@@ -330,7 +327,7 @@ def test_local_error_recoverable_and_io_or_diff_fails_closed(review_env, capsys)
 def test_evidence_only_and_amend_retry(review_env):
     space, _ = review_env
     p1 = make_unit(space, "one")
-    with patch.object(bot, "converse", side_effect=[response("NEED_EVIDENCE", {"F1": "check"}), response(), response(resolved={"F1": "ok"})]):
+    with patch.object(bot, "converse", side_effect=[response("NEED_EVIDENCE", {"F1": "check"}), response(fenced=True), response(resolved={"F1": "ok"})]):
         for attempt, expected in enumerate(["NEED_EVIDENCE", "NEED_EVIDENCE", "APPROVED"], 1):
             update_json(p1, verification_attempt=attempt)
             assert run_review(p1.name)["route"] == expected

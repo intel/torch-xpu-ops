@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
-"""Independent cross-model review for Bot Fix: replay, online CLI, and export gate.
+"""Independent cross-model review for Bot Fix and its export gate.
 
-    python .github/scripts/bot_fix_review.py replay cases/*.json [--model ID]
     python .github/scripts/bot_fix_review.py review fix_result.json
     python .github/scripts/bot_fix_review.py summary [--markdown]
 
@@ -34,16 +33,10 @@ from pathlib import Path
 from bot_export_fix_patch import git
 
 DEFAULT_MODEL = "global.openai.gpt-6.3-astra"
-REPLAY_MODELS = (
-    "global.openai.gpt-6.3-astra",
-    "global.anthropic.claude-fable-5-2",
-    "global.anthropic.claude-opus-5-5",
-)
 MODEL_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?$")
 UNIT_NAME_RE = re.compile(r"^fix_result(?:-[A-Za-z0-9._-]+)?\.json$")
 FINDING_ID_RE = re.compile(r"F[1-9]\d*")
 HANDOFF_FIELDS = ("issue", "root_cause", "upstream", "verification")
-FIELDS = (*HANDOFF_FIELDS, "diff")
 RETRY = ("NEED_EVIDENCE", "REQUEST_CHANGES", "WRONG_ROOT_CAUSE")
 VERDICTS = (*RETRY, "APPROVED", "NEEDS_HUMAN")
 MAX_DIFF_BYTES = 120_000
@@ -188,26 +181,6 @@ def call_reviewer(model, case, pending, closed, round_number, limit):
         "usage": resp.get("usage", {}),
         "latency_ms": resp.get("metrics", {}).get("latencyMs", 0),
     }, new_closed
-
-
-def replay(model, rounds, *, limit=3):
-    limit = validate_limit(limit)
-    if not isinstance(rounds, list) or not 1 <= len(rounds) <= limit:
-        raise ValueError(f"expected 1..{limit} handoffs")
-    pending, closed = {}, set()
-    for number, handoff in enumerate(rounds, 1):
-        if not isinstance(handoff, dict) or not all(
-            isinstance(handoff.get(k), str) and handoff[k].strip() for k in FIELDS
-        ):
-            raise ValueError("incomplete handoff")
-        case = {k: handoff[k] for k in FIELDS}
-        if isinstance(handoff.get("gaps"), str) and handoff["gaps"].strip():
-            case["gaps"] = handoff["gaps"]
-        result, closed = call_reviewer(model, case, pending, closed, number, limit)
-        pending = result["open"]
-        yield result
-        if result["route"] not in RETRY:
-            break
 
 
 def load_records(space):
@@ -487,30 +460,11 @@ def summarize_ledgers(ledger_dir):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="subcommand", required=True)
-    p_replay = sub.add_parser("replay")
-    p_replay.add_argument("cases", nargs="+", type=Path)
-    p_replay.add_argument("--model", action="append")
     p_review = sub.add_parser("review")
     p_review.add_argument("unit")
     p_summary = sub.add_parser("summary")
     p_summary.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
-
-    if args.subcommand == "replay":
-        failed = False
-        for path in args.cases:
-            for model in args.model or REPLAY_MODELS:
-                case = {"case": str(path), "model": model}
-                try:
-                    for res in replay(model, json.loads(path.read_text(encoding="utf-8"))):
-                        print(json.dumps({**case, **res}), flush=True)
-                except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as err:
-                    failed = True
-                    case.update(route="NEEDS_HUMAN", error=type(err).__name__)
-                    if isinstance(err, urllib.error.HTTPError):
-                        case["status"] = err.code
-                    print(json.dumps(case), flush=True)
-        return int(failed)
 
     if args.subcommand == "review":
         try:
