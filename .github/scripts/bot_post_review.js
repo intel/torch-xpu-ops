@@ -248,20 +248,24 @@ async function postReview(github, core, {
   const decisions = new Map(previous_findings.map(d => [d.thread_id, d]));
   const before = await fetchBotThreads(github, core, target);
   const open = new Map((before || []).filter(t => !t.isResolved).map(t => [t.id, t]));
+  const link = t => `https://github.com/${owner}/${repo}/pull/${pull_number}#discussion_r${t.rootCommentId}`;
   const annotated = findings.map(f => {
     const thread = open.get(f.previous_thread_id);
     if (!thread) return f;
-    return { ...f, discussion: `https://github.com/${owner}/${repo}/pull/${pull_number}#discussion_r${thread.rootCommentId}` };
+    return { ...f, discussion: link(thread) };
   });
   const settled = t => ['fixed', 'accepted_explanation', 'downgraded'].includes(decisions.get(t.id)?.resolution) &&
-    !findings.some(f => f.previous_thread_id === t.id && f.severity === 'major');
-  const incomplete = () => issueComment(
-    `${header}**Bot review: incomplete.** Could not confirm that all previous blocking findings are settled.`, 'incomplete');
-  if (expectedDigest !== undefined && (!before || threadDigest([...open.values()]) !== expectedDigest ||
-      [...decisions.keys()].some(id => !open.has(id)))) return incomplete();
-  if (clean && (!before || findings.some(f => f.severity === 'major') ||
-      [...open.values()].some(t => !settled(t)))) {
-    return incomplete();
+    !findings.some(f => f.previous_thread_id === t.id && f.severity === 'blocking');
+  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}`, 'incomplete');
+  if (!before) return incomplete('Could not read review threads. Please retry.');
+  if (expectedDigest !== undefined && (threadDigest([...open.values()]) !== expectedDigest ||
+      [...decisions.keys()].some(id => !open.has(id)))) {
+    return incomplete('Review threads changed during the run. Please retry against the latest discussion.');
+  }
+  if (clean) {
+    if (findings.some(f => f.severity === 'blocking')) return incomplete('The verdict contradicts a blocking finding.');
+    const unsettled = [...open.values()].filter(t => !settled(t));
+    if (unsettled.length) return incomplete(`Could not verify resolution. Please check: ${unsettled.map(link).join(' ')}`);
   }
 
   // An objection from anyone other than the PR author needs human resolution.
@@ -279,7 +283,7 @@ async function postReview(github, core, {
       }
     } catch (error) {
       core.warning(`Could not verify replies: ${error.message}`);
-      if (clean) return incomplete();
+      if (clean) return incomplete('Could not verify thread replies. Please retry.');
     }
   }
   const canResolve = t => {
@@ -287,7 +291,10 @@ async function postReview(github, core, {
     return settled(t) && comments.length === t.commentCount - 1 &&
       comments.every(c => c.user?.login === BOT_LOGIN || (author && c.user?.login === author));
   };
-  if (clean && candidates.some(t => !canResolve(t))) return incomplete();
+  if (clean) {
+    const manual = candidates.filter(t => !canResolve(t));
+    if (manual.length) return incomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
+  }
 
   const bodyFor = inline => composeReviewBody({
     owner, repo, pull_number, sha, verdict, summary, findings: annotated,
@@ -361,7 +368,6 @@ async function postReview(github, core, {
   }
   if (!await current()) return stale();
   const outcome = posted ? { status: 'published', reviewId: posted.id, event: request.event } : { status: 'comment' };
-  if (!before) return { status: 'incomplete' };
 
   // Never act on a discussion that changed during publication.
   const live = await fetchBotThreads(github, core, target);
@@ -376,7 +382,17 @@ async function postReview(github, core, {
     const body = neutralize(reason, MAX_MESSAGE);
     if (body && resolution !== 'unverified' && author && comments.at(-1)?.user?.login === author) {
       if (!await current()) return stale();
-      await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+      try {
+        await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+      } catch (error) {
+        core.warning(`Could not reply to ${t.id}: ${error.message}`);
+        if (!await current()) return stale();
+        if (!clean) continue;
+        const note = `${header}**Bot review: incomplete.** Could not reply to ${link(t)}. Please retry.`;
+        if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + note });
+        else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body: note });
+        return { status: 'incomplete' };
+      }
     }
     if (canResolve(t)) pending.push(t);
   }

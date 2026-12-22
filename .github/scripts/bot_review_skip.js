@@ -33,7 +33,7 @@ async function skipReview(github, core, { owner, repo, pull_number }, commandAct
     const events = await github.paginate(issues.listEvents, { ...issue, per_page: 100 });
     const last = events.findLast(e => e.label?.name === optOut && ['labeled', 'unlabeled'].includes(e.event));
     const actor = last?.event === 'labeled' && last.actor?.login;
-    // MERGE_TOKEN applies the label on behalf of an authorized command.
+    // Trust bot labels only because this helper is the sole bot path adding them after authorization.
     if (!actor) throw new Error('Cannot verify current opt-out label. Retry with `@torchxpubot review --skip`.');
     if (actor !== 'torchxpubot' && !await canSkip(github, target, actor)) {
       await remove(optOut);

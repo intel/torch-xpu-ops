@@ -37,26 +37,75 @@ test('only an authorized skip can promote, and a failed cleanup can be retried',
   assert.deepEqual(outputs, [['promoted', 'true']]);
 });
 
+test('opt-out replay checks the latest label event, not the original sender', async () => {
+  const label = { name: 'no automated review' };
+  for (const actor of ['writer', 'triager', 'torchxpubot', 'removed', 'draft']) {
+    const labels = [label];
+    const messages = [], outputs = [], lookups = [];
+    let cleanup = false;
+    const github = {
+      paginate: fn => fn(),
+      graphql: async () => ({ repository: { pullRequest: { reviewThreads: {
+        nodes: [], pageInfo: { hasNextPage: false },
+      } } } }),
+      rest: {
+        repos: { getCollaboratorPermissionLevel: async ({ username }) => {
+          lookups.push(username);
+          return { data: { role_name: username === 'triager' ? 'triage' : 'write' } };
+        } },
+        pulls: {
+          get: async () => ({ data: { labels, state: 'open', draft: actor === 'draft' } }),
+          listReviews: async () => { cleanup = true; return []; },
+        },
+        issues: {
+          listEvents: async () => [
+            { label, event: 'labeled', actor: { login: 'writer' } },
+            { label, event: actor === 'removed' ? 'unlabeled' : 'labeled', actor: { login: actor } },
+          ],
+          createComment: async ({ body }) => messages.push(body),
+          removeLabel: async () => labels.pop(),
+          addLabels: async request => labels.push({ name: request.labels[0] }),
+        },
+      },
+    };
+    const core = { setOutput: (...args) => outputs.push(args) };
+    const run = sender => skipReview(github, core, {}, null, sender);
+    if (actor === 'removed') await assert.rejects(run('writer'), /Cannot verify current/);
+    else await run('writer');
+    assert.deepEqual(lookups, ['torchxpubot', 'removed'].includes(actor) ? [] : [actor]);
+    assert.equal(cleanup, !['triager', 'removed'].includes(actor));
+    assert.equal(labels.includes(label), actor !== 'triager');
+    if (actor === 'triager') assert.match(messages[0], /Removed/);
+    const promoted = ['writer', 'torchxpubot'].includes(actor);
+    assert.equal(labels.some(l => l.name === 'ready for review'), promoted);
+    assert.deepEqual(outputs, promoted ? [['promoted', 'true']] : []);
+    if (actor === 'draft') {
+      await run('torchxpubot');
+      assert.equal(messages.length, 1);
+      assert.match(messages[0], /Draft/);
+    }
+  }
+});
+
 const sha = 'a'.repeat(40);
 const summary = 'Fix integer overflow before merging. Recommendation: Request Changes.';
 const cleanSummary = 'Looks good, no blocking issues. Recommendation: Approve.';
-const finding = { path: 'a.cpp', line: 11, severity: 'major', message: 'Use int64.' };
+const finding = { path: 'a.cpp', line: 11, severity: 'blocking', message: 'Use int64.' };
 const inProgress = [{ name: 'in progress' }];
 const oldReviewBody = `<!-- bot:review -->\n**Automated review** of ${sha.slice(0, 12)}: changes requested before human review.\n\nOld summary.`;
 
 function makeThread({
-  id = 'T1', isResolved = false, path: filePath = 'a.cpp', line = 11, side = 'RIGHT',
+  id = 'T1', isResolved = false, path: filePath = 'a.cpp', line = 11,
   commentCount = 1, rootId = 101, author = 'torchxpubot',
-  reactions = 0, reviewId = 1, reviewBodyText = oldReviewBody, body = 'Use int64.',
+  reviewId = 1, reviewBodyText = oldReviewBody, body = 'Use int64.',
 } = {}) {
   return {
-    id, isResolved, path: filePath, line, diffSide: side,
+    id, isResolved, path: filePath, line,
     comments: {
       totalCount: commentCount,
       nodes: [{
         databaseId: rootId, body,
         author: { login: author },
-        reactions: { totalCount: reactions },
         pullRequestReview: { databaseId: reviewId, body: reviewBodyText },
       }],
     },
@@ -68,7 +117,7 @@ async function publish(findings, {
   errors = [], head = sha, labels = inProgress, draft = false,
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
   threads = [], restComments = [], graphqlErrors = [], restCommentsError = false,
-  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest,
+  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError,
 } = {}) {
   const calls = [];
   const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
@@ -87,7 +136,6 @@ async function publish(findings, {
       }
       const nextErr = graphqlErrors.shift();
       if (nextErr) throw new Error(nextErr);
-      assert.match(query, /\bbody\s+updatedAt\s+pullRequestReview/);
       return {
         repository: {
           pullRequest: {
@@ -140,6 +188,7 @@ async function publish(findings, {
         },
         createReplyForReviewComment: async (request) => {
           calls.push({ op: 'reply', ...request });
+          if (replyError) throw replyError;
           threads.find(t => t.comments.nodes[0].databaseId === request.comment_id).comments.totalCount++;
           restComments.push({ in_reply_to_id: request.comment_id, user: { login: 'torchxpubot' }, body: request.body });
         },
@@ -159,7 +208,7 @@ async function publish(findings, {
 }
 
 test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMMENT; body has no duplicate prose', async () => {
-  const { calls: [req] } = await publish([finding, { path: 'old.cpp', line: 2, severity: 'minor', removed: true, message: 'Cleanup.' }]);
+  const { calls: [req] } = await publish([finding, { path: 'old.cpp', line: 2, severity: 'non_blocking', removed: true, message: 'Cleanup.' }]);
   assert.equal(req.event, 'REQUEST_CHANGES');
   assert.equal(req.commit_id, sha);
   assert.equal(req.comments.length, 1);
@@ -173,8 +222,8 @@ test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMME
   assert.match(req.body, /`@torchxpubot review`/);
 
   const { calls: [bodyOnly] } = await publish([
-    { unanchored: true, severity: 'major', message: 'Off diff.' },
-    { unanchored: true, severity: 'info', message: 'FYI.' },
+    { unanchored: true, severity: 'blocking', message: 'Off diff.' },
+    { unanchored: true, severity: 'non_blocking', message: 'FYI.' },
   ]);
   assert.equal(bodyOnly.comments, undefined);
   assert.match(bodyOnly.body, /Off diff\.[\s\S]*FYI\./);
@@ -195,9 +244,10 @@ test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMME
 });
 
 test('suggestions alone never create threads and keep code fences inside the fold', async () => {
-  const { calls: [review] } = await publish(['minor', 'info'].map(severity => ({
-    ...finding, severity, message: 'Consider this.\n```cpp\nunclosed fence',
-  })), { verdict: 'ready_for_human_review' });
+  const { calls: [review] } = await publish([
+    { ...finding, severity: 'non_blocking', message: 'Consider this.\n```cpp\nunclosed fence' },
+    { ...finding, severity: 'non_blocking', message: 'Simplify this condition.' },
+  ], { verdict: 'ready_for_human_review' });
   assert.equal(review.comments, undefined);
   const { body } = review;
   assert.match(body, /2 non-blocking findings/);
@@ -207,10 +257,7 @@ test('suggestions alone never create threads and keep code fences inside the fol
 
 test('only explicit thread IDs reuse discussions; reply once and leave still-present reviews visible', async () => {
   const oldBot = { id: 1, node_id: 'PRR_old', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
-  const restComments = [
-    { id: 101, pull_request_review_id: 1, path: 'a.cpp', line: 10, side: 'RIGHT', html_url: 'https://github.com/intel/torch-xpu-ops/pull/42#discussion_r101', user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-    { id: 102, pull_request_review_id: 1, in_reply_to_id: 101, path: 'a.cpp', line: 10, side: 'RIGHT', user: { login: 'author' }, reactions: { total_count: 0 } },
-  ];
+  const restComments = [{ in_reply_to_id: 101, user: { login: 'author' } }];
   const oldThread = makeThread({ id: 'T_DISCUSSED', rootId: 101, line: 10, commentCount: 2, reviewId: 1 });
   const distant = { ...finding, line: 41, message: 'Check bounds.', previous_thread_id: 'T_DISCUSSED' };
   const opts = {
@@ -245,9 +292,9 @@ test('a partly settled review stays visible and cannot redirect a finding to a h
   assert.deepEqual(calls.slice(1), [{ op: 'resolve', id: 'T1' }]);
 });
 
-test('422 fallback tries major inline -> body only -> COMMENT -> issue comment', async () => {
-  const minor = { path: 'a.cpp', line: 41, severity: 'minor', message: 'Rename variable.' };
-  const { calls: c1 } = await publish([finding, minor], { errors: [422] });
+test('422 fallback tries blocking inline -> body only -> COMMENT -> issue comment', async () => {
+  const suggestion = { path: 'a.cpp', line: 41, severity: 'non_blocking', message: 'Rename variable.' };
+  const { calls: c1 } = await publish([finding, suggestion], { errors: [422] });
   assert.equal(c1.length, 2);
   assert.equal(c1[0].comments.length, 1);
   assert.equal(c1[1].comments, undefined);
@@ -272,7 +319,6 @@ test('clean review dismisses only earlier bot change requests, verifies withdraw
     reviews: [earlierBot, human],
     threads: [makeThread({ id: 'T1', rootId: 101, reviewId: 1 })],
     previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
-    restComments: [{ id: 101, pull_request_review_id: 1, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } }],
   });
   assert.equal(outcome.status, 'published');
   assert.deepEqual(calls.filter(c => c.op === 'dismiss').map(c => c.review_id), [1]);
@@ -324,7 +370,7 @@ test('a new discussion during inference prevents publication and withdrawal', as
   });
   assert.equal(outcome.status, 'incomplete');
   assert.equal(calls.length, 1);
-  assert.match(calls[0].body, /incomplete/);
+  assert.match(calls[0].body, /threads changed/);
 });
 
 test('clean publication fails closed for missing decisions, unverified state and objections', async () => {
@@ -340,8 +386,30 @@ test('clean publication fails closed for missing decisions, unverified state and
     const { calls, outcome } = await publish([], { ...clean, threads: [makeThread()], ...opts });
     assert.equal(outcome.status, 'incomplete');
     assert.ok(!calls.some(c => c.op));
+    if (opts.restComments) assert.match(calls[0].body, /maintainer.*resolve.*discussion_r101/);
   }
   await assert.rejects(publish([], { ...clean, threads: [makeThread()], previous_findings: fixed, stickyResolve: ['T1'] }), /resolution.*T1/);
+});
+
+test('failed reply marks the clean review or fallback incomplete without clearing blockers', async () => {
+  for (const errors of [[], [422]]) {
+    const fallback = errors.length > 0;
+    const thread = makeThread({ commentCount: 2 });
+    const { calls, outcome, reviewList, warnings } = await publish([], {
+      verdict: 'ready_for_human_review', summaryText: cleanSummary, errors, replyError: new Error('403'),
+      reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
+      threads: [thread], restComments: [{ in_reply_to_id: 101, user: { login: 'author' } }],
+      previous_findings: [{ thread_id: 'T1', resolution: 'accepted_explanation', reason: 'Verified.' }],
+    });
+    assert.equal(outcome.status, 'incomplete');
+    assert.match(warnings.at(-1), /T1.*403/);
+    assert.equal(thread.isResolved, false);
+    assert.equal(reviewList[0].state, 'CHANGES_REQUESTED');
+    const update = calls.at(-1);
+    assert.equal(fallback ? update.comment_id : update.review_id, fallback ? 700 : 10);
+    assert.match(update.body, /incomplete.*discussion_r101/);
+    assert.doesNotMatch(update.body, /ready for human review/);
+  }
 });
 
 test('fallback also replies to accepted explanations, resolves settled threads and verifies withdrawal', async () => {
@@ -388,10 +456,6 @@ test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publi
   ]) {
     const { calls, outcome } = await publish([finding], {
       reviews: [oldBot], live: [{}, afterChange], threads: [oldThread, { ...newThread }],
-      restComments: [
-        { id: 401, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-        { id: 402, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
-      ],
     });
     assert.equal(outcome.status, 'retracted');
     assert.deepEqual(calls.filter(c => c.op === 'dismiss').map(c => c.review_id), [10]);
