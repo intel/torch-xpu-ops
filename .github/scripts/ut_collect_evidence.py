@@ -387,22 +387,18 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
     """(complete|truncated|absent, actual, expected).
 
     `absent` means the category never ran - a quiet skip, not an error. The
-    fallback reads category_<cat>.log rather than counting passed+failures,
-    because EXPECTED_CASES counts skipped cases too.
+    fallback counts passes + failures: EXPECTED_CASES is passes + known
+    failures, and the known list is not in the artifact.
     """
     rec = read_run_health(root).get(category)
     if rec is not None:
         state = "complete" if rec.get("healthy") else "truncated"
         return state, int(rec.get("actual", 0)), int(rec.get("expected", 0))
 
-    log = find_file(root, f"category_{category}.log")
-    if log is None:
+    if find_file(root, f"category_{category}.log") is None:
         return "absent", 0, EXPECTED_CASES.get(category, 0)
-    actual = 0
-    for line in read_lines(log):
-        m = re.match(r"Test cases:\s*(\d+)", line)
-        if m:
-            actual = int(m.group(1))
+    actual = sum(len(read_lines(find_file(root, f"{kind}_{category}.log")))
+                 for kind in ("passed", "failures"))
     expected = EXPECTED_CASES.get(category)
     if not expected:
         return "complete", actual, 0
