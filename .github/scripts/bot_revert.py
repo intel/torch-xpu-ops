@@ -75,7 +75,7 @@ def main():
         check=False,
     )
     if revert_result.returncode != 0:
-        # Try without -m 1 (for squash merges which are not merge commits)
+        # Try without -m 1 (for squash or cherry-picked commits, which are not merge commits)
         revert_result = subprocess.run(
             f"git revert --no-edit {merge_sha}",
             shell=True,
