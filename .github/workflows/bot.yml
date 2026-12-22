@@ -586,14 +586,40 @@ jobs:
             const ghstackHead = /^gh\/[^/]+\/\d+\/head$/;
             const isGhstack = ghstackHead.test(pr.data.head.ref);
             core.setOutput('ghstack', String(isGhstack));
-            if (!isGhstack) {
-              core.setOutput('stack', JSON.stringify([prNumber]));
-              return;
-            }
             const fail = async (msg) => {
               await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: msg });
               core.setFailed(msg);
             };
+            if (pr.data.state !== 'open') {
+              return fail(`Can't merge closed PR #${prNumber}`);
+            }
+            if (!isGhstack) {
+              // Like pytorchbot, land only the head the merge command was posted against. It skips
+              // this for ghstack PRs, as pushing gh/* branches already needs write access.
+              let headAtComment = null;
+              let found = false;
+              const timeline = github.paginate.iterator(github.rest.issues.listEventsForTimeline,
+                { owner, repo, issue_number: prNumber, per_page: 100 });
+              for await (const { data } of timeline) {
+                for (const ev of data) {
+                  if (ev.event === 'committed') headAtComment = ev.sha;
+                  else if (ev.event === 'head_ref_force_pushed') headAtComment = ev.commit_id;
+                  else if (ev.event === 'commented' && ev.id === context.payload.comment.id) {
+                    found = true;
+                    break;
+                  }
+                }
+                if (found) break;
+              }
+              if (!found) {
+                return fail('Cannot find the merge command in the PR timeline. Please rerun the merge command.');
+              }
+              if (headAtComment !== pr.data.head.sha) {
+                return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
+              }
+              core.setOutput('stack', JSON.stringify([prNumber]));
+              return;
+            }
             const treeOf = async (branch) =>
               (await github.rest.repos.getBranch({ owner, repo, branch })).data.commit.commit.tree.sha;
             // ghstack lists the stack newest first and marks this PR with `__->__`.
@@ -609,6 +635,10 @@ jobs:
               const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
               // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub.
               // Keep the label regex in sync with MERGED_LABEL_RE in .github/scripts/bot_merge.py.
+              // The GitHub merge button lands a ghstack PR on its gh/<user>/<N>/base, not main.
+              if (p.data.merged && p.data.base.ref !== 'main') {
+                return fail(`#${n} was merged on GitHub into \`${p.data.base.ref}\`, so it is not on main. Remove its \`Pull-Request\` trailer and resubmit the stack with \`ghstack\` to land it in a new PR.`);
+              }
               if (p.data.merged || (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)))) continue;
               if (p.data.state !== 'open') {
                 return fail(`#${n} in this stack is closed without being merged.`);
