@@ -528,6 +528,7 @@ void replication_pad2d_backward_kernel(
 
   int numInputDims = input.dim();
 
+  at::native::padding::check_valid_input(input, padding, /*dim=*/2);
   at::native::padding::pad_backward_shape_check(
       grad_output, input, padding, /*dim=*/2);
 
@@ -555,7 +556,7 @@ void replication_pad2d_backward_kernel(
 
         replication_pad2d_backward_template<scalar_t>(
             grad_input_packed, grad_output_packed, padT, padL);
-     });
+      });
 }
 
 void replication_pad3d_kernel(
