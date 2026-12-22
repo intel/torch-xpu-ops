@@ -393,15 +393,12 @@ void nonzero_template(const Tensor& self_, Tensor& out) {
   }
 }
 
-// nonzero_static keeps the nonzero count on the device so the host never
-// synchronizes: count per segment -> each work-group derives its output offset
-// from the counts and writes its coordinates -> pad [count, size) with
-// fill_value.
+// nonzero_static without host sync: count per segment, write coordinates at
+// offsets derived on device, pad the rest with fill_value.
 
 constexpr int NONZERO_STATIC_SG_SIZE = 32;
-// Elements per work-item per tile, as ITEMS_PER_THREAD of CUDA's flag_kernel.
+// Elements per work-item per tile.
 constexpr int NONZERO_STATIC_ITEMS = 16;
-// Elements of one sub-group per tile.
 constexpr int NONZERO_STATIC_CHUNK =
     NONZERO_STATIC_SG_SIZE * NONZERO_STATIC_ITEMS;
 
@@ -491,10 +488,7 @@ void nonzero_static_count_kernel_impl(
   }
 }
 
-// Same tiles as the count kernel. Per tile, each sub-group owns a contiguous
-// chunk; sub-group counts are exchanged through SLM (double-buffered, one
-// work-group barrier per tile), and coordinates are staged in SLM so the
-// global stores are contiguous.
+// Coordinates are staged in SLM so the global stores are contiguous.
 template <typename T, int V>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
@@ -540,7 +534,6 @@ void nonzero_static_write_kernel_impl(
       out[k] = fill_value;
     }
   }
-  // offset is uniform within the work-group, so the early exits are too.
   if (offset >= size) {
     return;
   }
@@ -681,8 +674,7 @@ void nonzero_static_launch(
   const int64_t seg_size = tiles_per_group * tile_size;
   const int64_t num_groups = at::ceil_div(N, seg_size);
 
-  // Large inputs: split each segment over more count work-groups to keep more
-  // reads in flight, each still covering at least 256K elements.
+  // Split large segments over more count work-groups.
   int64_t split = 1;
   while (split < NONZERO_STATIC_ITEMS && seg_size / (split * 2) >= (1 << 18) &&
          num_groups * split * 2 <= wg_size) {
@@ -712,8 +704,7 @@ void nonzero_static_launch(
           at::detail::IntDivider<uint32_t>(static_cast<uint32_t>(shape[d]));
     }
   }
-  // A large pad region gets its own kernel with a wider grid; a small one is
-  // padded by the write kernel.
+  // Large pad regions get a separate fill kernel.
   const bool fill_in_write = size * num_dim <= (int64_t(1) << 22);
   const int64_t slm_bytes = 2 * (wg_size / SG) * sizeof(int) +
       wg_size * NONZERO_STATIC_ITEMS * sizeof(uint16_t);
@@ -737,7 +728,7 @@ void nonzero_static_launch(
   if (!fill_in_write) {
     const int64_t fill_wg_size =
         at::xpu::getKernelMaxWorkGroupSize<nonzero_static_fill_kernel_impl>();
-    // About 1M work-items in flight saturate store bandwidth.
+    // ~1M work-items in flight.
     const int64_t fill_groups = std::min<int64_t>(
         at::ceil_div(int64_t(1) << 20, fill_wg_size),
         at::ceil_div(at::ceil_div(size * num_dim, int64_t(4)), fill_wg_size));
