@@ -18,10 +18,12 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/native/xpu/sycl/ReduceLayout.h>
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/macros/Macros.h>
+#include <c10/util/Load.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUPair.h>
 #include <functional>
@@ -224,6 +226,602 @@ inline at::detail::Array<arg_t, out_vec_sz> group_y_reduce(
     }
   }
   return value;
+}
+
+template <typename scalar_t>
+inline uint32_t inner_slm_swizzle_index(uint32_t idx, uint32_t mask) {
+  if constexpr (sizeof(scalar_t) == 1) {
+    return idx ^ (((idx >> 7) & mask) << 2);
+  } else if constexpr (sizeof(scalar_t) == 2) {
+    return idx ^ (((idx >> 6) & mask) << 1);
+  } else if constexpr (sizeof(scalar_t) == 4) {
+    return idx ^ ((idx >> 5) & mask);
+  } else if constexpr (sizeof(scalar_t) == 8) {
+    return idx ^ ((idx >> 4) & mask);
+  } else if constexpr (sizeof(scalar_t) == 16) {
+    return idx ^ ((idx >> 3) & mask);
+  } else {
+    return idx;
+  }
+}
+
+inline OffsetCalculator<2, uint32_t> make_batch_offset_calculator(
+    const ReductionProblem& prob,
+    int vec_size = 1) {
+  int64_t sizes[MAX_DIMS];
+  int64_t in_s[MAX_DIMS];
+  int64_t out_s[MAX_DIMS];
+  for (int i = 0; i < prob.num_batch_dims; ++i) {
+    sizes[i] = prob.batch_dims[i].size;
+    in_s[i] = prob.batch_dims[i].in_stride / vec_size;
+    out_s[i] = prob.batch_dims[i].out_stride / vec_size;
+  }
+  const int64_t* strides[] = {in_s, out_s};
+  return OffsetCalculator<2, uint32_t>(prob.num_batch_dims, sizes, strides);
+}
+
+inline OffsetCalculator<1, uint32_t> make_m_out_offset_calculator(
+    const ReductionProblem& prob) {
+  int64_t sizes[MAX_DIMS];
+  int64_t out_s[MAX_DIMS];
+  for (int i = 0; i < prob.m_out_dims_count; ++i) {
+    sizes[i] = prob.m_out_dims[i].size;
+    out_s[i] = prob.m_out_dims[i].out_stride;
+  }
+  const int64_t* strides[] = {out_s};
+  return OffsetCalculator<1, uint32_t>(prob.m_out_dims_count, sizes, strides);
+}
+
+struct InnerSlmReduceLayout {
+  uint32_t num_rows;
+  uint32_t reduction;
+  uint32_t out_stride_m;
+  uint32_t slm_stride_elems;
+  uint32_t slm_swizzle_mask;
+  OffsetCalculator<1, uint32_t> out_offsets;
+};
+
+// Class A (InnerContiguous) SLM row-staging kernel: each subgroup (size 32)
+// stages 32 contiguous rows of length R through bank-conflict-mitigated SLM
+// (Shared Local Memory) so global reads along R and global writes across 32
+// rows are coalesced with only a subgroup barrier.
+template <typename scalar_t, typename out_t, typename acc_t, typename ops_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<kReduceSubGroupSize>))
+void inner_row_slm_reduce_kernel(
+    InnerSlmReduceLayout layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t ops,
+    acc_t ident) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const auto sg = item.get_sub_group();
+  const uint32_t sg_id = sg.get_group_linear_id();
+  const uint32_t lane = sg.get_local_linear_id();
+
+  const uint32_t row_base =
+      item.get_group(0) * kInnerSlmWorkItems + sg_id * kReduceSubGroupSize;
+  if (row_base >= layout.num_rows) {
+    return;
+  }
+  const uint32_t rows_in_sg = layout.num_rows - row_base < kReduceSubGroupSize
+      ? (layout.num_rows - row_base)
+      : kReduceSubGroupSize;
+  const uint32_t R = layout.reduction;
+  const uint32_t total_elems = rows_in_sg * R;
+  const uint32_t mask = layout.slm_swizzle_mask;
+  auto* slm = static_cast<scalar_t*>(syclexp::get_work_group_scratch_memory()) +
+      sg_id * layout.slm_stride_elems;
+
+  const auto* src = input + row_base * R;
+  for (uint32_t i = lane; i < total_elems; i += kReduceSubGroupSize) {
+    slm[inner_slm_swizzle_index<scalar_t>(i, mask)] = c10::load(src + i);
+  }
+  sycl::group_barrier(sg);
+
+  if (lane < rows_in_sg) {
+    const uint32_t base = lane * R;
+    acc_t val = ident;
+    for (uint32_t r = 0; r < R; ++r) {
+      val = ops.reduce(
+          val, slm[inner_slm_swizzle_index<scalar_t>(base + r, mask)], r);
+    }
+    const uint32_t row = row_base + lane;
+    const uint32_t out_off = (layout.out_offsets.dims == 0)
+        ? (row * layout.out_stride_m)
+        : layout.out_offsets.get(row)[0];
+    output[out_off] = ops.project(val);
+  }
+}
+
+struct InnerSgLinearLayout {
+  uint32_t total_rows;
+  uint32_t reduction;
+  uint32_t rows_per_group;
+  uint32_t in_stride_m;
+  uint32_t out_stride_m;
+};
+
+struct InnerSgStridedLayout {
+  uint32_t total_rows;
+  uint32_t reduction;
+  uint32_t rows_per_group;
+  uint32_t in_stride_m;
+  uint32_t out_stride_m;
+  at::detail::IntDivider<uint32_t> m_divider;
+  // Single unified OffsetCalculator: holds batch_dims (in, out) when
+  // has_batch_dims is true, or m_out_dims (out, 0) when false (they are
+  // mutually exclusive in ReductionProblem).
+  OffsetCalculator<2, uint32_t> offsets;
+  bool has_batch_dims;
+};
+
+inline OffsetCalculator<2, uint32_t> make_m_out_offset_calculator_2(
+    const ReductionProblem& prob) {
+  int64_t sizes[MAX_DIMS];
+  int64_t out_s[MAX_DIMS];
+  int64_t zero_s[MAX_DIMS];
+  for (int i = 0; i < prob.m_out_dims_count; ++i) {
+    sizes[i] = prob.m_out_dims[i].size;
+    out_s[i] = prob.m_out_dims[i].out_stride;
+    zero_s[i] = 0;
+  }
+  const int64_t* strides[] = {out_s, zero_s};
+  return OffsetCalculator<2, uint32_t>(prob.m_out_dims_count, sizes, strides);
+}
+
+// Shared implementation for Class A (InnerContiguous) subgroup-per-row kernels:
+// each subgroup (size 32) reduces one row at a time using coalesced 32-element
+// loads and subgroup_tree_reduce with zero SLM.
+template <
+    bool LinearOnly,
+    typename LayoutT,
+    typename scalar_t,
+    typename out_t,
+    typename acc_t,
+    typename ops_t>
+inline void inner_row_sg_reduce_impl(
+    const LayoutT& layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t& ops,
+    acc_t ident) {
+  constexpr uint32_t kSubGroupNum = kInnerSgWorkItems / kReduceSubGroupSize;
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const auto sg = item.get_sub_group();
+  const uint32_t sg_id = sg.get_group_linear_id();
+  const uint32_t lane = sg.get_local_linear_id();
+
+  const uint32_t row_base = item.get_group(0) * layout.rows_per_group;
+  const uint32_t row_end = row_base + layout.rows_per_group < layout.total_rows
+      ? (row_base + layout.rows_per_group)
+      : layout.total_rows;
+
+  auto combine = [&](acc_t a, acc_t b) { return ops.combine(a, b); };
+
+  for (uint32_t row = row_base + sg_id; row < row_end; row += kSubGroupNum) {
+    uint32_t in_base = 0;
+    uint32_t out_off = 0;
+    if constexpr (LinearOnly) {
+      in_base = row * layout.in_stride_m;
+    } else {
+      if (layout.has_batch_dims) {
+        auto dm = layout.m_divider.divmod(row);
+        auto bo = layout.offsets.get(dm.div);
+        in_base = bo[0] + dm.mod * layout.in_stride_m;
+        out_off = bo[1] + dm.mod * layout.out_stride_m;
+      } else {
+        in_base = row * layout.in_stride_m;
+      }
+    }
+
+    acc_t val = ident;
+    if (lane < layout.reduction) {
+      const auto* src = input + in_base;
+      val = ops.reduce(ident, c10::load(src + lane), lane);
+      for (uint32_t r = lane + kReduceSubGroupSize; r < layout.reduction;
+           r += kReduceSubGroupSize) {
+        val = ops.reduce(val, c10::load(src + r), r);
+      }
+    }
+    at::detail::Array<acc_t, 1> val_arr{val};
+    subgroup_tree_reduce<acc_t, decltype(combine), native_sycl_op_t<ops_t>, 1>(
+        sg, val_arr, combine);
+    if (lane == 0) {
+      if constexpr (LinearOnly) {
+        out_off = row * layout.out_stride_m;
+      } else if (!layout.has_batch_dims) {
+        out_off = layout.offsets.get(row)[0];
+      }
+      output[out_off] = ops.project(val_arr[0]);
+    }
+  }
+}
+
+// Fast linear-only Class A subgroup-per-row kernel (20-byte layout, zero
+// OffsetCalculator/IntDivider overhead for dense, sliced, and
+// broadcast-parallel inner reductions).
+template <typename scalar_t, typename out_t, typename acc_t, typename ops_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<kReduceSubGroupSize>))
+void inner_row_sg_linear_reduce_kernel(
+    InnerSgLinearLayout layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t ops,
+    acc_t ident) {
+  inner_row_sg_reduce_impl<true>(layout, input, output, ops, ident);
+}
+
+// General Class A subgroup-per-row kernel for batched or permuted-output inner
+// layouts using a single unified OffsetCalculator.
+template <typename scalar_t, typename out_t, typename acc_t, typename ops_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<kReduceSubGroupSize>))
+void inner_row_sg_strided_reduce_kernel(
+    InnerSgStridedLayout layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t ops,
+    acc_t ident) {
+  inner_row_sg_reduce_impl<false>(layout, input, output, ops, ident);
+}
+
+struct OuterAlignedReduceLayout {
+  uint32_t total_vecs;
+  uint32_t M;
+  uint32_t reduction;
+  uint32_t in_stride_r_vec;
+  uint32_t in_stride_m_vec;
+  uint32_t out_stride_m_vec;
+  at::detail::IntDivider<uint32_t> k_vec_divider;
+  at::detail::IntDivider<uint32_t> m_divider;
+  OffsetCalculator<2, uint32_t> batch_offsets_vec;
+};
+
+// Class B (OuterAligned) direct register-accumulation kernel: each work-item
+// reduces VecSize contiguous outputs along K with coalesced/vectorized loads
+// and stores, zero SLM, zero barriers, and one accumulator per output.
+template <
+    int VecSize,
+    typename scalar_t,
+    typename out_t,
+    typename acc_t,
+    typename ops_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<kReduceSubGroupSize>))
+void outer_aligned_reduce_kernel(
+    OuterAlignedReduceLayout layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t ops,
+    acc_t ident) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t idx = item.get_global_linear_id();
+  if (idx >= layout.total_vecs) {
+    return;
+  }
+
+  uint32_t in_base_vec = idx;
+  uint32_t out_off_vec = idx;
+  if (layout.M > 1 || layout.batch_offsets_vec.dims > 0) {
+    auto dmk = layout.k_vec_divider.divmod(idx);
+    const uint32_t k_vec = dmk.mod;
+    const uint32_t bm = dmk.div;
+    if (layout.batch_offsets_vec.dims == 0) {
+      in_base_vec = bm * layout.in_stride_m_vec + k_vec;
+      out_off_vec = bm * layout.out_stride_m_vec + k_vec;
+    } else {
+      auto dmb = layout.m_divider.divmod(bm);
+      auto bo = layout.batch_offsets_vec.get(dmb.div);
+      in_base_vec = bo[0] + dmb.mod * layout.in_stride_m_vec + k_vec;
+      out_off_vec = bo[1] + dmb.mod * layout.out_stride_m_vec + k_vec;
+    }
+  }
+
+  if constexpr (VecSize == 1) {
+    const scalar_t* src = input + in_base_vec;
+    acc_t acc = ident;
+    for (uint32_t r = 0; r < layout.reduction; ++r) {
+      acc = ops.reduce(acc, c10::load(src), r);
+      src += layout.in_stride_r_vec;
+    }
+    output[out_off_vec] = ops.project(acc);
+  } else {
+    using out_vec_t = at::native::memory::aligned_vector<out_t, VecSize>;
+    acc_t acc[VecSize];
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      acc[i] = ident;
+    }
+    uint32_t off = in_base_vec;
+    for (uint32_t r = 0; r < layout.reduction; ++r) {
+      const auto v = at::native::memory::load_vector<VecSize>(input, off);
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        acc[i] = ops.reduce(acc[i], v[i], r);
+      }
+      off += layout.in_stride_r_vec;
+    }
+    out_vec_t out_v;
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      out_v[i] = ops.project(acc[i]);
+    }
+    reinterpret_cast<out_vec_t*>(output)[out_off_vec] = out_v;
+  }
+}
+
+struct TransposeReduceLayout {
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t reduction;
+  uint32_t in_row_stride;
+  uint32_t in_reduce_stride;
+  uint32_t out_col_stride;
+  uint32_t in_batch_stride;
+  uint32_t out_batch_stride;
+  bool linear_batch;
+  OffsetCalculator<2, uint32_t> batch_offsets;
+};
+
+// Class C (OuterTransposed) SLM tiled transpose kernel: each work-group (4 or 8
+// subgroups of size 32, selected in configure_kernel) reduces a 32x32 tile
+// coalesced along input axis K into padded SLM (Shared Local Memory, pitch 33),
+// synchronizes, and writes back coalesced along output axis M. Native 3D
+// dispatch maps (batch, row_tile, col_tile) directly to work-group axes with
+// linear 0/1-dim batch offsets (zero IntDivider overhead).
+template <typename scalar_t, typename out_t, typename acc_t, typename ops_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<3>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<kReduceSubGroupSize>))
+void outer_transposed_slm_reduce_kernel(
+    TransposeReduceLayout layout,
+    const scalar_t* input,
+    out_t* output,
+    const ops_t ops,
+    acc_t ident) {
+  const auto item = syclext::this_work_item::get_nd_item<3>();
+  auto* tile = static_cast<acc_t*>(syclexp::get_work_group_scratch_memory());
+  const auto sg = item.get_sub_group();
+  const uint32_t num_subgroups = sg.get_group_linear_range();
+  const uint32_t local_row = sg.get_group_linear_id();
+  const uint32_t local_col = sg.get_local_linear_id();
+
+  const uint32_t batch_id = item.get_group(0);
+  const uint32_t row_tile = item.get_group(1);
+  const uint32_t col_tile = item.get_group(2);
+  uint32_t batch_in = 0;
+  uint32_t batch_out = 0;
+  if (layout.linear_batch) {
+    batch_in = batch_id * layout.in_batch_stride;
+    batch_out = batch_id * layout.out_batch_stride;
+  } else {
+    auto bo = layout.batch_offsets.get(batch_id);
+    batch_in = bo[0];
+    batch_out = bo[1];
+  }
+
+  const uint32_t row_base = row_tile * kTransposeTileM;
+  const uint32_t col_base = col_tile * kTransposeTileK;
+
+  // Stage 1: coalesced loads along K, serial reduction along R, store to SLM.
+  const uint32_t col = col_base + local_col;
+  if (col < layout.cols) {
+    const uint32_t row_end = row_base + kTransposeTileM < layout.rows
+        ? (row_base + kTransposeTileM)
+        : layout.rows;
+    for (uint32_t global_row = row_base + local_row; global_row < row_end;
+         global_row += num_subgroups) {
+      const auto* src =
+          input + batch_in + global_row * layout.in_row_stride + col;
+      acc_t val = ident;
+      for (uint32_t r = 0; r < layout.reduction; ++r) {
+        val = ops.reduce(val, c10::load(src + r * layout.in_reduce_stride), r);
+      }
+      tile[(global_row - row_base) * kTransposeSlmPitch + local_col] = val;
+    }
+  }
+  sycl::group_barrier(item.get_group());
+
+  // Stage 2: swap local axes so adjacent lanes write contiguous output along M.
+  if (row_base + local_col < layout.rows) {
+    auto* dst = output + batch_out + row_base + local_col;
+    const uint32_t col_end = col_base + kTransposeTileK < layout.cols
+        ? (col_base + kTransposeTileK)
+        : layout.cols;
+    for (uint32_t global_col = col_base + local_row; global_col < col_end;
+         global_col += num_subgroups) {
+      dst[global_col * layout.out_col_stride] = ops.project(
+          tile[local_col * kTransposeSlmPitch + (global_col - col_base)]);
+    }
+  }
+}
+
+template <typename scalar_t, typename out_t, typename acc_t, typename ops_t>
+inline void launch_specialized_reduction(
+    const at::TensorIterator& iter,
+    const ReductionProblem& prob,
+    ReductionSchedule schedule,
+    const ReductionKernelConfig& cfg,
+    const ops_t& ops,
+    acc_t ident) {
+  const auto* in_ptr = static_cast<const scalar_t*>(iter.data_ptr(1));
+  auto* out_ptr = static_cast<out_t*>(iter.data_ptr(0));
+  const size_t global_items =
+      static_cast<size_t>(cfg.num_groups) * static_cast<size_t>(cfg.wg_size);
+  const size_t local_items = static_cast<size_t>(cfg.wg_size);
+
+  switch (schedule) {
+    case ReductionSchedule::InnerRowSLM: {
+      const InnerSlmReduceLayout layout{
+          static_cast<uint32_t>(prob.M),
+          static_cast<uint32_t>(prob.R),
+          static_cast<uint32_t>(prob.output_stride_m),
+          cfg.slm_stride_elems,
+          cfg.slm_swizzle_mask,
+          make_m_out_offset_calculator(prob)};
+      sycl_kernel_submit<
+          inner_row_slm_reduce_kernel<scalar_t, out_t, acc_t, ops_t>>(
+          sycl::range<1>{global_items},
+          sycl::range<1>{local_items},
+          getCurrentXPUStream(),
+          cfg.slm_bytes,
+          layout,
+          in_ptr,
+          out_ptr,
+          ops,
+          ident);
+      return;
+    }
+
+    case ReductionSchedule::InnerRowSubgroup: {
+      const bool linear_only =
+          (prob.num_batch_dims == 0 && prob.m_out_dims_count == 0);
+      if (linear_only) {
+        const InnerSgLinearLayout layout{
+            static_cast<uint32_t>(prob.num_outputs),
+            static_cast<uint32_t>(prob.R),
+            cfg.rows_per_group,
+            static_cast<uint32_t>(prob.input_stride_m),
+            static_cast<uint32_t>(prob.output_stride_m)};
+        sycl_kernel_submit<
+            inner_row_sg_linear_reduce_kernel<scalar_t, out_t, acc_t, ops_t>>(
+            sycl::range<1>{global_items},
+            sycl::range<1>{local_items},
+            getCurrentXPUStream(),
+            0,
+            layout,
+            in_ptr,
+            out_ptr,
+            ops,
+            ident);
+      } else {
+        const bool has_batch = (prob.num_batch_dims > 0);
+        const InnerSgStridedLayout layout{
+            static_cast<uint32_t>(prob.num_outputs),
+            static_cast<uint32_t>(prob.R),
+            cfg.rows_per_group,
+            static_cast<uint32_t>(prob.input_stride_m),
+            static_cast<uint32_t>(prob.output_stride_m),
+            at::detail::IntDivider<uint32_t>(
+                std::max<uint32_t>(1u, static_cast<uint32_t>(prob.M))),
+            has_batch ? make_batch_offset_calculator(prob, 1)
+                      : make_m_out_offset_calculator_2(prob),
+            has_batch};
+        sycl_kernel_submit<
+            inner_row_sg_strided_reduce_kernel<scalar_t, out_t, acc_t, ops_t>>(
+            sycl::range<1>{global_items},
+            sycl::range<1>{local_items},
+            getCurrentXPUStream(),
+            0,
+            layout,
+            in_ptr,
+            out_ptr,
+            ops,
+            ident);
+      }
+      return;
+    }
+
+    case ReductionSchedule::OuterAlignedV1: {
+      const uint32_t k_vecs = static_cast<uint32_t>(prob.K);
+      const OuterAlignedReduceLayout layout{
+          static_cast<uint32_t>(prob.num_outputs),
+          static_cast<uint32_t>(prob.M),
+          static_cast<uint32_t>(prob.R),
+          static_cast<uint32_t>(prob.input_stride_r),
+          static_cast<uint32_t>(prob.input_stride_m),
+          static_cast<uint32_t>(prob.output_stride_m),
+          at::detail::IntDivider<uint32_t>(std::max<uint32_t>(1u, k_vecs)),
+          at::detail::IntDivider<uint32_t>(
+              std::max<uint32_t>(1u, static_cast<uint32_t>(prob.M))),
+          make_batch_offset_calculator(prob, 1)};
+      sycl_kernel_submit<
+          outer_aligned_reduce_kernel<1, scalar_t, out_t, acc_t, ops_t>>(
+          sycl::range<1>{global_items},
+          sycl::range<1>{local_items},
+          getCurrentXPUStream(),
+          0,
+          layout,
+          in_ptr,
+          out_ptr,
+          ops,
+          ident);
+      return;
+    }
+
+    case ReductionSchedule::OuterAlignedV4: {
+      const uint32_t k_vecs = static_cast<uint32_t>(prob.K / 4);
+      const OuterAlignedReduceLayout layout{
+          static_cast<uint32_t>(prob.num_outputs / 4),
+          static_cast<uint32_t>(prob.M),
+          static_cast<uint32_t>(prob.R),
+          static_cast<uint32_t>(prob.input_stride_r / 4),
+          static_cast<uint32_t>(prob.input_stride_m / 4),
+          static_cast<uint32_t>(prob.output_stride_m / 4),
+          at::detail::IntDivider<uint32_t>(std::max<uint32_t>(1u, k_vecs)),
+          at::detail::IntDivider<uint32_t>(
+              std::max<uint32_t>(1u, static_cast<uint32_t>(prob.M))),
+          make_batch_offset_calculator(prob, 4)};
+      sycl_kernel_submit<
+          outer_aligned_reduce_kernel<4, scalar_t, out_t, acc_t, ops_t>>(
+          sycl::range<1>{global_items},
+          sycl::range<1>{local_items},
+          getCurrentXPUStream(),
+          0,
+          layout,
+          in_ptr,
+          out_ptr,
+          ops,
+          ident);
+      return;
+    }
+
+    case ReductionSchedule::OuterTransposedSLM: {
+      const bool linear_batch = (prob.num_batch_dims <= 1);
+      const uint32_t in_bs = (prob.num_batch_dims == 1)
+          ? static_cast<uint32_t>(prob.batch_dims[0].in_stride)
+          : 0u;
+      const uint32_t out_bs = (prob.num_batch_dims == 1)
+          ? static_cast<uint32_t>(prob.batch_dims[0].out_stride)
+          : 0u;
+      const TransposeReduceLayout layout{
+          static_cast<uint32_t>(prob.M),
+          static_cast<uint32_t>(prob.K),
+          static_cast<uint32_t>(prob.R),
+          static_cast<uint32_t>(prob.input_stride_m),
+          static_cast<uint32_t>(prob.input_stride_r),
+          static_cast<uint32_t>(prob.output_stride_k),
+          in_bs,
+          out_bs,
+          linear_batch,
+          linear_batch ? OffsetCalculator<2, uint32_t>(0, nullptr, nullptr)
+                       : make_batch_offset_calculator(prob, 1)};
+      sycl_kernel_submit<
+          outer_transposed_slm_reduce_kernel<scalar_t, out_t, acc_t, ops_t>>(
+          sycl::range<3>{
+              static_cast<size_t>(prob.num_batches),
+              static_cast<size_t>(cfg.row_tiles),
+              static_cast<size_t>(cfg.col_tiles) * local_items},
+          sycl::range<3>{1, 1, local_items},
+          getCurrentXPUStream(),
+          cfg.slm_bytes,
+          layout,
+          in_ptr,
+          out_ptr,
+          ops,
+          ident);
+      return;
+    }
+
+    case ReductionSchedule::Generic:
+      return;
+  }
 }
 
 } // namespace detail
@@ -1335,6 +1933,28 @@ inline void gpu_reduce_kernel(
           sub_iter, ops, ident, acc_buf_ptr, sub_iter_base_idx);
     }
     return;
+  }
+
+  static constexpr bool can_assign_project = std::is_assignable_v<
+      out_scalar_t&,
+      decltype(ops.project(std::declval<arg_t>()))>;
+  if constexpr (can_assign_project) {
+    const auto problem = detail::analyze_reduction(
+        iter,
+        sizeof(scalar_t),
+        sizeof(out_scalar_t),
+        sizeof(arg_t),
+        can_assign_project,
+        single_accumulator<ops_t>::value);
+    const auto device = detail::query_reduction_device_info();
+    const auto schedule = detail::select_schedule(problem, device);
+    if (schedule != detail::ReductionSchedule::Generic) {
+      const auto kernel_cfg =
+          detail::configure_kernel(problem, schedule, device);
+      detail::launch_specialized_reduction<scalar_t, out_scalar_t, arg_t>(
+          iter, problem, schedule, kernel_cfg, ops, static_cast<arg_t>(ident));
+      return;
+    }
   }
 
   char* in_data = (char*)iter.data_ptr(iter.ntensors() - 1);
