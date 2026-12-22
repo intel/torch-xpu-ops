@@ -148,5 +148,78 @@ instantiate_device_type_tests(
 )
 
 
+class TestShortInnerReduce(TestCase):
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_permuted_short_inner_sum_and_ops(self, device, dtype):
+        # Permuted 5D [N, A, R, B, C] with physical layout [N, B, A, C, R]
+        # (e.g. RelPosAttn / HaloAttn backward) with >= 128 work-groups.
+        shapes = [
+            (64, 8, 8, 8, 8),
+            (128, 4, 12, 4, 12),
+            (32, 16, 16, 16, 16),
+            (16, 16, 32, 16, 16),
+        ]
+        for n, a, r, b, c in shapes:
+            storage = torch.randn(n, b, a, c, r, device=device, dtype=dtype)
+            x = storage.permute(0, 2, 4, 1, 3)
+            self.assertEqual(x.stride(2), 1)
+            for op in ("sum", "mean", "amax", "amin", "argmax", "argmin"):
+                actual = getattr(x, op)(dim=2, keepdim=True)
+                expected = getattr(x.cpu(), op)(dim=2, keepdim=True)
+                self.assertEqual(actual.cpu(), expected)
+
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_contiguous_short_inner_sum(self, device, dtype):
+        # Dense [M, K] short-inner reductions covering all butterfly widths
+        # W in {2, 4, 8, 16, 32} and boundaries R in {2, 17, 32, 33, 256}.
+        for m, k in (
+            (16384, 2),
+            (16384, 7),
+            (16384, 12),
+            (8192, 17),
+            (8192, 32),
+            (8192, 33),
+            (8192, 49),
+            (8192, 128),
+            (8192, 196),
+            (8192, 256),
+        ):
+            x = torch.randn(m, k, device=device, dtype=dtype)
+            self.assertEqual(x.sum(dim=-1).cpu(), x.cpu().sum(dim=-1))
+            self.assertEqual(x.argmax(dim=-1).cpu(), x.cpu().argmax(dim=-1))
+            self.assertEqual(x.argmin(dim=-1).cpu(), x.cpu().argmin(dim=-1))
+
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_short_inner_ties_nan_and_strided_out(self, device, dtype):
+        # Exercise non-zero ties, NaN, -inf, tail rows, and non-contiguous out=
+        # on both XOR butterfly (R=12, W=16) and full-subgroup (R=49, W=32).
+        for rows, r in ((16389, 12), (8195, 49)):
+            x = torch.arange(r, device=device, dtype=dtype).unsqueeze(0).repeat(rows, 1)
+            x[:, 5] = float(r - 1)  # tie with last index at non-zero index 5
+            x[1, 7] = float("nan")
+            x[2, :] = float("-inf")
+            self.assertEqual(x.argmax(dim=-1).cpu(), x.cpu().argmax(dim=-1))
+            self.assertEqual(x.argmin(dim=-1).cpu(), x.cpu().argmin(dim=-1))
+
+            out_buf = torch.empty((rows, 2), device=device, dtype=dtype)[:, 0]
+            torch.sum(x, dim=-1, out=out_buf)
+            self.assertEqual(out_buf.cpu(), x.cpu().sum(dim=-1))
+
+    def test_short_inner_tree_reduction_accuracy(self, device):
+        # Pairwise tree reduction on SLM path (R=32, 16384 rows -> 128 WGs):
+        # 2^24 + 31 * 1.0 in float32 loses all 31 ones under serial summation
+        # (giving 2^24), whereas pairwise tree reduction preserves 30 of them.
+        x = torch.ones((16384, 32), device=device, dtype=torch.float32)
+        x[:, 0] = float(2**24)
+        actual = x.sum(dim=-1).cpu()
+        expected = torch.full((16384,), float(2**24 + 30), dtype=torch.float32)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+
+instantiate_device_type_tests(
+    TestShortInnerReduce, globals(), only_for="xpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
     run_tests()
