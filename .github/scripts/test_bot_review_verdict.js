@@ -84,7 +84,7 @@ test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentio
   assert.equal(out.findings[0].severity, 'blocking');
   assert.equal(out.findings[0].line, 11);
   assert.deepEqual(out.findings.slice(1, 3), [
-    { unanchored: true, severity: 'blocking', message: 'Invalid line.' },
+    { unanchored: true, path: 'a.cpp', severity: 'blocking', message: 'Invalid line.' },
     { unanchored: true, severity: 'blocking', message: 'Missing file.' },
   ]);
   assert.equal(out.findings[4].path, 'old.cpp');
@@ -103,9 +103,22 @@ test('sanitizeVerdict blockers retain severity, even with missing or malformed c
     const item = { ...anchor, severity: 'blocking', message: 'Fix @bob #99.' };
     const out = sanitizeVerdict({ ...ready, findings: [item] }, files, 'success', approve);
     assert.equal(out.verdict, 'changes_requested');
-    assert.deepEqual(out.findings, [{ unanchored: true, severity: 'blocking', message: 'Fix @ bob # 99.' }]);
+    const location = anchor.path === 'a.cpp' ? { path: 'a.cpp' } : {};
+    assert.deepEqual(out.findings, [{ ...location, unanchored: true, severity: 'blocking', message: 'Fix @ bob # 99.' }]);
   }
   assert.equal(sanitizeVerdict({ ...ready, findings: [finding] }, files, 'success', approve).verdict, 'changes_requested');
+});
+
+test('unanchored blockers keep distinct locations without opening inline threads', () => {
+  const patches = [{ filename: 'a.cpp' }, { filename: 'b.cpp' }];
+  const findings = [finding, { ...finding, path: 'b.cpp' }, { ...finding, line: 12 }, finding];
+  const out = sanitizeVerdict({ verdict: 'changes_requested', summary, findings }, patches, 'success', requestChanges);
+  assert.deepEqual(out.findings.map(f => f.path), ['a.cpp', 'b.cpp', 'a.cpp']);
+  assert.ok(out.findings.every(f => f.unanchored && f.severity === 'blocking' && !('line' in f)));
+  assert.deepEqual(inlineComments(out.findings), []);
+  const body = composeReviewBody({ ...out, sha, inline: true });
+  assert.ok(body.includes('`a.cpp`') && body.includes('`b.cpp`'));
+  assert.ok(!body.includes('#L'));
 });
 
 test('sanitizeVerdict rejects invalid schema and requests without actionable blocking findings', () => {

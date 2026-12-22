@@ -152,7 +152,7 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
 
   const diffByPath = new Map();
   for (const file of files || []) {
-    if (!file?.filename || !file.patch) continue;
+    if (!file?.filename) continue;
     const removed = file.status === 'removed';
     const parsed = changedLines(file.patch);
     diffByPath.set(file.filename, { removed, lines: removed ? parsed.LEFT : parsed.RIGHT });
@@ -172,13 +172,15 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
       if (severity !== 'blocking' || previous.get(previous_thread_id)?.resolution !== 'still_present') return invalid();
       entry.previous_thread_id = previous_thread_id;
     }
-    const diff = typeof path === 'string' && path.length <= MAX_PATH && diffByPath.get(path);
-    const valid = diff && Number.isSafeInteger(line) && line > 0 && diff.lines.has(line);
-    const key = JSON.stringify([valid ? path : null, valid ? line : null, message, previous_thread_id]);
+    const filePath = typeof path === 'string' && path.length <= MAX_PATH ? path : null;
+    const lineNumber = Number.isSafeInteger(line) && line > 0 ? line : null;
+    // Distinct locations can have identical messages even when the patch is unavailable.
+    const key = JSON.stringify([filePath, lineNumber, message, previous_thread_id]);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (valid) {
-      entry.path = path;
+    const diff = diffByPath.get(filePath);
+    if (diff) entry.path = path;
+    if (diff?.lines.has(lineNumber)) {
       entry.line = line;
       if (diff.removed) entry.removed = true;
       if (++anchored > MAX_FINDINGS) entry.body_only = true;
@@ -278,6 +280,7 @@ function findingBlocks(owner, repo, sha, prNumber, findings, mark = '') {
     let msgLines = contained(f.message);
     if (mark) msgLines = marked(mark, msgLines);
     if (!f.unanchored) lines.push(permalink(owner, repo, sha, { ...f, prNumber }), '');
+    else if (f.path) lines.push('`' + f.path.replace(/[`\x00-\x1f\x7f]/g, encodeURIComponent) + '`', '');
     lines.push(...msgLines, '');
     if (f.discussion) lines.push(`Previous discussion: ${f.discussion}`, '');
   }
