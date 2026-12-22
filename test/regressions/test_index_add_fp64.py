@@ -67,15 +67,26 @@ class TestIndexAddFp64(TestCase):
     @parametrize("dtype", [torch.bfloat16, torch.float16, torch.int32])
     @parametrize("reduce", ["prod", "amax", "amin"])
     @parametrize("include_self", [True, False])
+    @parametrize("scattered", [False, True])
     def test_index_reduce_large_output_cas_local_atomics(
-        self, device, dtype, reduce, include_self
+        self, device, dtype, reduce, include_self, scattered
     ):
-        source_shape = (64, 1024)
-        output_shape = (8, 1024)
-        src_cpu = (torch.arange(64 * 1024).remainder_(3).add_(1).to(dtype)).reshape(
-            source_shape
-        )
-        index_cpu = torch.arange(64).remainder_(7)
+        if scattered:
+            generator = torch.Generator(device="cpu").manual_seed(0)
+            output_shape = (8192,)
+            src_cpu = torch.randint(
+                1, 3, (65536,), generator=generator, device="cpu"
+            ).to(dtype)
+            index_cpu = torch.randint(
+                0, 8192, (65536,), generator=generator, device="cpu"
+            )
+        else:
+            source_shape = (64, 1024)
+            output_shape = (8, 1024)
+            src_cpu = (torch.arange(64 * 1024).remainder_(3).add_(1).to(dtype)).reshape(
+                source_shape
+            )
+            index_cpu = torch.arange(64).remainder_(7)
         src = src_cpu.to(device)
         index = index_cpu.to(device)
         out = torch.full(output_shape, 2, dtype=dtype, device=device)
