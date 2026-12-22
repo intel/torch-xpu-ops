@@ -453,7 +453,7 @@ jobs:
             | Command | Description |
             |---------|-------------|
             | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass) |
-            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
+            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check but not the mergeability check) |
             | \`@torchxpubot revert -m "reason"\` | Revert this PR on its base branch, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push |
@@ -515,6 +515,7 @@ jobs:
       && needs.parse-command.outputs.authorized == 'true'
     permissions:
       checks: read
+      contents: read
       issues: read
       pull-requests: read
       statuses: read
@@ -630,6 +631,37 @@ jobs:
               });
               core.setFailed('PR has merge conflicts.');
             }
+
+      # Runs even with `-f`: rechecks against the current base, not the last CI run.
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check Mergeability
+        id: mergeability
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ needs.parse-command.outputs.pr_number }}
+        run: |
+          set -o pipefail
+          git config --global user.email "torchxpubot@users.noreply.github.com"
+          git config --global user.name "torchxpubot"
+          python3 .github/scripts/check_mergeability.py --pr-number "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" 2>&1 \
+            | tee "${RUNNER_TEMP}/mergeability.log"
+
+      - name: Report Mergeability Failure
+        if: failure() && steps.mergeability.outcome == 'failure'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const log = require('fs').readFileSync(`${process.env.RUNNER_TEMP}/mergeability.log`, 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: ${{ needs.parse-command.outputs.pr_number }},
+              body: `Mergeability check failed, so this PR cannot be merged, even with \`-f\`.\n\n\`\`\`\n${log.replace(/^::error::/m, '').trim()}\n\`\`\``
+            });
 
       - name: Merge PR
         if: success()
