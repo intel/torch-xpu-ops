@@ -20,13 +20,19 @@ const trigger = step(gate, '\n  trigger:');
 const demote = step(gate, '\n  demote:');
 const swap = step(gate, '\n  opt-out:');
 const parse = step(bot, '- name: Parse Command');
-const pr = { number: 42, state: 'open', draft: false, author_association: 'MEMBER', labels: [] };
+const pr = { number: 42, state: 'open', draft: false, user: { login: 'dev' }, author_association: 'CONTRIBUTOR', labels: [] };
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const context = { repo, payload: { pull_request: pr, repository: { default_branch: 'main' } } };
-function client(data) {
+function client(data, role = 'write') {
   const writes = [];
   return { writes, rest: {
     pulls: { get: async () => ({ data }) },
+    repos: {
+      getCollaboratorPermissionLevel: async () => {
+        if (role instanceof Error) throw role;
+        return { data: { role_name: role } };
+      },
+    },
     issues: {
       addLabels: async ({ labels }) => writes.push(['add', labels]),
       removeLabel: async ({ name }) => writes.push(['remove', name]),
@@ -45,6 +51,7 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   }
   const auto = gate.split('\n  auto-enter:')[1].split('\n    concurrency:')[0];
   assert.ok(auto.includes(`contains(fromJSON('["opened", "ready_for_review"]'), github.event.action)`));
+  assert.ok(!auto.includes('author_association'), 'auto-enter if must not rely on webhook author_association');
   assert.match(bot, /\n  workflow_dispatch:\s+inputs:\s+pr_number:/);
   const parseIf = bot.split('\n  parse-command:')[1].split('\n    permissions:')[0];
   assert.ok(parseIf.includes(`(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))`));
@@ -76,13 +83,14 @@ test('ready for review blocks all automatic triggers in the event snapshot', () 
 });
 
 test('eligible PR enters once and dispatches review without a comment', async () => {
-  for (const author_association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
-    const github = client({ ...pr, author_association });
-    await enter(context, github);
-    assert.deepEqual(github.writes, [['add', ['in progress']]]);
+  for (const role of ['triage', 'write', 'maintain', 'admin']) {
+    // Private org members get CONTRIBUTOR/NONE in webhook author_association.
+    const github = client({ ...pr, author_association: 'CONTRIBUTOR' }, role);
+    await enter(context, github, { warning() {} });
+    assert.deepEqual(github.writes, [['add', ['in progress']]], role);
   }
   const active = client({ ...pr, labels: [progress] });
-  await enter(context, active);
+  await enter(context, active, { warning() {} });
   await trigger(context, active);
   const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } };
   assert.deepEqual(active.writes, [['dispatch', request]]);
@@ -95,11 +103,14 @@ test('eligible PR enters once and dispatches review without a comment', async ()
   assert.equal(outputs.pr_number, '42');
 });
 
-test('external, draft, closed and already labeled PRs do not auto-enter', async () => {
-  for (const change of [{ author_association: 'CONTRIBUTOR' }, { draft: true }, { state: 'closed' },
-    { labels: [optOut] }, { labels: [ready] }]) {
-    const github = client({ ...pr, ...change });
-    await enter(context, github);
+test('external, lookup-error, draft, closed and already labeled PRs do not auto-enter', async () => {
+  for (const [change, role] of [
+    [{}, 'read'], [{}, ''], [{}, new Error('404')],
+    [{ draft: true }, 'write'], [{ state: 'closed' }, 'write'],
+    [{ labels: [optOut] }, 'write'], [{ labels: [ready] }, 'write'],
+  ]) {
+    const github = client({ ...pr, ...change }, role);
+    await enter(context, github, { warning() {} });
     assert.deepEqual(github.writes, []);
   }
 });
