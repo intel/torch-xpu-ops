@@ -338,6 +338,33 @@ test('skip cleanup when discussion state cannot be verified or replacement fails
   );
 });
 
+test('severity changes replace the inline thread instead of reusing a mismatched prefix', async () => {
+  const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: reviewBody };
+  const blockingThread = makeThread({ id: 'T_BLK', rootId: 501, body: '**Blocking:** Use int64.' });
+  const downgraded = { ...finding, severity: 'non-blocking' };
+  const { calls: downCalls } = await publish([downgraded], {
+    result: cleanMarkdown, reviews: [oldBot], threads: [blockingThread],
+    restComments: [{ id: 501, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } }],
+  });
+  const downReview = downCalls.find(c => c.event === 'COMMENT');
+  assert.equal(downReview.comments.length, 1);
+  assert.match(downReview.comments[0].body, /^\*\*Non-blocking:\*\* Use int64\./);
+  assert.deepEqual(downCalls.filter(c => c.op === 'deleteComment').map(c => c.comment_id), [501]);
+
+  const nonBlockingThread = makeThread({ id: 'T_NB', rootId: 502, body: '**Non-blocking:** Use int64.', commentCount: 2 });
+  const { calls: upCalls } = await publish([finding], {
+    reviews: [oldBot], threads: [nonBlockingThread],
+    restComments: [
+      { id: 502, user: { login: 'torchxpubot' }, reactions: { total_count: 0 } },
+      { id: 503, in_reply_to_id: 502, user: { login: 'author' }, reactions: { total_count: 0 } },
+    ],
+  });
+  const upReview = upCalls.find(c => c.event === 'REQUEST_CHANGES');
+  assert.equal(upReview.comments.length, 1);
+  assert.match(upReview.comments[0].body, /^\*\*Blocking:\*\* Use int64\./);
+  assert.deepEqual(upCalls.filter(c => c.op === 'resolve').map(c => c.id), ['T_NB']);
+});
+
 test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publish', async () => {
   const oldBot = { id: 1, user: { login: 'torchxpubot' }, state: 'COMMENTED', body: reviewBody };
   const oldThread = makeThread({ id: 'T_OLD', rootId: 401, reviewId: 1 });

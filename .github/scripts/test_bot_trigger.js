@@ -241,10 +241,13 @@ test('demotion ignores torchxpubot, retries transient errors, notifies on failed
 });
 
 test('manual review rejects when a review for the PR is already queued or running', async () => {
-  const runParse = async ({ body = '@torchxpubot review', assoc = 'MEMBER', runId = 200, runs = [], jobsByRun = {} }) => {
+  const runParse = async ({
+    body = '@torchxpubot review', assoc = 'MEMBER', commenter = 'dev', author = 'dev',
+    prState = { labels: [progress] }, runId = 200, runs = [], jobsByRun = {},
+  } = {}) => {
     const outputs = {};
     const github = { rest: {
-      pulls: { get: async () => ({ data: { ...pr, labels: [progress] } }) },
+      pulls: { get: async () => ({ data: { ...pr, user: { login: author }, ...prState } }) },
       actions: {
         listWorkflowRuns: async ({ status }) => ({ data: { workflow_runs: runs.filter(r => r.status === status) } }),
         listJobsForWorkflowRun: async ({ run_id }) => ({ data: { jobs: jobsByRun[run_id] || [] } }),
@@ -253,8 +256,8 @@ test('manual review rejects when a review for the PR is already queued or runnin
     await parse({
       repo, runId, eventName: 'issue_comment',
       payload: {
-        comment: { body, user: { login: 'dev' }, author_association: assoc },
-        issue: { number: 42, state: 'open', pull_request: {}, labels: [progress], user: { login: 'dev' } },
+        comment: { body, user: { login: commenter }, author_association: assoc },
+        issue: { number: 42, state: 'open', pull_request: {}, labels: prState.labels || [], user: { login: author } },
       },
     }, github, { setOutput: (k, v) => { outputs[k] = v; } });
     return outputs;
@@ -284,15 +287,42 @@ test('manual review rejects when a review for the PR is already queued or runnin
   });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'true');
+  assert.equal(out.author_rerun, 'false');
 
   // `--skip` and unauthorized comments are not turned into already-in-progress rejections.
   out = await runParse({ body: '@torchxpubot review --skip', runs: [queued] });
   assert.equal(out.command, 'review');
   assert.equal(out.skip_review, 'true');
 
-  out = await runParse({ assoc: 'CONTRIBUTOR', runs: [queued] });
+  out = await runParse({ assoc: 'CONTRIBUTOR', commenter: 'bystander', runs: [queued] });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'false');
+  assert.equal(out.author_rerun, 'false');
+
+  // External PR author can re-run plain `@torchxpubot review` while their PR is `in progress`.
+  out = await runParse({ assoc: 'CONTRIBUTOR', commenter: 'dev', author: 'dev' });
+  assert.equal(out.command, 'review');
+  assert.equal(out.authorized, 'true');
+  assert.equal(out.author_rerun, 'true');
+  assert.equal(out.enter_gate, 'false');
+  const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
+  assert.match(reviewJob, /allowed_non_write_users: \$\{\{ needs\.parse-command\.outputs\.author_rerun == 'true' && needs\.parse-command\.outputs\.actor \|\| '' \}\}/);
+
+  // External PR author still cannot `--skip` or trigger outside an active `in progress` gate.
+  out = await runParse({ body: '@torchxpubot review --skip', assoc: 'CONTRIBUTOR' });
+  assert.equal(out.authorized, 'false');
+  assert.equal(out.author_rerun, 'false');
+  for (const prState of [
+    { labels: [] },
+    { labels: [progress, ready] },
+    { labels: [progress, optOut] },
+    { labels: [progress], draft: true },
+    { labels: [progress], state: 'closed' },
+  ]) {
+    out = await runParse({ assoc: 'CONTRIBUTOR', prState });
+    assert.equal(out.authorized, 'false', JSON.stringify(prState));
+    assert.equal(out.author_rerun, 'false', JSON.stringify(prState));
+  }
 });
 
 test('dispute command is removed and directs authors to inline replies plus re-review', async () => {

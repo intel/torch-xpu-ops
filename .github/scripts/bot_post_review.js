@@ -91,6 +91,13 @@ function suggestion(text) {
   return `<details><summary>Non-blocking: ${headline}</summary>\n\n${rest}\n\n</details>`;
 }
 
+function extractCommentSeverity(body) {
+  const raw = (body || '').trim();
+  if (raw.startsWith('**Blocking:**')) return 'blocking';
+  if (raw.startsWith('**Non-blocking:**') || raw.startsWith('<details><summary>Non-blocking:')) return 'non-blocking';
+  return null;
+}
+
 function extractCommentText(body) {
   const raw = (body || '').trim();
   const plain = raw.match(/^\*\*(?:Blocking|Non-blocking):\*\*\s*([\s\S]+)$/);
@@ -160,7 +167,7 @@ function inlineComments(files, findings, existingThreads = []) {
     let bestScore = 0;
     for (const thread of openThreads) {
       if (reusedThreadIds.has(thread.id)) continue;
-      if (thread.path !== path || thread.line !== line || thread.side !== side) continue;
+      if (thread.path !== path || thread.line !== line || thread.side !== side || thread.severity !== severity) continue;
       const score = findingMatchScore(thread.text, text);
       if (score > bestScore) {
         bestScore = score;
@@ -206,6 +213,7 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
           rootCommentId: first.databaseId,
           reactionCount: first.reactions?.totalCount || 0,
           reviewId: review.databaseId,
+          severity: extractCommentSeverity(first.body),
           text: extractCommentText(first.body),
         });
       }
