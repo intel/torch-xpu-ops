@@ -215,7 +215,9 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success') {
     if (diff.removed) entry.removed = true;
     findings.push(entry);
   }
-  return { status: 'succeeded', verdict, summary, findings, findings_dropped: dropped };
+  // Fail closed: any surviving `major` finding forces `changes_requested`.
+  const finalVerdict = findings.some(f => f.severity === 'major') ? 'changes_requested' : verdict;
+  return { status: 'succeeded', verdict: finalVerdict, summary, findings, findings_dropped: dropped };
 }
 
 function mergeExecutions(stageAPath, stageBPath) {
@@ -365,7 +367,7 @@ function noteDiscussions(findings, restComments, ourReviewIds) {
 
 function composeReviewBody({
   owner, repo, pull_number, sha, verdict, summary, findings,
-  inline, inlineNonBlocking = true, header = '', jobUrl = '', inGate = true, author = '',
+  inline, inlineNonBlocking = true, header = '', jobUrl = '', inGate = true, author = '', findingsDropped = 0,
 }) {
   const blocking = blockingFindings(verdict, findings);
   const blockingSet = new Set(blocking);
@@ -401,6 +403,9 @@ function composeReviewBody({
     }
     const omitted = (inBody.length - keepBody) + (folded.length - keepFolded);
     if (omitted) lines.push(`${count(omitted, 'more finding')} omitted due to GitHub body size limit.`, '');
+    if (findingsDropped > 0) {
+      lines.push(`${count(findingsDropped, 'finding')} could not be anchored to the diff; see the review job.`, '');
+    }
     if (verdict === 'changes_requested') {
       const mention = author ? `@${author}, address` : 'Please address';
       lines.push(`${mention} the blocking findings and push; the review re-runs while the PR is \`in progress\`.`, '');
@@ -569,7 +574,7 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
-  header = '', jobUrl = '',
+  header = '', jobUrl = '', findingsDropped = 0,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -625,7 +630,7 @@ async function postReview(github, core, {
     }));
   const bodyFor = (inline, inlineNonBlocking = true) => composeReviewBody({
     owner, repo, pull_number, sha, verdict, summary, findings: annotated,
-    inline, inlineNonBlocking, header, jobUrl, inGate, author,
+    inline, inlineNonBlocking, header, jobUrl, inGate, author, findingsDropped,
   });
 
   async function retract(posted, event, postedBody) {

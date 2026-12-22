@@ -1329,6 +1329,7 @@ jobs:
                 verdict: valid ? data.verdict : null,
                 summary: valid ? data.summary : '',
                 findings: valid ? data.findings : [],
+                findingsDropped: valid ? (data.findings_dropped || 0) : 0,
                 header, jobUrl,
               });
             } else {

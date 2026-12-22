@@ -169,6 +169,24 @@ test('sanitizeVerdict validates schema, anchors against diff, neutralizes mentio
   assert.match(out.summary, /dev@intel\.com/);
   assert.match(out.findings[0].message, /@ bob # 99/);
 
+  // Any surviving major finding forces changes_requested even if Stage B emitted ready_for_human_review.
+  const contradictory = sanitizeVerdict({
+    verdict: 'ready_for_human_review',
+    summary: 'Looks fine.',
+    findings: [{ path: 'a.cpp', line: 11, severity: 'major', message: 'Real bug.' }],
+  }, files);
+  assert.equal(contradictory.status, 'succeeded');
+  assert.equal(contradictory.verdict, 'changes_requested');
+
+  // If a major finding is dropped as unanchored, ready_for_human_review stays ready_for_human_review.
+  const droppedMajor = sanitizeVerdict({
+    verdict: 'ready_for_human_review',
+    summary: 'Looks fine.',
+    findings: [{ path: 'a.cpp', line: 999, severity: 'major', message: 'Off-diff.' }],
+  }, files);
+  assert.equal(droppedMajor.verdict, 'ready_for_human_review');
+  assert.equal(droppedMajor.findings_dropped, 1);
+
   // Invalid schemas and failed model outcomes fail closed.
   assert.equal(sanitizeVerdict(raw, files, 'failure').status, 'model_error');
   assert.equal(sanitizeVerdict('', files).status, 'schema_invalid');
@@ -413,4 +431,10 @@ test('composeReviewBody trims oversized finding lists to stay under MAX_BODY', (
   });
   assert.ok(body.length <= 60000);
   assert.match(body, /omitted due to GitHub body size limit/);
+
+  const withDropped = composeReviewBody({
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    verdict: 'changes_requested', summary, findings: [], inline: true, findingsDropped: 2,
+  });
+  assert.match(withDropped, /2 findings could not be anchored to the diff; see the review job\./);
 });
