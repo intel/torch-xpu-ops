@@ -21,6 +21,8 @@ import shlex
 import subprocess
 import sys
 
+from check_mergeability import get_landed_sha, is_landed
+
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d+\.\d+)$")
 
 # Deliberately stricter than GitHub: no leading `-`, so a repo name can never
@@ -239,27 +241,27 @@ def cherry_pick(args):
     except ValueError as error:
         fail(repo, pr_number, str(error), dry_run=dry_run)
 
-    # `merged` is not a gh pr view field; state is OPEN, CLOSED, or MERGED.
     pr = json.loads(
-        run(f"gh pr view {pr_number} --repo {repo} --json title,body,state,mergeCommit")
+        run(
+            f"gh pr view {pr_number} --repo {repo} --json "
+            "title,body,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,labels"
+        )
     )
-    if pr["state"] != "MERGED":
+    if not is_landed(pr):
         fail(
             repo,
             pr_number,
             f"Cannot cherry-pick: PR #{pr_number} is not merged.",
             dry_run=dry_run,
         )
-    # GitHub reports a merged PR with mergeCommit: null in some states.
-    merge_commit = pr.get("mergeCommit")
-    if not merge_commit:
+    commit_sha = get_landed_sha(pr)
+    if not commit_sha:
         fail(
             repo,
             pr_number,
             f"Cannot cherry-pick: PR #{pr_number} has no merge commit on record.",
             dry_run=dry_run,
         )
-    commit_sha = merge_commit["oid"]
 
     if not run(f"git ls-remote --heads origin {onto}"):
         fail(

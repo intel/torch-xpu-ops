@@ -4,8 +4,9 @@
 
 """Revert a merged pull request on its base branch, like pytorchbot revert.
 
-The revert commits are pushed to the base branch directly. For a ghstack PR,
-the merged PRs stacked above it are reverted with it, top of the stack first.
+The revert commits are pushed to the branch the PR landed on directly, and the
+reverted PRs are reopened. For a ghstack PR, the merged PRs stacked above it are
+reverted with it, top of the stack first.
 
 Usage:
     python bot_revert.py --pr-number 123 --reason "broke nightly" \
@@ -22,6 +23,8 @@ import re
 import shlex
 import subprocess
 import sys
+
+from check_mergeability import get_landed_sha, is_landed, landing_branch
 
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 GHSTACK_HEAD_RE = re.compile(r"^gh/([A-Za-z0-9-]+)/(\d+)/head$")
@@ -61,16 +64,16 @@ def get_pr(repo, pr_number):
     return json.loads(
         run(
             f"gh pr view {pr_number} --repo {repo} "
-            "--json number,url,state,mergeCommit,headRefName,baseRefName,author,labels"
+            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,author,labels"
         )
     )
 
 
 def get_merge_sha(pr):
-    # GitHub reports a merged PR with mergeCommit: null in some states.
-    if not pr.get("mergeCommit"):
+    sha = get_landed_sha(pr)
+    if not sha:
         raise RevertError(f"Cannot revert: PR #{pr['number']} has no merge commit on record.")
-    return pr["mergeCommit"]["oid"]
+    return sha
 
 
 def get_comment(node_id):
@@ -98,7 +101,7 @@ def get_ghstack_dependent_prs(repo, pr):
     """
     user, number = GHSTACK_HEAD_RE.match(pr["headRefName"]).groups()
     orig_ref = f"origin/gh/{user}/{number}/orig"
-    base = f"origin/{pr['baseRefName']}"
+    base = f"origin/{landing_branch(pr)}"
     rev_list = revlist(f"{base}..{orig_ref}")
     if not rev_list:
         raise RuntimeError(f"PR {pr['number']} does not have any revisions associated with it")
@@ -129,7 +132,7 @@ def get_ghstack_dependent_prs(repo, pr):
             raise RuntimeError(f"PR {m.group('number')} resolved to wrong owner/repo pair")
         number = int(m.group("number"))
         stacked = pr if number == pr["number"] else get_pr(repo, number)
-        if stacked["state"] != "MERGED":
+        if not is_landed(stacked):
             continue
         rc.append((get_merge_sha(stacked), stacked))
     return rc
@@ -168,7 +171,6 @@ def add_numbered_label(repo, pr, label_base):
 
 
 def notify_reverted(repo, original_pr, shas_and_prs, revert_msg):
-    # Unlike pytorchbot, the PRs are not reopened: GitHub cannot reopen a merged PR.
     for sha, pr in shas_and_prs:
         creator = pr["author"]["login"]
         if pr["number"] == original_pr["number"]:
@@ -181,6 +183,9 @@ def notify_reverted(repo, original_pr, shas_and_prs, revert_msg):
         comment_on_pr(repo, pr["number"], body)
         add_numbered_label(repo, pr, "reverted")
         run(f"gh api repos/{repo}/commits/{sha}/comments -f body={shlex.quote(revert_msg.strip())}")
+        # GitHub cannot reopen a PR merged through it.
+        if pr["state"] == "CLOSED":
+            run(f"gh pr reopen {pr['number']} --repo {repo}")
 
 
 def try_revert(args):
@@ -190,8 +195,7 @@ def try_revert(args):
         raise RevertError("Halting the revert as the revert comment has been edited.")
 
     pr = get_pr(repo, args.pr_number)
-    # `merged` is not a gh pr view field; state is OPEN, CLOSED, or MERGED.
-    if pr["state"] != "MERGED":
+    if not is_landed(pr):
         raise RevertError(f"Cannot revert: PR #{args.pr_number} is not merged.")
     shas_and_prs = [(get_merge_sha(pr), pr)]
     if GHSTACK_HEAD_RE.match(pr["headRefName"]):
@@ -201,7 +205,7 @@ def try_revert(args):
         except Exception as e:
             print(f"Failed to fetch dependent PRs: {e}, fall over to single revert")
 
-    base = pr["baseRefName"]
+    base = landing_branch(pr)
     run('git config user.name "torchxpubot"')
     run('git config user.email "torchxpubot@users.noreply.github.com"')
     run(f"git fetch origin {shlex.quote(base)}")

@@ -31,6 +31,9 @@ RE_PULL_REQUEST_RESOLVED = re.compile(
     r"https://github.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/(?P<number>[0-9]+)",
     re.MULTILINE,
 )
+PULL_REQUEST_RESOLVED = "Pull Request resolved: "
+# `@torchxpubot merge` pushes the PR to its branch, closes it and labels it `merged`, then `mergedX<n>` on a re-land.
+MERGED_LABEL_RE = re.compile(r"^merged(X\d+)?$")
 
 
 def run(cmd):
@@ -44,9 +47,37 @@ def get_pr(repo, pr_number):
     return json.loads(
         run(
             f"gh pr view {pr_number} --repo {repo} "
-            "--json number,state,headRefName,baseRefName,isCrossRepository"
+            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,labels"
         )
     )
+
+
+def is_ghstack(pr):
+    return bool(GHSTACK_HEAD_RE.match(pr["headRefName"])) and not pr["isCrossRepository"]
+
+
+def landing_branch(pr):
+    """A ghstack PR lands on main, not on its `gh/<user>/<N>/base` branch."""
+    return DEFAULT_BRANCH if is_ghstack(pr) else pr["baseRefName"]
+
+
+def is_landed(pr):
+    """Landed by `@torchxpubot merge`, or merged on GitHub before the bot pushed PRs itself."""
+    return pr["state"] == "MERGED" or (
+        pr["state"] == "CLOSED" and any(MERGED_LABEL_RE.match(label["name"]) for label in pr["labels"])
+    )
+
+
+def get_landed_sha(pr):
+    """The commit that landed pr, or None."""
+    if pr["state"] == "MERGED":
+        # GitHub reports a merged PR with mergeCommit: null in some states.
+        return (pr.get("mergeCommit") or {}).get("oid")
+    # Like pytorchbot, the newest commit resolving the PR; `.` is the only ERE metacharacter in its URL.
+    pattern = f"^{PULL_REQUEST_RESOLVED}{pr['url'].replace('.', '[.]')}$"
+    branch = shlex.quote(f"origin/{landing_branch(pr)}")
+    shas = run(f"git log -1 --format=%H -E --grep={shlex.quote(pattern)} {branch}").split()
+    return shas[0] if shas else None
 
 
 def get_ghstack_prs(repo, pr):
@@ -69,7 +100,9 @@ def get_ghstack_prs(repo, pr):
         stacked_number = int(m.group("number"))
         stacked = pr if stacked_number == pr["number"] else get_pr(repo, stacked_number)
         if stacked["state"] != "OPEN":
-            print(f"Skipping PR #{stacked_number} as it is already closed")
+            if not is_landed(stacked):
+                raise RuntimeError(f"PR #{stacked_number} in the stack was closed without being merged")
+            print(f"Skipping PR #{stacked_number} as it is already merged")
             continue
         stack.append((stacked, rev))
     numbers = [p["number"] for p, _ in stack]
@@ -133,9 +166,8 @@ def main():
         raise SystemExit(f"invalid --repo: {args.repo}")
 
     pr = get_pr(args.repo, args.pr_number)
-    is_ghstack = GHSTACK_HEAD_RE.match(pr["headRefName"]) and not pr["isCrossRepository"]
     try:
-        base = check_ghstack_pr(args.repo, pr) if is_ghstack else check_regular_pr(pr)
+        base = check_ghstack_pr(args.repo, pr) if is_ghstack(pr) else check_regular_pr(pr)
     except RuntimeError as e:
         print(f"::error::{e}", file=sys.stderr)
         sys.exit(1)
