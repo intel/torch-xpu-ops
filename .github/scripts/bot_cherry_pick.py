@@ -21,7 +21,7 @@ import shlex
 import subprocess
 import sys
 
-from check_mergeability import get_landed_sha, is_landed
+from bot_merge import get_landed_sha, is_landed
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d+\.\d+)$")
 
