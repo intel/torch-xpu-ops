@@ -79,7 +79,6 @@ skip_dict = {
     ),
     "test_distributions_xpu.py": None,
     "test_flash_varlen_xpu.py": None,
-    "test_fx_experimental_xpu.py": None,
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::narrow_copy
@@ -294,6 +293,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_foreach.py": None,
     f"{PYTORCH_TEST_DIR}/test_functional_autograd_benchmark.py": None,
     f"{PYTORCH_TEST_DIR}/test_fx.py": None,
+    f"{PYTORCH_TEST_DIR}/test_fx_experimental.py": None,
     f"{PYTORCH_TEST_DIR}/test_gpu_trace.py": None,
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
