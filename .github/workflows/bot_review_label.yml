@@ -1,8 +1,8 @@
 name: bot-review label
 
 # Bot review gate, triggered like pytorch's hardened-pr-review.yml:
-#   - opening a non-draft PR or marking a draft ready automatically adds
-#     `in progress` (unless it already carries a gate label),
+#   - opening, reopening, pushing to or marking an eligible PR ready adds
+#     `in progress` unless the PR is a draft or already carries a gate label,
 #   - someone adds `in progress`, or comments `@torchxpubot review` on a PR
 #     with no gate label (bot.yml adds `in progress`), or
 #   - the author pushes / reopens / marks ready while `in progress` is on and
@@ -30,16 +30,17 @@ on:
 permissions: {}
 
 jobs:
-  # Automatically put ready PRs from repo members/collaborators into the bot
-  # review gate (like PyTorch's prStatusBot). External contributor PRs still
+  # Automatically put ready PRs from repo collaborators/members into the bot
+  # review gate (like PyTorch's prStatusBot). Check repo permissions via the
+  # API rather than webhook `author_association`, which masks private org
+  # members as CONTRIBUTOR/NONE on public repos. External contributor PRs still
   # wait for a maintainer to add `in progress` or comment `@torchxpubot review`
   # so untrusted PRs cannot trigger Bedrock runs unapproved.
   auto-enter:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
-      contains(fromJSON('["opened", "ready_for_review"]'), github.event.action) &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
+      contains(fromJSON('["opened", "ready_for_review", "synchronize", "reopened"]'), github.event.action) &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'in progress') &&
       !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
@@ -58,8 +59,14 @@ jobs:
             const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
             const labels = pr.labels.map(l => l.name);
             if (pr.state !== 'open' || pr.draft ||
-                !['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association) ||
                 ['in progress', 'ready for review', 'no automated review'].some(l => labels.includes(l))) return;
+            const username = pr.user?.login;
+            if (!username) return;
+            // Fail closed: untrusted PRs must not auto-enter on permission lookup errors.
+            const role = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
+              r => r.data.role_name,
+              e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return ''; });
+            if (!['triage', 'write', 'maintain', 'admin'].includes(role)) return;
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['in progress'] });
 
   # Both labels can coexist during promotion or demotion. Check the snapshot
