@@ -15,7 +15,8 @@ on:
     paths:
       - '.github/workflows/bot.yml'
       - '.github/workflows/bot_review_label.yml'
-      - '.github/scripts/test_bot_trigger.js'
+      - '.github/scripts/bot_*.js'
+      - '.github/scripts/test_bot_*.js'
       - '.github/scripts/bot_*.py'
       - '.github/scripts/test_bot_*.py'
       - '.github/scripts/fold_details.js'
@@ -2838,7 +2839,7 @@ jobs:
           pip install pytest
           python -m pytest .github/scripts/test_bot_*.py -v
           node .github/scripts/test_fold_details.js
-          node .github/scripts/test_bot_trigger.js
+          node --test .github/scripts/test_bot_*.js
 
   token-permission-test:
     runs-on: ubuntu-latest
