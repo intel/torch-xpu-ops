@@ -2666,6 +2666,12 @@ jobs:
             });
             console.log(`checks.listForRef OK - ${checks.data.total_count} checks`);
 
+            const perm = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner, repo: context.repo.repo,
+              username: pr.data.user.login
+            });
+            console.log(`repos.getCollaboratorPermissionLevel OK - ${pr.data.user.login}: ${perm.data.role_name}`);
+
             // Test comment create + delete
             const comment = await github.rest.issues.createComment({
               owner: context.repo.owner, repo: context.repo.repo,
