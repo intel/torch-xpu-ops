@@ -62,7 +62,8 @@ def load_defaults(path: Path) -> dict:
 _UT = load_defaults(DEFAULTS_FILE)["ut"]
 OP_UT_EXPECTED = {"linux": int(_UT["op_ut_linux"]), "windows": int(_UT["op_ut_windows"])}
 
-# A category losing more than 5% of its cases is a broken run, not a fixed one.
+# Expected passes + known failures per category: losing more than 5% is a broken run.
+# Skipped cases don't count, as upstream prunes them at collection.
 EXPECTED_CASES = {k.removeprefix("case_"): int(v) for k, v in _UT.items() if k.startswith("case_")}
 
 ERROR_TYPES = (
@@ -601,46 +602,37 @@ class Checker:
                 return int(m.group(1))
         return 0
 
-    def check_case_counts(self, category: str) -> tuple[bool | None, list[tuple[str, str]]]:
-        """(None, []) when there is no count to read, which is not a verdict."""
+    def check_case_counts(self, category: str,
+                          actual: int) -> tuple[bool | None, list[tuple[str, str]]]:
+        """Gate `actual` (passes + known failures) against the expected count.
+
+        (None, []) when the category did not run, which is not a verdict.
+        """
         log = self.path(f"category_{category}.log")
         if not log.is_file():
             print(f"❌ File not found: {log}", file=sys.stderr)
             return None, []
-        all_pass = True
-        alerts: list[tuple[str, str]] = []
-        current = ""
-        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-            if m := re.match(r"^Category: (\S+)", line):
-                current = m.group(1)
-                continue
-            m = re.search(r"Test cases: (\d+)", line)
-            if not (m and current):
-                continue
-            name, current = current, ""
-            actual = int(m.group(1))
-            expected = expected_cases(name, self.platform)
-            if name == "op_ut":
-                print(f"op_ut expected value for {self.platform} platform: {expected}")
-            if not expected:
-                continue
-            threshold = round(expected * 0.95)
-            healthy = actual >= threshold
-            print(f"📈 {name}:")
-            print(f"   Expected: {expected}, Actual: {actual}")
-            print(f"   Threshold: {threshold}, "
-                  f"Reduction: {(actual / expected - 1) * 100:.2f}%")
-            print("   Status: ✅ Normal" if healthy
-                  else "   Status: ❌ Abnormal (>5% reduction)")
-            print("-" * 40)
-            all_pass = all_pass and healthy
-            if not healthy:
-                alerts.append((name, f"Expected: {expected}, Actual: {actual}, "
-                                     f"Reduction: {(actual / expected - 1) * 100:.2f}% "
-                                     "❌ Abnormal (>5% reduction)"))
-            self.record_health(name, expected, actual, healthy,
-                               "" if healthy else "below 95% threshold")
-        return all_pass, alerts
+        expected = expected_cases(category, self.platform)
+        if category == "op_ut":
+            print(f"op_ut expected value for {self.platform} platform: {expected}")
+        if not expected:
+            return True, []
+        threshold = round(expected * 0.95)
+        healthy = actual >= threshold
+        reduction = f"{(actual / expected - 1) * 100:.2f}%"
+        print(f"📈 {category} (passes + known failures):")
+        print(f"   Expected: {expected}, Actual: {actual}")
+        print(f"   Threshold: {threshold}, Reduction: {reduction}")
+        print("   Status: ✅ Normal" if healthy
+              else "   Status: ❌ Abnormal (>5% reduction)")
+        print("-" * 40)
+        alerts = [] if healthy else [(
+            category,
+            f"Expected passes: {expected}, Actual: {actual}, Reduction: {reduction} "
+            "❌ Abnormal (>5% reduction)")]
+        self.record_health(category, expected, actual, healthy,
+                           "" if healthy else "below 95% threshold")
+        return healthy, alerts
 
     def report_filtered(self, category: str, failures: list[str]) -> None:
         """The known failures this run hit, which are not news."""
@@ -780,7 +772,9 @@ class Checker:
         print("\n".join(failures) if failures else "✅ No failed cases")
 
         print("\n📊 Test Case Counts:")
-        counts_normal, count_alerts = self.check_case_counts(category)
+        known = set(self.known_issues)
+        counts_normal, count_alerts = self.check_case_counts(
+            category, len(passed) + sum(line in known for line in failures))
 
         print("\n🔍 Filtered Cases:")
         self.report_filtered(category, failures)
