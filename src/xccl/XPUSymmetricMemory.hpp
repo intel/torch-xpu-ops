@@ -99,9 +99,13 @@ class XPUSymmetricMemory : public SymmetricMemory {
 // have different offsets compared to the base address.)
 class XPUPeerAllocInfo : public c10::intrusive_ptr_target {
  public:
+  // `buffers` are the peers' blocks as imported for each peer's own device,
+  // `kernel_buffers` the same blocks as imported for the local device (see
+  // rendezvous()).
   XPUPeerAllocInfo(
       std::vector<c10::intrusive_ptr<AllocationRef>> alloc_refs,
       std::vector<void*> buffers,
+      std::vector<void*> kernel_buffers,
       std::vector<void*> signal_pads,
       size_t buffer_size,
       int local_device_idx,

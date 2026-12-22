@@ -17,8 +17,10 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <array>
 #include <atomic>
 #include <mutex>
+#include <optional>
 
 namespace c10d {
 namespace symmetric_memory {
@@ -142,6 +144,7 @@ AllocationRef::~AllocationRef() {
 XPUPeerAllocInfo::XPUPeerAllocInfo(
     std::vector<c10::intrusive_ptr<AllocationRef>> alloc_refs,
     std::vector<void*> buffers,
+    std::vector<void*> kernel_buffers,
     std::vector<void*> signal_pads,
     size_t buffer_size,
     int local_device_idx,
@@ -166,7 +169,7 @@ XPUPeerAllocInfo::XPUPeerAllocInfo(
   c10::DeviceGuard guard(local_device);
 
   auto& queue = at::xpu::getCurrentXPUStream().queue();
-  queue.memcpy(buffers_dev_, buffers_.data(), arr_size);
+  queue.memcpy(buffers_dev_, kernel_buffers.data(), arr_size);
   queue.memcpy(signal_pads_dev_, signal_pads_.data(), arr_size);
   queue.wait();
 }
@@ -431,6 +434,48 @@ size_t XPUSymmetricMemoryAllocator::get_alloc_size(void* ptr) {
   return block->buffer_size;
 }
 
+namespace {
+
+using DeviceUuid = std::array<unsigned char, 16>;
+
+DeviceUuid get_device_uuid(const sycl::device& device) {
+  if (!device.has(sycl::aspect::ext_intel_device_info_uuid)) {
+    return {};
+  }
+  return device.get_info<sycl::ext::intel::info::device::uuid>();
+}
+
+// The one device of `ctx` with the given UUID, if this process sees it.
+std::optional<sycl::device> find_device(
+    const sycl::context& ctx,
+    const DeviceUuid& uuid) {
+  std::optional<sycl::device> found;
+  if (uuid == DeviceUuid{}) {
+    return found;
+  }
+  for (const auto& device : ctx.get_devices()) {
+    if (get_device_uuid(device) == uuid) {
+      if (found) {
+        return std::nullopt;
+      }
+      found = device;
+    }
+  }
+  return found;
+}
+
+// The import for the peer's device only lets profilers attribute copies to it,
+// so a failure keeps the import for the local device instead.
+void warn_owner_import_failed(const std::exception& e) {
+  TORCH_WARN_ONCE(
+      "XPUSymmetricMemory: importing a peer's block for the peer's device "
+      "failed (",
+      e.what(),
+      "); copies out of it are shown as copies within the local device.");
+}
+
+} // namespace
+
 struct RendezvousRequest {
   int device_idx;
   int pid;
@@ -439,6 +484,7 @@ struct RendezvousRequest {
   size_t signal_pad_offset;
   bool has_multicast_support;
   bool physical_ipc;
+  DeviceUuid device_uuid;
 };
 
 void validate_rendezvous_requests(
@@ -553,7 +599,8 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
       .buffer_size = block->buffer_size,
       .signal_pad_offset = block->signal_pad_offset,
       .has_multicast_support = false,
-      .physical_ipc = physical_ipc};
+      .physical_ipc = physical_ipc,
+      .device_uuid = get_device_uuid(current_queue.get_device())};
   auto reqs = storeExchange.all_gather(store, rank, world_size, local_req);
   validate_rendezvous_requests(reqs, world_size);
 
@@ -571,6 +618,7 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   namespace syclexp = sycl::ext::oneapi::experimental;
 #if XPU_SYMM_MEM_PHYSICAL_IPC
   std::vector<c10::intrusive_ptr<AllocationRef>> peer_refs(world_size);
+  std::vector<c10::intrusive_ptr<AllocationRef>> owner_refs(world_size);
 #endif
   std::vector<std::byte> local_handle_bytes;
 #if XPU_SYMM_MEM_PHYSICAL_IPC
@@ -599,14 +647,23 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
       storeExchange.all_gather_bytes(store, rank, world_size, local_payload);
 
   // Step 3: Open peer IPC handles via SYCL API.
+  // Each peer's block is imported twice when this process sees the peer's
+  // device. Kernels reach peer memory through pointers they load from
+  // buffers_dev_ and signal_pads_dev_, which only an import for the local
+  // device supports, so those keep it. get_buffer() and get_buffer_ptrs()
+  // return the import for the peer's own device instead: Level Zero then
+  // reports that device as the memory's owner, and the XPU profiler shows a
+  // copy out of a peer's buffer as a peer-to-peer copy from that device.
   std::vector<HandleType> handles(world_size);
   std::vector<void*> buffers(world_size, nullptr);
+  std::vector<void*> kernel_buffers(world_size, nullptr);
   std::vector<void*> signal_pads(world_size, nullptr);
 
   for (int r = 0; r < world_size; ++r) {
     if (r == rank) {
       handles[r] = base_ptr;
       buffers[r] = base_ptr;
+      kernel_buffers[r] = base_ptr;
       signal_pads[r] = (void*)((uintptr_t)base_ptr + block->signal_pad_offset);
       continue;
     }
@@ -615,6 +672,13 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
     syclexp::ipc_memory::handle_data_t peer_bytes(
         reinterpret_cast<const std::byte*>(payload.data()),
         reinterpret_cast<const std::byte*>(payload.data()) + payload.size());
+    // A second open needs its own copy of the handle: on some drivers the
+    // first open changes the bytes it is given.
+    syclexp::ipc_memory::handle_data_t owner_bytes = peer_bytes;
+    std::optional<sycl::device> owner = find_device(ctx, reqs[r].device_uuid);
+    if (owner && *owner == dev) {
+      owner.reset();
+    }
     void* remote_base = nullptr;
 #if XPU_SYMM_MEM_PHYSICAL_IPC
     if (physical_ipc) {
@@ -644,8 +708,41 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
           std::move(physmem));
       handles[r] = remote_base;
       buffers[r] = remote_base;
+      kernel_buffers[r] = remote_base;
       signal_pads[r] =
           static_cast<char*>(remote_base) + block->signal_pad_offset;
+      if (owner) {
+        try {
+          syclexp::physical_mem owner_physmem =
+              syclexp::ipc::physical_memory::open(owner_bytes, ctx, *owner);
+          uintptr_t owner_va = reserve_device_va(block->block_size, dev, ctx);
+          void* owner_base = nullptr;
+          try {
+            owner_base = owner_physmem.map(
+                owner_va,
+                block->block_size,
+                syclexp::address_access_mode::read_write);
+          } catch (...) {
+            syclexp::free_virtual_mem(owner_va, block->block_size, ctx);
+            throw;
+          }
+          if (cpu_mapped(owner_va)) {
+            TORCH_WARN_ONCE(
+                "XPUSymmetricMemory: a peer's block is mapped at a CPU-mapped "
+                "address, which oneCCL treats as host memory; XCCL "
+                "collectives on views of peer buffers will fail.");
+          }
+          owner_refs[r] = c10::make_intrusive<AllocationRef>(
+              owner_base,
+              block->block_size,
+              block->device_idx,
+              false,
+              std::move(owner_physmem));
+          buffers[r] = owner_base;
+        } catch (const std::exception& e) {
+          warn_owner_import_failed(e);
+        }
+      }
       continue;
     }
 #endif
@@ -655,6 +752,14 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
 
     handles[r] = remote_base;
     buffers[r] = remote_base;
+    kernel_buffers[r] = remote_base;
+    if (owner) {
+      try {
+        buffers[r] = syclexp::ipc_memory::open(owner_bytes, ctx, *owner);
+      } catch (const std::exception& e) {
+        warn_owner_import_failed(e);
+      }
+    }
     signal_pads[r] = (void*)((uintptr_t)remote_base + block->signal_pad_offset);
   }
   C10_DIAGNOSTIC_POP()
@@ -669,6 +774,9 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
 #if XPU_SYMM_MEM_PHYSICAL_IPC
     if (peer_refs[r]) {
       alloc_refs.push_back(peer_refs[r]);
+      if (owner_refs[r]) {
+        alloc_refs.push_back(owner_refs[r]);
+      }
       continue;
     }
 #endif
@@ -679,6 +787,7 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   auto pai = c10::make_intrusive<XPUPeerAllocInfo>(
       std::move(alloc_refs),
       std::move(buffers),
+      std::move(kernel_buffers),
       std::move(signal_pads),
       block->buffer_size,
       block->device_idx,
