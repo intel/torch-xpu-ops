@@ -72,7 +72,10 @@ def get_ghstack_prs(repo, pr):
             print(f"Skipping PR #{stacked_number} as it is already closed")
             continue
         stack.append((stacked, rev))
-    print(f"Found {len(stack)} open PRs in the stack for {pr['number']}: {[p['number'] for p, _ in stack]}")
+    numbers = [p["number"] for p, _ in stack]
+    if not numbers or numbers[-1] != pr["number"]:
+        raise RuntimeError(f"Expected PR #{pr['number']} at the top of {orig_ref}, got {numbers}")
+    print(f"Found {len(numbers)} open PRs in the stack for {pr['number']}: {numbers}")
 
     for stacked, rev in stack:
         head = shlex.quote(f"origin/{stacked['headRefName']}")
