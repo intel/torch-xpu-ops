@@ -1932,40 +1932,48 @@ void do_layer_norm_backward_kernel(
     const scalar_t* dY_data = dY.const_data_ptr<scalar_t>();
     scalar_t* dX_data = dX->data_ptr<scalar_t>();
 
-    constexpr int kVec = vec_size<scalar_t>;
-    int lanes_per_row = 1;
-    while (lanes_per_row < N / kVec && lanes_per_row < kLayerNormBwdFusedMaxN) {
-      lanes_per_row <<= 1;
-    }
-    const bool need_dg_db =
-        dgamma->defined() || (!rms_norm && dbeta->defined());
-    // Only pays off once x and dY overflow the LLC, so that a separate
-    // dgamma / dbeta pass would re-read them from DRAM.
-    const bool overflows_llc = M * N * 2 * sizeof(scalar_t) >=
-        at::xpu::getCurrentDeviceProperties()->global_mem_cache_size;
-    const bool use_fused = need_dg_db && overflows_llc &&
-        N <= kLayerNormBwdFusedMaxN && N % kVec == 0 &&
-        wg_size % lanes_per_row == 0 &&
-        can_vectorize(X_data, kVec * sizeof(scalar_t)) &&
-        can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
-        can_vectorize(dX_data, kVec * sizeof(scalar_t)) &&
-        (gamma_data == nullptr ||
-         can_vectorize(gamma_data, kVec * sizeof(weight_t)));
-    if (use_fused) {
-      launch_layer_norm_bwd_fused_kernel<scalar_t, mean_t, weight_t, rms_norm>(
-          X_data,
-          dY_data,
-          mean_data,
-          var_data,
-          gamma_data,
-          dX_data,
-          dgamma,
-          dbeta,
-          wg_size,
-          lanes_per_row,
-          M,
-          static_cast<int>(N));
-      return;
+    // fp64 is not tuned for the fused kernel; keep it on the two-pass path.
+    if constexpr (!std::is_same_v<scalar_t, double>) {
+      constexpr int kVec = vec_size<scalar_t>;
+      int lanes_per_row = 1;
+      while (lanes_per_row < N / kVec &&
+             lanes_per_row < kLayerNormBwdFusedMaxN) {
+        lanes_per_row <<= 1;
+      }
+      const bool need_dg_db =
+          dgamma->defined() || (!rms_norm && dbeta->defined());
+      // Only pays off once x and dY overflow the LLC, so that a separate
+      // dgamma / dbeta pass would re-read them from DRAM.
+      const bool overflows_llc = M * N * 2 * sizeof(scalar_t) >=
+          at::xpu::getCurrentDeviceProperties()->global_mem_cache_size;
+      const bool use_fused = need_dg_db && overflows_llc &&
+          N <= kLayerNormBwdFusedMaxN && N % kVec == 0 &&
+          wg_size % lanes_per_row == 0 &&
+          can_vectorize(X_data, kVec * sizeof(scalar_t)) &&
+          can_vectorize(dY_data, kVec * sizeof(scalar_t)) &&
+          can_vectorize(dX_data, kVec * sizeof(scalar_t)) &&
+          (gamma_data == nullptr ||
+           can_vectorize(gamma_data, kVec * sizeof(weight_t)));
+      if (use_fused) {
+        launch_layer_norm_bwd_fused_kernel<
+            scalar_t,
+            mean_t,
+            weight_t,
+            rms_norm>(
+            X_data,
+            dY_data,
+            mean_data,
+            var_data,
+            gamma_data,
+            dX_data,
+            dgamma,
+            dbeta,
+            wg_size,
+            lanes_per_row,
+            M,
+            static_cast<int>(N));
+        return;
+      }
     }
 
     auto config = NormConfig(M, N, 1, sizeof(scalar_t));
