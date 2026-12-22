@@ -231,7 +231,6 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/export/test_export_opinfo.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_strict.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_export_training_ir_to_run_decomp.py": None,
-    f"{PYTORCH_TEST_DIR}/export/test_hop.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_passes.py": None,
     f"{PYTORCH_TEST_DIR}/export/test_retraceability.py": (
         # Order-dependent, not XPU-specific: https://github.com/intel/torch-xpu-ops/issues/5816
@@ -259,6 +258,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/functorch/test_memory_efficient_fusion.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_ops.py": None,
     f"{PYTORCH_TEST_DIR}/functorch/test_vmap.py": None,
+    f"{PYTORCH_TEST_DIR}/higher_order_ops/test_hop_opinfo.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_invoke_subgraph.py": None,
     f"{PYTORCH_TEST_DIR}/higher_order_ops/test_with_effects.py": None,
     f"{PYTORCH_TEST_DIR}/lazy/test_reuse_ir.py": None,
