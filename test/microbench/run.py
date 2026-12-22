@@ -1632,10 +1632,16 @@ def run_nightly_vs_reference(args, sel, cfg):
     counts = {}
     for r in detect.values():
         counts[r["status"]] = counts.get(r["status"], 0) + 1
+    if doc.get("recheck_skipped"):
+        rtext = f"recheck of {len(recheck)} case(s) skipped: {doc['recheck_skipped']}"
+    else:
+        rtext = (
+            f"recheck of {len(recheck)} case(s): "
+            f"{sum(v['verdict'] == 'regression' for v in verdicts.values())} regression(s), "
+            f"{sum(v['verdict'] == 'improvement' for v in verdicts.values())} improvement(s)"
+        )
     text = summarize_exit(sched.meta, status) + (
-        f"\nShard {args.shard}/{args.shards}: detection {json.dumps(counts)}; recheck of {len(recheck)} case(s): "
-        f"{sum(v['verdict'] == 'regression' for v in verdicts.values())} regression(s), "
-        f"{sum(v['verdict'] == 'improvement' for v in verdicts.values())} improvement(s).\n"
+        f"\nShard {args.shard}/{args.shards}: detection {json.dumps(counts)}; {rtext}.\n"
     )
     outputs = {
         "prev_xpu_ops_sha": args.prev_sha or "",
