@@ -23,7 +23,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from check_mergeability import GHSTACK_HEAD_RE, REPO_RE, get_ghstack_prs, get_pr, run
+from bot_merge import GHSTACK_HEAD_RE, REPO_RE, get_ghstack_prs, get_pr, run
 
 # Runs on every rewritten commit, linting only the files it touches; `git rebase --exec` uses sh.
 LINT_AND_AMEND = (
