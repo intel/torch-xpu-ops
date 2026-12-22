@@ -624,12 +624,14 @@ class Checker:
         print(f"   Expected: {expected}, Actual: {actual}")
         print(f"   Threshold: {threshold}, Reduction: {reduction}")
         print("   Status: ✅ Normal" if healthy
-              else "   Status: ❌ Abnormal (>5% reduction)")
+              else "   Status: ❌ Abnormal (>5% below expected)")
         print("-" * 40)
+        # New failures are not counted, so a mass regression also lands here.
         alerts = [] if healthy else [(
             category,
-            f"Expected passes: {expected}, Actual: {actual}, Reduction: {reduction} "
-            "❌ Abnormal (>5% reduction)")]
+            f"Expected passes + known failures: {expected}, Actual: {actual}, "
+            f"Reduction: {reduction} ❌ >5% below expected "
+            "(cases missing or newly failing)")]
         self.record_health(category, expected, actual, healthy,
                            "" if healthy else "below 95% threshold")
         return healthy, alerts

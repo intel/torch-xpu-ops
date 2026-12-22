@@ -186,3 +186,14 @@ def test_source_fetch_failure_falls_back_to_diff():
         "test_cat.TestFoo::test_cat": "passed",
         "test_cat::test_cat_array": "passed",
     }
+
+
+def test_case_count_row_is_an_unrelated_new_failure(tmp_path):
+    message = "Expected passes + known failures: 100, Actual: 50, Reduction: -50.00%"
+    (tmp_path / "op_ut").mkdir()
+    (tmp_path / "op_ut" / "new_failures.csv").write_text(
+        f"| op_ut | case_count | op_ut: {message} | failed | {message} | Count check |\n")
+    failures = u.parse_new_failures(tmp_path)
+    assert [(f["category"], f["class"], f["status"]) for f in failures] == [
+        ("op_ut", "case_count", "failed")]
+    assert u.classify_relevance(failures[0], ["test_ops_xpu"], ["add"]) == "Unrelated"
