@@ -63,11 +63,11 @@ def extract_parse_script(workflow_path):
 
 def test_parse_command_fix_review():
     workflow = Path(__file__).parents[1] / "workflows/bot.yml"
-    assert "FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'true' }}" in workflow.read_text(encoding="utf-8")
+    assert "FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}" in workflow.read_text(encoding="utf-8")
     script = extract_parse_script(workflow)
     js = (
         "const assert = require('node:assert/strict');\n"
-        "async function parse(body, def='true', limit='3', model='global.openai.gpt-6.3-astra', fixer='global.anthropic.claude-opus-5-5') {\n"
+        "async function parse(body, def='false', limit='3', model='global.openai.gpt-6.3-astra', fixer='global.anthropic.claude-opus-5-5') {\n"
         "  Object.assign(process.env, {FIX_REVIEW_DEFAULT: def, FIX_REVIEW_LIMIT: limit, FIX_REVIEW_MODEL_DEFAULT: model, FIXER_MODEL: fixer});\n"
         "  const out = {}, core = {setOutput: (k, v) => out[k] = v, setFailed: m => { throw new Error(m); }};\n"
         "  const context = {repo: {owner: 'intel', repo: 'torch-xpu-ops'}, payload: {issue: {number: 1, state: 'open', labels: [], user: {login: 't'}}, comment: {body, user: {login: 't'}, author_association: 'MEMBER'}}};\n"
@@ -179,10 +179,85 @@ def test_extra_commit_rejected(review_env):
         run_review(path.name)
 
 
-def test_open_finding_keeps_original_description():
-    review = {"verdict": "NEED_EVIDENCE", "summary": "check", "blockers": {"F1": "shape"}, "resolved": {}}
-    _, pending, _ = bot.advance_state({"F1": "dtype"}, set(), review, 2, 3)
-    assert pending == {"F1": "dtype"}
+def test_redefined_finding_blocks_later_approval(review_env):
+    space, _ = review_env
+    unit = make_unit(space, "one")
+    replies = [response("REQUEST_CHANGES", {"F1": "dtype"}), response("NEED_EVIDENCE", {"F1": "shape"}),
+               response(resolved={"F1": "dtype fixed"})]
+    with patch.object(bot, "converse", side_effect=replies) as reviewer:
+        assert run_review(unit.name)["route"] == "REQUEST_CHANGES"
+        update_json(unit, verification_attempt=2)
+        assert run_review(unit.name)["route"] == "NEEDS_HUMAN"
+        update_json(unit, verification_attempt=3)
+        with pytest.raises(ValueError, match="terminal"):
+            run_review(unit.name)
+        assert reviewer.call_count == 2
+    update_json(unit, verdict="PASSED")
+    assert exporter.export(space, space / "out", space)[:2] == (0, 1)
+
+
+@pytest.mark.parametrize("field", ["fix_repo_dir", "branch", "base_sha"])
+def test_mixed_batch_export_and_round_trip(review_env, tmp_path, monkeypatch, field):
+    space, _ = review_env
+    bad = make_unit(space, "bad", verdict="PASSED")
+    update_json(bad, **{field: ["invalid"]})
+    first = make_unit(space, "first")
+    second = make_unit(space, "second", target_repo="pytorch", depends_on=first.name)
+    good = make_unit(space, "other")
+    with patch.object(bot, "converse", return_value=response()):
+        for unit in (first, good):
+            assert run_review(unit.name)["route"] == "APPROVED"
+    for unit in (first, second, good):
+        update_json(unit, verdict="PASSED")
+    update_json(second, verification_attempt=2)
+    summary = space / "batch_summary.json"
+    summary.write_text(json.dumps({"sub_items": [
+        {"outcome": "FIXED", "fix_result": bad.name},
+        {"outcome": "FIXED", "fix_result": first.name, "companion": second.name},
+        {"outcome": "FIXED", "fix_result": good.name},
+    ]}))
+    out = tmp_path / "fixpatch"
+    monkeypatch.setenv("OUT", str(out))
+    result = subprocess.run([sys.executable, exporter.__file__], capture_output=True, text=True)
+    assert result.returncode == 1 and "Traceback" not in result.stderr and bad.name in result.stderr
+    outcomes = [item["outcome"] for item in json.loads(summary.read_text())["sub_items"]]
+    assert outcomes == ["NEEDS_HUMAN", "NEEDS_HUMAN", "FIXED"]
+    assert all(json.loads(p.read_text())["verdict"] == "NEEDS_HUMAN" for p in (first, second, bad))
+    cli = [sys.executable, bot.__file__, "summary"]
+    units = json.loads(subprocess.check_output(cli))["units"]
+    assert {u["unit"]: u["final_status"] for u in units} == {first.name: "NEEDS_HUMAN", good.name: "PASSED"}
+    md = subprocess.check_output([*cli, "--markdown"], text=True)
+    assert f"`{first.name}`: APPROVED (review only), final: NEEDS_HUMAN" in md
+    assert f"`{good.name}`: APPROVED (1r)" in md
+    assert len(patches(out / "unverified")) == 2
+
+    workflow = (Path(__file__).parents[1] / "workflows/bot.yml").read_text()
+    script = workflow.split("- name: Redact secrets from agent artifacts", 1)[1].split("run: |", 1)[1]
+    script = textwrap.dedent(script.split('done <<< "$SECRETS"', 1)[0] + 'done <<< "$SECRETS"')
+    subprocess.run(["bash", "-e", "-c", script], check=True,
+                   env={**os.environ, "RUNNER_TEMP": str(tmp_path), "TRANSCRIPT": "", "SECRETS": "dummy-test-value"})
+    (patch_file,) = out.glob("fix-*/*.patch")
+    repo = space / "other"
+    record = json.loads(good.read_text())
+    git(repo, "checkout", "--detach", record["base_sha"])
+    git(repo, "am", str(patch_file))
+    git(repo, "diff", "--exit-code", record["verified_sha"], "HEAD")
+
+
+def test_paired_format_failure_salvages_other_half(review_env):
+    space, _ = review_env
+    first = make_unit(space, "first")
+    second = make_unit(space, "second", target_repo="pytorch", depends_on=first.name)
+    with patch.object(bot, "converse", return_value=response()):
+        run_review(first.name)
+    for unit in (first, second):
+        update_json(unit, verdict="PASSED")
+    out = space / "out"
+    (out / "fix-issue-1-pytorch").mkdir(parents=True)
+    made, salvaged, errors = exporter.export(space, out, space)
+    assert (made, salvaged, len(errors)) == (0, 1, 1)
+    assert patches(out)[0].startswith("unverified/")
+    assert all(json.loads(p.read_text())["verdict"] == "NEEDS_HUMAN" for p in (first, second))
 
 
 def test_paired_attempts_on_review_and_export(review_env):

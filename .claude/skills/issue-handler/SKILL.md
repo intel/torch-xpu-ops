@@ -901,7 +901,8 @@ This matches the legacy pipeline's `max_agent_attempts`. When you
 stop without success, report `NEEDS_HUMAN(reason=attempts_exhausted)`
 with the last Stage 5 (`verify.md`) failure output in `reason_detail`.
 
-When `FIX_REVIEW_ENABLED=true`, independent review rounds are bounded
+The workflow limits the AI fix step to 270 minutes, leaving time for export
+and artifact upload. When `FIX_REVIEW_ENABLED=true`, independent review rounds are bounded
 separately by `FIX_REVIEW_MAX_ROUNDS` (1–3, enforced by `bot_fix_review.py`
 and `bot_export_fix_patch.py`). Keep total retries within the job's time
 and turn budget: if remaining time cannot finish another C++/SYCL

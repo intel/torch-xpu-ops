@@ -95,7 +95,11 @@ jobs:
         id: parse
         uses: actions/github-script@v9
         env:
-          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'true' }}
+          # Rollout: (0) false; (1) compare plain fix vs --review true on 5-10 BMG/PVC cases;
+          # (2) expand opt-in to 20-30 runs including batch, paired repos and rebuilds;
+          # (3) set the repo variable true only after checking patch integrity, downstream
+          # results, timeouts and acceptance. Roll back to false on lost or misapproved fixes.
+          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}
           FIX_REVIEW_MODEL_DEFAULT: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
           FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
           FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
@@ -447,7 +451,7 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot fix\` | Reproduce this issue on an XPU host and attempt a fix (OWNER/MEMBER only) |
             | \`@torchxpubot fix --on pvc --with omix 0.4.0\` | Same, on a PVC runner (default \`bmg\`) and/or a pinned \`intel/omix\` version (default \`latest\`) |
-            | \`@torchxpubot fix --review false\` | Skip independent review for this run (\`--review true\` forces it on). Omit to use the repo default (on). Works with \`--on\` and \`--with\`. |
+            | \`@torchxpubot fix --review true\` | Enable independent review for this run (\`--review false\` skips it). Omit to use the repo default (off unless enabled). Works with \`--on\` and \`--with\`. |
             | \`@torchxpubot triage\` | Shallow text-only triage: classify, detect reproducer, apply agent labels |
             | \`@torchxpubot label\` | Derive and apply this issue's labels, type, and priority |
             | \`@torchxpubot label --dry-run\` | Same, but only report what it would apply |
@@ -1680,6 +1684,8 @@ jobs:
 
       - name: Run AI fix
         id: ai-fix
+        # Leave room in the 300-minute job for export, redaction and uploads.
+        timeout-minutes: 270
         uses: anthropics/claude-code-action@v1
         with:
           use_bedrock: "true"
@@ -1915,7 +1921,7 @@ jobs:
             review_summary="$(python3 .github/scripts/bot_fix_review.py summary --markdown 2>/dev/null || echo 'summary unavailable')"
             printf '> **Independent review:** `%s` (limit %s) -- %s. Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$review_summary" "$EXPORT_OUTCOME" >> body.md
             if [ "$EXPORT_OUTCOME" != success ]; then
-              printf '> **Export gate:** `NEEDS_HUMAN` -- patch export failed (schema gate, lost fix, or independent review gate); see job logs and `unverified/`.\n' >> body.md
+              printf '> **Export gate:** `NEEDS_HUMAN` -- export errors supersede earlier FIXED claims. Check final per-unit results and `unverified/`.\n' >> body.md
             fi
           else
             printf '> **Independent review:** skipped.\n' >> body.md

@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 
 def git(repo, *args):
@@ -108,6 +109,43 @@ def review_enabled():
     )
 
 
+def export_one(fr, d, out, approved_head):
+    passed = str(d.get("verdict", "")).upper() == "PASSED"
+    fields = ("fix_repo_dir", "branch", "base_sha")
+    missing = [key for key in fields if not d.get(key)]
+    if passed and not d.get("changed_files"):
+        missing.append("changed_files")
+    if missing:
+        if passed:
+            raise ValueError(f"PASSED but missing {', '.join(missing)}")
+        return None
+    repo, branch, base = (d[key] for key in fields)
+    if not all(isinstance(value, str) for value in (repo, branch, base)):
+        raise ValueError("fix_repo_dir, branch and base_sha must be strings")
+    if not os.path.isdir(repo):
+        if passed:
+            raise ValueError(f"fix_repo_dir does not exist: {repo}")
+        return None
+    for key, ref in (("branch", branch), ("base_sha", base)):
+        r = git(repo, "rev-parse", "--verify", ref)
+        if r.returncode:
+            if passed:
+                raise ValueError(f"{key} not found in {repo}: {ref}: {r.stderr.strip()}")
+            return None
+
+    # Never overwrite a series with the same branch and target repo.
+    dest = (out if passed else out / "unverified") / dest_name(branch, fr, d.get("target_repo"))
+    if dest.exists():
+        raise ValueError(f"patch directory {dest} is already another unit's")
+    dest.mkdir(parents=True)
+    head = approved_head or branch
+    r = git(repo, "format-patch", f"--base={base}", f"{base}..{head}", "-o", str(dest))
+    if r.returncode or not any(dest.glob("*.patch")):
+        raise ValueError(f"format-patch failed ({base}..{head}): {r.stderr.strip()}")
+    print(f"{fr}: {'exported' if passed else 'salvaged UNVERIFIED'} {branch} ({base[:12]}..)")
+    return dest
+
+
 def export(agent_space, out, root_dir):
     """Export every fix_result unit under `agent_space` into `out`.
 
@@ -117,22 +155,21 @@ def export(agent_space, out, root_dir):
     behaviour is testable; `main` maps the result onto exit codes.
     """
     errors = []
-    made = 0
     salvaged = 0
 
     try:
         review = review_enabled()
     except ValueError as e:
-        return made, salvaged, [str(e)]
+        return 0, 0, [str(e)]
 
     results = sorted(glob.glob(os.path.join(agent_space, "fix_result*.json")))
     if not results:
-        return made, salvaged, errors
+        return 0, 0, errors
 
     approved = {}
     review_reasons = {}
     if review:
-        from bot_fix_review import DEFAULT_MODEL, load_records, verify_ledger
+        from bot_fix_review import DEFAULT_MODEL, _write_json_atomic, load_records, verify_ledger
 
         records = load_records(agent_space)
         approved, review_reasons = verify_ledger(
@@ -145,6 +182,7 @@ def export(agent_space, out, root_dir):
             limit=os.environ.get("FIX_REVIEW_MAX_ROUNDS", "3"),
         )
 
+    exported = {}
     for fr in results:
         name = os.path.basename(fr)
         try:
@@ -165,80 +203,52 @@ def export(agent_space, out, root_dir):
             errors.append(f"{fr}: independent review gate blocked export ({why})")
             verdict = "NEEDS_HUMAN"
             d["verdict"] = verdict
-            with open(fr, "w", encoding="utf-8") as result:
-                json.dump(d, result)
-        # A non-PASSED unit carries no verified fix, but it may still point at
-        # a real commit -- PENDING_VERIFY means the fix was committed and
-        # verification never finished. That branch is local and dies with the
-        # runner, so exporting only PASSED would lose the work while the job
-        # stayed green and the uploaded fix_result.json described a fix nobody
-        # can retrieve. Salvage it as a clearly-separated unverified patch
-        # (under the same fixpatch root, so the redact step still scrubs it).
-        # Best effort: a non-PASSED unit with an unusable contract is reported,
-        # not fatal -- only PASSED units are schema-gated.
-        if verdict != "PASSED":
-            repo = d.get("fix_repo_dir") or ""
-            branch = d.get("branch") or ""
-            base = d.get("base_sha") or ""
-            if (repo and branch and base and os.path.isdir(repo)
-                    and git(repo, "rev-parse", "--verify", branch).returncode == 0
-                    and git(repo, "rev-parse", "--verify", base).returncode == 0):
-                dest = os.path.join(out, "unverified",
-                                    dest_name(branch, fr, d.get("target_repo")))
-                os.makedirs(dest, exist_ok=True)
-                git(repo, "format-patch", f"--base={base}", f"{base}..{branch}",
-                    "-o", dest)
-                if any(f.endswith(".patch") for f in os.listdir(dest)):
+        try:
+            dest = export_one(fr, d, Path(out), approved.get(name))
+            if dest and verdict == "PASSED":
+                exported[name] = dest
+            elif dest:
+                salvaged += 1
+        except (OSError, TypeError, ValueError) as exc:
+            errors.append(f"{fr}: {exc}")
+
+    if review:
+        # A paired fix is deliverable only if both format-patch calls succeeded.
+        for name in approved:
+            primary = records[name].get("depends_on")
+            if primary and (name in exported) != (primary in exported):
+                dest = exported.pop(name if name in exported else primary)
+                try:
+                    salvage = Path(out) / "unverified"
+                    salvage.mkdir(exist_ok=True)
+                    dest.rename(salvage / dest.name)
                     salvaged += 1
-                    print(f"{fr}: verdict={verdict or 'MISSING'} -> salvaged "
-                          f"UNVERIFIED patch from {branch} ({base[:12]}..)")
-                    continue
-            print(f"{fr}: verdict={verdict or 'MISSING'} -> no patch expected")
-            continue
+                except OSError as exc:
+                    errors.append(f"{dest}: {exc}")
 
-        # Schema gate: a PASSED unit MUST carry a usable, valid contract.
-        repo = d.get("fix_repo_dir") or ""
-        branch = d.get("branch") or ""
-        base = d.get("base_sha") or ""
-        changed = d.get("changed_files") or []
-        missing = [k for k, v in
-                   (("fix_repo_dir", repo), ("branch", branch),
-                    ("base_sha", base), ("changed_files", changed)) if not v]
-        if missing:
-            errors.append(f"{fr}: PASSED but missing {', '.join(missing)}")
-            continue
-        if not os.path.isdir(repo):
-            errors.append(f"{fr}: fix_repo_dir does not exist: {repo}")
-            continue
-        r = git(repo, "rev-parse", "--verify", branch)
-        if r.returncode != 0:
-            errors.append(f"{fr}: branch not found in {repo}: {branch}: {r.stderr.strip()}")
-            continue
-        r = git(repo, "rev-parse", "--verify", base)
-        if r.returncode != 0:
-            errors.append(f"{fr}: base_sha not found in {repo}: {base}: {r.stderr.strip()}")
-            continue
+        for name, record in records.items():
+            if name not in exported and str(record.get("verdict", "")).upper() in ("PASSED", "PENDING_REVIEW"):
+                record["verdict"] = "NEEDS_HUMAN"
+                try:
+                    _write_json_atomic(Path(agent_space) / name, record)
+                except OSError as exc:
+                    errors.append(f"{name}: {exc}")
 
-        dest = os.path.join(out, dest_name(branch, fr, d.get("target_repo")))
-        # Two units must never share a directory: format-patch restarts at 0001
-        # in each, so the second would overwrite the first by subject collision
-        # and this function would still count both.
-        if os.path.exists(dest):
-            errors.append(f"{fr}: patch directory {dest} is already another "
-                          f"unit's -- two fix_results name the same branch and "
-                          f"target_repo")
-            continue
-        os.makedirs(dest)
-        head = approved[name] if review else branch
-        git(repo, "format-patch", f"--base={base}", f"{base}..{head}", "-o", dest)
-        if any(f.endswith(".patch") for f in os.listdir(dest)):
-            made += 1
-            print(f"{fr}: exported {branch} ({base[:12]}..)")
-        else:
-            errors.append(f"{fr}: PASSED but format-patch produced nothing "
-                          f"({base}..{branch})")
+        summary = Path(agent_space) / "batch_summary.json"
+        if summary.is_file():
+            try:
+                batch = json.loads(summary.read_text(encoding="utf-8"))
+                for item in batch["sub_items"]:
+                    companion = item.get("companion")
+                    if item.get("outcome") == "FIXED" and (
+                        item.get("fix_result") not in exported or (companion and companion not in exported)
+                    ):
+                        item.update(outcome="NEEDS_HUMAN", summary="No complete approved patch exported; check job logs.")
+                _write_json_atomic(summary, batch)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                errors.append(f"{summary}: {exc}")
 
-    return made, salvaged, errors
+    return len(exported), salvaged, errors
 
 
 def main():

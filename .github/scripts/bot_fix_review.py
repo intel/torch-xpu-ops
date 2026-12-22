@@ -56,7 +56,8 @@ Return only JSON: {"verdict":"REQUEST_CHANGES","summary":"why",
 "blockers":{"F1":"location, evidence and required change or check"},
 "resolved":{"F2":"specific evidence in this handoff that closes F2"}}.
 Use fresh IDs for new findings. Never repurpose an open ID or recycle a closed ID.
-Unresolved findings stay open automatically. Use empty objects when applicable.
+Unresolved findings stay open automatically; omit them rather than rewording them.
+Use empty objects when applicable.
 Choose WRONG_ROOT_CAUSE for misdiagnosis, REQUEST_CHANGES for code or test edits,
 NEED_EVIDENCE for a missing check without edits, NEEDS_HUMAN if unable to decide,
 or APPROVED only when all blockers are explicitly resolved and verification suffices."""
@@ -132,7 +133,8 @@ def advance_state(pending, closed, review, round_number, limit):
     if not resolved <= pending.keys() or (closed | resolved) & blockers:
         raise ValueError("inconsistent finding IDs")
     new_closed = closed | set(resolved)
-    # Keep the original finding until explicitly resolved.
+    if any(pending[k] != review["blockers"][k] for k in pending.keys() & blockers):
+        raise ValueError("open finding ID redefined")
     new_pending = review["blockers"] | {k: v for k, v in pending.items() if k not in resolved}
     verdict = review["verdict"]
     if verdict in RETRY and not new_pending:
@@ -532,6 +534,13 @@ def main(argv=None):
         return 0
 
     data = summarize_ledgers(os.environ.get("FIX_REVIEW_LEDGER_DIR", ""))
+    if os.environ.get("AGENT_SPACE"):
+        records = load_records(os.environ["AGENT_SPACE"])
+        for unit in data["units"]:
+            status = str(records.get(unit["unit"], {}).get("verdict", "NEEDS_HUMAN")).upper()
+            unit["final_status"] = status
+            if args.markdown and unit["route"] == "APPROVED" and status != "PASSED":
+                unit["route"] = "APPROVED (review only), final: NEEDS_HUMAN"
     if args.markdown:
         print(
             "; ".join(
