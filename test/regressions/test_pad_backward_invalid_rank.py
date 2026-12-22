@@ -9,6 +9,7 @@
 import torch
 from torch.testing._internal.common_utils import TestCase
 
+
 xpu_device = torch.device("xpu")
 
 
@@ -19,9 +20,7 @@ class TestPadBackwardInvalidRank(TestCase):
         grad_output = torch.empty_like(input)
 
         with self.assertRaisesRegex(RuntimeError, "Expected 3D or 4D"):
-            torch.ops.aten.reflection_pad2d_backward(
-                grad_output, input, [0, 0, 0, 0]
-            )
+            torch.ops.aten.reflection_pad2d_backward(grad_output, input, [0, 0, 0, 0])
 
     def test_replication_pad2d_backward_rejects_2d_input_xpu(self):
         # A rank-2 (0, 4) input is invalid for 2D padding, even with zero padding.
@@ -29,7 +28,4 @@ class TestPadBackwardInvalidRank(TestCase):
         grad_output = torch.empty_like(input)
 
         with self.assertRaisesRegex(RuntimeError, "Expected 3D or 4D"):
-            torch.ops.aten.replication_pad2d_backward(
-                grad_output, input, [0, 0, 0, 0]
-            )
-
+            torch.ops.aten.replication_pad2d_backward(grad_output, input, [0, 0, 0, 0])
