@@ -16,7 +16,7 @@ function step(yaml, marker) {
   const script = yaml.split(marker)[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
   const AsyncFunction = (async () => {}).constructor;
   const fn = new AsyncFunction('context', 'github', 'core', 'process', 'require', script);
-  return (ctx, gh, core, proc = { env: { GITHUB_WORKSPACE: workspace } }) => fn(ctx, gh, core, proc, require);
+  return (ctx, gh, core, proc = { env: { GITHUB_WORKSPACE: workspace } }, load = require) => fn(ctx, gh, core, proc, load);
 }
 
 const enter = step(gate, '\n  auto-enter:');
@@ -72,6 +72,12 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.match(reviewJob, /--sanitize .*review-output\/verdict\.json/);
   const reviewPost = bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0];
   assert.match(reviewPost, /review-output\/verdict\.json/);
+  assert.match(reviewPost, /group: bot-review-publish-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}/);
+  assert.match(reviewPost, /if: success\(\) && steps\.post\.outputs\.status_id != ''/);
+  assert.match(reviewPost, /--status-id \$\{\{ steps\.post\.outputs\.status_id \}\}/);
+  const schema = JSON.parse(reviewJob.match(/--json-schema '([^']+)'/)[1]);
+  assert.ok(schema.required.includes('previous_findings'));
+  assert.match(reviewJob, /--sanitize .*\/tmp\/stage-a-review\.md/);
   assert.doesNotMatch(reviewPost, /parseGate/);
   const skill = fs.readFileSync(`${__dirname}/../../.claude/skills/pr-review/SKILL.md`, 'utf8');
   assert.doesNotMatch(skill, /<!-- bot:findings -->/);
@@ -150,62 +156,144 @@ test('dual-label events neither change labels nor dispatch a review', async () =
   }
 });
 
+const skip = step(bot, '\n  review-skip:');
+const command = { repo, payload: { issue: pr, comment: { user: { login: 'writer' } } } };
+
+function skipClient(labels, actor = 'writer', draft = false) {
+  const github = client({ ...pr, labels, draft });
+  github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => ({
+    data: { role_name: username === 'writer' ? 'write' : 'triage' },
+  });
+  github.comments = [];
+  github.paginate = async fn => fn();
+  github.rest.issues = {
+    listEvents: async () => ['writer', actor].map(login => ({ event: 'labeled', label: optOut, actor: { login } })),
+    createComment: async ({ body }) => github.comments.push(body),
+    addLabels: async request => labels.push(request.labels[0] === optOut.name ? optOut : ready),
+    removeLabel: async ({ name }) => labels.splice(labels.findIndex(l => l.name === name), 1),
+  };
+  github.rest.pulls.listReviews = async () => [];
+  github.threads = [];
+  github.graphql = async (query, { id }) => {
+    if (query.includes('resolveReviewThread')) {
+      if (!github.stuck) github.threads.find(t => t.id === id).isResolved = true;
+      return { resolveReviewThread: { thread: { isResolved: true } } };
+    }
+    return { repository: { pullRequest: { reviewThreads: {
+      nodes: github.threads, pageInfo: { hasNextPage: false },
+    } } } };
+  };
+  return github;
+}
+
+test('opt-out checks the current labeler, and rechecks commands even when already labeled', async () => {
+  const core = { warning() {}, setOutput() {} };
+  const labels = [progress, optOut];
+  const github = skipClient(labels, 'triager');
+  await swap(context, github, core);
+  assert.deepEqual(labels, [progress]);
+  assert.match(github.comments[0], /Removed.*write/);
+  labels.push(optOut);
+  await assert.rejects(skip({ repo, payload: { issue: pr, comment: { user: { login: 'triager' } } } }, github, core), /requires write/);
+  assert.deepEqual(labels, [progress, optOut]);
+  await skip(command, github, core);
+  assert.deepEqual(labels, [optOut, ready]);
+  github.rest.repos.getCollaboratorPermissionLevel = async () => { throw new Error('offline'); };
+  await assert.rejects(swap(context, github, core), /offline/);
+  assert.deepEqual(labels, [optOut, ready]);
+});
+
 test('opt-out withdraws bot change requests before promoting and resumes partial swaps', async () => {
   const optOutJob = gate.split('\n  opt-out:\n')[1].split('\n  remind-gate:\n')[0];
   assert.match(optOutJob, /\n    permissions:\n      contents: read\b/);
-  assert.match(optOutJob, /\n    concurrency:\n      group: bot-review-opt-out-\$\{\{ github\.event\.pull_request\.number \}\}\n      cancel-in-progress: false\b/);
+  assert.match(optOutJob, /group: bot-review-publish-\$\{\{ github\.event\.pull_request\.number \}\}\n      cancel-in-progress: false\n      queue: max/);
+  assert.match(bot.split('\n  review-skip:\n')[1], /group: bot-review-publish-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\n      queue: max/);
   const labels = [progress, optOut];
   const reviews = [
     { id: 7, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nblocking' },
     { id: 8, user: { login: 'human' }, state: 'CHANGES_REQUESTED', body: 'human feedback' },
   ];
   const dismissed = [];
-  const github = client({ ...pr, labels });
-  github.paginate = async () => reviews.map(r => ({ ...r }));
-  github.rest.pulls.listReviews = () => {};
+  const github = skipClient(labels);
+  github.rest.pulls.listReviews = async () => reviews.map(r => ({ ...r }));
   github.rest.pulls.dismissReview = async ({ review_id }) => {
     dismissed.push(review_id);
     reviews.find(r => r.id === review_id).state = 'DISMISSED';
   };
   const outputs = [];
   const core = { setOutput: (...args) => outputs.push(args), warning() {} };
-  github.rest.issues = {
-    addLabels: async () => labels.push(ready),
-    removeLabel: async () => { throw Object.assign(new Error(), { status: 500 }); },
-  };
+  const remove = github.rest.issues.removeLabel;
+  github.rest.issues.removeLabel = async () => { throw Object.assign(new Error(), { status: 500 }); };
   await assert.rejects(swap(context, github, core), { status: 500 });
   assert.deepEqual(dismissed, [7]);
   assert.deepEqual(outputs, []);
-  github.rest.issues.removeLabel = async ({ name }) => {
-    assert.equal(name, progress.name);
-    labels.splice(labels.indexOf(progress), 1);
-  };
+  github.rest.issues.removeLabel = remove;
   await swap(context, github, core);
   assert.deepEqual(labels, [optOut, ready]);
   assert.deepEqual(outputs, [['promoted', 'true']]);
 
   // If bot withdrawal fails on opt-out, do not promote.
   const stuckReviews = [{ id: 9, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nx' }];
-  const stuckGh = client({ ...pr, labels: [progress, optOut] });
-  stuckGh.paginate = async () => stuckReviews;
-  stuckGh.rest.pulls.listReviews = () => {};
+  const stuckLabels = [progress, optOut];
+  const stuckGh = skipClient(stuckLabels);
+  stuckGh.rest.pulls.listReviews = async () => stuckReviews;
   stuckGh.rest.pulls.dismissReview = async () => { throw Object.assign(new Error('500'), { status: 500 }); };
   await assert.rejects(swap(context, stuckGh, core), /Could not confirm withdrawal.*9/);
-  assert.deepEqual(stuckGh.writes, []);
+  assert.deepEqual(stuckLabels, [progress, optOut]);
+  assert.match(stuckGh.comments[0], /Remaining blockers: .*9.*--skip/);
 
   // Draft PR opted out: withdraw bot request, do not add `ready for review`.
   const draftReviews = [{ id: 12, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nx' }];
-  const draftGh = client({ ...pr, draft: true, labels: [optOut] });
-  draftGh.paginate = async () => draftReviews.map(r => ({ ...r }));
-  draftGh.rest.pulls.listReviews = () => {};
+  const draftLabels = [optOut];
+  const draftGh = skipClient(draftLabels, 'torchxpubot', true);
+  draftGh.rest.pulls.listReviews = async () => draftReviews.map(r => ({ ...r }));
   draftGh.rest.pulls.dismissReview = async ({ review_id }) => {
     draftReviews.find(r => r.id === review_id).state = 'DISMISSED';
   };
   const draftOut = [];
   await swap(context, draftGh, { setOutput: (...a) => draftOut.push(a), warning() {} });
   assert.equal(draftReviews[0].state, 'DISMISSED');
-  assert.deepEqual(draftGh.writes, []);
+  assert.deepEqual(draftLabels, [optOut]);
   assert.deepEqual(draftOut, []);
+});
+
+test('skip verifies threads before promotion and retries without a new label event', async () => {
+  const labels = [progress];
+  const github = skipClient(labels, 'torchxpubot');
+  github.threads = ['torchxpubot', 'human'].map(login => ({
+    id: login, isResolved: false, comments: { totalCount: 1, nodes: [{
+      author: { login }, databaseId: 7, pullRequestReview: { databaseId: 8, body: '<!-- bot:review -->' },
+    }] },
+  }));
+  const outputs = [];
+  const core = { warning() {}, setOutput: (...args) => outputs.push(args) };
+  github.stuck = true;
+  await assert.rejects(skip(command, github, core), /resolution.*torchxpubot/);
+  assert.deepEqual(labels, [progress, optOut]);
+  assert.deepEqual(outputs, []);
+  assert.match(github.comments[0], /torchxpubot.*Retry/);
+  github.stuck = false;
+  await skip(command, github, core);
+  assert.deepEqual(labels, [optOut, ready]);
+  assert.deepEqual(github.threads.map(t => t.isResolved), [true, false]);
+  assert.match(github.comments[1], /threads resolved: 1/);
+  await swap(context, github, core);
+  assert.equal(github.comments.length, 2);
+  assert.deepEqual(outputs, [['promoted', 'true']]);
+});
+
+test('publisher does not promote when opt-out disappears during verification', async () => {
+  const { skipReview } = require('./bot_review_skip.js');
+  const labels = [progress, optOut];
+  const github = skipClient(labels);
+  const graphql = github.graphql;
+  github.graphql = async (...args) => {
+    if (labels.includes(optOut)) labels.pop();
+    return graphql(...args);
+  };
+  await skipReview(github, {}, { ...repo, pull_number: 42 });
+  assert.deepEqual(labels, [progress]);
+  assert.deepEqual(github.comments, []);
 });
 
 test('demotion ignores torchxpubot, retries transient errors, notifies on failed removal, and tolerates 404', async () => {
@@ -250,14 +338,47 @@ test('demotion ignores torchxpubot, retries transient errors, notifies on failed
   assert.equal(warnings.length, 1);
 });
 
+test('only a verified successful publication outputs the status id for promotion', async () => {
+  const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
+    .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');
+  for (const state of ['published', 'incomplete', 'retracted', 'model_error', 'missing']) {
+    const github = client({ ...pr, head: { sha: 'abc' }, labels: [progress] });
+    github.rest.actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [] } });
+    const statuses = [], outputs = [], failures = [];
+    github.rest.repos.createCommitStatus = async s => { statuses.push(s.state); return { data: { id: 123 } }; };
+    const files = {
+      existsSync: () => state !== 'missing',
+      readFileSync: name => JSON.stringify(name.endsWith('execution.json') ? [{ subtype: 'success', total_cost_usd: 1 }] : {
+        status: state === 'model_error' ? state : 'succeeded', verdict: 'ready_for_human_review', previous_findings: [],
+      }),
+    };
+    await post(context, github, {
+      setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
+    }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
+      assert.deepEqual(args.previous_findings, []);
+      assert.equal(args.expectedDigest, 'digest');
+      return { status: state };
+    });
+    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
+    assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
+    assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
+  }
+});
+
 test('manual review rejects when a review for the PR is already queued or running', async () => {
   const runParse = async ({
     body = '@torchxpubot review', assoc = 'MEMBER', commenter = 'dev', author = 'dev',
-    prState = { labels: [progress] }, runId = 200, runs = [], jobsByRun = {},
+    prState = { labels: [progress] }, runId = 200, runs = [], jobsByRun = {}, role = assoc === 'MEMBER' ? 'write' : 'read',
+    reviews = [], replies = [], description = 'Blocking issues found',
   } = {}) => {
     const outputs = {};
-    const github = { rest: {
-      pulls: { get: async () => ({ data: { ...pr, user: { login: author }, ...prState } }) },
+    const github = { paginate: async fn => fn(), rest: {
+      repos: { ...client(pr, role).rest.repos, getCombinedStatusForRef: async () => ({ data: {
+        statuses: [{ context: 'bot-review', description, created_at: '2026-12-22T00:00:01Z' }],
+      } }) },
+      issues: { listComments: () => [] },
+      pulls: { listReviews: () => reviews, listReviewComments: () => replies,
+        get: async () => ({ data: { ...pr, head: { sha: 'abc' }, user: { login: author }, ...prState } }) },
       actions: {
         listWorkflowRuns: async ({ status }) => ({ data: { workflow_runs: runs.filter(r => r.status === status) } }),
         listJobsForWorkflowRun: async ({ run_id }) => ({ data: { jobs: jobsByRun[run_id] || [] } }),
@@ -299,10 +420,29 @@ test('manual review rejects when a review for the PR is already queued or runnin
   assert.equal(out.authorized, 'true');
   assert.equal(out.author_rerun, 'false');
 
+  for (const prState of [{ draft: true }, { labels: [optOut] }, { state: 'closed' }]) {
+    assert.equal((await runParse({ prState })).authorized, 'false');
+  }
+  assert.equal((await runParse({ assoc: 'NONE', role: 'triage', prState: { labels: [ready] } })).enter_gate, 'true');
+  assert.equal((await runParse({ role: 'read', commenter: 'other' })).authorized, 'false');
+  const reviews = [{ state: 'CHANGES_REQUESTED', user: { login: 'torchxpubot' }, body: '<!-- bot:review -->',
+    submitted_at: '2026-12-22T00:00:00Z', commit_id: 'abc' }];
+  assert.match((await runParse({ reviews })).invalid_reason, /Reply to the finding/);
+  assert.equal((await runParse({ reviews, description: 'Review incomplete' })).authorized, 'true');
+  const replies = [{ user: { login: 'dev' }, body: 'Check the guard.', updated_at: '2026-12-22T00:00:02Z' }];
+  assert.equal((await runParse({ reviews, replies })).authorized, 'true');
+
   // `--skip` and unauthorized comments are not turned into already-in-progress rejections.
-  out = await runParse({ body: '@torchxpubot review --skip', runs: [queued] });
-  assert.equal(out.command, 'review');
-  assert.equal(out.skip_review, 'true');
+  for (const role of ['write', 'maintain', 'admin']) {
+    out = await runParse({ body: '@torchxpubot review --skip', assoc: 'NONE', role, runs: [queued] });
+    assert.equal(out.authorized, 'true');
+    assert.equal(out.skip_review, 'true');
+  }
+  for (const role of ['triage', 'read', new Error('lookup failed')]) {
+    out = await runParse({ body: '@torchxpubot pr-review --skip', assoc: 'MEMBER', role });
+    assert.equal(out.authorized, 'false');
+    assert.match(out.invalid_reason, /requires write/);
+  }
 
   out = await runParse({ assoc: 'CONTRIBUTOR', commenter: 'bystander', runs: [queued] });
   assert.equal(out.command, 'review');
@@ -321,7 +461,7 @@ test('manual review rejects when a review for the PR is already queued or runnin
   // External PR author still cannot `--skip` or trigger outside an active `in progress` gate.
   out = await runParse({ body: '@torchxpubot review --skip', assoc: 'CONTRIBUTOR' });
   assert.equal(out.authorized, 'false');
-  assert.equal(out.author_rerun, 'false');
+  assert.notEqual(out.author_rerun, 'true');
   for (const prState of [
     { labels: [] },
     { labels: [progress, ready] },

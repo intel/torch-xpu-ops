@@ -21,8 +21,6 @@ const MAX_MESSAGE = 1500;
 const MAX_SUMMARY = 1500;
 const MAX_PATH = 400;
 const MAX_BODY = 60000;
-const MAX_HEADLINE = 150;
-const NEARBY = 3;
 
 const BLOCKING_MARK = '\u{1f534}';
 const FOLDED_MARK = '\u26aa';
@@ -42,14 +40,14 @@ const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cu
           isResolved
           path
           line
-          diffSide
           comments(first: 1) {
             totalCount
             nodes {
-              databaseId
+              databaseId: fullDatabaseId
               author { login }
-              reactions { totalCount }
-              pullRequestReview { databaseId body }
+              body
+              updatedAt
+              pullRequestReview { databaseId: fullDatabaseId body }
             }
           }
         }
@@ -166,21 +164,35 @@ function formatDiffForStageB(files) {
   return { diff: diffParts.join('\n') + '\n', filesList: fileNames.join('\n') + (fileNames.length ? '\n' : '') };
 }
 
-function sanitizeVerdict(raw, files, stepOutcome = 'success') {
-  const invalid = (status) => ({ status, verdict: null, summary: '', findings: [], findings_dropped: 0 });
+function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
+  const invalid = (status = 'schema_invalid') => ({
+    status, verdict: null, summary: '', findings: [], previous_findings: [], findings_dropped: 0,
+  });
   if (stepOutcome !== 'success') return invalid('model_error');
+  if (typeof stageA !== 'string') return invalid();
+  const lines = stageA.replace(/[\r\n]+$/, '').split(/\r?\n/);
+  const recommendation = /^BOT_VERDICT: (approve|request_changes|needs_discussion)$/.exec(lines.pop());
+  if (!recommendation || lines.some(line => /^\s*BOT_VERDICT\s*:/i.test(line))) return invalid();
   let obj = raw;
   if (typeof raw === 'string') {
-    if (!raw.trim()) return invalid('schema_invalid');
-    try { obj = JSON.parse(raw); } catch { return invalid('schema_invalid'); }
+    try { obj = JSON.parse(raw); } catch { return invalid(); }
   }
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return invalid('schema_invalid');
-  const { verdict, summary: rawSummary, findings: rawFindings } = obj;
-  if (!VERDICTS.has(verdict) || typeof rawSummary !== 'string' || !Array.isArray(rawFindings)) {
-    return invalid('schema_invalid');
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return invalid();
+  const { verdict, findings: rawFindings, previous_findings: rawPrevious = [] } = obj;
+  const summary = neutralize(obj.summary, MAX_SUMMARY);
+  if (!VERDICTS.has(verdict) || !summary || !Array.isArray(rawFindings) || !Array.isArray(rawPrevious)) return invalid();
+  if (recommendation[1] === 'request_changes' && verdict !== 'changes_requested') return invalid();
+
+  const resolutions = new Set(['fixed', 'still_present', 'accepted_explanation', 'downgraded', 'unverified']);
+  const previous = new Map();
+  for (const item of rawPrevious) {
+    const { thread_id, resolution } = item || {};
+    const reason = neutralize(item?.reason, MAX_MESSAGE);
+    // Opaque identifiers must still match live bot threads at publication.
+    if (typeof thread_id !== 'string' || !/^[A-Za-z0-9_=-]+$/.test(thread_id) || previous.has(thread_id) ||
+        !resolutions.has(resolution) || !reason) return invalid();
+    previous.set(thread_id, { thread_id, resolution, reason });
   }
-  const summary = neutralize(rawSummary, MAX_SUMMARY);
-  if (!summary) return invalid('schema_invalid');
 
   const diffByPath = new Map();
   for (const file of files || []) {
@@ -190,34 +202,45 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success') {
     diffByPath.set(file.filename, { removed, lines: removed ? parsed.LEFT : parsed.RIGHT });
   }
 
-  const ordered = [...rawFindings].sort((a, b) =>
-    (SEVERITY_RANK[a?.severity] ?? 9) - (SEVERITY_RANK[b?.severity] ?? 9));
+  if (rawFindings.some(item => !SEVERITIES.has(item?.severity))) return invalid();
+  const ordered = [...rawFindings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
   const seen = new Set();
   const findings = [];
-  let dropped = 0;
+  let anchored = 0;
   for (const item of ordered) {
-    if (!item || typeof item !== 'object') { dropped++; continue; }
-    const path = typeof item.path === 'string' ? item.path.trim() : '';
-    const line = item.line;
-    const severity = item.severity;
+    const { path, line, severity, previous_thread_id } = item;
     const message = neutralize(item.message, MAX_MESSAGE);
-    const diff = path.length <= MAX_PATH ? diffByPath.get(path) : null;
-    if (!diff || !Number.isInteger(line) || line < 1 || !diff.lines.has(line) ||
-        !SEVERITIES.has(severity) || !message) {
-      dropped++;
-      continue;
+    if (!message) return invalid();
+    const entry = { severity, message };
+    if (previous_thread_id !== undefined) {
+      if (severity !== 'major' || previous.get(previous_thread_id)?.resolution !== 'still_present') return invalid();
+      entry.previous_thread_id = previous_thread_id;
     }
-    const key = JSON.stringify([path, line, message]);
+    const diff = typeof path === 'string' && path.length <= MAX_PATH && diffByPath.get(path);
+    const valid = diff && Number.isSafeInteger(line) && line > 0 && diff.lines.has(line);
+    const key = JSON.stringify([valid ? path : null, valid ? line : null, message, previous_thread_id]);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (findings.length >= MAX_FINDINGS) { dropped++; continue; }
-    const entry = { path, line, severity, message };
-    if (diff.removed) entry.removed = true;
+    if (valid) {
+      entry.path = path;
+      entry.line = line;
+      if (diff.removed) entry.removed = true;
+      if (++anchored > MAX_FINDINGS) entry.body_only = true;
+    } else {
+      entry.unanchored = true;
+    }
     findings.push(entry);
   }
-  // Fail closed: any surviving `major` finding forces `changes_requested`.
-  const finalVerdict = findings.some(f => f.severity === 'major') ? 'changes_requested' : verdict;
-  return { status: 'succeeded', verdict: finalVerdict, summary, findings, findings_dropped: dropped };
+  const previous_findings = [...previous.values()];
+  const blocking = findings.some(f => f.severity === 'major');
+  if ((!blocking && verdict === 'changes_requested') || previous_findings.some(p =>
+      p.resolution === 'still_present' && !findings.some(f => f.previous_thread_id === p.thread_id))) {
+    return invalid();
+  }
+  return {
+    status: 'succeeded', verdict: blocking ? 'changes_requested' : verdict,
+    summary, findings, previous_findings, findings_dropped: 0,
+  };
 }
 
 function mergeExecutions(stageAPath, stageBPath) {
@@ -257,9 +280,8 @@ function mergeExecutions(stageAPath, stageBPath) {
   }];
 }
 
-function blockingFindings(verdict, findings) {
-  const major = findings.filter(f => f.severity === 'major');
-  return verdict === 'changes_requested' && !major.length ? [...findings] : major;
+function inlineFinding(f) {
+  return f.severity === 'major' && !f.unanchored && !f.body_only && !f.discussion;
 }
 
 function contained(text) {
@@ -275,48 +297,6 @@ function marked(mark, lines) {
 
 function count(n, noun) {
   return `${n} ${noun}${n === 1 ? '' : 's'}`;
-}
-
-function splitHeadline(message) {
-  const trimmed = (message || '').trim();
-  const nl = trimmed.indexOf('\n');
-  const first = nl === -1 ? trimmed : trimmed.slice(0, nl);
-  const after = nl === -1 ? '' : trimmed.slice(nl + 1);
-  const match = /[.!?](?=\s+[A-Z]|\s*$)/.exec(first);
-  const head = match ? first.slice(0, match.index + 1) : first;
-  const restFirst = match ? first.slice(match.index + 1).trim() : '';
-  const rest = [restFirst, after.trim()].filter(Boolean).join('\n');
-  return [head, rest];
-}
-
-function summaryLine(head) {
-  let text = head.trim();
-  if (!/^\W*non-blocking\b|non-blocking\s*[:)\]]/i.test(text)) {
-    text = `Non-blocking: ${text}`;
-  }
-  const cut = text.length > MAX_HEADLINE;
-  if (cut) {
-    let kept = text.slice(0, MAX_HEADLINE - 1);
-    if (!/\s/.test(text[kept.length] || '')) kept = kept.replace(/(?<!\S)\S+$/, '') || kept;
-    text = `${kept.trimEnd()}...`;
-  }
-  const escaped = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  return [escaped.replace(/`([^`\n]+)`/g, '<code>$1</code>'), cut];
-}
-
-function commentBody(finding, blocking) {
-  let lines;
-  if (blocking) {
-    lines = marked(BLOCKING_MARK, finding.message.split('\n'));
-  } else {
-    const [head, rawRest] = splitHeadline(finding.message);
-    const [summary, cut] = summaryLine(head);
-    const rest = cut ? finding.message.trim() : rawRest;
-    lines = rest
-      ? ['<details>', `<summary>${FOLDED_MARK} ${summary}</summary>`, '', ...contained(rest), '', '</details>']
-      : [`<p>${FOLDED_MARK} ${summary}</p>`];
-  }
-  return defuseBotCommands(lines.join('\n'));
 }
 
 function permalink(owner, repo, sha, finding) {
@@ -335,47 +315,21 @@ function findingBlocks(owner, repo, sha, prNumber, findings, mark = '') {
     if (i) lines.push('---', '');
     let msgLines = contained(f.message);
     if (mark) msgLines = marked(mark, msgLines);
-    lines.push(permalink(owner, repo, sha, { ...f, prNumber }), '', ...msgLines, '');
-    if (f.discussion) lines.push(`An earlier comment near this line has replies: ${f.discussion}`, '');
+    if (!f.unanchored) lines.push(permalink(owner, repo, sha, { ...f, prNumber }), '');
+    lines.push(...msgLines, '');
+    if (f.discussion) lines.push(`Previous discussion: ${f.discussion}`, '');
   }
   return lines;
 }
 
-// Link findings near an earlier replied bot inline comment (within +/-NEARBY lines)
-// so follow-up reviews reference that thread in the body instead of duplicating it.
-function noteDiscussions(findings, restComments, ourReviewIds) {
-  const repliedIds = new Set();
-  for (const c of restComments) {
-    if (c.in_reply_to_id) repliedIds.add(c.in_reply_to_id);
-  }
-  const discussed = restComments.filter(c =>
-    repliedIds.has(c.id) &&
-    ourReviewIds.has(c.pull_request_review_id) &&
-    Number.isInteger(c.line)
-  );
-  return findings.map(f => {
-    const side = f.removed ? 'LEFT' : 'RIGHT';
-    const near = discussed.find(c =>
-      c.path === f.path &&
-      (c.side || 'RIGHT') === side &&
-      Math.abs(c.line - f.line) <= NEARBY
-    );
-    const url = near?.html_url || '';
-    return url.startsWith('https://github.com/') ? { ...f, discussion: url } : f;
-  });
-}
-
 function composeReviewBody({
   owner, repo, pull_number, sha, verdict, summary, findings,
-  inline, inlineNonBlocking = true, header = '', jobUrl = '', inGate = true, author = '', findingsDropped = 0,
+  inline, header = '', jobUrl = '', inGate = true, author = '', findingsDropped = 0,
 }) {
-  const blocking = blockingFindings(verdict, findings);
-  const blockingSet = new Set(blocking);
-  const nonBlocking = findings.filter(f => !blockingSet.has(f));
-  const inBody = inline ? blocking.filter(f => f.discussion) : blocking;
-  const folded = inline ? nonBlocking.filter(f => f.discussion || !inlineNonBlocking) : nonBlocking;
-  const nInline = inline ? blocking.length - inBody.length : 0;
-  const nInlineFolded = inline ? nonBlocking.length - folded.length : 0;
+  const blocking = findings.filter(f => f.severity === 'major');
+  const inBody = blocking.filter(f => !inline || !inlineFinding(f));
+  const folded = findings.filter(f => f.severity !== 'major');
+  const nInline = blocking.length - inBody.length;
 
   let keepBody = inBody.length;
   let keepFolded = folded.length;
@@ -385,15 +339,12 @@ function composeReviewBody({
     const gateNote = !inGate
       ? ' This PR is not `in progress` in the bot review gate, so labels are unchanged.'
       : verdict === 'ready_for_human_review'
-      ? ' The PR moves to `ready for review`; reviewers check CI.'
+      ? ' Promotion to `ready for review` requires verification; reviewers check CI.'
       : '';
     lines.push(`**Automated review** of ${sha.slice(0, 12)}: ${VERDICT_LINE[verdict]}.${gateNote}`, '');
     lines.push(...contained(summary), '');
     if (nInline) {
       lines.push(`${BLOCKING_MARK} ${count(nInline, 'blocking finding')} ${nInline === 1 ? 'is' : 'are'} attached to the code below.`, '');
-    }
-    if (nInlineFolded) {
-      lines.push(`${FOLDED_MARK} ${count(nInlineFolded, 'non-blocking finding')} ${nInlineFolded === 1 ? 'is' : 'are'} attached to the code below, collapsed.`, '');
     }
     lines.push(...findingBlocks(owner, repo, sha, pull_number, inBody.slice(0, keepBody), BLOCKING_MARK));
     if (keepFolded) {
@@ -404,20 +355,25 @@ function composeReviewBody({
     const omitted = (inBody.length - keepBody) + (folded.length - keepFolded);
     if (omitted) lines.push(`${count(omitted, 'more finding')} omitted due to GitHub body size limit.`, '');
     if (findingsDropped > 0) {
-      lines.push(`${count(findingsDropped, 'finding')} could not be anchored to the diff; see the review job.`, '');
+      lines.push(`${count(findingsDropped, 'finding')} omitted during validation; see the review job.`, '');
     }
     if (verdict === 'changes_requested') {
       const mention = author ? `@${author}, address` : 'Please address';
-      lines.push(`${mention} the blocking findings and push; the review re-runs while the PR is \`in progress\`.`, '');
+      lines.push(`${mention} the requested changes and push; the review re-runs while the PR is \`in progress\`.`, '');
     }
     const safeBody = defuseBotCommands(lines.join('\n').trimEnd());
-    const pushBack = verdict === 'changes_requested' ? `${PUSH_BACK} ` : '';
+    const pushBack = nInline || blocking.some(f => f.discussion) ? `${PUSH_BACK} ` : '';
     const jobLink = jobUrl ? ` [\`review\` job](${jobUrl}).` : '';
-    const full = `${safeBody}\n\n<sub>${pushBack}This review is AI-generated. Each new automated review replaces the previous one.${jobLink}</sub>`;
+    const full = `${safeBody}\n\n<sub>${pushBack}This review is AI-generated.${jobLink}</sub>`;
     if (full.length <= MAX_BODY || keepBody + keepFolded === 0) return full;
     if (keepFolded) keepFolded--;
     else keepBody--;
   }
+}
+
+
+function threadDigest(open) {
+  return crypto.createHash('sha256').update(JSON.stringify(open)).digest('hex');
 }
 
 async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
@@ -428,22 +384,27 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
     while (true) {
       const data = await github.graphql(THREADS_QUERY, { owner, repo, number: pull_number, cursor });
       const conn = data?.repository?.pullRequest?.reviewThreads;
-      if (!conn) return null;
-      for (const node of conn.nodes || []) {
+      if (!Array.isArray(conn?.nodes) || typeof conn.pageInfo?.hasNextPage !== 'boolean') return null;
+      for (const node of conn.nodes) {
         const first = node?.comments?.nodes?.[0];
-        if (!first || first.author?.login !== BOT_LOGIN) continue;
+        if (!first) return null;
+        if (first.author?.login !== BOT_LOGIN) continue;
         const review = first.pullRequestReview;
         if (!review?.body?.includes(MARKER)) continue;
+        if (!node.id || typeof node.isResolved !== 'boolean' || !first.databaseId || !review.databaseId ||
+            !Number.isInteger(node.comments.totalCount) || node.comments.totalCount < 1) return null;
         threads.push({
           id: node.id,
-          isResolved: Boolean(node.isResolved),
+          isResolved: node.isResolved,
           commentCount: node.comments.totalCount,
-          rootCommentId: first.databaseId,
-          reactionCount: first.reactions?.totalCount || 0,
-          reviewId: review.databaseId,
+          rootCommentId: Number(first.databaseId),
+          body: first.body || '',
+          path: node.path, line: node.line, updatedAt: first.updatedAt,
+          reviewId: Number(review.databaseId),
         });
       }
-      if (!conn.pageInfo?.hasNextPage) return threads;
+      if (!conn.pageInfo.hasNextPage) return threads;
+      if (!conn.pageInfo.endCursor || cursor === conn.pageInfo.endCursor) return null;
       cursor = conn.pageInfo.endCursor;
     }
   } catch (error) {
@@ -462,6 +423,7 @@ async function withdrawBotChangeRequests(github, core, {
   const stillRelevant = async () => {
     const live = (await pulls.get(target)).data;
     if (sha && live.head.sha !== sha) return false;
+    if (sha && !requireOptOut && !isCurrentPR(live, sha)) return false;
     if (requireOptOut && !hasLabel(live, OPT_OUT)) return false;
     return true;
   };
@@ -470,11 +432,9 @@ async function withdrawBotChangeRequests(github, core, {
   const standing = (await github.paginate(pulls.listReviews, { ...target, per_page: 100 }))
     .filter(scopeMatches);
   if (!standing.length) return { withdrawn: 0, stale: false };
-  // Re-check before mutating so a concurrent push or label change wins.
-  if (!(await stillRelevant())) return { withdrawn: 0, stale: true };
-
   let withdrawn = 0;
   for (const r of standing) {
+    if (!await stillRelevant()) return { withdrawn, stale: true };
     try {
       await pulls.dismissReview({ ...target, review_id: r.id, message: reason });
       withdrawn++;
@@ -494,53 +454,38 @@ async function withdrawBotChangeRequests(github, core, {
   return { withdrawn, stale: false };
 }
 
-async function cleanSupersededThreads(github, core, { owner, repo, pull_number, reviewIds }) {
-  if (!reviewIds.size) return;
-  const target = { owner, repo, pull_number };
-  const { pulls } = github.rest;
-  // Recheck both GraphQL thread state and REST comments right before cleanup.
-  // Skip all deletion and resolution if discussion state cannot be verified.
+async function resolveThreads(github, core, target, pending, current) {
+  let resolved = 0;
+  for (const { id } of pending) {
+    if (!await current()) return { resolved, stale: true };
+    try {
+      const result = await github.graphql(RESOLVE_MUTATION, { id });
+      if (result?.resolveReviewThread?.thread?.isResolved) resolved++;
+    } catch (error) {
+      core.warning(`Could not resolve bot thread ${id} (${error.message})`);
+    }
+  }
   const threads = await fetchBotThreads(github, core, target);
-  if (!threads) return;
-  let restComments;
-  try {
-    restComments = await github.paginate(pulls.listReviewComments, { ...target, per_page: 100 });
-  } catch (error) {
-    core.warning(`Could not verify PR review comments (${error.status || error.message}); skipping cleanup`);
-    return;
-  }
-  const byId = new Map();
-  const repliedIds = new Set();
-  for (const c of restComments) {
-    byId.set(c.id, c);
-    if (c.in_reply_to_id) repliedIds.add(c.in_reply_to_id);
-  }
+  if (!await current()) return { resolved, stale: true };
+  if (!threads) throw new Error('Could not verify bot review threads');
+  const confirmed = new Set(threads.filter(t => t.isResolved).map(t => t.id));
+  const missing = pending.filter(t => !confirmed.has(t.id));
+  if (missing.length) throw new Error(`Could not confirm resolution of bot threads: ${missing.map(t => t.id).join(', ')}`);
+  return { resolved: pending.length, stale: false, threads };
+}
 
-  for (const thread of threads) {
-    if (!reviewIds.has(thread.reviewId)) continue;
-    const restRoot = byId.get(thread.rootCommentId);
-    if (restRoot && restRoot.user?.login !== BOT_LOGIN) continue;
-    const hasReply = thread.commentCount !== 1 || repliedIds.has(thread.rootCommentId);
-    const hasReaction = thread.reactionCount > 0 || (restRoot?.reactions?.total_count || 0) > 0;
-    if (!hasReply && !hasReaction) {
-      if (!restRoot) continue;
-      try {
-        await pulls.deleteReviewComment({ owner, repo, comment_id: thread.rootCommentId });
-      } catch (error) {
-        if (error.status !== 404) {
-          core.warning(`Could not delete superseded bot comment ${thread.rootCommentId} (${error.status || error.message})`);
-        }
-      }
-      continue;
-    }
-    if (!thread.isResolved) {
-      try {
-        await github.graphql(RESOLVE_MUTATION, { id: thread.id });
-      } catch (error) {
-        core.warning(`Could not resolve superseded bot thread ${thread.id} (${error.message})`);
-      }
-    }
-  }
+async function resolveOptedOutBotThreads(github, core, { owner, repo, pull_number }) {
+  const target = { owner, repo, pull_number };
+  const optedOut = async () => hasLabel((await github.rest.pulls.get(target)).data, OPT_OUT);
+  if (!await optedOut()) return { resolved: 0, stale: true };
+  const before = await fetchBotThreads(github, core, target);
+  if (!before) throw new Error('Could not read bot review threads for opt-out');
+  const { resolved, stale, threads } = await resolveThreads(github, core, target, before.filter(t => !t.isResolved), optedOut);
+  if (stale) return { resolved, stale };
+  const remaining = threads.filter(t => !t.isResolved);
+  if (remaining.length) throw new Error(`Unresolved bot threads after opt-out: ${remaining.map(t => t.id).join(', ')}`);
+  const discussions = before.filter(t => !t.isResolved && t.commentCount > 1).map(t => t.rootCommentId);
+  return { resolved, stale, discussions };
 }
 
 async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a newer one replaces it') {
@@ -574,7 +519,7 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
-  header = '', jobUrl = '', findingsDropped = 0,
+  header = '', jobUrl = '', findingsDropped = 0, previous_findings = [], expectedDigest,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -586,7 +531,7 @@ async function postReview(github, core, {
   if (!VERDICTS.has(verdict) || !summary || !sha) {
     const link = jobUrl ? ` ([review job](${jobUrl}))` : '';
     return issueComment(
-      `${header}**Bot review: did not finish.** No valid structured verdict was produced, so it does not count as a review. Comment \`@torchxpubot review\` to re-run it.${link}`
+      `${header}**Bot review: did not finish.** No valid structured verdict was produced, so it does not count as a review. Comment \`@torchxpubot review\` to re-run it.${link}`, 'incomplete'
     );
   }
   if (!isCurrentPR(pr, sha)) {
@@ -602,40 +547,61 @@ async function postReview(github, core, {
   const wantRequest = verdict === 'changes_requested' && inGate;
   const author = pr.user?.login || '';
 
-  // Attach links to nearby replied bot threads (within +/-3 lines) so we do
-  // not stack a duplicate inline comment on an active discussion.
-  let annotated = findings;
-  if (findings.length) {
-    try {
-      const [earlierReviews, existingComments] = await Promise.all([
-        github.paginate(pulls.listReviews, { ...target, per_page: 100 }),
-        github.paginate(pulls.listReviewComments, { ...target, per_page: 100 }),
-      ]);
-      const ourReviewIds = new Set(earlierReviews.filter(isBotReview).map(r => r.id));
-      annotated = noteDiscussions(findings, existingComments, ourReviewIds);
-    } catch (error) {
-      core.warning(`Could not read earlier discussion threads (${error.status || error.message})`);
-    }
+  const current = async () => {
+    const live = (await pulls.get(target)).data;
+    return inGate ? isInGatePR(live, sha) : isCurrentPR(live, sha);
+  };
+  const decisions = new Map(previous_findings.map(d => [d.thread_id, d]));
+  const before = await fetchBotThreads(github, core, target);
+  const open = new Map((before || []).filter(t => !t.isResolved).map(t => [t.id, t]));
+  const annotated = findings.map(f => {
+    const thread = open.get(f.previous_thread_id);
+    if (!thread) return f;
+    return { ...f, discussion: `https://github.com/${owner}/${repo}/pull/${pull_number}#discussion_r${thread.rootCommentId}` };
+  });
+  const settled = t => ['fixed', 'accepted_explanation', 'downgraded'].includes(decisions.get(t.id)?.resolution) &&
+    !findings.some(f => f.previous_thread_id === t.id && f.severity === 'major');
+  const incomplete = () => issueComment(
+    `${header}**Bot review: incomplete.** Could not confirm that all previous blocking findings are settled.`, 'incomplete');
+  if (expectedDigest !== undefined && (!before || threadDigest([...open.values()]) !== expectedDigest ||
+      [...decisions.keys()].some(id => !open.has(id)))) return incomplete();
+  if (clean && (!before || findings.some(f => f.severity === 'major') ||
+      [...open.values()].some(t => !settled(t)))) {
+    return incomplete();
   }
 
-  const blocking = blockingFindings(verdict, annotated);
-  const blockingSet = new Set(blocking);
-  const toInline = (fs) => fs
-    .filter(f => !f.discussion)
-    .map(f => ({
-      path: f.path,
-      line: f.line,
-      side: f.removed ? 'LEFT' : 'RIGHT',
-      body: commentBody(f, blockingSet.has(f)),
-    }));
-  const bodyFor = (inline, inlineNonBlocking = true) => composeReviewBody({
+  // An objection from anyone other than the PR author needs human resolution.
+  const candidates = [...open.values()].filter(t => decisions.has(t.id));
+  const replies = new Map();
+  if (candidates.some(t => t.commentCount > 1)) {
+    try {
+      const discussion = await github.paginate(pulls.listReviewComments, {
+        ...target, per_page: 100, sort: 'created', direction: 'asc',
+      });
+      for (const c of discussion) {
+        if (!c.in_reply_to_id) continue;
+        if (!replies.has(c.in_reply_to_id)) replies.set(c.in_reply_to_id, []);
+        replies.get(c.in_reply_to_id).push(c);
+      }
+    } catch (error) {
+      core.warning(`Could not verify replies: ${error.message}`);
+      if (clean) return incomplete();
+    }
+  }
+  const canResolve = t => {
+    const comments = replies.get(t.rootCommentId) || [];
+    return settled(t) && comments.length === t.commentCount - 1 &&
+      comments.every(c => c.user?.login === BOT_LOGIN || (author && c.user?.login === author));
+  };
+  if (clean && candidates.some(t => !canResolve(t))) return incomplete();
+
+  const bodyFor = inline => composeReviewBody({
     owner, repo, pull_number, sha, verdict, summary, findings: annotated,
-    inline, inlineNonBlocking, header, jobUrl, inGate, author, findingsDropped,
+    inline, header, jobUrl, inGate, author, findingsDropped,
   });
 
-  async function retract(posted, event, postedBody) {
-    const reviewId = posted.data.id;
-    let dismissError = null;
+  async function retract(posted, event, postedBody, expected) {
+    const reviewId = posted.id;
     if (event === 'REQUEST_CHANGES') {
       try {
         await pulls.dismissReview({
@@ -643,99 +609,110 @@ async function postReview(github, core, {
           message: 'Withdrawn: PR changed or opted out before automated review publication.',
         });
       } catch (error) {
-        dismissError = error;
+        core.warning(`Could not dismiss stale review ${reviewId}: ${error.message}`);
       }
     }
-    await cleanSupersededThreads(github, core, { ...target, reviewIds: new Set([reviewId]) });
+    const threads = await fetchBotThreads(github, core, target);
+    const own = threads?.filter(t => t.reviewId === reviewId);
+    if (!own || own.length < expected) throw new Error(`Could not verify stale review threads for ${reviewId}`);
+    const result = await resolveThreads(github, core, target, own.filter(t => !t.isResolved), () => true);
+    if (result.threads.some(t => t.reviewId === reviewId && !t.isResolved)) {
+      throw new Error(`Unresolved threads on stale review ${reviewId}`);
+    }
+    if (event === 'REQUEST_CHANGES') {
+      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      if (reviews.some(r => r.id === reviewId && r.state === 'CHANGES_REQUESTED')) {
+        throw new Error(`Could not retract stale change request ${reviewId}`);
+      }
+    }
     await foldAndMinimizeReviews(
       github, core, target,
-      [{ id: reviewId, node_id: posted.data.node_id, commit_id: sha, body: postedBody }],
+      [{ id: reviewId, node_id: posted.node_id, commit_id: sha, body: postedBody }],
       'withdrawn: the PR changed while it was posted'
     );
-    if (dismissError) {
-      throw new Error(`Could not retract stale change request ${reviewId}: ${dismissError.message}`);
-    }
     return { status: 'retracted', reviewId };
   }
 
-  async function publish(request) {
-    const liveBefore = (await pulls.get(target)).data;
-    if (!isCurrentPR(liveBefore, sha) || (request.event === 'REQUEST_CHANGES' && !isInGatePR(liveBefore, sha))) {
-      const link = jobUrl ? ` ([review job](${jobUrl}))` : '';
-      return issueComment(
-        `${header}**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.${link}`,
-        'stale'
-      );
-    }
-
-    const posted = await pulls.createReview(request);
-    const liveAfter = (await pulls.get(target)).data;
-    if (!isCurrentPR(liveAfter, sha) || (request.event === 'REQUEST_CHANGES' && !isInGatePR(liveAfter, sha))) {
-      return retract(posted, request.event, request.body);
-    }
-
-    // On a clean review, dismiss and verify withdrawal of earlier bot change
-    // requests BEFORE hiding earlier reviews or allowing promotion.
-    if (clean) {
-      const result = await withdrawBotChangeRequests(github, core, {
-        ...target, sha, olderThan: posted.data.id,
-        reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
-      });
-      if (result.stale) return { status: 'stale', reviewId: posted.data.id };
-    }
-
-    // Folding, thread cleanup, and minimizing are best effort after replacement.
-    try {
-      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
-      const superseded = reviews.filter(old =>
-        old.id < posted.data.id && isBotReview(old) &&
-        (old.state !== 'CHANGES_REQUESTED' || request.event === 'REQUEST_CHANGES')
-      );
-      await cleanSupersededThreads(github, core, {
-        ...target, reviewIds: new Set(superseded.map(r => r.id)),
-      });
-      await foldAndMinimizeReviews(github, core, target, superseded);
-    } catch (error) {
-      core.warning(`Could not clean earlier bot reviews (${error.status || error.message})`);
-    }
-    return { status: 'published', reviewId: posted.data.id, event: request.event };
-  }
-
   const base = { ...target, commit_id: sha, event: wantRequest ? 'REQUEST_CHANGES' : 'COMMENT' };
-  const allInline = toInline(annotated);
-  const blockingInline = toInline(blocking);
-  const attempts = [];
-  if (allInline.length) attempts.push([allInline, true]);
-  if (blockingInline.length && blockingInline.length < allInline.length) attempts.push([blockingInline, false]);
-
-  for (const [comments, withNonBlocking] of attempts) {
-    try {
-      return await publish({ ...base, body: bodyFor(true, withNonBlocking), comments });
-    } catch (error) {
-      if (error.status !== 422) throw error;
-      core.warning(`GitHub rejected ${comments.length} inline comments; retrying with fewer or no anchors`);
-    }
-  }
-
+  const comments = annotated.filter(inlineFinding).map(f => ({
+    path: f.path, line: f.line, side: f.removed ? 'LEFT' : 'RIGHT',
+    body: defuseBotCommands(marked(BLOCKING_MARK, f.message.split('\n')).join('\n')),
+  }));
   const fallbackBody = bodyFor(false);
-  for (const event of wantRequest ? ['REQUEST_CHANGES', 'COMMENT'] : ['COMMENT']) {
+  const attempts = [{ ...base, body: fallbackBody }];
+  if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
+  if (wantRequest) attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
+  let posted, request, fallback;
+  for (request of attempts) {
+    if (!await current()) return { status: 'stale' };
     try {
-      return await publish({ ...base, event, body: fallbackBody });
+      posted = (await pulls.createReview(request)).data;
+      break;
     } catch (error) {
       if (error.status !== 422) throw error;
-      core.warning(`GitHub rejected ${event} review; falling back`);
+      core.warning(`GitHub rejected ${request.event} review; falling back`);
     }
   }
+  if (!posted) {
+    if (!await current()) return { status: 'stale' };
+    fallback = await github.rest.issues.createComment({
+      owner, repo, issue_number: pull_number, body: fallbackBody.replace(PREFIX, ''),
+    });
+  }
+  async function stale() {
+    if (posted) return retract(posted, request.event, request.body, request.comments?.length || 0);
+    if (!fallback?.data?.id) return { status: 'stale' };
+    await github.rest.issues.updateComment({
+      owner, repo, comment_id: fallback.data.id,
+      body: `${header}**Bot review of ${sha.slice(0, 7)} withdrawn:** The PR changed or opted out during publication.`,
+    });
+    return { status: 'retracted' };
+  }
+  if (!await current()) return stale();
+  const outcome = posted ? { status: 'published', reviewId: posted.id, event: request.event } : { status: 'comment' };
+  if (!before) return { status: 'incomplete' };
 
-  const res = await issueComment(fallbackBody.replace(PREFIX, ''));
+  // Never act on a discussion that changed during publication.
+  const live = await fetchBotThreads(github, core, target);
+  if (!live) return { status: 'incomplete' };
+  const pending = [];
+  for (const t of candidates) {
+    const now = live.find(other => other.id === t.id);
+    const comments = replies.get(t.rootCommentId) || [];
+    if (!now || now.isResolved || now.rootCommentId !== t.rootCommentId || now.commentCount !== t.commentCount ||
+        comments.length !== t.commentCount - 1) continue;
+    const { resolution, reason } = decisions.get(t.id);
+    const body = neutralize(reason, MAX_MESSAGE);
+    if (body && resolution !== 'unverified' && author && comments.at(-1)?.user?.login === author) {
+      if (!await current()) return stale();
+      await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+    }
+    if (canResolve(t)) pending.push(t);
+  }
+  const verified = pending.length ? await resolveThreads(github, core, target, pending, current) : { threads: live };
+  if (verified.stale || !await current()) return stale();
+  const remaining = verified.threads.filter(t => !t.isResolved);
+  if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return { status: 'incomplete' };
   if (clean) {
+    if (remaining.length) return { status: 'incomplete' };
     const result = await withdrawBotChangeRequests(github, core, {
-      ...target, sha,
+      ...target, sha, olderThan: posted?.id,
       reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
     });
-    if (result.stale) return { status: 'stale' };
+    if (result.stale || !await current()) return stale();
   }
-  return res;
+  if (posted) {
+    try {
+      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      const superseded = reviews.filter(old => old.id < posted.id && isBotReview(old) &&
+        !remaining.some(t => t.reviewId === old.id) &&
+        (old.state !== 'CHANGES_REQUESTED' || request.event === 'REQUEST_CHANGES'));
+      await foldAndMinimizeReviews(github, core, target, superseded);
+    } catch (error) {
+      core.warning(`Could not clean earlier bot reviews (${error.message})`);
+    }
+  }
+  return outcome;
 }
 
 if (require.main === module) {
@@ -747,10 +724,11 @@ if (require.main === module) {
     fs.writeFileSync(diffOutPath, diff);
     fs.writeFileSync(filesOutPath, filesList);
   } else if (cmd === '--sanitize') {
-    const [filesJsonPath, rawPath, outPath, stepOutcome = 'success'] = args;
+    const [filesJsonPath, rawPath, outPath, stepOutcome = 'success', stageAPath] = args;
     const files = fs.existsSync(filesJsonPath) ? JSON.parse(fs.readFileSync(filesJsonPath, 'utf8')) : [];
     const raw = rawPath && fs.existsSync(rawPath) ? fs.readFileSync(rawPath, 'utf8') : '';
-    const verdict = sanitizeVerdict(raw, files, stepOutcome);
+    const stageA = stageAPath && fs.existsSync(stageAPath) ? fs.readFileSync(stageAPath, 'utf8') : '';
+    const verdict = sanitizeVerdict(raw, files, stepOutcome, stageA);
     fs.writeFileSync(outPath, JSON.stringify(verdict, null, 2) + '\n');
   } else if (cmd === '--merge-exec') {
     const [stageAPath, stageBPath, outPath] = args;
@@ -766,7 +744,8 @@ postReview.withdrawBotChangeRequests = withdrawBotChangeRequests;
 postReview.sanitizeVerdict = sanitizeVerdict;
 postReview.formatDiffForStageB = formatDiffForStageB;
 postReview.mergeExecutions = mergeExecutions;
-postReview.noteDiscussions = noteDiscussions;
-postReview.commentBody = commentBody;
+postReview.fetchBotThreads = fetchBotThreads;
+postReview.threadDigest = threadDigest;
+postReview.resolveOptedOutBotThreads = resolveOptedOutBotThreads;
 postReview.composeReviewBody = composeReviewBody;
 module.exports = postReview;
