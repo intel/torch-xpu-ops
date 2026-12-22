@@ -199,6 +199,13 @@ skip_dict = {
         "test_scaled_addmm_nvfp4",
         "test_scaled_addmm_fullgraph",
         "test_scaled_addmm_cudagraph",
+        # https://github.com/intel/torch-xpu-ops/issues/6372
+        # oneDNN: wrong results for special MXFP8 scales
+        "test_blockwise_mxfp8_special_scales",
+        # https://github.com/intel/torch-xpu-ops/issues/6184
+        # v1 _scaled_grouped_mm has no XPU kernel (upstream skips the wrap_v2=False subtest on XPU)
+        "test_scaled_grouped_gemm_2d_3d_fast_accum_False_strided_False_wrap_v2_False_m_16_xpu",
+        "test_scaled_grouped_gemm_2d_3d_fast_accum_True_strided_False_wrap_v2_False_m_16_xpu",
     },
     "test_schema_check_xpu.py": None,
     "test_sort_and_select_xpu.py": None,

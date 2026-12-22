@@ -18,11 +18,9 @@ from torch.testing._internal import common_cuda
 common_cuda.PLATFORM_SUPPORTS_CUBLASLT_MNK4 = False
 
 import torch
-from torch.nn.functional import ScalingType
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
-    onlyCUDA,
     onlyXPU,
 )
 from torch.testing._internal.common_utils import (
@@ -47,8 +45,6 @@ with XPUPatchForImport(False):
         mm_float8_emulated,
         scaled_mm_wrap,
         tensor_to_scale,
-        tensor_to_scale_block,
-        TestFP8MatmulCudaOnly,
         TestFP8MatmulDevice,
         to_fp8_saturated,
     )
@@ -107,15 +103,16 @@ TestFP8MatmulDevice.test_float8_rowwise_scaling_sanity = parametrize(
 )(_xpu_test_float8_rowwise_scaling_sanity)
 
 
-# XPU supports row-wise fp32 output with bias, so skip the upstream error expectation.
-TestFP8MatmulCudaOnly.test_scaled_mm_row_wise_fp32_out_with_bias_errors = skipIfXpu(
-    msg="XPU supports row-wise fp32 output with bias"
-)(TestFP8MatmulCudaOnly.test_scaled_mm_row_wise_fp32_out_with_bias_errors)
-
-# Upstream @skipXPU (pytorch #181726) is a no-op under XPUPatchForImport (_skipXPU); re-apply it.
-TestFP8MatmulCudaOnly.test_passed_swizzle_arrays = skipIfXpu(
-    msg="XPU MX scales are unswizzled; omitted swizzle means NO_SWIZZLE"
-)(TestFP8MatmulCudaOnly.test_passed_swizzle_arrays)
+_grouped_mm_msg = "XPU scaled grouped mm does not support this layout yet"
+for _name in (
+    "test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d",
+    "test_scaled_grouped_gemm_2d_2d",
+    "test_scaled_grouped_gemm_3d_3d",
+    "test_scaled_grouped_gemm_3d_2d",
+    "test_scaled_grouped_mm_v2_fullgraph",
+):
+    _test = getattr(TestFP8MatmulDevice, _name)
+    setattr(TestFP8MatmulDevice, _name, skipIfXpu(msg=_grouped_mm_msg)(_test))
 
 
 @onlyXPU
@@ -171,72 +168,6 @@ def _xpu_test_scaled_mm_row_wise_fp32_out_with_bias(self, wrap_v2, device):
 
 TestFP8MatmulDevice.test_scaled_mm_row_wise_fp32_out_with_bias = (
     _xpu_test_scaled_mm_row_wise_fp32_out_with_bias
-)
-
-
-# Override test_scaled_mm_deepseek_error_messages: upstream gates with @onlyCUDA and a
-# CUDA-12.9 skip that trivially evaluates true on XPU (_get_torch_cuda_version() returns
-# (0, 0)).  XPU's _scaled_mm_v2 raises ValueError("Invalid scaling configuration...")
-# for unsupported blockwise scales, so we add an XPU branch alongside the existing
-# CUDA / ROCm ones.
-@skipIfXpu(msg="XPU supports DeepSeek blockwise combinations covered by numerics tests")
-@parametrize("output_dtype", [torch.bfloat16])
-@parametrize("lhs_block,rhs_block", [(1, 1), (128, 1), (1, 128)])
-@parametrize("M,N,K", [(256, 256, 256), (256, 256, 512)])
-def _xpu_test_scaled_mm_deepseek_error_messages(
-    self, output_dtype, lhs_block, rhs_block, M, N, K, device
-):
-    torch.manual_seed(42)
-
-    x = torch.randn(M, K, device=device, dtype=output_dtype).pow(3)
-    y = torch.randn(N, K, device=device, dtype=output_dtype).pow(3)
-
-    x_fp8, x_scales = tensor_to_scale_block(x, e4m3_type, lhs_block, 128)
-    y_fp8, y_scales = tensor_to_scale_block(y, e4m3_type, rhs_block, 128)
-
-    # 1x128 blocks need scales to be outer-dim-major
-    if lhs_block == 1:
-        x_scales = x_scales.t().contiguous().t()
-        lhs_recipe = ScalingType.BlockWise1x128
-    else:
-        lhs_recipe = ScalingType.BlockWise128x128
-
-    if rhs_block == 1:
-        y_scales = y_scales.t().contiguous().t()
-        rhs_recipe = ScalingType.BlockWise1x128
-    else:
-        rhs_recipe = ScalingType.BlockWise128x128
-
-    # Verify that actual F8 mm raises expected error
-    if torch.version.hip:
-        # ROCm does not yet support DeepSeek-style blockwise scaling
-        expected_error = NotImplementedError
-        expected_pattern = "1x128 and 128x128 scaling not available with ROCm"
-    elif self.device_type == "xpu":
-        # XPU does not support DeepSeek-style blockwise scaling
-        expected_error = ValueError
-        expected_pattern = "Invalid scaling configuration"
-    else:
-        # CUDA non-SM90 should raise NotImplementedError
-        expected_error = NotImplementedError
-        expected_pattern = ".*DeepSeek.*scaling.*only supported in CUDA for SM90.*"
-    with self.assertRaisesRegex(
-        expected_error,
-        expected_pattern,
-    ):
-        scaled_mm_wrap(
-            x_fp8,
-            y_fp8.t(),
-            scale_a=x_scales,
-            scale_recipe_a=lhs_recipe,
-            scale_b=y_scales.t(),
-            scale_recipe_b=rhs_recipe,
-            out_dtype=output_dtype,
-        )
-
-
-TestFP8MatmulCudaOnly.test_scaled_mm_deepseek_error_messages = (
-    _xpu_test_scaled_mm_deepseek_error_messages
 )
 
 
@@ -317,19 +248,10 @@ def _xpu_test_scaled_mm_vs_emulated(self, base_dtype, x_cm, y_cm, device):
 
 TestFP8MatmulDevice.test_scaled_mm_vs_emulated = _xpu_test_scaled_mm_vs_emulated
 
-# Those tests are correctly marked as `@onlyCUDA` in upstream.
-TestFP8MatmulCudaOnly.test_mxfp8_tn_only_on_rocm = onlyCUDA(
-    TestFP8MatmulCudaOnly.test_mxfp8_tn_only_on_rocm
-)
-TestFP8MatmulCudaOnly.test_rowwise_tn_only_on_rocm = onlyCUDA(
-    TestFP8MatmulCudaOnly.test_rowwise_tn_only_on_rocm
-)
-
 
 instantiate_device_type_tests(
     TestFP8MatmulDevice, globals(), only_for="xpu", allow_xpu=True
 )
-del TestFP8MatmulCudaOnly
 
 if __name__ == "__main__":
     run_tests()
