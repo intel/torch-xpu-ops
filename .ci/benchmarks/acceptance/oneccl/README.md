@@ -44,30 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---:|---:|---:|
 | `oneccl-xccl` | 20 | 788 | 31.7 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `oneccl-xccl` | `pytorch` | `test/distributed/test_c10d_logger.py` | full file | 2 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/test_c10d_functional_native.py` | full file | 49 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/test_functional_api.py` | full file | 35 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/_composable/fsdp/test_fully_shard_comm.py` | full file | 59 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/_composable/fsdp/test_fully_shard_mixed_precision.py` | full file | 28 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/_composable/fsdp/test_fully_shard_frozen.py` | full file | 5 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/fsdp/test_fsdp_comm.py` | full file | 14 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/fsdp/test_fsdp_comm_hooks.py` | full file | 28 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/fsdp/test_fsdp_exec_order.py` | full file | 8 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/pipelining/test_stage.py` | full file | 33 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/pipelining/test_schedule_multiproc.py` | full file | 57 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/pipelining/test_backward.py` | full file | 13 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/pipelining/test_microbatch.py` | full file | 5 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/tensor/parallel/test_tp_examples.py` | full file | 22 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/tensor/parallel/test_parallelize_api.py` | full file | 31 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/tensor/test_math_ops.py` | full file | 218 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/tensor/test_matrix_ops.py` | full file | 44 |
-| `oneccl-xccl` | `pytorch` | `test/distributed/optim/test_zero_redundancy_optimizer.py` | full file | 40 |
-| `oneccl-xccl` | `xpu_ops` | `test/xpu/distributed/test_c10d_ops_xccl.py` | full file | 31 |
-| `oneccl-xccl` | `xpu_ops` | `test/xpu/distributed/test_c10d_xccl.py` | full file | 66 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -77,15 +54,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 3 models | 3 models | 12 |
 | `huggingface` | 6 models | 4 models | 20 |
 | **Total** | **16 models** | **13 models** | **58** |
-
-### `torchbench` (7 inference, 6 training)
-
-`BERT_pytorch` (inf+trn), `dlrm` (inf+trn), `llama` (inf-only), `nanogpt` (inf+trn), `resnet50` (inf+trn), `speech_transformer` (inf+trn), `torch_multimodal_clip` (inf+trn)
-
-### `timm_models` (3 inference, 3 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `swin_base_patch4_window7_224` (inf+trn)
-
-### `huggingface` (6 inference, 4 training)
-
-`BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `GPT2ForSequenceClassification` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn)
