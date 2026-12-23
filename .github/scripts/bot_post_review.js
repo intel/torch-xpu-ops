@@ -369,9 +369,18 @@ async function postReview(github, core, {
   if (!await current()) return stale();
   const outcome = posted ? { status: 'published', reviewId: posted.id, event: request.event } : { status: 'comment' };
 
+  async function markIncomplete(reason = 'Could not verify review cleanup.') {
+    if (clean) {
+      const body = `${header}**Bot review: incomplete.** ${reason} Please retry.`;
+      if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
+      else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
+    }
+    return { status: 'incomplete' };
+  }
+
   // Never act on a discussion that changed during publication.
   const live = await fetchBotThreads(github, core, target);
-  if (!live) return { status: 'incomplete' };
+  if (!live) return markIncomplete('Could not read review threads.');
   const pending = [];
   for (const t of candidates) {
     const now = live.find(other => other.id === t.id);
@@ -388,25 +397,28 @@ async function postReview(github, core, {
         core.warning(`Could not reply to ${t.id}: ${error.message}`);
         if (!await current()) return stale();
         if (!clean) continue;
-        const note = `${header}**Bot review: incomplete.** Could not reply to ${link(t)}. Please retry.`;
-        if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + note });
-        else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body: note });
-        return { status: 'incomplete' };
+        return markIncomplete(`Could not reply to ${link(t)}.`);
       }
     }
     if (canResolve(t)) pending.push(t);
   }
-  const verified = pending.length ? await resolveThreads(github, core, target, pending, current) : { threads: live };
-  if (verified.stale || !await current()) return stale();
-  const remaining = verified.threads.filter(t => !t.isResolved);
-  if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return { status: 'incomplete' };
-  if (clean) {
-    if (remaining.length) return { status: 'incomplete' };
-    const result = await withdrawBotChangeRequests(github, core, {
-      ...target, sha, olderThan: posted?.id,
-      reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
-    });
-    if (result.stale || !await current()) return stale();
+  let remaining;
+  try {
+    const verified = pending.length ? await resolveThreads(github, core, target, pending, current) : { threads: live };
+    if (verified.stale || !await current()) return stale();
+    remaining = verified.threads.filter(t => !t.isResolved);
+    if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return markIncomplete('A review thread disappeared.');
+    if (clean) {
+      if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
+      const result = await withdrawBotChangeRequests(github, core, {
+        ...target, sha, olderThan: posted?.id,
+        reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
+      });
+      if (result.stale || !await current()) return stale();
+    }
+  } catch (error) {
+    await markIncomplete().catch(e => core.warning(`Could not update incomplete review: ${e.message}`));
+    throw error;
   }
   if (posted) {
     try {

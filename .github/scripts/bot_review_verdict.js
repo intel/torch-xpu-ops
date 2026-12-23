@@ -37,14 +37,12 @@ function neutralize(text, limit) {
   // Defuse @mentions and #123 cross-references so untrusted PR prose cannot
   // notify maintainers or link unrelated issues.
   out = out.replace(/(?<![\w/])([A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._-]{1,64})#(\d+)/g, '$1# $2');
-  // Leave quoted decorators intact while neutralizing mentions in prose.
-  out = out.replace(/`[^`\n]+`|(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, token => token === '@' ? '@ ' : token);
+  // Code spans can cross lines, so do not infer Markdown context from backticks.
+  out = out.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ').replaceAll('<', '&lt;');
   out = out.replace(/(?<![0-9A-Za-z])#(\d+)/g, '# $1');
   out = defuseBotCommands(out);
   if (out.length > limit) {
-    // Truncation can remove a closing backtick, exposing a mention.
-    const clipped = out.replace(/(?<![0-9A-Za-z])@(?=[A-Za-z0-9])/g, '@ ');
-    out = `${clipped.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
+    out = `${out.slice(0, Math.max(0, limit - 16)).trimEnd()} ... [TRUNCATED]`;
   }
   return out;
 }
@@ -141,7 +139,7 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
 
   const diffByPath = new Map();
   for (const file of files || []) {
-    if (!file?.filename || !file.patch) continue;
+    if (!file?.filename) continue;
     const removed = file.status === 'removed';
     const parsed = changedLines(file.patch);
     diffByPath.set(file.filename, { removed, lines: removed ? parsed.LEFT : parsed.RIGHT });
@@ -161,13 +159,15 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
       if (severity !== 'blocking' || previous.get(previous_thread_id)?.resolution !== 'still_present') return invalid();
       entry.previous_thread_id = previous_thread_id;
     }
-    const diff = typeof path === 'string' && path.length <= MAX_PATH && diffByPath.get(path);
-    const valid = diff && Number.isSafeInteger(line) && line > 0 && diff.lines.has(line);
-    const key = JSON.stringify([valid ? path : null, valid ? line : null, message, previous_thread_id]);
+    const filePath = typeof path === 'string' && path.length <= MAX_PATH ? path : null;
+    const lineNumber = Number.isSafeInteger(line) && line > 0 ? line : null;
+    // Distinct locations can have identical messages even when the patch is unavailable.
+    const key = JSON.stringify([filePath, lineNumber, message, previous_thread_id]);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (valid) {
-      entry.path = path;
+    const diff = diffByPath.get(filePath);
+    if (diff) entry.path = path;
+    if (diff?.lines.has(lineNumber)) {
       entry.line = line;
       if (diff.removed) entry.removed = true;
       if (++anchored > MAX_FINDINGS) entry.body_only = true;
@@ -230,12 +230,12 @@ function inlineFinding(f) {
 function inlineComments(findings) {
   return findings.filter(inlineFinding).map(f => ({
     path: f.path, line: f.line, side: f.removed ? 'LEFT' : 'RIGHT',
-    body: defuseBotCommands(marked(BLOCKING_MARK, f.message.split('\n')).join('\n')),
+    body: defuseBotCommands(marked(BLOCKING_MARK, contained(f.message)).join('\n')),
   }));
 }
 
 function contained(text) {
-  return (text || '').replace(/`[^`\n]+`|</g, token => token === '<' ? '&lt;' : token)
+  return (text || '').replaceAll('<', '&lt;')
     .replace(/`{3,}|~{3,}/g, m => [...m].map(c => '\\' + c).join('')).split('\n');
 }
 
@@ -267,6 +267,7 @@ function findingBlocks(owner, repo, sha, prNumber, findings, mark = '') {
     let msgLines = contained(f.message);
     if (mark) msgLines = marked(mark, msgLines);
     if (!f.unanchored) lines.push(permalink(owner, repo, sha, { ...f, prNumber }), '');
+    else if (f.path) lines.push('`' + f.path.replace(/[`\x00-\x1f\x7f]/g, encodeURIComponent) + '`', '');
     lines.push(...msgLines, '');
     if (f.discussion) lines.push(`Previous discussion: ${f.discussion}`, '');
   }

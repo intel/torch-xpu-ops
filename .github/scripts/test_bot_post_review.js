@@ -116,10 +116,9 @@ async function publish(findings, {
   verdict = 'changes_requested', summaryText = summary,
   errors = [], head = sha, labels = inProgress, draft = false,
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
-  threads = [], restComments = [], graphqlErrors = [], restCommentsError = false,
-  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError,
+  threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish,
+  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError, calls = [],
 } = {}) {
-  const calls = [];
   const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
   const reviewList = reviews.map(r => ({ ...r }));
   let currentPr = { ...pr };
@@ -141,7 +140,7 @@ async function publish(findings, {
           pullRequest: {
             reviewThreads: {
               pageInfo: { hasNextPage: false, endCursor: null },
-              nodes: threads,
+              nodes: calls.length && threadsAfterPublish ? threadsAfterPublish : threads,
             },
           },
         },
@@ -389,6 +388,32 @@ test('clean publication fails closed for missing decisions, unverified state and
     if (opts.restComments) assert.match(calls[0].body, /maintainer.*resolve.*discussion_r101/);
   }
   await assert.rejects(publish([], { ...clean, threads: [makeThread()], previous_findings: fixed, stickyResolve: ['T1'] }), /resolution.*T1/);
+});
+
+test('failed cleanup corrects the published clean review or fallback before returning or throwing', async () => {
+  for (const fallback of [false, true]) {
+    for (const [options, error] of [
+      [{ graphqlErrors: [null, 'offline'] }],
+      [{ threadsAfterPublish: [] }],
+      [{ threadsAfterPublish: [makeThread({ commentCount: 2 })] }],
+      [{ stickyResolve: ['T1'] }, /resolution.*T1/],
+      [{ stickyDismiss: new Set([1]) }, /withdrawal.*1/],
+    ]) {
+      const calls = [];
+      const result = publish([], {
+        verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: fallback ? [422] : [],
+        threads: [makeThread()], previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
+        reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
+        calls, ...options,
+      });
+      if (error) await assert.rejects(result, error);
+      else assert.equal((await result).outcome.status, 'incomplete');
+      const update = calls.at(-1);
+      assert.equal(fallback ? update.comment_id : update.review_id, fallback ? 700 : 10);
+      assert.match(update.body, /incomplete/);
+      assert.doesNotMatch(update.body, /ready for human review/);
+    }
+  }
 });
 
 test('failed reply marks the clean review or fallback incomplete without clearing blockers', async () => {
