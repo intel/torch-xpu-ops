@@ -583,8 +583,10 @@ jobs:
 
             // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
             // so the open part of its stack is landed bottom-up.
-            const ghstackHead = /^gh\/[^/]+\/\d+\/head$/;
-            const isGhstack = ghstackHead.test(pr.data.head.ref);
+            // Keep in sync with is_ghstack in .github/scripts/bot_merge.py.
+            const isGhstackPr = (p) => /^gh\/[^/]+\/\d+\/head$/.test(p.data.head.ref)
+              && p.data.head.repo?.full_name === p.data.base.repo.full_name;
+            const isGhstack = isGhstackPr(pr);
             core.setOutput('ghstack', String(isGhstack));
             const fail = async (msg) => {
               await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: msg });
@@ -639,10 +641,10 @@ jobs:
               if (p.data.state !== 'open') {
                 return fail(`#${n} in this stack is closed without being merged.`);
               }
-              const headRef = p.data.head.ref;
-              if (!ghstackHead.test(headRef)) {
+              if (!isGhstackPr(p)) {
                 return fail(`#${n} in this stack is not a ghstack PR.`);
               }
+              const headRef = p.data.head.ref;
               const origRef = headRef.replace(/\/head$/, '/orig');
               if (await treeOf(headRef) !== await treeOf(origRef)) {
                 return fail(`#${n}: \`${headRef}\` is out of sync with \`${origRef}\`. Resubmit the stack with \`ghstack\`.`);
