@@ -47,9 +47,7 @@ class TestDenseScalar(unittest.TestCase):
                 x[::2],
                 x[:1].expand(1024),
             ):
-                with self.subTest(
-                    dtype=dtype, size=view.size(), stride=view.stride()
-                ):
+                with self.subTest(dtype=dtype, size=view.size(), stride=view.stride()):
                     self.check_ops(view)
 
     def test_scalar_promotion_and_gradients(self):

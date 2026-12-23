@@ -171,7 +171,8 @@ Tensor try_dense_scalar(const Tensor& self, F op) {
 
   const c10::DeviceGuard guard(self.device());
   // Preserve the physical order of dense permutations. Singleton dimensions
-  // can have arbitrary strides, so infer the same output layout as TensorIterator.
+  // can have arbitrary strides, so infer the same output layout as
+  // TensorIterator.
   Tensor out(at::detail::empty_strided_xpu(
       self.sizes(),
       at::infer_dense_strides(self.sizes(), self.strides()),
@@ -196,8 +197,8 @@ Tensor rsub_scalar_xpu(
     const Scalar& alpha) {
   if (scalar_supported(other) && scalar_supported(alpha)) {
     // Match the add kernel used by sub with the operands reversed.
-    auto out = try_dense_scalar(
-        self, ScalarRsub{other.toFloat(), (-alpha).toFloat()});
+    auto out =
+        try_dense_scalar(self, ScalarRsub{other.toFloat(), (-alpha).toFloat()});
     if (out.defined()) {
       return out;
     }
