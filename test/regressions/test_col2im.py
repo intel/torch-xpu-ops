@@ -247,6 +247,40 @@ class TestCol2Im(TestCase):
             for fut, c in zip(futs, (8, 12, 16, 20, 24, 28, 32, 36)):
                 self.assertEqual(fut.result(), torch.Size([2, c, 8, 8]))
 
+    def test_col2im_fast_path_dispatched(self, device):
+        # Verify the tiled fast-path kernel actually runs for each cover class
+        # rather than silently falling back to col2im_ff_kernel.
+        cover_configs = [
+            ("(1,1)", 4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
+            ("(2,2)", 4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
+            ("(9,1)", 2, 16, "permuted", (72, 1), (9, 1), (1, 1), (4, 0), (1, 1)),
+            ("(4,4)", 2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
+        ]
+        for label, n, c, layout, osz, k, d, p, s in cover_configs:
+            length = _num_blocks(osz, k, d, p, s)
+            ck = c * k[0] * k[1]
+            if layout == "permuted":
+                x = torch.randn(
+                    (n, length, ck), dtype=torch.bfloat16, device=device
+                ).transpose(1, 2)
+            else:
+                x = torch.randn((n, ck, length), dtype=torch.bfloat16, device=device)
+            # Warm up once before profiling.
+            F.fold(x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s)
+            torch.xpu.synchronize()
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU]
+            ) as prof:
+                F.fold(
+                    x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s
+                )
+                torch.xpu.synchronize()
+            kernel_names = [evt.key for evt in prof.key_averages()]
+            self.assertTrue(
+                any("col2im_tiled_kernel_impl" in name for name in kernel_names),
+                f"Expected col2im_tiled_kernel_impl for cover class {label}, got {kernel_names}",
+            )
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
