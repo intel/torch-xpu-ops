@@ -9,12 +9,13 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   compiler-sycl-aot:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/inductor/test_aot_inductor_package.py:
+      test/inductor/test_aot_inductor_package.py:  # ~33 cases
         select:
           - "TestAOTInductorPackage_xpu"
           - "TestAOTInductorPackageCpp_xpu"
@@ -25,7 +26,7 @@ groups:
           - "TestAOTInductorPackageCpp_xpu::test_compile_standalone_cos"
           - "TestAOTInductorPackageCpp_xpu::test_compile_after_package"
           - "TestAOTInductorPackageCpp_xpu::test_compile_after_package_multi_arch"
-      test/inductor/test_aot_inductor.py:
+      test/inductor/test_aot_inductor.py:  # ~398 cases
         select:
           - "AOTInductorTestABICompatibleGpu"
         filter: "not float64 and not complex64 and not complex128"
@@ -33,62 +34,62 @@ groups:
           - "AOTInductorTestABICompatibleGpu::test_update_user_managed_buffer_xpu"
           # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent 2.15 release-wheel P0 failures; independent causes)
           - "AOTInductorTestABICompatibleGpu::test_aoti_debug_printer_codegen_xpu"
-      test/inductor/test_aot_inductor_custom_ops.py:
+      test/inductor/test_aot_inductor_custom_ops.py:  # ~21 cases
         select:
           - "AOTInductorTestABICompatibleGpu"
-      test/inductor/test_cpp_wrapper_custom_ops.py: {}
-      test/test_cpp_extensions_jit.py:
+      test/inductor/test_cpp_wrapper_custom_ops.py: {}  # ~14 cases
+      test/test_cpp_extensions_jit.py:  # ~3 cases
         select:
           - "TestCppExtensionJITXPU"
     xpu_ops:
-      test/xpu/test_cpp_extensions_aot_xpu.py: {}
+      test/xpu/test_cpp_extensions_aot_xpu.py: {}  # ~1 cases
   compiler-sycl-kernels:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_xpu.py: {}
-      test/test_xpu_expandable_segments.py: {}
-      test/test_multiprocessing.py:
+      test/test_xpu.py: {}  # ~174 cases
+      test/test_xpu_expandable_segments.py: {}  # ~100 cases
+      test/test_multiprocessing.py:  # ~7 cases
         filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
-      test/test_masked.py:
+      test/test_masked.py:  # ~142 cases
         select:
           - "TestMaskedXPU"
-      test/test_view_ops.py:
+      test/test_view_ops.py:  # ~281 cases
         select:
           - "TestViewOpsXPU"
           - "TestOldViewOpsDeviceTypeXPU"
-      test/test_reductions.py:
+      test/test_reductions.py:  # ~3,503 cases
         select:
           - "TestReductionsDeviceXPU"
         filter: "not float64 and not complex64 and not complex128"
-      test/test_indexing.py:
+      test/test_indexing.py:  # ~244 cases
         select:
           - "TestIndexingDeviceXPU"
           - "NumpyTestsDeviceXPU"
-      test/test_foreach.py:
+      test/test_foreach.py:  # ~596 cases
         select:
           - "TestForeachDeviceXPU"
           - "TestForeachMMDeviceXPU"
         filter: "float16 or bfloat16"
-      test/functorch/test_ops.py:
+      test/functorch/test_ops.py:  # ~12 cases
         select:
           - "TestOperatorsDeviceXPU"
         filter: "grid_sampler"
-      test/nn/test_embedding.py:
+      test/nn/test_embedding.py:  # ~118 cases
         select:
           - "TestEmbeddingNNDeviceTypeXPU"
-      test/nn/test_pooling.py:
+      test/nn/test_pooling.py:  # ~162 cases
         select:
           - "TestPoolingNNDeviceXPU"
           - "TestAvgPoolDeviceXPU"
-      test/distributions/test_distributions.py:
+      test/distributions/test_distributions.py:  # ~148 cases
         select:
           - "TestDistributionsDeviceXPU"
         filter: "not float64"
-      test/test_scatter_gather_ops.py:
+      test/test_scatter_gather_ops.py:  # ~136 cases
         select:
           - "TestScatterGatherDeviceXPU"
-      test/test_unary_ufuncs.py:
+      test/test_unary_ufuncs.py:  # ~11,117 cases
         filter: "xpu and not __refs_ and not float64 and not complex128 and not complex64"
         skip:
           - "TestUnaryUfuncsXPU::test_reference_numerics_extremal_round_decimals_3_xpu_bfloat16"
@@ -99,7 +100,7 @@ groups:
           - "TestUnaryUfuncsXPU::test_reference_numerics_normal_round_decimals_3_xpu_bfloat16"
           - "TestUnaryUfuncsXPU::test_reference_numerics_large_asinh_xpu_complex32"
     xpu_ops:
-      test/xpu/test_ops_xpu.py:
+      test/xpu/test_ops_xpu.py:  # ~3,538 cases
         select:
           - "TestCommonXPU"
           - "TestCompositeComplianceXPU"
@@ -121,9 +122,9 @@ groups:
           - "TestCommonXPU::test_out_histc_xpu_float32"
           # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent conv3d backward tolerance failure; recurrence of closed #5953)
           - "TestCompositeComplianceXPU::test_backward_nn_functional_conv3d_xpu_float32"
-      test/xpu/test_binary_ufuncs_xpu.py:
+      test/xpu/test_binary_ufuncs_xpu.py:  # ~6,877 cases
         filter: "not __refs_ and not float64 and not complex128 and not complex64 and not _jiterator_"
-      test/xpu/test_optim_xpu.py:
+      test/xpu/test_optim_xpu.py:  # ~872 cases
         skip:
           - "TestOptimRenewedXPU::test_state_dict_with_cuda_params_Muon_xpu_float32"
           - "TestOptimRenewedXPU::test_fused_mixed_precision_hook_skips_existing_state_amsgrad_True_Adam_xpu_float32"
@@ -137,8 +138,8 @@ groups:
           - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_AdamW_xpu_float32"
           - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_Adam_xpu_float32"
           - "TestOptimRenewedXPU::test_state_dict_cross_device_Muon_xpu_float32"
-      test/xpu/test_sort_and_select_xpu.py: {}
-      test/xpu/test_autograd_xpu.py:
+      test/xpu/test_sort_and_select_xpu.py: {}  # ~109 cases
+      test/xpu/test_autograd_xpu.py:  # ~83 cases
         select:
           - "TestAutogradDeviceTypeXPU"
           - "TestAutogradStreamSynchronizationXPU"
@@ -146,12 +147,12 @@ groups:
           - "TestAutogradDeviceTypeXPU::test_profiler_emit_nvtx_xpu"
           - "TestAutogradDeviceTypeXPU::test_view_copy_xpu"
           - "TestAutogradDeviceTypeXPU::test_foward_mode_AD_xpu"
-      test/xpu/test_torch_xpu.py:
+      test/xpu/test_torch_xpu.py:  # ~699 cases
         select:
           - "TestTorchDeviceTypeXPU"
           - "TestDevicePrecisionXPU"
         filter: "not float64 and not complex64 and not complex128"
-      test/xpu/quantization/core/test_quantized_op_xpu.py:
+      test/xpu/quantization/core/test_quantized_op_xpu.py:  # ~60 cases
         exclude:
           - "test_add_scalar_relu_xpu"
           - "test_cat_nhwc_xpu"
@@ -160,85 +161,85 @@ groups:
           - "test_qgelu_xpu"
           - "test_qrelu_xpu"
           - "test_qsoftmax_qnnpack_xpu"
-      test/xpu/test_nestedtensor_xpu.py:
+      test/xpu/test_nestedtensor_xpu.py:  # ~224 cases
         select:
           - "TestNestedTensorDeviceTypeXPU"
-      test/regressions/test_adaptive_pool_alignment.py: {}
-      test/regressions/test_assert_async.py: {}
-      test/regressions/test_avg_pool2d_fwd.py: {}
-      test/regressions/test_batch_norm.py: {}
-      test/regressions/test_batch_norm_gather_stats.py: {}
-      test/regressions/test_bcomplex32.py: {}
-      test/regressions/test_bessel.py: {}
-      test/regressions/test_binary.py: {}
-      test/regressions/test_cat.py: {}
-      test/regressions/test_clamp_promotion.py: {}
-      test/regressions/test_compare.py: {}
-      test/regressions/test_conv_transpose_complex32.py: {}
-      test/regressions/test_conversion.py: {}
-      test/regressions/test_copy.py: {}
-      test/regressions/test_copy_downcast_fp8.py: {}
-      test/regressions/test_deform_conv.py: {}
-      test/regressions/test_div_mode.py: {}
-      test/regressions/test_embedding_backward_large_segments.py: {}
-      test/regressions/test_embedding_bag_large_index.py: {}
-      test/regressions/test_fake_quantize_per_channel.py: {}
-      test/regressions/test_fft_c2c_sycl_kernel.py: {}
-      test/regressions/test_fft_out.py: {}
-      test/regressions/test_fft_r2c_bf16.py: {}
-      test/regressions/test_foreach_list.py: {}
-      test/regressions/test_foreach_metadata.py: {}
-      test/regressions/test_foreach_scalar.py: {}
-      test/regressions/test_foreach_scalarlist.py: {}
-      test/regressions/test_grid_sample.py: {}
-      test/regressions/test_group_norm.py: {}
-      test/regressions/test_im2col.py: {}
-      test/regressions/test_index_add_fp64.py: {}
-      test/regressions/test_index_and_index_put.py: {}
-      test/regressions/test_int4pack.py: {}
-      test/regressions/test_layer_norm.py: {}
-      test/regressions/test_linalg.py: {}
-      test/regressions/test_loops.py: {}
-      test/regressions/test_max_pool2d_bwd.py: {}
-      test/regressions/test_max_pool3d_fwd_int64.py: {}
-      test/regressions/test_max_unpool_index_bounds.py: {}
-      test/regressions/test_maximum_minimum_signed_zero.py: {}
-      test/regressions/test_nextafter.py: {}
-      test/regressions/test_nll_loss2d_backward_large_offset.py: {}
-      test/regressions/test_nms.py: {}
-      test/regressions/test_operation_on_device_1.py: {}
-      test/regressions/test_override_warning.py: {}
-      test/regressions/test_pin_memory.py: {}
-      test/regressions/test_rand.py: {}
-      test/regressions/test_record_stream.py: {}
-      test/regressions/test_reduce.py: {}
-      test/regressions/test_replication_pad_channel_mismatch.py: {}
-      test/regressions/test_resize.py: {}
-      test/regressions/test_rms_norm.py: {}
-      test/regressions/test_roi_align.py: {}
-      test/regressions/test_roll.py: {}
-      test/regressions/test_rrelu_with_noise.py: {}
-      test/regressions/test_safe_softmax.py: {}
-      test/regressions/test_scan.py: {}
-      test/regressions/test_scan_dispatch.py: {}
-      test/regressions/test_scatter_gather.py: {}
-      test/regressions/test_sleep.py: {}
-      test/regressions/test_softmax.py: {}
-      test/regressions/test_sort.py: {}
-      test/regressions/test_tensor_factory.py: {}
-      test/regressions/test_torchvision_roi_ops.py: {}
-      test/regressions/test_transpose_alignment.py: {}
-      test/regressions/test_triangular_solve_sparse.py: {}
-      test/regressions/test_tril.py: {}
-      test/regressions/test_unary.py: {}
-      test/regressions/test_unfold_backward.py: {}
-      test/regressions/test_upsample_bilinear_bwd.py: {}
-      test/regressions/test_upsample_nearest.py: {}
-      test/regressions/test_weight_norm.py: {}
-      test/regressions/test_where.py: {}
-      test/regressions/test_xpu_ops_header.py: {}
-      test/regressions/test_zero_xpu.py: {}
-      test/repro/test_addcmul_cpu_scalar.py: {}
-      test/repro/test_embedding_renorm_row_width.py: {}
-      test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py: {}
-      test/repro/test_layer_norm_group_norm_align.py: {}
+      test/regressions/test_adaptive_pool_alignment.py: {}  # ~3 cases
+      test/regressions/test_assert_async.py: {}  # ~10 cases
+      test/regressions/test_avg_pool2d_fwd.py: {}  # ~36 cases
+      test/regressions/test_batch_norm.py: {}  # ~7 cases
+      test/regressions/test_batch_norm_gather_stats.py: {}  # ~2 cases
+      test/regressions/test_bcomplex32.py: {}  # ~9 cases
+      test/regressions/test_bessel.py: {}  # ~2 cases
+      test/regressions/test_binary.py: {}  # ~10 cases
+      test/regressions/test_cat.py: {}  # ~14 cases
+      test/regressions/test_clamp_promotion.py: {}  # ~1 cases
+      test/regressions/test_compare.py: {}  # ~6 cases
+      test/regressions/test_conv_transpose_complex32.py: {}  # ~10 cases
+      test/regressions/test_conversion.py: {}  # ~9 cases
+      test/regressions/test_copy.py: {}  # ~10 cases
+      test/regressions/test_copy_downcast_fp8.py: {}  # ~10 cases
+      test/regressions/test_deform_conv.py: {}  # ~10 cases
+      test/regressions/test_div_mode.py: {}  # ~1 cases
+      test/regressions/test_embedding_backward_large_segments.py: {}  # ~2 cases
+      test/regressions/test_embedding_bag_large_index.py: {}  # ~2 cases
+      test/regressions/test_fake_quantize_per_channel.py: {}  # ~1 cases
+      test/regressions/test_fft_c2c_sycl_kernel.py: {}  # ~10 cases
+      test/regressions/test_fft_out.py: {}  # ~10 cases
+      test/regressions/test_fft_r2c_bf16.py: {}  # ~10 cases
+      test/regressions/test_foreach_list.py: {}  # ~2 cases
+      test/regressions/test_foreach_metadata.py: {}  # ~13 cases
+      test/regressions/test_foreach_scalar.py: {}  # ~1 cases
+      test/regressions/test_foreach_scalarlist.py: {}  # ~1 cases
+      test/regressions/test_grid_sample.py: {}  # ~10 cases
+      test/regressions/test_group_norm.py: {}  # ~10 cases
+      test/regressions/test_im2col.py: {}  # ~4 cases
+      test/regressions/test_index_add_fp64.py: {}  # ~4 cases
+      test/regressions/test_index_and_index_put.py: {}  # ~10 cases
+      test/regressions/test_int4pack.py: {}  # ~10 cases
+      test/regressions/test_layer_norm.py: {}  # ~10 cases
+      test/regressions/test_linalg.py: {}  # ~10 cases
+      test/regressions/test_loops.py: {}  # ~5 cases
+      test/regressions/test_max_pool2d_bwd.py: {}  # ~2 cases
+      test/regressions/test_max_pool3d_fwd_int64.py: {}  # ~2 cases
+      test/regressions/test_max_unpool_index_bounds.py: {}  # ~8 cases
+      test/regressions/test_maximum_minimum_signed_zero.py: {}  # ~4 cases
+      test/regressions/test_nextafter.py: {}  # ~3 cases
+      test/regressions/test_nll_loss2d_backward_large_offset.py: {}  # ~1 cases
+      test/regressions/test_nms.py: {}  # ~2 cases
+      test/regressions/test_operation_on_device_1.py: {}  # ~1 cases
+      test/regressions/test_override_warning.py: {}  # ~1 cases
+      test/regressions/test_pin_memory.py: {}  # ~10 cases
+      test/regressions/test_rand.py: {}  # ~2 cases
+      test/regressions/test_record_stream.py: {}  # ~10 cases
+      test/regressions/test_reduce.py: {}  # ~10 cases
+      test/regressions/test_replication_pad_channel_mismatch.py: {}  # ~3 cases
+      test/regressions/test_resize.py: {}  # ~6 cases
+      test/regressions/test_rms_norm.py: {}  # ~10 cases
+      test/regressions/test_roi_align.py: {}  # ~2 cases
+      test/regressions/test_roll.py: {}  # ~3 cases
+      test/regressions/test_rrelu_with_noise.py: {}  # ~3 cases
+      test/regressions/test_safe_softmax.py: {}  # ~10 cases
+      test/regressions/test_scan.py: {}  # ~10 cases
+      test/regressions/test_scan_dispatch.py: {}  # ~2 cases
+      test/regressions/test_scatter_gather.py: {}  # ~7 cases
+      test/regressions/test_sleep.py: {}  # ~10 cases
+      test/regressions/test_softmax.py: {}  # ~10 cases
+      test/regressions/test_sort.py: {}  # ~6 cases
+      test/regressions/test_tensor_factory.py: {}  # ~4 cases
+      test/regressions/test_torchvision_roi_ops.py: {}  # ~147 cases
+      test/regressions/test_transpose_alignment.py: {}  # ~10 cases
+      test/regressions/test_triangular_solve_sparse.py: {}  # ~10 cases
+      test/regressions/test_tril.py: {}  # ~1 cases
+      test/regressions/test_unary.py: {}  # ~12 cases
+      test/regressions/test_unfold_backward.py: {}  # ~1 cases
+      test/regressions/test_upsample_bilinear_bwd.py: {}  # ~2 cases
+      test/regressions/test_upsample_nearest.py: {}  # ~1 cases
+      test/regressions/test_weight_norm.py: {}  # ~1 cases
+      test/regressions/test_where.py: {}  # ~1 cases
+      test/regressions/test_xpu_ops_header.py: {}  # ~1 cases
+      test/regressions/test_zero_xpu.py: {}  # ~10 cases
+      test/repro/test_addcmul_cpu_scalar.py: {}  # ~10 cases
+      test/repro/test_embedding_renorm_row_width.py: {}  # ~10 cases
+      test/repro/test_fused_obs_fake_quant_ch_axis_bounds.py: {}  # ~10 cases
+      test/repro/test_layer_norm_group_norm_align.py: {}  # ~10 cases
