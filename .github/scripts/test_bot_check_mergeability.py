@@ -5,7 +5,7 @@
 """Tests for check_mergeability.py.
 
 Usage:
-    python -m pytest .github/scripts/test_check_mergeability.py
+    python -m pytest .github/scripts/test_bot_check_mergeability.py
 """
 
 import os
@@ -88,37 +88,10 @@ def test_ghstack_rejects_lower_pr_closed_without_merging(stack):
         cm.check_ghstack_pr("intel/torch-xpu-ops", top)
 
 
-@pytest.fixture
-def remote(tmp_path, monkeypatch):
-    """(seed, work): a clone `work` of a bare origin with PR #7 (edits f.txt) on top of main."""
-    origin = tmp_path / "origin.git"
-    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
-    seed = tmp_path / "seed"
-    init_repo(seed)
-    git(seed, "remote", "add", "origin", str(origin))
-    commit(seed, "base", "f.txt", "base\n")
-    git(seed, "push", "-q", "origin", "main")
-    git(seed, "checkout", "-qb", "feature")
-    commit(seed, "edit f", "f.txt", "feature\n")
-    git(seed, "push", "-q", "origin", "feature:refs/pull/7/head")
-    git(seed, "checkout", "-q", "main")
-    git(tmp_path, "clone", "-q", str(origin), "work")
-    monkeypatch.chdir(tmp_path / "work")
-    return seed, tmp_path / "work"
-
-
-def test_regular_pr_applies(remote):
-    assert cm.check_regular_pr(pr()) == "main"
-
-
-def test_regular_pr_conflict(remote, monkeypatch, capsys):
-    seed = remote[0]
-    commit(seed, "main moves", "f.txt", "main\n")
-    git(seed, "push", "-q", "origin", "main")
+def test_regular_pr_is_skipped(monkeypatch, capsys):
     monkeypatch.setattr(cm, "get_pr", lambda repo, n: pr())
+    monkeypatch.setattr(cm, "run", lambda cmd: pytest.fail(f"ran {cmd}"))
     argv = ["check_mergeability.py", "--pr-number", "7", "--repo", "intel/torch-xpu-ops"]
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit) as e:
-        cm.main()
-    assert e.value.code == 1
-    assert "::error::PR #7 has conflicts with main" in capsys.readouterr().err
+    cm.main()
+    assert "Not checking mergeability: PR #7 is not a ghstack PR" in capsys.readouterr().out

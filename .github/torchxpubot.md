@@ -82,10 +82,10 @@ lands atomically.
 5. Unless `-f` is passed, all checks and statuses on the head of every PR to
    land must have completed and passed (`bot-review` is ignored). If any check
    is still running, the merge fails immediately instead of waiting.
-6. No conflicts with the target branch. For a regular PR, GitHub must report it
-   as mergeable. For a ghstack PR, a dedicated mergeability check runs on every
-   push instead; if `main` moves after it runs, a conflict can still surface
-   during the cherry-pick at landing.
+6. No conflicts with the target branch. The bot does not rely on GitHub's
+   mergeable state; any conflict fails the squash or cherry-pick at landing. For
+   a ghstack PR, a dedicated mergeability check also runs on every push to
+   surface conflicts early.
 7. Right before landing, the PR head (and, for a ghstack PR, the stack read from
    `orig`) is re-verified against what was validated above.
 
