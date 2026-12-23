@@ -1492,41 +1492,54 @@ def _test_batch_norm_backward_reduce_dispatch_boundaries(self, device):
 @onlyAccelerator
 @skipMPS
 def _test_batchnorm_nchw_backward_channel_tiles(self, device):
+    # (size, input dtype, parameter dtype, strided stats). The parameter dtype
+    # selects the mixed-parameter (float32) or same-dtype fp16/bf16 weight path.
     cases = (
-        ((8, 33, 7, 7), torch.float32, False),
-        ((5, 30, 6, 6), torch.float16, False),
-        ((3, 8, 33, 33), torch.float32, False),
-        ((8, 257, 7, 7), torch.float32, False),
-        ((8, 258, 7, 7), torch.float16, False),
-        ((8, 258, 7, 7), torch.bfloat16, False),
-        ((256, 1280, 7, 7), torch.bfloat16, False),
+        ((8, 33, 7, 7), torch.float32, torch.float32, False),
+        ((5, 30, 6, 6), torch.float16, torch.float32, False),
+        ((3, 8, 33, 33), torch.float32, torch.float32, False),
+        ((8, 257, 7, 7), torch.float32, torch.float32, False),
+        ((8, 258, 7, 7), torch.float16, torch.float32, False),
+        ((8, 258, 7, 7), torch.bfloat16, torch.float32, False),
+        ((8, 257, 7, 7), torch.float16, torch.float16, False),
+        ((8, 258, 7, 7), torch.float16, torch.float16, False),
+        ((8, 257, 7, 7), torch.bfloat16, torch.bfloat16, False),
+        ((8, 258, 7, 7), torch.bfloat16, torch.bfloat16, False),
+        ((256, 1280, 7, 7), torch.bfloat16, torch.float32, False),
         # N == 1 (1, C, L) input: the work-group size follows N * HW.
-        ((1, 128, 1152), torch.bfloat16, False),
-        ((1, 384, 576), torch.bfloat16, False),
-        ((1, 1536, 384), torch.bfloat16, False),
-        ((1, 1536, 1536), torch.bfloat16, False),
-        ((1, 3072, 1536), torch.bfloat16, False),
-        ((1, 384, 576), torch.float16, False),
-        ((1, 512, 256), torch.float32, False),
+        ((1, 128, 1152), torch.bfloat16, torch.float32, False),
+        ((1, 384, 576), torch.bfloat16, torch.float32, False),
+        ((1, 1536, 384), torch.bfloat16, torch.float32, False),
+        ((1, 1536, 1536), torch.bfloat16, torch.float32, False),
+        ((1, 3072, 1536), torch.bfloat16, torch.float32, False),
+        ((1, 384, 576), torch.float16, torch.float32, False),
+        ((1, 384, 576), torch.bfloat16, torch.bfloat16, False),
+        ((1, 1536, 384), torch.float16, torch.float16, False),
+        ((1, 512, 256), torch.float32, torch.float32, False),
         # Small N and a few channels.
-        ((2, 256, 24, 24), torch.bfloat16, False),
-        ((1, 7, 1152), torch.bfloat16, False),
-        ((8, 257, 7, 7), torch.float32, True),
+        ((2, 256, 24, 24), torch.bfloat16, torch.float32, False),
+        ((1, 7, 1152), torch.bfloat16, torch.float32, False),
+        ((8, 257, 7, 7), torch.float32, torch.float32, True),
     )
-    for size, dtype, strided_stats in cases:
-        with self.subTest(size=size, dtype=dtype, strided_stats=strided_stats):
+    for size, dtype, param_dtype, strided_stats in cases:
+        with self.subTest(
+            size=size,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            strided_stats=strided_stats,
+        ):
             generator = torch.Generator().manual_seed(0)
             x = torch.randn(size, dtype=dtype, generator=generator)
             grad = torch.randn(size, dtype=dtype, generator=generator)
             stats_size = size[1] * (2 if strided_stats else 1)
             weight_base = torch.randn(
-                stats_size, dtype=torch.float32, generator=generator
+                stats_size, dtype=param_dtype, generator=generator
             )
             mean_base = torch.randn(
-                stats_size, dtype=torch.float32, generator=generator
+                stats_size, dtype=param_dtype, generator=generator
             )
             invstd_base = torch.rand(
-                stats_size, dtype=torch.float32, generator=generator
+                stats_size, dtype=param_dtype, generator=generator
             )
             weight = weight_base[::2] if strided_stats else weight_base
             mean = mean_base[::2] if strided_stats else mean_base
@@ -1542,8 +1555,9 @@ def _test_batchnorm_nchw_backward_channel_tiles(self, device):
                 return value.to(device)
 
             weight_xpu = to_xpu(weight)
-            mean_xpu = to_xpu(mean)
-            invstd_xpu = to_xpu(invstd)
+            # XPU save_mean/save_invstd are always the accumulate type (float).
+            mean_xpu = to_xpu(mean.to(torch.float32))
+            invstd_xpu = to_xpu(invstd.to(torch.float32))
             if strided_stats:
                 self.assertEqual(weight_xpu.stride(), (2,))
                 self.assertEqual(mean_xpu.stride(), (2,))

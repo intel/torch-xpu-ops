@@ -4419,289 +4419,245 @@ template <
     typename input_scalar_t,
     typename stat_scalar_t,
     typename accscalar_t>
-struct BatchNormBackwardChannelTileKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_backward_channel_tile_kernel(
+    const input_scalar_t* input,
+    const input_scalar_t* grad_output,
+    input_scalar_t* grad_input,
+    stat_scalar_t* grad_weight,
+    stat_scalar_t* grad_bias,
+    const stat_scalar_t* weight,
+    const accscalar_t* save_mean,
+    const accscalar_t* save_invstd,
+    bool has_weight,
+    int N,
+    int C,
+    int HW,
+    int tiles_per_wg,
+    bool blocked) {
   using vec_t = memory::aligned_vector<input_scalar_t, VEC>;
   // Rows whose loads are issued before use (more bytes in flight when the
   // device is not filled with work-groups).
   static constexpr int kUnroll = UNROLL;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int t = item.get_local_linear_id();
+  const int wg = item.get_local_range(0);
+  auto sg = item.get_sub_group();
+  const int lane = sg.get_local_linear_id();
+  const int sg_id = sg.get_group_linear_id();
+  const int n_sg = wg / SIMD;
+  auto* scratch =
+      reinterpret_cast<accscalar_t*>(syclexp::get_work_group_scratch_memory());
+  auto* slm = scratch;
+  auto* stats = scratch + 2 * n_sg * C_TILE * 2;
+  const int n_tiles = (C + C_TILE - 1) / C_TILE;
+  const accscalar_t norm = accscalar_t(1) / (accscalar_t(N) * HW);
+  // batch_norm_backward_kernel() requires 32-bit indexing and
+  // batch_norm_backward_channel_tile() reserves INT_MAX headroom before
+  // launching this kernel.
+  const int row_stride = C * HW;
 
-  SYCL_REQD_SUB_GROUP_SIZE(SIMD) void operator()(sycl::nd_item<1> item) const {
-    const int t = item.get_local_linear_id();
-    const int wg = item.get_local_range(0);
-    auto sg = item.get_sub_group();
-    const int lane = sg.get_local_linear_id();
-    const int sg_id = sg.get_group_linear_id();
-    const int n_sg = wg / SIMD;
-    const int n_tiles = (C_ + C_TILE - 1) / C_TILE;
-    const accscalar_t norm = accscalar_t(1) / (accscalar_t(N_) * HW_);
-    // run() guarantees 32-bit indexable tensors.
-    const int row_stride = C_ * HW_;
+  // Tile order. Interleaved (g, g + nwg, ...) keeps adjacent channels on
+  // adjacent work-groups at the same time, so lines / DRAM blocks shared by
+  // unaligned tile rows are fetched once. Blocked (WG g owns a contiguous
+  // run of tiles) spreads the concurrent tiles over the whole row stride,
+  // which avoids concentrating the in-flight data in a narrow address
+  // window when tile rows are 256 B aligned and nothing is shared.
+  const int nwg = item.get_group_range(0);
+  const int g = item.get_group(0);
+  int it_parity = 0;
+  for (int k = 0; k < tiles_per_wg; ++k, it_parity ^= 1) {
+    const int tile = blocked ? g * tiles_per_wg + k : g + k * nwg;
+    if (tile >= n_tiles)
+      break; // work-group uniform
+    const int c0 = tile * C_TILE;
+    const int cnt = std::min(C_TILE, C - c0);
+    const int lanes = cnt * HW / VEC;
+    // A row segment narrower than the work-group packs several rows per
+    // step; a wider one (only with C_TILE == 1, so a single bucket) is
+    // walked in work-group-wide column chunks.
+    const bool packed = lanes <= wg;
+    const int rows_per_it = packed ? wg / lanes : 1;
+    const int row0 = packed ? t / lanes : 0;
+    const int col0 = packed ? t - row0 * lanes : t;
+    const int col_step = packed ? lanes : wg;
+    const bool active = row0 < rows_per_it;
+    const int tile_base = c0 * HW;
+    // Double-buffered SLM: tile parity selects the slm/stats half.
+    const int buf = it_parity;
+    const int slm_off = buf * n_sg * C_TILE * 2;
+    const int st_off = buf * C_TILE * 2;
 
-    // Tile order. Interleaved (g, g + nwg, ...) keeps adjacent channels on
-    // adjacent work-groups at the same time, so lines / DRAM blocks shared by
-    // unaligned tile rows are fetched once. Blocked (WG g owns a contiguous
-    // run of tiles) spreads the concurrent tiles over the whole row stride,
-    // which avoids concentrating the in-flight data in a narrow address
-    // window when tile rows are 256 B aligned and nothing is shared.
-    const int nwg = item.get_group_range(0);
-    const int g = item.get_group(0);
-    const int tiles_per_wg = tiles_per_wg_;
-    int it_parity = 0;
-    for (int k = 0; k < tiles_per_wg; ++k, it_parity ^= 1) {
-      const int tile = blocked_ ? g * tiles_per_wg + k : g + k * nwg;
-      if (tile >= n_tiles)
-        break; // work-group uniform
-      const int c0 = tile * C_TILE;
-      const int cnt = std::min(C_TILE, C_ - c0);
-      const int lanes = cnt * HW_ / VEC;
-      // A row segment narrower than the work-group packs several rows per
-      // step; a wider one (only with C_TILE == 1, so a single bucket) is
-      // walked in work-group-wide column chunks.
-      const bool packed = lanes <= wg;
-      const int rows_per_it = packed ? wg / lanes : 1;
-      const int row0 = packed ? t / lanes : 0;
-      const int col0 = packed ? t - row0 * lanes : t;
-      const int col_step = packed ? lanes : wg;
-      const bool active = row0 < rows_per_it;
-      const int tile_base = c0 * HW_;
-      // Double-buffered SLM: tile parity selects the slm_/stats_ half.
-      const int buf = it_parity;
-      const int slm_off = buf * n_sg * C_TILE * 2;
-      const int st_off = buf * C_TILE * 2;
+    int bk[VEC];
+    accscalar_t mean[VEC];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      bk[e] = packed ? (col0 * VEC + e) / HW : 0;
+      mean[e] = active ? save_mean[c0 + bk[e]] : accscalar_t(0);
+    }
 
-      int bk[VEC];
-      accscalar_t mean[VEC];
+    // Pass 1: per-element sum(dy) and sum(dy * (x - mean)).
+    accscalar_t s_dy[VEC], s_dxm[VEC];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      s_dy[e] = 0;
+      s_dxm[e] = 0;
+    }
+    auto accumulate = [&](const vec_t& gv_, const vec_t& xv_) {
 #pragma unroll
       for (int e = 0; e < VEC; ++e) {
-        bk[e] = packed ? (col0 * VEC + e) / HW_ : 0;
-        mean[e] = active ? save_mean_[c0 + bk[e]] : accscalar_t(0);
+        const accscalar_t gv = static_cast<accscalar_t>(gv_[e]);
+        s_dy[e] += gv;
+        s_dxm[e] += gv * (static_cast<accscalar_t>(xv_[e]) - mean[e]);
       }
+    };
+    if (active && packed) {
+      // One column per work-item; issue kUnroll rows' loads before use.
+      const int base = tile_base + col0 * VEC;
+      int n = row0;
+      for (; n + (kUnroll - 1) * rows_per_it < N; n += kUnroll * rows_per_it) {
+        vec_t gu[kUnroll], xu[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+          const int idx = (n + u * rows_per_it) * row_stride + base;
+          gu[u] = *reinterpret_cast<const vec_t*>(grad_output + idx);
+          xu[u] = *reinterpret_cast<const vec_t*>(input + idx);
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u)
+          accumulate(gu[u], xu[u]);
+      }
+      for (; n < N; n += rows_per_it) {
+        const int idx = n * row_stride + base;
+        accumulate(
+            *reinterpret_cast<const vec_t*>(grad_output + idx),
+            *reinterpret_cast<const vec_t*>(input + idx));
+      }
+    } else if (active) {
+      for (int n = 0; n < N; ++n) {
+        for (int col = col0; col < lanes; col += col_step) {
+          const int idx = n * row_stride + tile_base + col * VEC;
+          accumulate(
+              *reinterpret_cast<const vec_t*>(grad_output + idx),
+              *reinterpret_cast<const vec_t*>(input + idx));
+        }
+      }
+    }
 
-      // Pass 1: per-element sum(dy) and sum(dy * (x - mean)).
-      accscalar_t s_dy[VEC], s_dxm[VEC];
+    // Segmented reduction by bucket: subgroup reduce, then across subgroups.
+#pragma unroll
+    for (int k = 0; k < C_TILE; ++k) {
+      accscalar_t v0 = 0, v1 = 0;
 #pragma unroll
       for (int e = 0; e < VEC; ++e) {
-        s_dy[e] = 0;
-        s_dxm[e] = 0;
+        if (active && bk[e] == k) {
+          v0 += s_dy[e];
+          v1 += s_dxm[e];
+        }
       }
-      auto accumulate = [&](const vec_t& gv_, const vec_t& xv_) {
+      v0 = sycl::reduce_over_group(sg, v0, sycl::plus<accscalar_t>());
+      v1 = sycl::reduce_over_group(sg, v1, sycl::plus<accscalar_t>());
+      if (lane == 0) {
+        slm[slm_off + (sg_id * C_TILE + k) * 2 + 0] = v0;
+        slm[slm_off + (sg_id * C_TILE + k) * 2 + 1] = v1;
+      }
+    }
+    sycl::group_barrier(item.get_group());
+    if (t < 2 * C_TILE) {
+      const int k = t >> 1, comp = t & 1;
+      accscalar_t acc = 0;
+      for (int s = 0; s < n_sg; ++s)
+        acc += slm[slm_off + (s * C_TILE + k) * 2 + comp];
+      stats[st_off + t] = acc;
+    }
+    sycl::group_barrier(item.get_group());
+
+    // Pass 2: elementwise grad_input.
+    if (active) {
+      accscalar_t grad_mean[VEC], proj_scale[VEC], grad_scale[VEC];
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const int c = c0 + bk[e];
+        const accscalar_t invstd = save_invstd[c];
+        const accscalar_t w =
+            has_weight ? static_cast<accscalar_t>(weight[c]) : accscalar_t(1);
+        grad_mean[e] = stats[st_off + bk[e] * 2 + 0] * norm;
+        proj_scale[e] = stats[st_off + bk[e] * 2 + 1] * norm * invstd * invstd;
+        grad_scale[e] = invstd * w;
+      }
+      auto transform = [&](const vec_t& gv_, const vec_t& xv_) {
+        vec_t out;
 #pragma unroll
         for (int e = 0; e < VEC; ++e) {
-          const accscalar_t gv = static_cast<accscalar_t>(gv_[e]);
-          s_dy[e] += gv;
-          s_dxm[e] += gv * (static_cast<accscalar_t>(xv_[e]) - mean[e]);
+          out[e] = static_cast<input_scalar_t>(
+              (static_cast<accscalar_t>(gv_[e]) -
+               (static_cast<accscalar_t>(xv_[e]) - mean[e]) * proj_scale[e] -
+               grad_mean[e]) *
+              grad_scale[e]);
         }
+        return out;
       };
-      if (active && packed) {
-        // One column per work-item; issue kUnroll rows' loads before use.
+      if (packed) {
         const int base = tile_base + col0 * VEC;
         int n = row0;
-        for (; n + (kUnroll - 1) * rows_per_it < N_;
+        for (; n + (kUnroll - 1) * rows_per_it < N;
              n += kUnroll * rows_per_it) {
           vec_t gu[kUnroll], xu[kUnroll];
 #pragma unroll
           for (int u = 0; u < kUnroll; ++u) {
             const int idx = (n + u * rows_per_it) * row_stride + base;
-            gu[u] = *reinterpret_cast<const vec_t*>(grad_output_ + idx);
-            xu[u] = *reinterpret_cast<const vec_t*>(input_ + idx);
+            gu[u] = *reinterpret_cast<const vec_t*>(grad_output + idx);
+            xu[u] = *reinterpret_cast<const vec_t*>(input + idx);
           }
 #pragma unroll
-          for (int u = 0; u < kUnroll; ++u)
-            accumulate(gu[u], xu[u]);
+          for (int u = 0; u < kUnroll; ++u) {
+            const int idx = (n + u * rows_per_it) * row_stride + base;
+            *reinterpret_cast<vec_t*>(grad_input + idx) =
+                transform(gu[u], xu[u]);
+          }
         }
-        for (; n < N_; n += rows_per_it) {
+        for (; n < N; n += rows_per_it) {
           const int idx = n * row_stride + base;
-          accumulate(
-              *reinterpret_cast<const vec_t*>(grad_output_ + idx),
-              *reinterpret_cast<const vec_t*>(input_ + idx));
+          *reinterpret_cast<vec_t*>(grad_input + idx) = transform(
+              *reinterpret_cast<const vec_t*>(grad_output + idx),
+              *reinterpret_cast<const vec_t*>(input + idx));
         }
-      } else if (active) {
-        for (int n = 0; n < N_; ++n) {
+      } else {
+        for (int n = 0; n < N; ++n) {
           for (int col = col0; col < lanes; col += col_step) {
             const int idx = n * row_stride + tile_base + col * VEC;
-            accumulate(
-                *reinterpret_cast<const vec_t*>(grad_output_ + idx),
-                *reinterpret_cast<const vec_t*>(input_ + idx));
+            *reinterpret_cast<vec_t*>(grad_input + idx) = transform(
+                *reinterpret_cast<const vec_t*>(grad_output + idx),
+                *reinterpret_cast<const vec_t*>(input + idx));
           }
         }
       }
-
-      // Segmented reduction by bucket: subgroup reduce, then across subgroups.
-#pragma unroll
-      for (int k = 0; k < C_TILE; ++k) {
-        accscalar_t v0 = 0, v1 = 0;
-#pragma unroll
-        for (int e = 0; e < VEC; ++e) {
-          if (active && bk[e] == k) {
-            v0 += s_dy[e];
-            v1 += s_dxm[e];
-          }
-        }
-        v0 = sycl::reduce_over_group(sg, v0, sycl::plus<accscalar_t>());
-        v1 = sycl::reduce_over_group(sg, v1, sycl::plus<accscalar_t>());
-        if (lane == 0) {
-          slm_[slm_off + (sg_id * C_TILE + k) * 2 + 0] = v0;
-          slm_[slm_off + (sg_id * C_TILE + k) * 2 + 1] = v1;
-        }
-      }
-      sycl::group_barrier(item.get_group());
-      if (t < 2 * C_TILE) {
-        const int k = t >> 1, comp = t & 1;
-        accscalar_t acc = 0;
-        for (int s = 0; s < n_sg; ++s)
-          acc += slm_[slm_off + (s * C_TILE + k) * 2 + comp];
-        stats_[st_off + t] = acc;
-      }
-      sycl::group_barrier(item.get_group());
-
-      // Pass 2: elementwise grad_input.
-      if (active) {
-        accscalar_t grad_mean[VEC], proj_scale[VEC], grad_scale[VEC];
-#pragma unroll
-        for (int e = 0; e < VEC; ++e) {
-          const int c = c0 + bk[e];
-          const accscalar_t invstd = save_invstd_[c];
-          const accscalar_t w = has_weight_
-              ? static_cast<accscalar_t>(weight_[c])
-              : accscalar_t(1);
-          grad_mean[e] = stats_[st_off + bk[e] * 2 + 0] * norm;
-          proj_scale[e] =
-              stats_[st_off + bk[e] * 2 + 1] * norm * invstd * invstd;
-          grad_scale[e] = invstd * w;
-        }
-        auto transform = [&](const vec_t& gv_, const vec_t& xv_) {
-          vec_t out;
-#pragma unroll
-          for (int e = 0; e < VEC; ++e) {
-            out[e] = static_cast<input_scalar_t>(
-                (static_cast<accscalar_t>(gv_[e]) -
-                 (static_cast<accscalar_t>(xv_[e]) - mean[e]) * proj_scale[e] -
-                 grad_mean[e]) *
-                grad_scale[e]);
-          }
-          return out;
-        };
-        if (packed) {
-          const int base = tile_base + col0 * VEC;
-          int n = row0;
-          for (; n + (kUnroll - 1) * rows_per_it < N_;
-               n += kUnroll * rows_per_it) {
-            vec_t gu[kUnroll], xu[kUnroll];
-#pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-              const int idx = (n + u * rows_per_it) * row_stride + base;
-              gu[u] = *reinterpret_cast<const vec_t*>(grad_output_ + idx);
-              xu[u] = *reinterpret_cast<const vec_t*>(input_ + idx);
-            }
-#pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-              const int idx = (n + u * rows_per_it) * row_stride + base;
-              *reinterpret_cast<vec_t*>(grad_input_ + idx) =
-                  transform(gu[u], xu[u]);
-            }
-          }
-          for (; n < N_; n += rows_per_it) {
-            const int idx = n * row_stride + base;
-            *reinterpret_cast<vec_t*>(grad_input_ + idx) = transform(
-                *reinterpret_cast<const vec_t*>(grad_output_ + idx),
-                *reinterpret_cast<const vec_t*>(input_ + idx));
-          }
-        } else {
-          for (int n = 0; n < N_; ++n) {
-            for (int col = col0; col < lanes; col += col_step) {
-              const int idx = n * row_stride + tile_base + col * VEC;
-              *reinterpret_cast<vec_t*>(grad_input_ + idx) = transform(
-                  *reinterpret_cast<const vec_t*>(grad_output_ + idx),
-                  *reinterpret_cast<const vec_t*>(input_ + idx));
-            }
-          }
-        }
-      }
-      if (t < cnt) {
-        if (grad_weight_ != nullptr) {
-          grad_weight_[c0 + t] = static_cast<stat_scalar_t>(
-              stats_[st_off + t * 2 + 1] * save_invstd_[c0 + t]);
-        }
-        if (grad_bias_ != nullptr) {
-          grad_bias_[c0 + t] =
-              static_cast<stat_scalar_t>(stats_[st_off + t * 2 + 0]);
-        }
-      }
-      // No end-of-tile barrier. Tile j (local iteration index) uses half
-      // b = j & 1 of slm_ and stats_; tile j+1 uses the other half, so it
-      // never touches what tile j's threads may still be reading. Half b is
-      // rewritten only in tile j+2: slm_[b] by the sub-group partial writes
-      // (before barrier A of j+2) and stats_[b] after barrier A of j+2. Any
-      // thread doing those writes has already passed barrier A (and B) of
-      // tile j+1, which every thread of the work-group reaches only after
-      // finishing all of its tile-j work in program order: the slm_[b] reads
-      // (between A_j and B_j) and every stats_[b] read (pass-2 grad_mean /
-      // proj_scale and the grad_weight / grad_bias epilogue, after B_j).
-      // The tile loop is work-group uniform, so all threads hit every
-      // barrier. Hence 2 barriers per tile suffice.
     }
+    if (t < cnt) {
+      if (grad_weight != nullptr) {
+        grad_weight[c0 + t] = static_cast<stat_scalar_t>(
+            stats[st_off + t * 2 + 1] * save_invstd[c0 + t]);
+      }
+      if (grad_bias != nullptr) {
+        grad_bias[c0 + t] =
+            static_cast<stat_scalar_t>(stats[st_off + t * 2 + 0]);
+      }
+    }
+    // No end-of-tile barrier. Tile j (local iteration index) uses half
+    // b = j & 1 of slm and stats; tile j+1 uses the other half, so it
+    // never touches what tile j's threads may still be reading. Half b is
+    // rewritten only in tile j+2: slm[b] by the sub-group partial writes
+    // (before barrier A of j+2) and stats[b] after barrier A of j+2. Any
+    // thread doing those writes has already passed barrier A (and B) of
+    // tile j+1, which every thread of the work-group reaches only after
+    // finishing all of its tile-j work in program order: the slm[b] reads
+    // (between A_j and B_j) and every stats[b] read (pass-2 grad_mean /
+    // proj_scale and the grad_weight / grad_bias epilogue, after B_j).
+    // The tile loop is work-group uniform, so all threads hit every
+    // barrier. Hence 2 barriers per tile suffice.
   }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    slm_ = sycl_local_acc_t<accscalar_t>(
-        sycl::range<1>{static_cast<size_t>(2 * (wg_size_ / SIMD) * C_TILE * 2)},
-        cgh);
-    stats_ = sycl_local_acc_t<accscalar_t>(
-        sycl::range<1>{static_cast<size_t>(2 * C_TILE * 2)}, cgh);
-  }
-
-  BatchNormBackwardChannelTileKernelFunctor(
-      const input_scalar_t* input,
-      const input_scalar_t* grad_output,
-      input_scalar_t* grad_input,
-      stat_scalar_t* grad_weight,
-      stat_scalar_t* grad_bias,
-      const stat_scalar_t* weight,
-      const accscalar_t* save_mean,
-      const accscalar_t* save_invstd,
-      bool has_weight,
-      int N,
-      int C,
-      int HW,
-      int wg_size,
-      int tiles_per_wg,
-      bool blocked)
-      : input_(input),
-        grad_output_(grad_output),
-        grad_input_(grad_input),
-        grad_weight_(grad_weight),
-        grad_bias_(grad_bias),
-        weight_(weight),
-        save_mean_(save_mean),
-        save_invstd_(save_invstd),
-        has_weight_(has_weight),
-        N_(N),
-        C_(C),
-        HW_(HW),
-        wg_size_(wg_size),
-        tiles_per_wg_(tiles_per_wg),
-        blocked_(blocked) {}
-
- private:
-  const input_scalar_t* input_;
-  const input_scalar_t* grad_output_;
-  input_scalar_t* grad_input_;
-  stat_scalar_t* grad_weight_;
-  stat_scalar_t* grad_bias_;
-  const stat_scalar_t* weight_;
-  const accscalar_t* save_mean_;
-  const accscalar_t* save_invstd_;
-  bool has_weight_;
-  int N_;
-  int C_;
-  int HW_;
-  int wg_size_;
-  int tiles_per_wg_;
-  bool blocked_;
-  sycl_local_acc_t<accscalar_t> slm_;
-  sycl_local_acc_t<accscalar_t> stats_;
-};
+}
 
 // A vector of `vec` elements is legal for C_TILE `ct` when every row segment
 // (full tiles and the tail tile) starts on a vector boundary and has a length
@@ -4792,7 +4748,7 @@ bool launch_channel_tile(
   const int tiles_per_wg = (tiles + max_wgs - 1) / max_wgs;
   const int nwg = (tiles + tiles_per_wg - 1) / tiles_per_wg;
   const bool has_weight = weight.defined() && weight.numel() > 0;
-  using K = BatchNormBackwardChannelTileKernelFunctor<
+  constexpr auto kfn = batch_norm_backward_channel_tile_kernel<
       SIMD,
       C_TILE,
       VEC,
@@ -4800,35 +4756,36 @@ bool launch_channel_tile(
       input_scalar_t,
       stat_scalar_t,
       accscalar_t>;
-  if (at::xpu::getKernelMaxWorkGroupSize<K>() < wg)
+  if (at::xpu::getKernelMaxWorkGroupSize<kfn>() < wg)
     return false;
-  auto kfn =
-      K(input.const_data_ptr<input_scalar_t>(),
-        grad_out.const_data_ptr<input_scalar_t>(),
-        grad_input.mutable_data_ptr<input_scalar_t>(),
-        grad_weight.defined() && grad_weight.numel() > 0
-            ? grad_weight.mutable_data_ptr<stat_scalar_t>()
-            : nullptr,
-        grad_bias.defined() && grad_bias.numel() > 0
-            ? grad_bias.mutable_data_ptr<stat_scalar_t>()
-            : nullptr,
-        has_weight ? weight.const_data_ptr<stat_scalar_t>() : nullptr,
-        save_mean.const_data_ptr<accscalar_t>(),
-        save_invstd.const_data_ptr<accscalar_t>(),
-        has_weight,
-        N,
-        C,
-        HW,
-        wg,
-        tiles_per_wg,
-        // 256 B aligned tile rows share no line or DRAM block with the
-        // neighbouring tile: spread the concurrent tiles (blocked order).
-        (int64_t(C_TILE) * HW * sizeof(input_scalar_t)) % 256 == 0);
-  sycl_kernel_submit(
+  const size_t slm_size =
+      (size_t(2) * (wg / SIMD) * C_TILE * 2 + size_t(2) * C_TILE * 2) *
+      sizeof(accscalar_t);
+  sycl_kernel_submit<kfn>(
       sycl::range<1>(size_t(nwg) * wg),
       sycl::range<1>(wg),
       getCurrentXPUStream(),
-      kfn);
+      slm_size,
+      input.const_data_ptr<input_scalar_t>(),
+      grad_out.const_data_ptr<input_scalar_t>(),
+      grad_input.mutable_data_ptr<input_scalar_t>(),
+      grad_weight.defined() && grad_weight.numel() > 0
+          ? grad_weight.mutable_data_ptr<stat_scalar_t>()
+          : nullptr,
+      grad_bias.defined() && grad_bias.numel() > 0
+          ? grad_bias.mutable_data_ptr<stat_scalar_t>()
+          : nullptr,
+      has_weight ? weight.const_data_ptr<stat_scalar_t>() : nullptr,
+      save_mean.const_data_ptr<accscalar_t>(),
+      save_invstd.const_data_ptr<accscalar_t>(),
+      has_weight,
+      N,
+      C,
+      HW,
+      tiles_per_wg,
+      // 256 B aligned tile rows share no line or DRAM block with the
+      // neighbouring tile: spread the concurrent tiles (blocked order).
+      (int64_t(C_TILE) * HW * sizeof(input_scalar_t)) % 256 == 0);
   return true;
 }
 
@@ -4957,7 +4914,7 @@ inline int channel_tile_wg_size(int64_t N, int64_t HW, int vec) {
 }
 
 // Contiguous NCHW training backward: one kernel that walks channel tiles in
-// physical address order (see BatchNormBackwardChannelTileKernelFunctor).
+// physical address order (see batch_norm_backward_channel_tile_kernel).
 template <typename input_scalar_t, typename stat_scalar_t>
 bool batch_norm_backward_channel_tile(
     const Tensor& input,
@@ -5158,8 +5115,11 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
       int vec_target_nwg = std::min<int>(tile_capacity / vec_wg_thr, C);
       if (vec_target_nwg < 1)
         vec_target_nwg = 1;
+      // Launch only the work-groups that own at least one channel plane.
+      int vec_planes_per_wg = (C + vec_target_nwg - 1) / vec_target_nwg;
+      int vec_nwg = (C + vec_planes_per_wg - 1) / vec_planes_per_wg;
       sycl::range<2> vec_local_range(vec_wg_sz_y, vec_tf);
-      sycl::range<2> vec_global_range(vec_wg_sz_y, vec_target_nwg * vec_tf);
+      sycl::range<2> vec_global_range(vec_wg_sz_y, vec_nwg * vec_tf);
       sycl_kernel_submit<kfn>(
           vec_global_range,
           vec_local_range,
@@ -5191,8 +5151,11 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
       int target_nwg = std::min<int>(tile_capacity / wg_thr, C);
       if (target_nwg < 1)
         target_nwg = 1;
+      // Launch only the work-groups that own at least one channel plane.
+      int planes_per_wg = (C + target_nwg - 1) / target_nwg;
+      int nwg = (C + planes_per_wg - 1) / planes_per_wg;
       sycl::range<2> local_range(wg_sz_y, tf);
-      sycl::range<2> global_range(wg_sz_y, target_nwg * tf);
+      sycl::range<2> global_range(wg_sz_y, nwg * tf);
       sycl_kernel_submit<kfn>(
           global_range,
           local_range,
