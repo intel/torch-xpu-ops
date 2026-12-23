@@ -1328,7 +1328,8 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     int wg_size,
     int64_t thread_slots,
     int64_t xe_core_count,
-    int acc_size) {
+    int acc_size,
+    bool bound_partials) {
   const int64_t n_vec = (N + vec - 1) / vec;
   int lanes_n = 1;
   while (lanes_n < n_vec && lanes_n < SIMD) {
@@ -1367,6 +1368,22 @@ inline LayerNormBwdTileConfig layer_norm_bwd_tile_config_select(
     if (waves > 1 && best_eff_occupancy > kMinEffOccupancy) {
       break;
     }
+  }
+  // Preserve the occupancy comparison with the simple path. For BF16,
+  // amortize the SLM merge and bound the work left to each finalizer.
+  if (bound_partials && M > 0) {
+    constexpr int64_t kPartialRows = 8 * kGammaBetaFinalizeRows;
+    const auto cache_bytes =
+        at::xpu::getCurrentDeviceProperties()->global_mem_cache_size;
+    // Allow more groups for narrow rows when X and dY fit in cache.
+    const bool streaming = cache_bytes != 0 &&
+        M * N >= static_cast<int64_t>(cache_bytes / (2 * sizeof(BFloat16)));
+    const int64_t limit = streaming
+        ? kPartialRows
+        : std::max(kPartialRows, 4 * xe_core_count / num_tile_n);
+    // Round the minimum tile height up to a whole number of iterations.
+    const int64_t steps = (M - 1) / limit / rows_per_iter + 1;
+    best_tile_size_m = std::max(best_tile_size_m, steps * rows_per_iter);
   }
   const int64_t num_tile_m = (M + best_tile_size_m - 1) / best_tile_size_m;
   const int64_t num_wg = std::min(num_tile_m * num_tile_n, max_num_wg);
@@ -1613,7 +1630,9 @@ void do_layer_norm_backward_kernel(
       reduce_wg_size,
       thread_slots,
       xe_core_count,
-      sizeof(accscalar_t));
+      sizeof(accscalar_t),
+      dY.dtype() == kBFloat16 && vec_cols && dgamma->defined() &&
+          (rms_norm || dbeta->defined()));
   const int num_tile_m = tile_config.num_tile_m;
 
   // Compare effective occupancy (useful vectors over vector capacity across
