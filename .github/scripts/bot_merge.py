@@ -116,13 +116,6 @@ def get_ghstack_prs(repo, pr):
         stacked_number = int(m.group("number"))
         stacked = pr if stacked_number == pr["number"] else get_pr(repo, stacked_number)
         if stacked["state"] != "OPEN":
-            # The GitHub merge button lands a ghstack PR on its gh/<user>/<N>/base, not main.
-            if stacked["state"] == "MERGED" and stacked["baseRefName"] != DEFAULT_BRANCH:
-                raise RuntimeError(
-                    f"PR #{stacked_number} was merged on GitHub into {stacked['baseRefName']}, so it is not on "
-                    f"{DEFAULT_BRANCH}. Remove its `Pull-Request` trailer and resubmit the stack with `ghstack` "
-                    "to land it in a new PR."
-                )
             if not is_landed(stacked):
                 raise RuntimeError(f"PR #{stacked_number} in the stack was closed without being merged")
             print(f"Skipping PR #{stacked_number} as it is already merged")
