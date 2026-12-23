@@ -1913,9 +1913,9 @@ Tensor& masked_softmax_forward(
     Tensor& input,
     int dim,
     const Tensor& mask) {
-  auto inner_size = c10::multiply_integers(input.sizes().slice(dim + 1));
+  auto inner_size = input.stride(dim);
   auto dim_size = input.size(dim);
-  auto outer_size = c10::multiply_integers(input.sizes().slice(0, dim));
+  auto outer_size = input.numel() / (inner_size * dim_size);
 
   constexpr int float4_size = sizeof(float) * 4;
   constexpr int max_vec_size = float4_size / sizeof(scalar_t);
@@ -2035,9 +2035,9 @@ void masked_softmax_backward(
     Tensor& gradOutput,
     Tensor& mask,
     int dim) {
-  auto inner_size = c10::multiply_integers(output.sizes().slice(dim + 1));
+  auto inner_size = output.stride(dim);
   auto dim_size = output.size(dim);
-  auto outer_size = c10::multiply_integers(output.sizes().slice(0, dim));
+  auto outer_size = output.numel() / (dim_size * inner_size);
 
   constexpr int float4_size = sizeof(float) * 4;
   constexpr int max_vec_size = float4_size / sizeof(scalar_t);
