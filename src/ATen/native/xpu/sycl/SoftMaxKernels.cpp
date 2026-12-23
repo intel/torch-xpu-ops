@@ -3699,11 +3699,15 @@ void softmax_striped_kernel(
 }
 
 template <int WG, int Items>
-static void striped(const Tensor& x, const Tensor& y, int width) {
+static bool striped(const Tensor& x, const Tensor& y, int width) {
+  constexpr auto kfn = softmax_striped_kernel<WG, Items>;
+  if (at::xpu::getKernelMaxWorkGroupSize<kfn>() < WG) {
+    return false;
+  }
   // One work-group reduces one row. Use four subgroups for the shortest
   // rows and eight for wider rows to keep at most eight values per item.
   const auto rows = x.numel() / width;
-  sycl_kernel_submit<softmax_striped_kernel<WG, Items>>(
+  sycl_kernel_submit<kfn>(
       rows * WG,
       WG,
       getCurrentXPUStream(),
@@ -3711,6 +3715,7 @@ static void striped(const Tensor& x, const Tensor& y, int width) {
       x.const_data_ptr<float>(),
       y.mutable_data_ptr<float>(),
       width);
+  return true;
 }
 
 // Small batches need enough independent lanes to saturate the device.
@@ -3726,22 +3731,19 @@ inline bool try_striped(
     return false;
   const auto width = x.size(-1);
   if (width <= 256 || width > 2048 || x.numel() / width > 1024 ||
-      !device_supports_subgroup_size(32) ||
-      at::xpu::getDeviceMaxWorkGroupSize() < 256)
+      !device_supports_subgroup_size(kSubgroupSize))
     return false;
   if (width <= 512)
-    striped<128, 4>(x, y, width);
-  else if (width <= 768)
-    striped<256, 3>(x, y, width);
-  else if (width <= 1024)
-    striped<256, 4>(x, y, width);
-  else if (width <= 1280)
-    striped<256, 5>(x, y, width);
-  else if (width <= 1536)
-    striped<256, 6>(x, y, width);
-  else
-    striped<256, 8>(x, y, width);
-  return true;
+    return striped<128, 4>(x, y, width);
+  if (width <= 768)
+    return striped<256, 3>(x, y, width);
+  if (width <= 1024)
+    return striped<256, 4>(x, y, width);
+  if (width <= 1280)
+    return striped<256, 5>(x, y, width);
+  if (width <= 1536)
+    return striped<256, 6>(x, y, width);
+  return striped<256, 8>(x, y, width);
 }
 
 template <class T>
@@ -3762,9 +3764,10 @@ void softmax_fiber_pair_kernel(const T* in, T* out, int inner, int count) {
 template <class T>
 void fiber_pair(const Tensor& x, const Tensor& y, int inner) {
   const int count = x.numel() / 2;
-  const auto wg = at::xpu::getDeviceMaxWorkGroupSize();
+  constexpr auto kfn = softmax_fiber_pair_kernel<T>;
+  const auto wg = at::xpu::getKernelMaxWorkGroupSize<kfn>();
   const auto groups = xpuKernelLoopGroupRange(count, wg);
-  sycl_kernel_submit<softmax_fiber_pair_kernel<T>>(
+  sycl_kernel_submit<kfn>(
       groups * wg,
       wg,
       getCurrentXPUStream(),
