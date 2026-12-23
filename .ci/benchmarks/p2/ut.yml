@@ -1,0 +1,449 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# PyTorch XPU UT Priority p2 (weekly broad coverage; completes full = p0 + p1 + p2).
+# Categories: torch-xpu-ops (op_ut) + pytorch (upstream_distributed, upstream_inductor, upstream_default).
+# Remaining generic/host suites and isolated CPU test classes (strictly disjoint from p0 and p1).
+# Run with: python .ci/benchmarks/run_scope.py --test-scope p2 --target ut
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
+groups:
+  upstream_default:
+    pytorch:
+      test/test_unary_ufuncs.py:  # ~72 cases
+        select:
+          - "TestUnaryUfuncsCPU"
+          - "TestUnaryUfuncsCpuOnlyCPU"
+      test/test_fx.py:  # ~558 cases
+        filter: "not xpu"
+      test/test_modules.py:  # ~16 cases
+        filter: "not TestModuleXPU"
+      test/test_dataloader.py: {}  # ~126 cases
+      test/fx/test_graph_pickler.py: {}  # ~46 cases
+      test/fx/test_z3_gradual_types.py: {}  # ~80 cases
+      test/test_overrides.py: {}  # ~72 cases
+      test/test_typing.py: {}  # ~3 cases
+      test/test_reductions.py:  # ~163 cases
+        select:
+          - "TestReductionsDeviceCPU"
+          - "TestReductionsOnCPU"
+      test/export/test_sparse.py: {}  # ~10 cases
+      test/test_multiprocessing_spawn.py: {}  # ~12 cases
+      test/dynamo/test_lazy_constant.py: {}  # ~68 cases
+      test/distributions/test_transforms.py: {}  # ~12 cases
+      test/test_dispatch.py: {}  # ~32 cases
+      test/dynamo/test_precompile_context.py: {}  # ~3 cases
+      test/test_hub.py: {}  # ~24 cases
+      test/functorch/test_vmap_registrations.py: {}  # ~3 cases
+      test/test_throughput_benchmark.py: {}  # ~3 cases
+      test/dynamo/test_complex.py: {}  # ~19 cases
+      test/dynamo/test_comptime.py: {}  # ~13 cases
+      test/nn/test_pooling.py:  # ~76 cases
+        select:
+          - "TestAvgPoolDeviceCPU"
+          - "TestPoolingNNDeviceCPU"
+      test/export/test_unflatten_training_ir.py: {}  # ~12 cases
+      test/dynamo/test_install_free_tensors.py: {}  # ~25 cases
+      test/test_datapipe.py: {}  # ~92 cases
+      test/dynamo/test_inline_and_install.py: {}  # ~12 cases
+      test/fx/test_lazy_graph_module.py: {}  # ~16 cases
+      test/lazy/test_step_closures.py: {}  # ~4 cases
+      test/dynamo/test_exc.py: {}  # ~30 cases
+      test/dynamo/test_sequence_ops.py: {}  # ~206 cases
+      test/profiler/test_python_tracer.py: {}  # ~3 cases
+      test/backends/xeon/test_launch.py: {}  # ~3 cases
+      test/dynamo/test_fwd_loss_bwd.py: {}  # ~68 cases
+      test/dynamo/test_iterators.py: {}  # ~164 cases
+      test/dynamo/test_nb_operators.py: {}  # ~162 cases
+      test/dynamo/test_nb_unary.py: {}  # ~78 cases
+      test/dynamo/test_resume.py: {}  # ~4 cases
+      test/dynamo/test_sets.py: {}  # ~123 cases
+      test/test_pytree.py: {}  # ~68 cases
+      test/test_utils_config_module.py: {}  # ~74 cases
+      test/test_indexing.py:  # ~100 cases
+        select:
+          - "NumpyTestsDeviceCPU"
+          - "TestIndexingDeviceCPU"
+      test/dynamo/test_comprehensions.py: {}  # ~89 cases
+      test/dynamo/test_contains_protocol.py: {}  # ~42 cases
+      test/dynamo/test_dynamic_spec.py: {}  # ~106 cases
+      test/dynamo/test_generator.py: {}  # ~124 cases
+      test/dynamo/test_graph_deduplication.py: {}  # ~18 cases
+      test/dynamo/test_len_protocol.py: {}  # ~110 cases
+      test/dynamo/test_nb_multiply.py: {}  # ~70 cases
+      test/dynamo/test_nested_graph_breaks.py: {}  # ~107 cases
+      test/functorch/test_codegen_backward_epilogue.py: {}  # ~3 cases
+      test/functorch/test_codegen_backward_prologue.py: {}  # ~2 cases
+      test/functorch/test_codegen_debug_assert.py: {}  # ~3 cases
+      test/functorch/test_codegen_mutation_epilogue.py: {}  # ~6 cases
+      test/functorch/test_codegen_output_alias.py: {}  # ~20 cases
+      test/test_logging.py: {}  # ~10 cases
+      test/test_openmp.py: {}  # ~2 cases
+      test/nn/test_embedding.py:  # ~32 cases
+        select:
+          - "TestEmbeddingNNDeviceTypeCPU"
+      test/dynamo/test_base_hop.py: {}  # ~11 cases
+      test/dynamo/test_exceptions.py: {}  # ~119 cases
+      test/dynamo/test_flat_apply.py: {}  # ~10 cases
+      test/dynamo/test_global.py: {}  # ~48 cases
+      test/dynamo/test_guard_exclusion.py: {}  # ~10 cases
+      test/dynamo/test_id.py: {}  # ~46 cases
+      test/dynamo/test_mapping_ops.py: {}  # ~23 cases
+      test/dynamo/test_nb_and.py: {}  # ~34 cases
+      test/dynamo/test_nb_bool.py: {}  # ~44 cases
+      test/dynamo/test_nb_divmod.py: {}  # ~15 cases
+      test/dynamo/test_nb_float.py: {}  # ~30 cases
+      test/dynamo/test_nb_floordiv.py: {}  # ~22 cases
+      test/dynamo/test_nb_index.py: {}  # ~28 cases
+      test/dynamo/test_nb_power.py: {}  # ~30 cases
+      test/dynamo/test_nb_shift.py: {}  # ~49 cases
+      test/dynamo/test_nb_truediv.py: {}  # ~23 cases
+      test/dynamo/test_pgo.py: {}  # ~12 cases
+      test/dynamo/test_repr_protocol.py: {}  # ~53 cases
+      test/dynamo/test_str_protocol.py: {}  # ~55 cases
+      test/dynamo/test_subgraphs.py: {}  # ~44 cases
+      test/dynamo/test_tp_hash.py: {}  # ~91 cases
+      test/export/test_dynamic_spec_export.py: {}  # ~50 cases
+      test/functorch/test_codegen_dedup.py: {}  # ~3 cases
+      test/functorch/test_codegen_runtime_wrapper.py: {}  # ~20 cases
+      test/functorch/test_subclass_codegen.py: {}  # ~11 cases
+      test/optim/test_lrscheduler.py: {}  # ~142 cases
+      test/test_file_check.py: {}  # ~4 cases
+      test/test_mkl_verbose.py: {}  # ~2 cases
+      test/test_mkldnn_verbose.py: {}  # ~2 cases
+      test/test_package.py: {}  # ~363 cases
+      test/test_quantization.py:  # ~12 cases
+        select:
+          - "TestQNNPackOps"
+      test/test_weak.py: {}  # ~39 cases
+      test/typing/test_python_operators.py: {}  # ~4 cases
+      test/dynamo/test_recompiles.py: {}  # ~33 cases
+      test/nn/test_module_hooks.py: {}  # ~44 cases
+      test/dynamo/test_buffers_override.py: {}  # ~2 cases
+      test/dynamo/test_bytecode_debugger.py: {}  # ~40 cases
+      test/dynamo/test_bytecode_utils.py: {}  # ~23 cases
+      test/dynamo/test_call_protocol.py: {}  # ~18 cases
+      test/dynamo/test_check_type_id.py: {}  # ~3 cases
+      test/dynamo/test_config.py: {}  # ~9 cases
+      test/dynamo/test_contextvars.py: {}  # ~24 cases
+      test/dynamo/test_deque_reconstruct.py: {}  # ~3 cases
+      test/dynamo/test_dynamo_profiler.py: {}  # ~2 cases
+      test/dynamo/test_enum.py: {}  # ~35 cases
+      test/dynamo/test_exception_contract.py: {}  # ~4 cases
+      test/dynamo/test_export_mutations.py: {}  # ~5 cases
+      test/dynamo/test_frame_init.py: {}  # ~5 cases
+      test/dynamo/test_fx_passes_pre_grad.py: {}  # ~1 cases
+      test/dynamo/test_list.py: {}  # ~72 cases
+      test/dynamo/test_nb_remainder.py: {}  # ~24 cases
+      test/dynamo/test_nb_xor.py: {}  # ~34 cases
+      test/dynamo/test_nops.py: {}  # ~1 cases
+      test/dynamo/test_pre_dispatch.py: {}  # ~3 cases
+      test/dynamo/test_pycode.py: {}  # ~4 cases
+      test/dynamo/test_python_autograd.py: {}  # ~5 cases
+      test/dynamo/test_reorder_logs.py: {}  # ~15 cases
+      test/dynamo/test_skip_non_tensor.py: {}  # ~8 cases
+      test/dynamo/test_sources.py: {}  # ~3 cases
+      test/dynamo/test_tree_map.py: {}  # ~41 cases
+      test/dynamo/test_unittest.py: {}  # ~1 cases
+      test/dynamo/test_verify_correctness.py: {}  # ~4 cases
+      test/dynamo/test_view.py: {}  # ~6 cases
+      test/export/test_db.py: {}  # ~2 cases
+      test/export/test_pass_infra.py: {}  # ~5 cases
+      test/export/test_swap.py: {}  # ~10 cases
+      test/export/test_tools.py: {}  # ~2 cases
+      test/export/test_verifier.py: {}  # ~10 cases
+      test/functorch/test_logging.py: {}  # ~1 cases
+      test/package/test_package_script.py: {}  # ~18 cases
+      test/test_futures.py: {}  # ~23 cases
+      test/test_namedtuple_return_api.py: {}  # ~3 cases
+      test/test_subclass.py: {}  # ~10 cases
+      test/nn/test_load_state_dict.py: {}  # ~14 cases
+      test/nn/test_pruning.py: {}  # ~34 cases
+      test/custom_backend/test_custom_backend.py: {}  # ~2 cases
+      test/test_autograd_fallback.py: {}  # ~14 cases
+      test/test_native_functions.py: {}  # ~11 cases
+      test/ao/sparsity/test_qlinear_packed_params.py: {}  # ~3 cases
+      test/autograd/test_node_lifecycle.py: {}  # ~47 cases
+      test/custom_operator/test_infer_schema_annotation.py: {}  # ~7 cases
+      test/distributions/test_utils.py: {}  # ~1 cases
+      test/dynamo/test_exitstack.py: {}  # ~2 cases
+      test/dynamo/test_metrics_context.py: {}  # ~10 cases
+      test/dynamo/test_polyfills.py: {}  # ~14 cases
+      test/dynamo/test_tp_slots.py: {}  # ~25 cases
+      test/export/test_dynamic_shapes.py: {}  # ~2 cases
+      test/export/test_functionalized_assertions.py: {}  # ~2 cases
+      test/export/test_lift_unlift.py: {}  # ~6 cases
+      test/export/test_schema.py: {}  # ~5 cases
+      test/export/test_tree_utils.py: {}  # ~2 cases
+      test/export/test_upgrader.py: {}  # ~6 cases
+      test/functorch/dim/test_getsetitem.py: {}  # ~19 cases
+      test/functorch/test_ac_knapsack.py: {}  # ~22 cases
+      test/functorch/test_ac_logging.py: {}  # ~4 cases
+      test/functorch/test_parsing.py: {}  # ~12 cases
+      test/functorch/test_rearrange.py: {}  # ~12 cases
+      test/fx/test_dynamism.py: {}  # ~5 cases
+      test/fx/test_fx_node_hook.py: {}  # ~1 cases
+      test/fx/test_fx_split_node_finder.py: {}  # ~4 cases
+      test/fx/test_fx_xform_observer.py: {}  # ~4 cases
+      test/fx/test_net_min_base.py: {}  # ~7 cases
+      test/fx/test_partitioner_order.py: {}  # ~2 cases
+      test/higher_order_ops/test_debug_log.py: {}  # ~5 cases
+      test/lazy/test_debug_util.py: {}  # ~1 cases
+      test/lazy/test_functionalization.py: {}  # ~2 cases
+      test/lazy/test_generator.py: {}  # ~2 cases
+      test/lazy/test_meta_kernel.py: {}  # ~3 cases
+      test/mobile/test_bytecode.py: {}  # ~5 cases
+      test/mobile/test_upgrader_codegen.py: {}  # ~1 cases
+      test/nn/attention/test_open_registry.py: {}  # ~2 cases
+      test/optim/test_optim.py: {}  # ~22 cases
+      test/optim/test_stateless.py: {}  # ~7 cases
+      test/optim/test_swa_utils.py: {}  # ~15 cases
+      test/package/test_dependency_api.py: {}  # ~17 cases
+      test/package/test_dependency_hooks.py: {}  # ~5 cases
+      test/package/test_digraph.py: {}  # ~12 cases
+      test/package/test_directory_reader.py: {}  # ~8 cases
+      test/package/test_glob_group.py: {}  # ~14 cases
+      test/package/test_importer.py: {}  # ~6 cases
+      test/package/test_load_bc_packages.py: {}  # ~3 cases
+      test/package/test_mangling.py: {}  # ~10 cases
+      test/package/test_package_fx.py: {}  # ~7 cases
+      test/package/test_repackage.py: {}  # ~1 cases
+      test/package/test_resources.py: {}  # ~4 cases
+      test/profiler/test_record_function.py: {}  # ~9 cases
+      test/quantization/core/test_top_level_apis.py: {}  # ~4 cases
+      test/test_as_strided.py: {}  # ~2 cases
+      test/test_autoload.py: {}  # ~1 cases
+      test/test_determination.py: {}  # ~14 cases
+      test/test_dynamic_spec_make_fx.py: {}  # ~23 cases
+      test/test_function_schema.py: {}  # ~15 cases
+      test/test_functional_optim.py: {}  # ~4 cases
+      test/test_fx_graph_print.py: {}  # ~9 cases
+      test/test_fx_passes.py: {}  # ~13 cases
+      test/test_fx_reinplace_pass.py: {}  # ~12 cases
+      test/test_inspect_utils.py: {}  # ~11 cases
+      test/test_itt.py: {}  # ~1 cases
+      test/test_license.py: {}  # ~13 cases
+      test/test_module_tracker.py: {}  # ~3 cases
+      test/test_monitor.py: {}  # ~6 cases
+      test/test_per_overload_api.py: {}  # ~5 cases
+      test/test_privateuseone_python_backend.py: {}  # ~3 cases
+      test/test_pruning_op.py: {}  # ~2 cases
+      test/test_rename_privateuse1_to_existing_device.py: {}  # ~1 cases
+      test/test_set_default_mobile_cpu_allocator.py: {}  # ~2 cases
+      test/test_tsan.py: {}  # ~5 cases
+      test/test_type_info.py: {}  # ~6 cases
+      test/test_utils_filelock.py: {}  # ~2 cases
+      test/test_ao_sparsity.py:  # ~5 cases
+        select:
+          - "TestBaseStructuredSparsifierCPU"
+          - "TestFPGMPrunerCPU"
+      test/lazy/test_bindings.py: {}  # ~1 cases
+      test/test_autocast.py:  # ~10 cases
+        select:
+          - "TestAutocastCPU"
+      test/dynamo/test_model_output.py: {}  # ~18 cases
+      test/export/test_nativert.py: {}  # ~2 cases
+      test/test_ops_unbacked.py: {}  # ~1 cases
+      test/custom_operator/test_custom_ops.py: {}  # ~11 cases
+      test/test_bundled_images.py: {}  # ~1 cases
+      test/dynamo/test_nb_int.py: {}  # ~32 cases
+      test/nn/attention/test_fa3.py:  # ~13 cases
+        allow_empty: true
+      test/profiler/test_cupti_pm_sampling.py:  # ~15 cases
+        allow_empty: true
+      test/python_native/test_cutedsl_smoketest.py:  # ~7 cases
+        allow_empty: true
+      test/quantization/core/experimental/test_adaround_eager.py: {}  # ~2 cases
+      test/quantization/core/experimental/test_linear.py: {}  # ~2 cases
+      test/quantization/core/experimental/test_nonuniform_observer.py: {}  # ~6 cases
+      test/quantization/core/experimental/test_quantizer.py: {}  # ~6 cases
+      test/test_model_exports_to_core_aten.py: {}  # ~1 cases
+      test/test_torchfuzz_repros.py: {}  # ~6 cases
+      test/dynamo/test_base_output.py: {}  # ~6 cases
+      test/dynamo/test_einops.py: {}  # ~6 cases
+      test/dynamo/test_torchrec.py: {}  # ~3 cases
+      test/package/test_analyze.py: {}  # ~1 cases
+      test/package/test_model.py: {}  # ~2 cases
+      test/profiler/test_cupti_python.py:  # ~9 cases
+        allow_empty: true
+      test/test_type_hints.py: {}  # ~1 cases
+      test/test_xnnpack_integration.py: {}  # ~4 cases
+  op_ut:
+    xpu_ops:
+      test/xpu/test_transformers_xpu.py:  # ~9 cases
+        select:
+          - "TestSDPACpuOnlyCPU"
+        exclude:
+          # https://github.com/intel/torch-xpu-ops/issues/3133#issuecomment-4211942967
+          # https://github.com/intel/torch-xpu-ops/issues/3482
+          - "test_fused_kernels_nested_broadcasting_kernel"
+  upstream_distributed:
+    pytorch:
+      test/distributed/test_c10d_functional_native.py:  # ~20 cases
+        select:
+          - "CompileTestCPU"
+      test/distributed/launcher/test_run.py: {}  # ~26 cases
+      test/distributed/pipelining/test_microbatch.py:  # ~4 cases
+        select:
+          - "MicrobatchTestsDevicesCPU"
+      test/distributed/checkpoint/test_async_process_executor.py: {}  # ~10 cases
+      test/distributed/elastic/multiprocessing/api_test.py: {}  # ~36 cases
+      test/distributed/argparse_util_test.py: {}  # ~14 cases
+      test/distributed/elastic/agent/server/test/api_test.py: {}  # ~39 cases
+      test/distributed/elastic/agent/server/test/local_elastic_agent_test.py: {}  # ~83 cases
+      test/distributed/elastic/agent/server/test/shutdown_timeout_test.py: {}  # ~12 cases
+      test/distributed/elastic/multiprocessing/errors/api_test.py: {}  # ~24 cases
+      test/distributed/elastic/multiprocessing/errors/error_handler_test.py: {}  # ~11 cases
+      test/distributed/elastic/multiprocessing/redirects_test.py: {}  # ~6 cases
+      test/distributed/elastic/multiprocessing/tail_log_test.py: {}  # ~9 cases
+      test/distributed/elastic/rendezvous/api_test.py: {}  # ~22 cases
+      test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py: {}  # ~15 cases
+      test/distributed/elastic/rendezvous/dynamic_rendezvous_test.py: {}  # ~105 cases
+      test/distributed/elastic/rendezvous/etcd_rendezvous_backend_test.py: {}  # ~7 cases
+      test/distributed/elastic/rendezvous/etcd_rendezvous_test.py: {}  # ~3 cases
+      test/distributed/elastic/rendezvous/etcd_server_test.py: {}  # ~7 cases
+      test/distributed/elastic/rendezvous/out_of_tree_rendezvous_test.py: {}  # ~1 cases
+      test/distributed/elastic/rendezvous/rendezvous_backend_test.py: {}  # ~8 cases
+      test/distributed/elastic/rendezvous/static_rendezvous_test.py: {}  # ~6 cases
+      test/distributed/elastic/rendezvous/utils_test.py: {}  # ~26 cases
+      test/distributed/elastic/test_control_plane.py: {}  # ~13 cases
+      test/distributed/elastic/timer/file_based_local_timer_test.py: {}  # ~15 cases
+      test/distributed/elastic/utils/data/cycling_iterator_test.py: {}  # ~2 cases
+      test/distributed/launcher/api_test.py: {}  # ~13 cases
+      test/distributed/launcher/launch_test.py: {}  # ~2 cases
+      test/distributed/test_inductor_compile_collectives.py: {}  # ~5 cases
+      test/distributed/test_processgroup_jit.py: {}  # ~1 cases
+      test/distributed/tensor/test_math_ops.py:  # ~8 cases
+        select:
+          - "DTensorBoolReduction2DMeshTestCPU"
+          - "DTensorBoolReductionTestCPU"
+      test/distributed/tensor/test_experimental_ops.py: {}  # ~3 cases
+      test/distributed/fsdp/test_fsdp_multiple_forward.py:  # ~1 cases
+        select:
+          - "TestMultiForwardCPU"
+      test/distributed/tensor/experimental/test_tp_transform.py: {}  # ~4 cases
+      test/distributed/checkpoint/e2e/test_e2e_save_and_load.py:  # ~1 cases
+        select:
+          - "TestNoCPU"
+      test/distributed/elastic/utils/distributed_test.py: {}  # ~9 cases
+      test/distributed/checkpoint/test_pg_transport.py:  # ~3 cases
+        select:
+          - "PgTransportCPU"
+      test/distributed/checkpoint/test_planner.py: {}  # ~23 cases
+      test/distributed/elastic/timer/local_timer_test.py: {}  # ~14 cases
+      test/distributed/test_c10d_hooks.py: {}  # ~6 cases
+      test/distributed/pipelining/test_pipe.py: {}  # ~2 cases
+      test/distributed/_composable/fsdp/test_fully_shard_comm.py:  # ~12 cases
+        select:
+          - "TestFullyShardChunkCatMixedDtypeCPU"
+          - "TestFullyShardCustomAllocationCPU"
+          - "TestFullyShardDefaultAllGatherOutputFnCPU"
+          - "TestFullyShardNativeCollectiveCopyCPU"
+          - "TestFullyShardNativeReduceScatterInputFnCPU"
+      test/distributed/tensor/debug/test_op_coverage.py: {}  # ~1 cases
+      test/distributed/test_launcher.py: {}  # ~1 cases
+      test/distributed/_composable/test_contract.py: {}  # ~5 cases
+      test/distributed/pipelining/test_backward.py:  # ~13 cases
+        select:
+          - "StageBackwardTestsCPU"
+      test/distributed/fsdp/test_fsdp_fx.py: {}  # ~1 cases
+      test/distributed/test_functional_api.py:  # ~7 cases
+        select:
+          - "TestTraceableCollectivesCPU"
+      test/distributed/_pycute/test_coalesce.py: {}  # ~1 cases
+      test/distributed/_pycute/test_complement.py: {}  # ~1 cases
+      test/distributed/_pycute/test_composition.py: {}  # ~1 cases
+      test/distributed/_pycute/test_left_inverse.py: {}  # ~1 cases
+      test/distributed/_pycute/test_right_inverse.py: {}  # ~1 cases
+      test/distributed/_pycute/test_typing.py: {}  # ~1 cases
+      test/distributed/_shard/sharded_tensor/test_logger.py: {}  # ~1 cases
+      test/distributed/_tools/test_mod_tracker.py: {}  # ~4 cases
+      test/distributed/checkpoint/test_compatibility.py: {}  # ~11 cases
+      test/distributed/checkpoint/test_dedup_tensors.py: {}  # ~1 cases
+      test/distributed/checkpoint/test_hf_storage.py: {}  # ~5 cases
+      test/distributed/checkpoint/test_nested_dict.py: {}  # ~2 cases
+      test/distributed/checkpoint/test_traverse.py: {}  # ~7 cases
+      test/distributed/elastic/events/lib_test.py: {}  # ~8 cases
+      test/distributed/elastic/multiprocessing/test_api.py: {}  # ~7 cases
+      test/distributed/elastic/utils/logging_test.py: {}  # ~2 cases
+      test/distributed/elastic/utils/util_test.py: {}  # ~14 cases
+      test/distributed/optim/test_named_optimizer.py: {}  # ~8 cases
+      test/distributed/tensor/test_op_schema.py: {}  # ~7 cases
+      test/distributed/test_run.py: {}  # ~19 cases
+      test/distributed/_pycute/test_int_tuple.py: {}  # ~12 cases
+      test/distributed/elastic/metrics/api_test.py: {}  # ~3 cases
+      test/distributed/elastic/timer/api_test.py: {}  # ~1 cases
+      test/distributed/launcher/test_api.py: {}  # ~3 cases
+      test/distributed/pipelining/test_unflatten.py:  # ~1 cases
+        select:
+          - "UnflattenTestsCPU"
+      test/distributed/pipelining/test_transformer.py:  # ~1 cases
+        select:
+          - "TransformerTestsCPU"
+      test/distributed/test_backends.py:  # ~2 cases
+        select:
+          - "TestMiscCollectiveUtilsCPU"
+      test/distributed/_composable/fsdp/test_fully_shard_spmd_types.py: {}  # ~12 cases
+      test/distributed/_composable/test_composability/test_pp_composability.py: {}  # ~4 cases
+      test/distributed/_composable/test_replicate_with_fsdp.py: {}  # ~5 cases
+      test/distributed/checkpoint/e2e/test_fsdp_ep.py: {}  # ~1 cases
+      test/distributed/fsdp/test_distributed_checkpoint.py: {}  # ~1 cases
+      test/distributed/test_c10d_nccl.py: {}  # ~210 cases
+      test/distributed/test_c10d_ops_nccl.py: {}  # ~32 cases
+  upstream_inductor:
+    pytorch:
+      test/inductor/test_aot_inductor.py:  # ~200 cases
+        select:
+          - "AOTInductorTestABICompatibleCpu"
+      test/inductor/test_efficient_conv_bn_eval.py:  # ~2 cases
+        select:
+          - "EfficientConvBNEvalCpuTests"
+      test/inductor/test_aot_inductor_package.py:  # ~14 cases
+        select:
+          - "TestAOTInductorPackage_cpu"
+          - "TestAOTInductorPackageCpp_cpu"
+      test/inductor/test_minifier_isolate.py:  # ~1 cases
+        select:
+          - "MinifierIsolateTestsForCPU"
+      test/test_torch.py:  # ~193 cases
+        env:
+          PYTORCH_TEST_WITH_INDUCTOR: "1"
+        select:
+          - "TestTorch"
+      test/inductor/test_binary_folding.py:  # ~1 cases
+        select:
+          - "FreezingCpuTests"
+      test/inductor/test_decompose_mem_bound_mm.py:  # ~7 cases
+        select:
+          - "TestDecomposeBmmCpuDynamicShape"
+      test/inductor/test_aot_inductor_custom_ops.py:  # ~12 cases
+        select:
+          - "AOTInductorTestABICompatibleCpu"
+      test/inductor/test_inductor_freezing.py:  # ~16 cases
+        select:
+          - "FreezingCpuTests"
+      test/inductor/test_provenance_tracing.py:  # ~17 cases
+        select:
+          - "TestProvenanceTracingKernelContextCpu"
+      test/inductor/test_cpu_select_algorithm.py: {}  # ~65 cases
+      test/inductor/test_cpu_repro.py: {}  # ~316 cases
+      test/inductor/test_mps_basic.py:  # ~58 cases
+        allow_empty: true
+      test/inductor/test_triton_cpu_backend.py:  # ~0 cases
+        allow_empty: true
+      test/inductor/test_cpu_cpp_wrapper.py: {}  # ~3 cases
+      test/inductor/test_helion_kernels.py:  # ~2 cases
+        allow_empty: true
+      test/inductor/test_torchinductor_opinfo.py:  # ~1 cases
+        select:
+          - "TestInductorOpInfoCPU"
+      test/inductor/test_mkldnn_pattern_matcher.py:  # ~14 cases
+        select:
+          - "TestPatternMatcherGenericCPU"
+          - "TestDynamicPatternMatcherGenericCPU"
+      test/inductor/test_aot_inductor_arrayref.py: {}  # ~8 cases
+      test/inductor/test_timm_emulate_precision_casts.py: {}  # ~2 cases
