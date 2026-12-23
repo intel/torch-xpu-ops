@@ -39,20 +39,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---:|---:|---:|
 | `pti-profiling` | 10 | 85 | 2.7 min |
 
-### Included Python UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_profiler.py` | full file | 8 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_xpu_scope_profiler.py` | full file (requires `observation_paranoid=0` / `perf_stream_paranoid=0` for hardware metrics) | 2 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_profiler_tree.py` | classes: `TestProfilerTreeXPU` | 2 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_cpp_thread.py` | classes: `CppThreadTestXPU` | 3 |
-| `pti-profiling` | `pytorch` | `test/profiler/test_profiler.py` | classes: `TestProfilerDeviceXPU`, `TestProfilerDeviceStoppedXPU`, `TestProfilerEventsParityDeviceXPU`, `TestPythonChromeTraceExportXPU`, `TestExperimentalUtilsDeviceXPU` | 46 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_issue_reproducers.py` | methods: `TestProfilingIssueReproducers::test_missing_gpu_kernel_time`, `TestProfilingIssueReproducers::test_time_precision` | 2 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_for_overlapping_kernels.py` | full file | 1 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_rn50_profiling.py` | full file | 3 |
-| `pti-profiling` | `xpu_ops` | `test/profiling/test_profiler_correctness.py` | full file | 14 |
-| `pti-profiling` | `xpu_ops` | `test/xpu/profiler/test_profiler_use_cases.py` | full file | 4 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## Native C++ `XPUPTI` GTests & Runner Enablement Roadmap
 
@@ -70,7 +57,7 @@ Because this scope defines the complete set of validations required for `pti-gpu
    - Hardware OA/EU metric collection requires `/proc/sys/dev/xe/observation_paranoid=0` (Xe KMD) or `/proc/sys/dev/i915/perf_stream_paranoid=0` (i915 KMD) on the runner host; otherwise `test_scope_profiler` skips hardware counter assertions.
    - *Follow-up enablement*: Configure `dev.xe.observation_paranoid=0` (or `dev.i915.perf_stream_paranoid=0`) on acceptance runners so `scope_profiler` tests execute unskipped.
 3. **Profiler Trace Export in E2E Benchmarks (`e2e.yaml`)**:
-   - The 19 inference and 15 training models below define the representative Inductor/Triton workload set to exercise `XPUPTI` under real model compilation and execution (`--export-profiler-trace` in TorchBench/Dynamo benchmarks).
+   - The 19 inference and 15 training models in `e2e.yaml` define the representative Inductor/Triton workload set to exercise `XPUPTI` under real model compilation and execution (`--export-profiler-trace` in TorchBench/Dynamo benchmarks).
    - **Scenario note (`performance` vs. `accuracy`)**: In `pytorch/benchmarks/dynamo/common.py`, `--export-profiler-trace` is only hooked into `performance` (`latency_experiment` and `speedup_experiment`, which execute a separate post-timing `maybe_profile` pass to export `<trace>_<model>.json` without polluting wall-clock latency measurements); `accuracy` (`check_accuracy`) has no profiler integration and serves only as model compilation/execution sanity.
    - *Follow-up enablement*: Plumb an optional profiler-trace flag (e.g., `--export-profiler-trace`) through `run_benchmarks` for `--test-scope pti` (leaving `omix` / `p0` unprofiled so general E2E latency baselines are unaffected). Even with ~2–3x profiler overhead on the `performance` pass, the 68 tasks stay around ~2.0–2.5 h, well inside the `<= 6.0 h` single-GPU cap.
 4. **Additional Model-Level Profiling Checks (Optional)**:
@@ -84,15 +71,3 @@ Because this scope defines the complete set of validations required for `pti-gpu
 | `timm_models` | 4 models | 4 models | 16 |
 | `huggingface` | 6 models | 3 models | 18 |
 | **Total** | **19 models** | **15 models** | **68** |
-
-### `torchbench` (9 inference, 8 training)
-
-`BERT_pytorch` (inf+trn), `dlrm` (inf+trn), `llama` (inf-only), `microbench_unbacked_tolist_sum` (inf+trn), `nanogpt` (inf+trn), `pytorch_unet` (inf+trn), `resnet50` (inf+trn), `speech_transformer` (inf+trn), `torch_multimodal_clip` (inf+trn)
-
-### `timm_models` (4 inference, 4 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `mobilevit_s` (inf+trn), `swin_base_patch4_window7_224` (inf+trn)
-
-### `huggingface` (6 inference, 3 training)
-
-`BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `openai/whisper-tiny` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn)

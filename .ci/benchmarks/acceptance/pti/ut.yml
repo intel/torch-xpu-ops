@@ -10,21 +10,22 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   pti-profiling:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
       PYTEST_ADDOPTS: "-s -v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
     pytorch:
-      test/profiler/test_xpu_profiler.py: {}
-      test/profiler/test_xpu_scope_profiler.py: {}
-      test/profiler/test_profiler_tree.py:
+      test/profiler/test_xpu_profiler.py: {}  # ~8 cases
+      test/profiler/test_xpu_scope_profiler.py: {}  # ~2 cases
+      test/profiler/test_profiler_tree.py:  # ~2 cases
         select:
           - "TestProfilerTreeXPU"
-      test/profiler/test_cpp_thread.py:
+      test/profiler/test_cpp_thread.py:  # ~3 cases
         select:
           - "CppThreadTestXPU"
-      test/profiler/test_profiler.py:
+      test/profiler/test_profiler.py:  # ~46 cases
         select:
           - "TestProfilerDeviceXPU"
           - "TestProfilerDeviceStoppedXPU"
@@ -32,11 +33,11 @@ groups:
           - "TestPythonChromeTraceExportXPU"
           - "TestExperimentalUtilsDeviceXPU"
     xpu_ops:
-      test/profiling/test_issue_reproducers.py:
+      test/profiling/test_issue_reproducers.py:  # ~2 cases
         select:
           - "TestProfilingIssueReproducers::test_missing_gpu_kernel_time"
           - "TestProfilingIssueReproducers::test_time_precision"
-      test/profiling/test_for_overlapping_kernels.py: {}
-      test/profiling/test_rn50_profiling.py: {}
-      test/profiling/test_profiler_correctness.py: {}
-      test/xpu/profiler/test_profiler_use_cases.py: {}
+      test/profiling/test_for_overlapping_kernels.py: {}  # ~1 cases
+      test/profiling/test_rn50_profiling.py: {}  # ~3 cases
+      test/profiling/test_profiler_correctness.py: {}  # ~14 cases
+      test/xpu/profiler/test_profiler_use_cases.py: {}  # ~4 cases
