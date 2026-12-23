@@ -35,7 +35,7 @@
 #pragma clang diagnostic pop
 #pragma GCC diagnostic pop
 
-namespace cute {
+namespace sycltla::detail {
 template <
     class T_,
     int kHeadDim_,
@@ -64,30 +64,39 @@ struct FAKernel {
   static constexpr int AtomLayoutNdKV = AtomLayoutNdKV_;
   static constexpr int AtomLayoutMdQ = AtomLayoutMdQ_;
   static constexpr bool is_causal = is_causal_;
-  using MMA_Atom_ARCH = XE_DPAS_TT<8, VType, DType>;
-  using _K = Int<MMA_Atom_ARCH::K>;
-  using SubgroupLayoutSdP =
-      Layout<Shape<Int<AtomLayoutMSdP>, Int<kNSGs / AtomLayoutMSdP>, _1>>;
-  using SubgroupLayoutdKV =
-      Layout<Shape<Int<AtomLayoutNdKV>, Int<kNSGs / AtomLayoutNdKV>, _1>>;
-  using SubgroupLayoutdQ =
-      Layout<Shape<Int<AtomLayoutMdQ>, Int<kNSGs / AtomLayoutMdQ>, _1>>;
-  using TileShapeSdP = Layout<Shape<Int<kBlockM>, Int<kBlockN>, _K>>;
-  using TileShapedKV = Layout<Shape<Int<kBlockN>, Int<kHeadDim>, _K>>;
-  using TileShapedQ = Layout<Shape<Int<kBlockM>, Int<kHeadDim>, _K>>;
+  using MMA_Atom_ARCH = cute::XE_DPAS_TT<8, VType, DType>;
+  using _K = cute::Int<MMA_Atom_ARCH::K>;
+  using SubgroupLayoutSdP = cute::Layout<cute::Shape<
+      cute::Int<AtomLayoutMSdP>,
+      cute::Int<kNSGs / AtomLayoutMSdP>,
+      cute::_1>>;
+  using SubgroupLayoutdKV = cute::Layout<cute::Shape<
+      cute::Int<AtomLayoutNdKV>,
+      cute::Int<kNSGs / AtomLayoutNdKV>,
+      cute::_1>>;
+  using SubgroupLayoutdQ = cute::Layout<cute::Shape<
+      cute::Int<AtomLayoutMdQ>,
+      cute::Int<kNSGs / AtomLayoutMdQ>,
+      cute::_1>>;
+  using TileShapeSdP =
+      cute::Layout<cute::Shape<cute::Int<kBlockM>, cute::Int<kBlockN>, _K>>;
+  using TileShapedKV =
+      cute::Layout<cute::Shape<cute::Int<kBlockN>, cute::Int<kHeadDim>, _K>>;
+  using TileShapedQ =
+      cute::Layout<cute::Shape<cute::Int<kBlockM>, cute::Int<kHeadDim>, _K>>;
 
-  using TiledMmaSdP = typename TiledMMAHelper<
-      MMA_Atom<MMA_Atom_ARCH>,
+  using TiledMmaSdP = typename cute::TiledMMAHelper<
+      cute::MMA_Atom<MMA_Atom_ARCH>,
       TileShapeSdP,
       SubgroupLayoutSdP>::TiledMMA;
 
-  using TiledMmadKV = typename TiledMMAHelper<
-      MMA_Atom<MMA_Atom_ARCH>,
+  using TiledMmadKV = typename cute::TiledMMAHelper<
+      cute::MMA_Atom<MMA_Atom_ARCH>,
       TileShapedKV,
       SubgroupLayoutdKV>::TiledMMA;
 
-  using TiledMmadQ = typename TiledMMAHelper<
-      MMA_Atom<MMA_Atom_ARCH>,
+  using TiledMmadQ = typename cute::TiledMMAHelper<
+      cute::MMA_Atom<MMA_Atom_ARCH>,
       TileShapedQ,
       SubgroupLayoutdQ>::TiledMMA;
 
@@ -97,6 +106,22 @@ struct FAKernel {
   static_assert(
       SubgroupSize == kSubgroupSize,
       "Subgroup size must be consistent with the one used in mha_common.h");
+  static_assert(
+      kHeadDim % SubgroupSize == 0,
+      "kHeadDim must be a multiple of SubgroupSize");
+
+  // Row-wise vectorized copy layout shared by compute_o_dot_do and convert_dq.
+  // Each lane handles a vector of kRowVecElems elements; the width must be a
+  // power of two that evenly divides (kHeadDim / SubgroupSize), so we take its
+  // largest power-of-two factor (n & -n):
+  //   headdim 32->2, 64->4, 96->2, 128->8, 192->4, 256->16.
+  static constexpr int kRowVecElems =
+      (kHeadDim / SubgroupSize) & -(kHeadDim / SubgroupSize);
+  using RowThreadLayout = cute::Layout<
+      cute::Shape<cute::Int<kNSGs>, cute::Int<SubgroupSize>>,
+      cute::Stride<cute::Int<SubgroupSize>, cute::_1>>;
+  using RowValueLayout =
+      cute::Layout<cute::Shape<cute::_1, cute::Int<kRowVecElems>>>;
 
   FAKernel() = default;
 };
@@ -166,24 +191,19 @@ struct Param {
   int num_head_q;
   int num_head_kv;
   int seq_len_q;
-  int seq_len_q_pad;
   int seq_len_kv;
-  int seq_len_kv_pad;
   int head_dim;
   int n_block;
   int tail_n;
   int m_block;
   int tail_m;
   int num_qh_per_kvh;
-  int num_nb_per_blk;
 
-  // varlen: cu_seqlens [batch + 1]; padded row counts of dqaccum / pb
+  // varlen: cu_seqlens [batch + 1]
   bool is_varlen = false;
   const int* cu_seqlens_q = nullptr;
   const int* cu_seqlens_k = nullptr;
   int total_q = 0;
-  int dqaccum_rows = 0; // total_q + batch * kBwdMPad
-  int pb_rows = 0; // total_k + batch * kBwdNPad
 
   // other params
   const float scale_softmax;
@@ -300,36 +320,12 @@ struct Boffset {
     return b_id * param.seq_len_q * param.num_head_q + h_id * param.seq_len_q +
         s_id;
   }
-  // Scratch buffers are written in whole tiles, so in varlen each sequence
-  // gets kBwdMPad / kBwdNPad spare rows: sequence b starts at cu[b] + b * pad.
-  // dqaccum: dense [B, Hq, Sq_pad, D], varlen [Hq, dqaccum_rows, D].
+  // dqaccum: dense [B, Hq, Sq, D], varlen [Hq, total_q, D].
   index_t dqaccum_offset(
       const index_t b_id,
       const index_t h_id,
       const index_t s_id) {
-    if (param.is_varlen) {
-      return (h_id * param.dqaccum_rows + param.cu_seqlens_q[b_id] +
-              b_id * kBwdMPad + s_id) *
-          param.head_dim;
-    }
-    return b_id * param.num_head_q * param.seq_len_q_pad * param.head_dim +
-        h_id * param.seq_len_q_pad * param.head_dim + s_id * param.head_dim;
-  }
-  // P and dS tiles, by key row: dense [B, Hq, Skv_pad, 2 * kBlockM],
-  // varlen [Hq, pb_rows, 2 * kBlockM].
-  index_t pb_offset(
-      const index_t b_id,
-      const index_t h_id,
-      const index_t n_row,
-      const index_t block_m) {
-    if (param.is_varlen) {
-      return (h_id * param.pb_rows + param.cu_seqlens_k[b_id] +
-              b_id * kBwdNPad + n_row) *
-          block_m * 2;
-    }
-    return (b_id * param.num_head_q * param.seq_len_kv_pad * block_m +
-            h_id * param.seq_len_kv_pad * block_m + n_row * block_m) *
-        2;
+    return lse_offset(b_id, h_id, s_id) * param.head_dim;
   }
 
   Param<T>& param;
@@ -369,4 +365,4 @@ void setup_stride(Param<T>& param, FLASH_BWD_params& flash_bwd_param) {
   param.do_h_stride = flash_bwd_param.do_head_stride;
   param.do_b_stride = flash_bwd_param.do_batch_stride;
 }
-} // namespace cute
+} // namespace sycltla::detail

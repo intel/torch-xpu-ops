@@ -25,9 +25,7 @@
 #include <limits>
 #include <numbers>
 
-namespace cutlass::fmha::collective {
-
-using namespace cute;
+namespace sycltla::fmha::collective {
 
 template <
     class CollectiveMainloop, // Attention mainloop
@@ -42,12 +40,12 @@ class FMHAFwdEpilogue {
   using TiledMMAPV = typename CollectiveMainloop::TiledMMAPV;
   using TileShapePV = decltype(TiledMMAPV{}.tile_mnk());
   using TileShapeO = TileShapeO_;
-  using SGPerWG = decltype(product(
-      take<1, 4>(shape(typename TiledMMAPV::ThrLayoutVMNK{}))));
+  using SGPerWG = decltype(cute::product(
+      cute::take<1, 4>(cute::shape(typename TiledMMAPV::ThrLayoutVMNK{}))));
 
   using TensorO = TensorO_;
-  using TensorO2D =
-      decltype(TensorO_{}(append<rank_v<TensorO_>>(make_coord(_, _), 0)));
+  using TensorO2D = decltype(TensorO_{}(
+      cute::append<cute::rank_v<TensorO_>>(cute::make_coord(cute::_, cute::_), 0)));
   using ElementO = typename TensorO_::value_type;
 
   using FragA = typename CollectiveMainloop::FragA;
@@ -56,29 +54,35 @@ class FMHAFwdEpilogue {
 
   // Split k-reduced tiles between participating subgroups.
   // Assumption: the A tile is contiguous.
-  using ReduceK = decltype(size<3>(typename TiledMMAPV::ThrLayoutVMNK{}));
+  using ReduceK = decltype(cute::size<3>(typename TiledMMAPV::ThrLayoutVMNK{}));
 
   static auto reduce_sg_v_helper() {
+    using namespace cute;
     constexpr auto v_total_sg = get<1>(SGTileShapeA{}) / intel::_SGSize{};
     constexpr auto v_avail_sg = ReduceK{} / ReduceSGQ{};
     return Int < (v_total_sg > v_avail_sg) ? cute::gcd(v_total_sg, v_avail_sg)
                                            : v_total_sg > {};
   }
 
-  using SGTileShapeA = decltype(atuple_coshape(FragA{}.tv_layout()));
-  using ReduceSGQ = decltype(cute::gcd(get<0>(SGTileShapeA{}), ReduceK{}));
+  using SGTileShapeA = decltype(cute::atuple_coshape(FragA{}.tv_layout()));
+  using ReduceSGQ =
+      decltype(cute::gcd(cute::get<0>(SGTileShapeA{}), ReduceK{}));
   using ReduceSGV = decltype(reduce_sg_v_helper());
-  using ReduceSGLayout =
-      decltype(make_identity_layout(Shape<ReduceSGQ, ReduceSGV>{}));
+  using ReduceSGLayout = decltype(cute::make_identity_layout(
+      cute::Shape<ReduceSGQ, ReduceSGV>{}));
 
-  using SGTileShapeO =
-      decltype(shape_div(take<0, 2>(SGTileShapeA{}), shape(ReduceSGLayout{})));
+  using SGTileShapeO = decltype(cute::shape_div(
+      cute::take<0, 2>(SGTileShapeA{}), cute::shape(ReduceSGLayout{})));
 
-  using ReduceFragA = decltype(make_subgroup_tensor<ElementA>(
-      make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
-  using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
+  using ReduceFragA = decltype(cute::make_subgroup_tensor<ElementA>(
+      cute::make_layout(
+          cute::select<1, 0>(SGTileShapeO{}),
+          cute::Stride<cute::E<1>, cute::E<0>>{})));
+  using ReduceFragARow =
+      decltype(cute::reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
   static auto default_tiled_copy_O_helper() {
+    using namespace cute;
     if constexpr (ReduceK{} == _1{})
       return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
     else
@@ -90,8 +94,10 @@ class FMHAFwdEpilogue {
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
-  using TiledCopyO =
-      conditional_t<is_void_v<TiledCopyO_>, DefaultTiledCopyO, TiledCopyO_>;
+  using TiledCopyO = cute::conditional_t<
+      cute::is_void_v<TiledCopyO_>,
+      DefaultTiledCopyO,
+      TiledCopyO_>;
 
   struct Arguments {
     float rp_dropout;
@@ -102,19 +108,20 @@ class FMHAFwdEpilogue {
   // Shared memory storage
   // Note sum/max tiles are padded to 16 elements, due to limitations in CuTe
   // block load infrastructure.
-  using AlignedSGTileA_Q =
-      C<((size<0>(SGTileShapeA{}) + intel::sg_size - 1) / intel::sg_size) *
-        intel::sg_size>;
+  using AlignedSGTileA_Q = cute::C<
+      ((cute::size<0>(SGTileShapeA{}) + cute::intel::sg_size - 1) /
+       cute::intel::sg_size) *
+      cute::intel::sg_size>;
 
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
+    cute::array<ElementA, cute::size(SGTileShapeA{}) * SGPerWG{}> a_data;
     cute::array<ElementA, AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data,
         a_max_data;
   };
 
-  using SharedStorage = conditional_t<
-      (ReduceK{} > _1{}),
+  using SharedStorage = cute::conditional_t<
+      (ReduceK{} > cute::_1{}),
       SharedStorageReduceK,
       SharedStorageNone>;
 
@@ -232,6 +239,7 @@ class FMHAFwdEpilogue {
       FragARow& tA_sum, // Softmax row-wise sum accumulator
       int thr_id) { // Work-item ID
 
+    using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
     if constexpr (ReduceK{} == _1{}) {
@@ -361,4 +369,4 @@ class FMHAFwdEpilogue {
   }
 };
 
-} // namespace cutlass::fmha::collective
+} // namespace sycltla::fmha::collective

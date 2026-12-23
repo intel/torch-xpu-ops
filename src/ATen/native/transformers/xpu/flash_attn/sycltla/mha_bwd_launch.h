@@ -14,11 +14,17 @@
 
 #pragma once
 
-#include <ATen/native/transformers/xpu/flash_attn/sycltla/mha_bwd.h>
-#include <ATen/native/transformers/xpu/flash_attn/sycltla/mha_common.h>
+#include <sycltla/mha_bwd.h>
+#include <sycltla/mha_common.h>
 #include <numbers>
 
-namespace cute {
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
+
+namespace sycltla::detail {
 
 // Primary template declaration -- explicit specializations are provided by
 // the per-headdim compilation units (mha_bwd_hdim*.cpp).
@@ -27,15 +33,13 @@ void run_mha_bwd_(sycl::queue& queue, FLASH_BWD_params& params);
 
 template <bool Is_even_M, class T>
 void compute_o_dot_do(
-    T& trait,
     Param<typename T::DType>& param,
     const int m_block,
     const int bidb,
     const int bidh) {
+  using namespace cute;
   constexpr int kBlockM = T::kBlockM;
   constexpr int kHeadDim = T::kHeadDim;
-  constexpr int kNSGs = T::kNSGs;
-  constexpr int SubgroupSize = T::SubgroupSize;
   using DType = typename T::DType;
   using VType = typename T::VType;
 
@@ -76,16 +80,8 @@ void compute_o_dot_do(
   Tensor mdPsum = make_tensor(
       make_gmem_ptr(param.odo_ptr + dpsum_offset),
       make_layout(dP_shape, Stride<_1>{}));
-  using ThreadLayout = Layout<
-      Shape<Int<kNSGs>, Int<SubgroupSize>>,
-      Stride<Int<SubgroupSize>, _1>>;
-  using ValueLayout = std::conditional_t<
-      kHeadDim == 96,
-      Layout<Shape<_1, _2>>,
-      std::conditional_t<
-          kHeadDim == 192,
-          Layout<Shape<_1, _4>>,
-          Layout<Shape<_1, Int<kHeadDim / SubgroupSize>>>>>;
+  using ThreadLayout = typename T::RowThreadLayout;
+  using ValueLayout = typename T::RowValueLayout;
   using OdOType = cutlass::AlignedArray<DType, size(ValueLayout{})>;
   using OdOAtom = Copy_Atom<UniversalCopy<OdOType>, DType>;
   using dQType = cutlass::AlignedArray<VType, size(ValueLayout{})>;
@@ -102,16 +98,25 @@ void compute_o_dot_do(
   Tensor thr_tile_dq_D = thr_load_dq.partition_D(mdQaccum);
   Tensor rdQ = make_fragment_like(thr_tile_dq_D);
 
+  Tensor cO = make_identity_tensor(dQ_shape);
+  Tensor tcO = thr_load_odo.partition_S(cO);
+  Tensor tcO_row = logical_divide(tcO, Shape<_1>{})(make_coord(0, 0), _, 0);
+
   clear(rdQ);
-  for (int m = 0; m < size<1>(thr_tile_dq_D); ++m) {
-    copy(rdQ(_, m, _), thr_tile_dq_D(_, m, _));
+  if constexpr (Is_even_M) {
+    for (int m = 0; m < size<1>(thr_tile_dq_D); ++m) {
+      copy(tileload_dq, rdQ(_, m, _), thr_tile_dq_D(_, m, _));
+    }
+  } else {
+    for (int m = 0; m < size<1>(thr_tile_dq_D); ++m) {
+      if (get<0>(tcO_row(m)) < param.tail_m) {
+        copy(tileload_dq, rdQ(_, m, _), thr_tile_dq_D(_, m, _));
+      }
+    }
   }
 
   Tensor rdO = make_fragment_like<DType>(rdQ);
   Tensor rO = make_fragment_like<DType>(rdQ);
-  Tensor cO = make_identity_tensor(dQ_shape);
-  Tensor tcO = thr_load_odo.partition_S(cO);
-  Tensor tcO_row = logical_divide(tcO, Shape<_1>{})(make_coord(0, 0), _, 0);
   Layout rdO_layout = rdO.layout();
   Tensor rdO_2d = make_tensor(
       rdO.data(),
@@ -120,11 +125,6 @@ void compute_o_dot_do(
           make_layout(get<0>(rdO_layout), get<2>(rdO_layout))));
   Tensor rO_2d = make_tensor(rO.data(), rdO_2d.layout());
 
-  constexpr int NumValperCol = size<0>(rdO_2d);
-  auto smem = compat::local_mem<VType[kNSGs * SubgroupSize * NumValperCol]>();
-  auto stensor = make_tensor(
-      make_smem_ptr(smem),
-      make_layout(Shape<Int<NumValperCol>, Int<kNSGs>, Int<SubgroupSize>>{}));
   clear(rdO_2d);
   clear(rO_2d);
   if constexpr (Is_even_M) {
@@ -140,28 +140,17 @@ void compute_o_dot_do(
       }
     }
   }
-  int sg_group_id = sg.get_group_id();
-  int sg_local_id = sg.get_local_id();
+  const int sg_local_id = sg.get_local_id();
   CUTLASS_PRAGMA_UNROLL
   for (int mi = 0; mi < size<0>(rdO_2d); ++mi) {
     float accum = 0.0f;
     CUTLASS_PRAGMA_UNROLL
     for (int ni = 0; ni < size<1>(rdO_2d); ++ni) {
-      accum = accum + (float)rdO_2d(mi, ni) * (float)rO_2d(mi, ni);
+      accum += static_cast<float>(rdO_2d(mi, ni)) *
+          static_cast<float>(rO_2d(mi, ni));
     }
-    stensor(mi, sg_group_id, sg_local_id) = accum;
-  }
-
-  sycl::group_barrier(sg);
-
-  if (sg_local_id == 0) {
-    CUTLASS_PRAGMA_UNROLL
-    for (int mi = 0; mi < NumValperCol; ++mi) {
-      float accum = 0.0f;
-      CUTLASS_PRAGMA_UNROLL
-      for (int ni = 0; ni < SubgroupSize; ++ni) {
-        accum += stensor(mi, sg_group_id, ni);
-      }
+    accum = sycl::reduce_over_group(sg, accum, sycl::plus<float>{});
+    if (sg_local_id == 0) {
       if constexpr (Is_even_M) {
         mdPsum(get<0>(tcO_row(mi))) = accum;
       } else {
@@ -177,6 +166,7 @@ void compute_o_dot_do(
 // work-group's copy of param with those of document bidb.
 template <class T>
 void set_varlen_seqlen(Param<typename T::DType>& param, const int bidb) {
+  using namespace cute;
   param.seq_len_q = param.cu_seqlens_q[bidb + 1] - param.cu_seqlens_q[bidb];
   param.seq_len_kv = param.cu_seqlens_k[bidb + 1] - param.cu_seqlens_k[bidb];
   param.m_block = ceil_div(param.seq_len_q, T::kBlockM);
@@ -186,7 +176,8 @@ void set_varlen_seqlen(Param<typename T::DType>& param, const int bidb) {
 }
 
 template <class T>
-void mha_dot_do_o(T trait, Param<typename T::DType> param) {
+void mha_dot_do_o(Param<typename T::DType> param) {
+  using namespace cute;
   const int m_block = BlockIdxX();
   const int bidb = BlockIdxZ();
   const int bidh = BlockIdxY();
@@ -197,14 +188,15 @@ void mha_dot_do_o(T trait, Param<typename T::DType> param) {
     }
   }
   if (m_block == param.m_block - 1 and param.tail_m > 0) {
-    compute_o_dot_do<false>(trait, param, m_block, bidb, bidh);
+    compute_o_dot_do<false, T>(param, m_block, bidb, bidh);
   } else {
-    compute_o_dot_do<true>(trait, param, m_block, bidb, bidh);
+    compute_o_dot_do<true, T>(param, m_block, bidb, bidh);
   }
 }
 
 template <typename Layout>
 auto convert_layout_2d_layout(Layout layout) {
+  using namespace cute;
   auto l =
       make_layout(make_layout(get<0>(layout), get<1>(layout)), get<2>(layout));
   return l;
@@ -212,6 +204,7 @@ auto convert_layout_2d_layout(Layout layout) {
 
 template <typename Layout>
 auto convert_layout_acc_layout(Layout acc_layout) {
+  using namespace cute;
   static_assert(decltype(size<0>(acc_layout))::value == 8);
   static_assert(decltype(rank(acc_layout))::value == 3);
   auto l = logical_divide(acc_layout, Shape<_1>{});
@@ -220,11 +213,9 @@ auto convert_layout_acc_layout(Layout acc_layout) {
   return l2;
 }
 
-template <typename T, class Trait, class MTensor, class TiledMMA>
-auto create_reg(
-    Trait const& trait,
-    MTensor const& C,
-    TiledMMA const& tiled_mma) {
+template <typename T, class MTensor, class TiledMMA>
+auto create_reg(MTensor const& C, TiledMMA const& tiled_mma) {
+  using namespace cute;
   auto local_id = int(compat::get_nd_item<1>().get_local_id(0));
   auto thr_mma = tiled_mma.get_slice(local_id);
 
@@ -245,7 +236,6 @@ auto create_reg(
 
 template <
     bool clear_acc,
-    class Trait,
     class Engine0,
     class Layout0,
     class Engine1,
@@ -255,11 +245,11 @@ template <
     class TVLayout2,
     class TiledMMA>
 void gemm_kernel(
-    Trait& trait,
-    Tensor<Engine0, Layout0> const& A,
-    Tensor<Engine1, Layout1> const& B,
-    SubgroupTensor<Engine2, Layout2, TVLayout2>& acc,
+    cute::Tensor<Engine0, Layout0> const& A,
+    cute::Tensor<Engine1, Layout1> const& B,
+    cute::SubgroupTensor<Engine2, Layout2, TVLayout2>& acc,
     TiledMMA const& mma) {
+  using namespace cute;
   auto local_id = int(compat::get_nd_item<1>().get_local_id(0));
 
   Tensor cA = make_identity_tensor(A.shape());
@@ -331,7 +321,6 @@ void gemm_kernel(
 }
 
 template <
-    class Trait,
     class Engine0,
     class Layout0,
     class Engine1,
@@ -341,16 +330,14 @@ template <
     class TVLayout2,
     class TiledMMA>
 void gemm_SdP(
-    Trait& trait,
-    Tensor<Engine0, Layout0> const& A,
-    Tensor<Engine1, Layout1> const& B,
-    SubgroupTensor<Engine2, Layout2, TVLayout2>& rSdP,
+    cute::Tensor<Engine0, Layout0> const& A,
+    cute::Tensor<Engine1, Layout1> const& B,
+    cute::SubgroupTensor<Engine2, Layout2, TVLayout2>& rSdP,
     TiledMMA const& mma) {
-  gemm_kernel<true>(trait, A, B, rSdP, mma);
+  gemm_kernel<true>(A, B, rSdP, mma);
 }
 
 template <
-    class Trait,
     class Engine0,
     class Layout0,
     class Engine1,
@@ -360,16 +347,15 @@ template <
     class TVLayout2,
     class TiledMMA>
 void gemm_dKV(
-    Trait& trait,
-    Tensor<Engine0, Layout0> const& A,
-    Tensor<Engine1, Layout1> const& B,
-    SubgroupTensor<Engine2, Layout2, TVLayout2>& rdKV,
+    cute::Tensor<Engine0, Layout0> const& A,
+    cute::Tensor<Engine1, Layout1> const& B,
+    cute::SubgroupTensor<Engine2, Layout2, TVLayout2>& rdKV,
     TiledMMA const& mma) {
-  gemm_kernel<false>(trait, A, B, rdKV, mma);
+  gemm_kernel<false>(A, B, rdKV, mma);
 }
 
 template <
-    class Trait,
+    bool Is_even_M,
     class Engine0,
     class Layout0,
     class Engine1,
@@ -378,11 +364,12 @@ template <
     class Layout2,
     class TiledMMA>
 void gemm_dQ(
-    Trait& trait,
-    Tensor<Engine0, Layout0> const& A,
-    Tensor<Engine1, Layout1> const& B,
-    Tensor<Engine2, Layout2>& C,
-    TiledMMA const& mma) {
+    cute::Tensor<Engine0, Layout0> const& A,
+    cute::Tensor<Engine1, Layout1> const& B,
+    cute::Tensor<Engine2, Layout2>& C,
+    TiledMMA const& mma,
+    const int tail_m = 0) {
+  using namespace cute;
   auto local_id = int(compat::get_nd_item<1>().get_local_id(0));
   auto tile_mnk = mma.tile_mnk();
   Tensor cC = make_identity_tensor(C.shape());
@@ -391,11 +378,16 @@ void gemm_dQ(
   auto tCrC = thr_mma.partition_sg_fragment_C(
       make_identity_tensor(select<0, 1>(tile_mnk)));
   Tensor tCgC = thr_mma.partition_C(gC);
-  gemm_kernel<true>(trait, A, B, tCrC, mma);
+  gemm_kernel<true>(A, B, tCrC, mma);
 
   CUTLASS_PRAGMA_UNROLL
   for (int i = 0; i < size(tCgC); ++i) {
     auto [m, n] = tCgC(i);
+    if constexpr (!Is_even_M) {
+      if (m >= tail_m) {
+        continue;
+      }
+    }
     cutlass::atomicAdd(&C(m, n), tCrC(i));
   }
 }
@@ -409,13 +401,14 @@ template <
     typename Engine1,
     typename Layout1>
 CUTLASS_DEVICE void apply_mask(
-    Tensor<Engine0, Layout0>& tensor,
-    Tensor<Engine1, Layout1>& rC,
+    cute::Tensor<Engine0, Layout0>& tensor,
+    cute::Tensor<Engine1, Layout1>& rC,
     int m_offset,
     int n_offset,
     int m_size,
     int n_size,
     int diagonal_offset = 0) {
+  using namespace cute;
   // When both M and N dimensions are even (no tail), all positions are
   // in bounds -- skip the OOB position mask entirely.
   constexpr bool skip_pos_mask = Is_even_N && Is_even_M;
@@ -457,11 +450,12 @@ template <
     class Engine2,
     class Layout2>
 CUTLASS_DEVICE void scale_apply_exp2(
-    Tensor<Engine0, Layout0>& tensor,
-    Tensor<Engine1, Layout1>& max,
-    Tensor<Engine2, Layout2>& rC,
+    cute::Tensor<Engine0, Layout0>& tensor,
+    cute::Tensor<Engine1, Layout1>& max,
+    cute::Tensor<Engine2, Layout2>& rC,
     const float scale_softmax_log2,
     const int tail_m = 0) {
+  using namespace cute;
   static_assert(Layout0::rank == 2, "Only support 2D Tensor");
   static_assert(Layout1::rank == 1, "Only support 1D Tensor");
   Tensor rC_2d = make_tensor(rC.data(), convert_layout_2d_layout(rC.layout()));
@@ -501,13 +495,14 @@ template <
     class Engine3,
     class Layout3>
 CUTLASS_DEVICE void softmax_backward(
-    Tensor<Engine0, Layout0>& P,
-    Tensor<Engine1, Layout1>& dP_sum,
-    Tensor<Engine2, Layout2>& dP,
-    Tensor<Engine3, Layout3>& rC,
+    cute::Tensor<Engine0, Layout0>& P,
+    cute::Tensor<Engine1, Layout1>& dP_sum,
+    cute::Tensor<Engine2, Layout2>& dP,
+    cute::Tensor<Engine3, Layout3>& rC,
     const int tail_m,
     const float scale,
     const float rp_dropout = 1.0f) {
+  using namespace cute;
   Tensor rC_2d = make_tensor(rC.data(), convert_layout_2d_layout(rC.layout()));
   CUTLASS_PRAGMA_UNROLL
   for (int mi = 0; mi < size<0>(dP); ++mi) {
@@ -532,8 +527,9 @@ CUTLASS_DEVICE void softmax_backward(
 
 template <typename Engine, typename Layout>
 CUTLASS_DEVICE void apply_dropout_on_signed_P(
-    Tensor<Engine, Layout>& P,
+    cute::Tensor<Engine, Layout>& P,
     const float& rp_dropout) {
+  using namespace cute;
   CUTLASS_PRAGMA_UNROLL
   for (int i = 0; i < size(P); ++i) {
     P(i) = P(i) >= 0 ? P(i) * rp_dropout : 0;
@@ -541,7 +537,6 @@ CUTLASS_DEVICE void apply_dropout_on_signed_P(
 }
 
 template <
-    class Trait,
     class TiledMma,
     class Engine0,
     class Layout0,
@@ -549,12 +544,12 @@ template <
     class Engine1,
     class Layout1>
 CUTLASS_DEVICE void mha_copy(
-    Trait& trait,
     TiledMma& tiled_mma,
-    SubgroupTensor<Engine0, Layout0, TVLayout0>& r,
-    Tensor<Engine1, Layout1>& m,
+    cute::SubgroupTensor<Engine0, Layout0, TVLayout0>& r,
+    cute::Tensor<Engine1, Layout1>& m,
     int m_block = 0,
     int n_block = 0) {
+  using namespace cute;
   auto local_id = int(compat::get_nd_item<1>().get_local_id(0));
   auto copy_c = make_block_2d_copy_D(tiled_mma, m);
   auto thr_copy_c = copy_c.get_slice(local_id);
@@ -567,7 +562,6 @@ CUTLASS_DEVICE void mha_copy(
 }
 
 template <
-    class Trait,
     class TiledMma,
     class Engine0,
     class Layout0,
@@ -575,24 +569,25 @@ template <
     class Engine1,
     class Layout1>
 CUTLASS_DEVICE void mha_reorder_copy(
-    Trait& trait,
     TiledMma& tiled_mma,
-    SubgroupTensor<Engine0, Layout0, TVLayout0>& r,
-    Tensor<Engine1, Layout1>& m) {
-  auto r16 = create_reg<typename Trait::DType>(trait, m, tiled_mma);
+    cute::SubgroupTensor<Engine0, Layout0, TVLayout0>& r,
+    cute::Tensor<Engine1, Layout1>& m) {
+  using namespace cute;
+  auto r16 = create_reg<typename Engine1::value_type>(m, tiled_mma);
   reorder(r, r16);
-  mha_copy(trait, tiled_mma, r16, m);
+  mha_copy(tiled_mma, r16, m);
 }
 
 template <bool Is_even_N, bool is_dropout, class Trait>
 void dq_dk_dv_1colblock(
-    Trait& trait,
     Param<typename Trait::DType>& param,
     const int bidb,
     const int bidh,
     const int bidhkv,
     const int n_block,
+    const int wg_id,
     const int tail_n = 0) {
+  using namespace cute;
   using V = typename Trait::VType;
   constexpr int kHeadDim = Trait::kHeadDim;
   constexpr int kBlockM = Trait::kBlockM;
@@ -619,8 +614,10 @@ void dq_dk_dv_1colblock(
   const index_t do_offset = bofst.do_offset(bidb, bidh, first_m_row);
   const index_t dqaccum_offset = bofst.dqaccum_offset(bidb, bidh, first_m_row);
   const index_t lse_offset = bofst.lse_offset(bidb, bidh, first_m_row);
+  // Each work-group owns a dedicated [2, kBlockM, kBlockN] scratch slot in
+  // pb_ptr, reused across all (bidb, bidhq, n_block) tiles it processes.
   const index_t pb_offset =
-      bofst.pb_offset(bidb, bidh, n_block * kBlockN, kBlockM);
+      static_cast<index_t>(wg_id) * 2 * kBlockN * kBlockM;
   const index_t dsb_offset = pb_offset + kBlockN * kBlockM;
 
   // P = S = Q * K^t
@@ -717,8 +714,8 @@ void dq_dk_dv_1colblock(
 
   const int tail_m = param.seq_len_q % kBlockM;
 
-  auto rdV = create_reg<V>(trait, mdV, tiled_mma_dkv);
-  auto rdK = create_reg<V>(trait, mdK, tiled_mma_dkv);
+  auto rdV = create_reg<V>(mdV, tiled_mma_dkv);
+  auto rdK = create_reg<V>(mdK, tiled_mma_dkv);
   clear(rdV);
   clear(rdK);
   for (int m_block = first_m_block; m_block < max_m_block; ++m_block) {
@@ -746,8 +743,8 @@ void dq_dk_dv_1colblock(
               make_stride(_1{}, param.q_r_stride)));
     }
     {
-      auto rS = create_reg<V>(trait, mP, tiled_mma_sdp);
-      gemm_SdP(trait, mQ, mKt, rS, tiled_mma_sdp);
+      auto rS = create_reg<V>(mP, tiled_mma_sdp);
+      gemm_SdP(mQ, mKt, rS, tiled_mma_sdp);
       Tensor scores =
           make_tensor(rS.data(), convert_layout_acc_layout(rS.layout()));
 
@@ -786,7 +783,7 @@ void dq_dk_dv_1colblock(
         int block_row_id = (m_block * kBlockM + get<0>(taccScS(0))) / 8;
         int block_col_id =
             (n_block * kBlockN + get<1>(taccScS(0))) / intel::sg_size;
-        FLASH_NAMESPACE::Dropout dropout(
+        sycltla::detail::Dropout dropout(
             param.rng_seed[0],
             param.rng_offset[0],
             param.p_dropout_in_uint16_t,
@@ -798,8 +795,8 @@ void dq_dk_dv_1colblock(
             rS, block_row_id, block_col_id);
       }
 
-      auto rdP = create_reg<V>(trait, mdP, tiled_mma_sdp);
-      gemm_SdP(trait, mdO, mVt, rdP, tiled_mma_sdp);
+      auto rdP = create_reg<V>(mdP, tiled_mma_sdp);
+      gemm_SdP(mdO, mVt, rdP, tiled_mma_sdp);
       Tensor dS = make_tensor(rdP.data(), scores.layout());
       if (Is_even_M) {
         softmax_backward<true, is_dropout>(
@@ -824,69 +821,80 @@ void dq_dk_dv_1colblock(
       if constexpr (is_dropout) {
         apply_dropout_on_signed_P(rS, param.rp_dropout);
       }
-      mha_reorder_copy(trait, tiled_mma_sdp, rS, mP);
-      mha_reorder_copy(trait, tiled_mma_sdp, rdP, mdP);
+      mha_reorder_copy(tiled_mma_sdp, rS, mP);
+      mha_reorder_copy(tiled_mma_sdp, rdP, mdP);
     }
     sycl::group_barrier(group);
-    gemm_dKV(trait, mPt, mdOt, rdV, tiled_mma_dkv);
-    gemm_dKV(trait, mdPt, mQt, rdK, tiled_mma_dkv);
-    gemm_dQ(trait, mdP, mK, mdQaccum, tiled_mma_dq);
-    mQ.data() = mQ.data() + int(kBlockM * param.q_r_stride);
-    mdO.data() = mdO.data() + int(kBlockM * param.do_r_stride);
-    mdOt.data() = mdOt.data() + int(kBlockM * param.do_r_stride);
-    mQt.data() = mQt.data() + int(kBlockM * param.q_r_stride);
-    mdQaccum.data() = mdQaccum.data() + int(kBlockM * param.head_dim);
-    mLSE.data() = mLSE.data() + int(kBlockM);
-    mdPsum.data() = mdPsum.data() + int(kBlockM);
+    gemm_dKV(mPt, mdOt, rdV, tiled_mma_dkv);
+    gemm_dKV(mdPt, mQt, rdK, tiled_mma_dkv);
+    if (Is_even_M) {
+      gemm_dQ<true>(mdP, mK, mdQaccum, tiled_mma_dq);
+    } else {
+      gemm_dQ<false>(mdP, mK, mdQaccum, tiled_mma_dq, tail_m);
+    }
+    mQ.data() = mQ.data() + static_cast<index_t>(kBlockM) * param.q_r_stride;
+    mdO.data() = mdO.data() + static_cast<index_t>(kBlockM) * param.do_r_stride;
+    mdOt.data() =
+        mdOt.data() + static_cast<index_t>(kBlockM) * param.do_r_stride;
+    mQt.data() = mQt.data() + static_cast<index_t>(kBlockM) * param.q_r_stride;
+    mdQaccum.data() =
+        mdQaccum.data() + static_cast<index_t>(kBlockM) * param.head_dim;
+    mLSE.data() = mLSE.data() + kBlockM;
+    mdPsum.data() = mdPsum.data() + kBlockM;
   }
-  mha_reorder_copy(trait, tiled_mma_dkv, rdV, mdV);
-  mha_reorder_copy(trait, tiled_mma_dkv, rdK, mdK);
+  mha_reorder_copy(tiled_mma_dkv, rdV, mdV);
+  mha_reorder_copy(tiled_mma_dkv, rdK, mdK);
 }
 
 template <class T>
-void mha_backward_seq(T trait, Param<typename T::DType> param) {
-  const int bidb = BlockIdxZ();
-  const int bidhq = BlockIdxY();
-  const int bidnblk = BlockIdxX();
-  const int bidhkv = bidhq / param.num_qh_per_kvh;
+void mha_backward_seq(Param<typename T::DType> param) {
+  using namespace cute;
+  const int wg_id = BlockIdxX();
+  const int num_wgs = GridDimX();
   const bool is_dropout = param.p_dropout < 1.0f;
-  if (param.is_varlen) {
-    set_varlen_seqlen<T>(param, bidb);
-  }
-  for (int n_block = bidnblk; n_block < param.n_block; n_block += GridDimX()) {
+  const int64_t bh_total =
+      static_cast<int64_t>(param.batch) * param.num_head_q;
+  const int64_t total_tiles = static_cast<int64_t>(param.n_block) * bh_total;
+
+  // Iterate with (bidhq, bidb) inner and n_block outer so concurrent WGs spread
+  // across distinct (b, h) (reducing dqaccum atomic contention) and each WG
+  // mixes light/heavy n_blocks under causal masking.
+  for (int64_t tile = wg_id; tile < total_tiles; tile += num_wgs) {
+    const int n_block = static_cast<int>(tile / bh_total);
+    const int64_t bh = tile % bh_total;
+    const int bidhq = static_cast<int>(bh % param.num_head_q);
+    const int bidb = static_cast<int>(bh / param.num_head_q);
+    const int bidhkv = bidhq / param.num_qh_per_kvh;
+
+    if (param.is_varlen) {
+      set_varlen_seqlen<T>(param, bidb);
+      if (n_block >= param.n_block) {
+        continue;
+      }
+    }
     if (param.tail_n > 0 and n_block == param.n_block - 1) {
       if (is_dropout)
-        dq_dk_dv_1colblock<false, true>(
-            trait, param, bidb, bidhq, bidhkv, param.n_block - 1, param.tail_n);
+        dq_dk_dv_1colblock<false, true, T>(
+            param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
       else
-        dq_dk_dv_1colblock<false, false>(
-            trait, param, bidb, bidhq, bidhkv, param.n_block - 1, param.tail_n);
+        dq_dk_dv_1colblock<false, false, T>(
+            param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
     } else {
       if (is_dropout)
-        dq_dk_dv_1colblock<true, true>(
-            trait, param, bidb, bidhq, bidhkv, n_block);
+        dq_dk_dv_1colblock<true, true, T>(
+            param, bidb, bidhq, bidhkv, n_block, wg_id);
       else
-        dq_dk_dv_1colblock<true, false>(
-            trait, param, bidb, bidhq, bidhkv, n_block);
+        dq_dk_dv_1colblock<true, false, T>(
+            param, bidb, bidhq, bidhkv, n_block, wg_id);
     }
   }
-}
-
-template <typename To_type, typename Engine, typename Layout>
-CUTLASS_DEVICE auto convert_type(Tensor<Engine, Layout> const& tensor) {
-  using From_type = typename Engine::value_type;
-  constexpr int numel = decltype(size(tensor))::value;
-  cutlass::NumericArrayConverter<To_type, From_type, numel> convert_op;
-  auto frag =
-      convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel>*>(
-          tensor.data()));
-  return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
 }
 
 template <class Engine0, class Layout0, class Engine1, class Layout1>
 CUTLASS_DEVICE void convert_type(
-    Tensor<Engine0, Layout0> const& src,
-    Tensor<Engine1, Layout1>& dst) {
+    cute::Tensor<Engine0, Layout0> const& src,
+    cute::Tensor<Engine1, Layout1>& dst) {
+  using namespace cute;
   using From_type = typename Engine0::value_type;
   using To_type = typename Engine1::value_type;
   constexpr int numel = decltype(size(src))::value;
@@ -899,15 +907,13 @@ CUTLASS_DEVICE void convert_type(
 
 template <bool Is_even_M, class T>
 void convert_dq(
-    T& trait,
     Param<typename T::DType>& param,
     int m_block,
     int bidb,
     int bidh) {
+  using namespace cute;
   constexpr int kBlockM = T::kBlockM;
   constexpr int kHeadDim = T::kHeadDim;
-  constexpr int kNSGs = T::kNSGs;
-  constexpr int SubgroupSize = T::SubgroupSize;
   using DType = typename T::DType;
   using VType = typename T::VType;
 
@@ -933,16 +939,8 @@ void convert_dq(
       make_gmem_ptr(param.dq_ptr + dq_offset),
       make_layout(shapeQ, make_stride(param.dq_r_stride, _1{})));
 
-  using ThreadLayout = Layout<
-      Shape<Int<kNSGs>, Int<SubgroupSize>>,
-      Stride<Int<SubgroupSize>, _1>>;
-  using ValueLayout = std::conditional_t<
-      kHeadDim == 96,
-      Layout<Shape<_1, _2>>,
-      std::conditional_t<
-          kHeadDim == 192,
-          Layout<Shape<_1, _4>>,
-          Layout<Shape<_1, Int<kHeadDim / SubgroupSize>>>>>;
+  using ThreadLayout = typename T::RowThreadLayout;
+  using ValueLayout = typename T::RowValueLayout;
 
   using dQaccumType = cutlass::AlignedArray<VType, size(ValueLayout{})>;
   using dQaccumAtom = Copy_Atom<UniversalCopy<dQaccumType>, VType>;
@@ -961,33 +959,33 @@ void convert_dq(
 
   Tensor rdQaccum = make_fragment_like(thr_tile_dQaccum_S);
 
-  copy(tileload_dQaccum, thr_tile_dQaccum_S, rdQaccum);
   if constexpr (Is_even_M) {
-    Tensor rdQ = convert_type<DType>(rdQaccum);
-    for (int m = 0; m < size<1>(thr_tile_dQ_D); ++m) {
-      auto thr_tile_dq = thr_tile_dQ_D(_, m, _);
-      auto r_dq = rdQ(_, m, _);
-      copy(r_dq, thr_tile_dq);
-    }
-  } else {
+    copy(tileload_dQaccum, thr_tile_dQaccum_S, rdQaccum);
     Tensor rdQ = make_tensor_like<DType>(rdQaccum);
     convert_type(rdQaccum, rdQ);
+    for (int m = 0; m < size<1>(thr_tile_dQ_D); ++m) {
+      copy(tilesave_dQ, rdQ(_, m, _), thr_tile_dQ_D(_, m, _));
+    }
+  } else {
     Tensor accQ = make_identity_tensor(shapeQ);
     Tensor taccQ = thr_save_dQ.partition_D(accQ);
     Tensor taccQ_rc = logical_divide(taccQ, Shape<_1>{})(0, _, 0);
+    auto rdQ_m = make_tensor_like<DType>(rdQaccum(_, 0, _));
     for (int m = 0; m < size<1>(thr_tile_dQ_D); ++m) {
       int row_m = get<0>(taccQ_rc(m));
       if (row_m < param.tail_m) {
-        auto thr_tile_dq = thr_tile_dQ_D(_, m, _);
-        auto r_dq = rdQ(_, m, _);
-        copy(r_dq, thr_tile_dq);
+        auto r_accum = rdQaccum(_, m, _);
+        copy(tileload_dQaccum, thr_tile_dQaccum_S(_, m, _), r_accum);
+        convert_type(r_accum, rdQ_m);
+        copy(tilesave_dQ, rdQ_m, thr_tile_dQ_D(_, m, _));
       }
     }
   }
 }
 
 template <class T>
-void mhd_convert_dq(T trait, Param<typename T::DType> param) {
+void mha_convert_dq(Param<typename T::DType> param) {
+  using namespace cute;
   const int m_block = BlockIdxX();
   const int bidb = BlockIdxZ();
   const int bidh = BlockIdxY();
@@ -998,9 +996,9 @@ void mhd_convert_dq(T trait, Param<typename T::DType> param) {
     }
   }
   if (param.tail_m > 0 and m_block == param.m_block - 1) {
-    convert_dq<false>(trait, param, m_block, bidb, bidh);
+    convert_dq<false, T>(param, m_block, bidb, bidh);
   } else {
-    convert_dq<true>(trait, param, m_block, bidb, bidh);
+    convert_dq<true, T>(param, m_block, bidb, bidh);
   }
 }
 
@@ -1011,7 +1009,7 @@ template <class...>
 class MhaBackwardName;
 
 template <class...>
-class MhdConvertDqName;
+class MhaConvertDqName;
 
 template <
     typename T,
@@ -1026,7 +1024,8 @@ template <
 void run_mha_bwd_specialized(
     sycl::queue& queue,
     FLASH_BWD_params& flash_bwd_params) {
-  auto trait = FAKernel<
+  using namespace cute;
+  using Trait = FAKernel<
       T,
       kHeadDim,
       kBlockM,
@@ -1035,7 +1034,7 @@ void run_mha_bwd_specialized(
       AtomLayoutMSdP,
       AtomLayoutNdKV,
       AtomLayoutMdQ,
-      is_causal>{};
+      is_causal>;
 
   const int BATCH = flash_bwd_params.batch_size;
   const int NUM_HEAD_Q = flash_bwd_params.num_heads_qo;
@@ -1046,6 +1045,21 @@ void run_mha_bwd_specialized(
   const int tail_n = SEQ_LEN_KV % kBlockN;
   const int M_BLOCK = ceil_div(SEQ_LEN_Q, kBlockM);
   const int tail_m = SEQ_LEN_Q % kBlockM;
+  // Cap concurrent work-groups to the device's hardware residency
+  // (gpu_eu_count * gpu_hw_threads_per_eu / kNSGs) so the per-WG P/dP scratch
+  // buffer stays small enough to remain resident in L2 cache regardless of
+  // batch size or sequence length.
+  const int max_wgs =
+      std::max<int>(1, static_cast<int>(at::xpu::getDeviceHWThreads()) / kNSGs);
+  const int64_t total_n_tiles =
+      static_cast<int64_t>(N_BLOCK) * NUM_HEAD_Q * BATCH;
+  const int num_wgs =
+      static_cast<int>(std::min<int64_t>(total_n_tiles, max_wgs));
+  const int64_t pbuff_bytes =
+      static_cast<int64_t>(num_wgs) * 2 * kBlockM * kBlockN * sizeof(T);
+  at::Tensor tensor_pbuff =
+      at::empty({pbuff_bytes}, at::device(at::kXPU).dtype(at::kByte));
+
   auto param = Param<T>(
       static_cast<const T*>(flash_bwd_params.do_ptr),
       static_cast<const T*>(flash_bwd_params.o_ptr),
@@ -1060,7 +1074,7 @@ void run_mha_bwd_specialized(
       static_cast<T*>(flash_bwd_params.dq_ptr),
       static_cast<T*>(flash_bwd_params.dk_ptr),
       static_cast<T*>(flash_bwd_params.dv_ptr),
-      static_cast<T*>(flash_bwd_params.pb_ptr),
+      static_cast<T*>(tensor_pbuff.data_ptr()),
       flash_bwd_params.scale,
       flash_bwd_params.p_dropout,
       flash_bwd_params.p_dropout_in_uint16_t,
@@ -1069,7 +1083,6 @@ void run_mha_bwd_specialized(
   param.num_head_q = NUM_HEAD_Q;
   param.num_head_kv = NUM_HEAD_KV;
   param.num_qh_per_kvh = NUM_HEAD_Q / NUM_HEAD_KV;
-  param.num_nb_per_blk = std::max(N_BLOCK * NUM_HEAD_Q * BATCH / 1024, 1);
   param.seq_len_q = SEQ_LEN_Q;
   param.seq_len_kv = SEQ_LEN_KV;
   param.head_dim = kHeadDim;
@@ -1077,16 +1090,12 @@ void run_mha_bwd_specialized(
   param.tail_n = tail_n;
   param.m_block = M_BLOCK;
   param.tail_m = tail_m;
-  param.seq_len_kv_pad = flash_bwd_params.seqlen_kv_pad;
-  param.seq_len_q_pad = flash_bwd_params.seqlen_qo_pad;
 
   param.is_varlen = flash_bwd_params.is_varlen;
   if (param.is_varlen) {
     param.cu_seqlens_q = flash_bwd_params.cu_seqlens_q;
     param.cu_seqlens_k = flash_bwd_params.cu_seqlens_k;
     param.total_q = flash_bwd_params.total_q;
-    param.dqaccum_rows = flash_bwd_params.total_q + BATCH * kBwdMPad;
-    param.pb_rows = flash_bwd_params.total_k + BATCH * kBwdNPad;
   }
 
   setup_stride(param, flash_bwd_params);
@@ -1094,45 +1103,39 @@ void run_mha_bwd_specialized(
   auto dimGrid0 =
       compat::dim3(size(M_BLOCK), size(param.num_head_q), size(param.batch));
   auto dimBlock0 =
-      compat::dim3(size(kNSGs * trait.SubgroupSize), size(1), size(1));
+      compat::dim3(size(kNSGs * Trait::SubgroupSize), size(1), size(1));
   compat::experimental::launch_properties launch_props0{};
   compat::experimental::kernel_properties kernel_props0{
-      sycl::ext::oneapi::experimental::sub_group_size<trait.SubgroupSize>};
+      sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
   compat::experimental::launch_policy policy0{
       dimGrid0, dimBlock0, launch_props0, kernel_props0};
-  compat::experimental::
-      launch<mha_dot_do_o<decltype(trait)>, MhaDotDoOName<decltype(trait)>>(
-          policy0, queue, trait, param);
+  compat::experimental::launch<mha_dot_do_o<Trait>, MhaDotDoOName<Trait>>(
+      policy0, queue, param);
 
-  auto dimGrid1 = compat::dim3(
-      size(ceil_div(param.n_block, param.num_nb_per_blk)),
-      size(param.num_head_q),
-      size(param.batch));
+  auto dimGrid1 = compat::dim3(size(num_wgs), size(1), size(1));
   auto dimBlock1 =
-      compat::dim3(size(kNSGs * trait.SubgroupSize), size(1), size(1));
+      compat::dim3(size(kNSGs * Trait::SubgroupSize), size(1), size(1));
   compat::experimental::launch_properties launch_props1{
       sycl::ext::oneapi::experimental::work_group_scratch_size(
-          trait.smem_size)};
+          Trait::smem_size)};
   compat::experimental::kernel_properties kernel_props1{
-      sycl::ext::oneapi::experimental::sub_group_size<trait.SubgroupSize>};
+      sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
   compat::experimental::launch_policy policy1{
       dimGrid1, dimBlock1, launch_props1, kernel_props1};
-  compat::experimental::launch<
-      mha_backward_seq<decltype(trait)>,
-      MhaBackwardName<decltype(trait)>>(policy1, queue, trait, param);
+  compat::experimental::launch<mha_backward_seq<Trait>, MhaBackwardName<Trait>>(
+      policy1, queue, param);
 
   auto dimGrid2 =
       compat::dim3(size(M_BLOCK), size(param.num_head_q), size(param.batch));
   auto dimBlock2 =
-      compat::dim3(size(kNSGs * trait.SubgroupSize), size(1), size(1));
+      compat::dim3(size(kNSGs * Trait::SubgroupSize), size(1), size(1));
   compat::experimental::launch_properties launch_props2{};
   compat::experimental::kernel_properties kernel_props2{
-      sycl::ext::oneapi::experimental::sub_group_size<trait.SubgroupSize>};
+      sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
   compat::experimental::launch_policy policy2{
       dimGrid2, dimBlock2, launch_props2, kernel_props2};
-  auto event2 = compat::experimental::launch<
-      mhd_convert_dq<decltype(trait)>,
-      MhdConvertDqName<decltype(trait)>>(policy2, queue, trait, param);
+  compat::experimental::launch<mha_convert_dq<Trait>, MhaConvertDqName<Trait>>(
+      policy2, queue, param);
 }
 
 // Per-headdim backward dispatch functions.
@@ -1158,8 +1161,6 @@ void run_mha_bwd_hdim32(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 2;
   constexpr int AtomLayoutNdKV = 2;
   constexpr int AtomLayoutMdQ = 2;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
@@ -1172,8 +1173,6 @@ void run_mha_bwd_hdim64(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 4;
   constexpr int AtomLayoutNdKV = 2;
   constexpr int AtomLayoutMdQ = 2;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
@@ -1186,8 +1185,6 @@ void run_mha_bwd_hdim96(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 2;
   constexpr int AtomLayoutNdKV = 4;
   constexpr int AtomLayoutMdQ = 4;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
@@ -1200,8 +1197,6 @@ void run_mha_bwd_hdim128(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 4;
   constexpr int AtomLayoutNdKV = 4;
   constexpr int AtomLayoutMdQ = 4;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
@@ -1214,8 +1209,6 @@ void run_mha_bwd_hdim192(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 4;
   constexpr int AtomLayoutNdKV = 2;
   constexpr int AtomLayoutMdQ = 2;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
@@ -1228,11 +1221,9 @@ void run_mha_bwd_hdim256(sycl::queue& queue, FLASH_BWD_params& params) {
   constexpr int AtomLayoutMSdP = 4;
   constexpr int AtomLayoutNdKV = 2;
   constexpr int AtomLayoutMdQ = 2;
-  static_assert(kBlockM <= kBwdMPad, "kBlockM must be <= kBwdMPad");
-  static_assert(kBlockN <= kBwdNPad, "kBlockN must be <= kBwdNPad");
   RUN_MHA_BWD_SPECIALIZED();
 }
 
 #undef RUN_MHA_BWD_SPECIALIZED
 
-} // namespace cute
+} // namespace sycltla::detail
