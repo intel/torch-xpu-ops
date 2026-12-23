@@ -2,12 +2,12 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Check that a PR can land on its base branch.
+"""Check that a ghstack PR can land on main.
 
 Mirrors `trymerge.py --check-mergeability` in pytorch/pytorch, as a dry run of
-bot_merge.py. A regular PR must squash-merge cleanly onto its base branch. For a
-ghstack PR, each open PR of the stack up to it must still match its
+bot_merge.py. Each open PR of the stack up to it must still match its
 `gh/<user>/<N>/orig` commit, and those commits must cherry-pick cleanly onto main.
+Other PRs are skipped, as pytorchbot does.
 
 Usage:
     python check_mergeability.py --pr-number 123 --repo intel/torch-xpu-ops
@@ -16,7 +16,6 @@ Needs a `fetch-depth: 0` checkout; for a ghstack PR, with the `gh/*` branches fe
 """
 
 import argparse
-import shlex
 import sys
 
 from bot_merge import DEFAULT_BRANCH, REPO_RE, get_ghstack_prs, get_pr, is_ghstack, run
@@ -36,22 +35,6 @@ def check_ghstack_pr(repo, pr):
     return DEFAULT_BRANCH
 
 
-def check_regular_pr(pr):
-    base = pr["baseRefName"]
-    base_ref = f"origin/{base}"
-    head_ref = f"origin/pr/{pr['number']}"
-    run(f"git fetch origin {shlex.quote(f'+refs/heads/{base}:refs/remotes/{base_ref}')}")
-    run(f"git fetch origin +refs/pull/{pr['number']}/head:refs/remotes/{head_ref}")
-    run(f"git checkout --detach {shlex.quote(base_ref)}")
-    try:
-        run(f"git merge --squash {head_ref}")
-    except RuntimeError as e:
-        raise RuntimeError(
-            f"PR #{pr['number']} has conflicts with {base}, please rebase it: {e}"
-        ) from None
-    return base
-
-
 def main():
     parser = argparse.ArgumentParser(description="Check mergeability of a PR")
     parser.add_argument("--pr-number", type=int, required=True)
@@ -61,8 +44,12 @@ def main():
         raise SystemExit(f"invalid --repo: {args.repo}")
 
     pr = get_pr(args.repo, args.pr_number)
+    # GitHub reports conflicts of a regular PR, and bot_merge.py's squash catches them at landing.
+    if not is_ghstack(pr):
+        print(f"Not checking mergeability: PR #{args.pr_number} is not a ghstack PR")
+        return
     try:
-        base = check_ghstack_pr(args.repo, pr) if is_ghstack(pr) else check_regular_pr(pr)
+        base = check_ghstack_pr(args.repo, pr)
     except RuntimeError as e:
         print(f"::error::{e}", file=sys.stderr)
         sys.exit(1)
