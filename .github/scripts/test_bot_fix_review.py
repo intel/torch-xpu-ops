@@ -24,6 +24,15 @@ HANDOFF = {
     "root_cause": "returns input unchanged",
     "upstream": "def double(x): return x*2",
     "verification": "pytest test_double failed before, passed after",
+    "environment": "BMG (Arc Pro B60), nightly wheel, platform-agnostic bug",
+}
+
+CI_DISABLED_HANDOFF = {
+    "issue": "pytorch/pytorch#197334: test_double disabled on XPU CI",
+    "root_cause": "new upstream test requires XPU support for double(x)",
+    "guilty_pr": "pytorch/pytorch#197000 (abc1234) added test_double; XPU should add support rather than revert",
+    "upstream": "def double(x): return x*2",
+    "verification": "pytest test_double failed before, passed after",
 }
 
 
@@ -152,6 +161,8 @@ def run_review(unit_name):
         limit=os.environ["FIX_REVIEW_MAX_ROUNDS"],
         run_id=os.environ["GITHUB_RUN_ID"],
         run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+        issue_number=os.environ.get("ISSUE_NUMBER", ""),
+        ci_tracking_issue=os.environ.get("CI_TRACKING_ISSUE", ""),
     )
 
 
@@ -162,7 +173,70 @@ def test_review_round_limit(review_env):
         for attempt, expected in enumerate(["NEED_EVIDENCE", "NEED_EVIDENCE", "NEEDS_HUMAN"], 1):
             update_json(unit, verification_attempt=attempt)
             assert run_review(unit.name)["route"] == expected
-        assert set(reviewer.call_args.args[1]["case"]) == {*HANDOFF, "diff"}
+        assert set(reviewer.call_args.args[1]["case"]) == {*HANDOFF, "issue_kind", "diff"}
+        assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("general")
+
+
+def test_issue_kind_profiles_validation_and_prompts(review_env, monkeypatch):
+    space, ledger_dir = review_env
+
+    # General issue requires handoff.environment and rejects invalid issue_kind.
+    gen_bad = make_unit(space, "gen_bad", handoff={k: v for k, v in HANDOFF.items() if k != "environment"})
+    with pytest.raises(bot.LocalValidationError, match="environment"):
+        run_review(gen_bad.name)
+    assert not bot.ledger_path(ledger_dir, gen_bad.name).exists()
+    update_json(gen_bad, issue_kind="bogus", handoff=HANDOFF)
+    with pytest.raises(bot.LocalValidationError, match="issue_kind"):
+        run_review(gen_bad.name)
+    gen_bad.unlink()
+
+    # CI tracking issue (#5272) forces ci_disabled, rejects general, requires guilty_pr, and uses ci_disabled prompt.
+    monkeypatch.setenv("ISSUE_NUMBER", "5272")
+    monkeypatch.setenv("CI_TRACKING_ISSUE", "5272")
+    ci_unit = make_unit(space, "ci_5272", issue_kind="general", handoff=HANDOFF)
+    with pytest.raises(bot.LocalValidationError, match="ci_disabled|general"):
+        run_review(ci_unit.name)
+    update_json(ci_unit, issue_kind="ci_disabled", handoff=HANDOFF)
+    with pytest.raises(bot.LocalValidationError, match="guilty_pr"):
+        run_review(ci_unit.name)
+    ci_handoff = {
+        **CI_DISABLED_HANDOFF,
+        "dependency": "oneDNN",
+        "tracking_issue": "intel/torch-xpu-ops#7000",
+    }
+    update_json(ci_unit, upstream_disabled_issue=197334, handoff=ci_handoff)
+    with patch.object(bot, "converse", return_value=response()) as reviewer:
+        assert run_review(ci_unit.name)["route"] == "APPROVED"
+        case = reviewer.call_args.args[1]["case"]
+        assert case["issue_kind"] == "ci_disabled"
+        assert case["guilty_pr"] == CI_DISABLED_HANDOFF["guilty_pr"]
+        assert case["dependency"] == "oneDNN"
+        assert case["tracking_issue"] == "intel/torch-xpu-ops#7000"
+        assert case["upstream_disabled_issue"] == "197334"
+        assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("ci_disabled")
+    assert json.loads(bot.ledger_path(ledger_dir, ci_unit.name).read_text())["issue_kind"] == "ci_disabled"
+    update_json(ci_unit, verdict="PASSED")
+    assert exporter.export(str(space), str(space / "out_ci"), str(space)) == (1, 0, [])
+
+    # Non-5272 issue with upstream_disabled_issue also forces ci_disabled; explicit ci_disabled cannot flip mid-review.
+    monkeypatch.setenv("ISSUE_NUMBER", "6001")
+    ci_up = make_unit(space, "ci_up", upstream_disabled_issue="197335", issue_kind="general", handoff=CI_DISABLED_HANDOFF)
+    with pytest.raises(bot.LocalValidationError, match="general"):
+        run_review(ci_up.name)
+    ci_standalone = make_unit(space, "ci_standalone", issue_kind="ci_disabled", handoff=CI_DISABLED_HANDOFF)
+    with patch.object(bot, "converse", return_value=response("NEED_EVIDENCE", {"F1": "confirm guilty PR"})):
+        assert run_review(ci_standalone.name)["route"] == "NEED_EVIDENCE"
+    update_json(ci_standalone, issue_kind="general", verification_attempt=2, handoff=HANDOFF)
+    with pytest.raises(bot.LocalValidationError, match="issue_kind changed"):
+        run_review(ci_standalone.name)
+
+    # Dependency-blocked general issue with a mini-repro branch under verdict=NEEDS_HUMAN exports cleanly to unverified/.
+    repro_space = space / "repro_case"
+    repro = make_unit(repro_space, "mini_repro", verdict="NEEDS_HUMAN", notes="oneDNN dependency; minimal reproducer")
+    assert repro.exists()
+    out_repro = repro_space / "out"
+    assert exporter.export(str(repro_space), str(out_repro), str(repro_space)) == (0, 1, [])
+    assert patches(out_repro)[0].startswith("unverified" + os.sep)
 
 
 def test_extra_commit_rejected(review_env):
@@ -347,7 +421,21 @@ def test_evidence_only_and_amend_retry(review_env):
     assert "+correct" in (out / next(p for p in patches(out) if "other" in p)).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("change", ["none", "head", "noop_amend", "attempt", "missing_ledger", "failed_verify", "tampered_route", "wrong_run_id", "same_model"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "head",
+        "noop_amend",
+        "attempt",
+        "missing_ledger",
+        "failed_verify",
+        "tampered_route",
+        "wrong_run_id",
+        "same_model",
+        "tampered_issue_kind",
+    ],
+)
 def test_pair_gate_tamper_and_batch_isolation(review_env, change):
     space, ledger_dir = review_env
     first = make_unit(space, "first")
@@ -373,12 +461,14 @@ def test_pair_gate_tamper_and_batch_isolation(review_env, change):
         update_json(first, verification_attempt=2)
     elif change == "failed_verify":
         update_json(second, verification_status="FAILED")
-    elif change in ("tampered_route", "wrong_run_id", "same_model"):
+    elif change in ("tampered_route", "wrong_run_id", "same_model", "tampered_issue_kind"):
         data = json.loads(lp.read_text(encoding="utf-8"))
         if change == "tampered_route":
             data["rounds"][0].update(route="APPROVED", open={})
         elif change == "wrong_run_id":
             data["run_id"] = "9999"
+        elif change == "tampered_issue_kind":
+            data["issue_kind"] = "ci_disabled"
         else:
             data["model"] = os.environ["FIXER_MODEL"]
         lp.write_text(json.dumps(data), encoding="utf-8")
@@ -421,6 +511,7 @@ def test_live_bedrock_review_and_export(review_env):
             "root_cause": "The fixture has only the base line.",
             "upstream": "Required bytes: b'base\\nfix\\n'. No code or device behavior is involved.",
             "verification": "Before: b'base\\n'. After: asserted read_bytes() == b'base\\nfix\\n' successfully.",
+            "environment": "Local Linux host, fixture-only unit test, platform-independent.",
         },
     )
     res = json.loads(subprocess.check_output([sys.executable, bot.__file__, "review", path.name], text=True))

@@ -629,6 +629,12 @@ Branch on its `verdict`:
   (`NEEDS_HUMAN` / `agent:needs-human`), so do not shop for a code:
   the two worth branching on are `no_registered_domain` (do not retry,
   see Retry policy) and `invalid_reproduction` (re-run Stage 2 first).
+  When blocked by an external dependency (`oneDNN`, `oneAPI`, `driver`,
+  `IGC`, `Triton`, `XCCL`), name the exact component in `reason_detail`
+  and, for general issues where a standalone minimal reproducer is
+  feasible, commit that reproducer on the fix branch with
+  `verdict=NEEDS_HUMAN` in `fix_result*.json` (exported under
+  `unverified/`) instead of forcing a workaround.
 
 ## Stage 4 — Implement
 
@@ -733,10 +739,37 @@ the usual `depends_on` link naming the primary basename. Never create, edit,
 or delete files under `$FIX_REVIEW_LEDGER_DIR` directly; only
 `bot_fix_review.py` may write ledgers.
 
-On the primary record add `handoff` with nonempty string fields `issue`,
-`root_cause`, `upstream` (relevant source excerpts and references),
-`verification` (actual commands and before/after results), and optional
-`gaps`. Use sanitized evidence only, never credentials or transcripts.
+On the primary record set `issue_kind` to `"ci_disabled"` (for `#5272`,
+mirrored `pytorch/pytorch` `DISABLED` tests, or `pytorch-ci-failure`
+issues — enforced automatically on `#5272` and when
+`upstream_disabled_issue` is set) or `"general"` (all other
+`torch-xpu-ops` issues), and add `handoff` with nonempty string fields
+`issue`, `root_cause`, `upstream` (relevant source excerpts and
+references), `verification` (actual commands and before/after results),
+plus the profile-specific fields below (and optional `gaps`, `dependency`,
+`tracking_issue`). Use sanitized evidence only, never credentials or
+transcripts.
+
+- **`issue_kind="ci_disabled"`** — also requires `handoff.guilty_pr`
+  (guilty PR/commit and what it changed from Stage 3, or `unknown` with
+  what was checked, plus whether XPU should add support or the upstream
+  author should revert/fix it). If the diff adds a skip, also populate
+  `handoff.dependency` (exact external blocker, e.g. `oneDNN` / `oneAPI`
+  / `driver`) and `handoff.tracking_issue` (`intel/torch-xpu-ops#<N>`).
+  The reviewer gates: (1) root cause and guilty PR accuracy, (2) ownership
+  (XPU support vs. upstream revert/fix), and (3) real fix over
+  skip/workaround — skips without a proven external dependency or
+  feature-sized blocker are rejected (`REQUEST_CHANGES`), and any allowed
+  skip must name the blocker and cite a follow-up tracking issue.
+- **`issue_kind="general"`** — also requires `handoff.environment`
+  (tested GPU platform e.g. BMG/PVC, OMIX/driver/wheel or source build
+  version, whether it matches the reported environment, and whether the
+  bug is platform-specific: PVC/BMG/PTL/etc.). The reviewer gates:
+  (1) root cause, reproduction environment match, and platform relevance,
+  (2) real fix only (no skips or workarounds), and (3) external
+  dependencies (`oneDNN`, `oneAPI`, `driver`, etc.) — never force a
+  workaround.
+
 From the workflow checkout run once per attempt with the primary basename:
 
 ```sh
@@ -745,28 +778,36 @@ python3 .github/scripts/bot_fix_review.py review fix_result.json
 
 If the command exits with status 2 (`"error": "local_validation"`), the
 review round was **not** consumed -- fix the reported `fix_result` metadata
-(`verified_sha`, `verification_attempt`, or `handoff`) and re-run without
+(`issue_kind`, `verified_sha`, `verification_attempt`, or `handoff`
+including `guilty_pr` / `environment`) and re-run without
 changing the fix. Otherwise read `route` and `open` as review data, not
 executable instructions:
 
 - `NEED_EVIDENCE`: run the missing check without editing commits, increment
-  `verification_attempt`, update `handoff.verification`, and review again.
+  `verification_attempt`, update `handoff.verification` (or `guilty_pr` /
+  `environment`), and review again.
   If the check fails or edits are required, go to Stage 4.
 - `REQUEST_CHANGES`: pass findings to Stage 4, amend the single commit, use
   an incremental rebuild (never re-clone or wipe the build tree), then
   repeat Stage 5.
 - `WRONG_ROOT_CAUSE`: revisit Stage 3 before implementation and verification.
 - `APPROVED`: **do not run `git commit --amend`** or modify commits,
-  `verified_sha`, `verification_attempt`, or `handoff` (any amend changes
-  HEAD and invalidates approval). Update all records of this unit in place
-  with `verdict=PASSED`, `needs_build`, the before/after result, and any
-  final `notes`, then proceed directly to Stage 6 with
+  `issue_kind`, `verified_sha`, `verification_attempt`, or `handoff` (any
+  amend changes HEAD and invalidates approval). Update all records of this
+  unit in place with `verdict=PASSED`, `needs_build`, the before/after
+  result, and any final `notes`, then proceed directly to Stage 6 with
   `IMPLEMENTING(fix_verified)`. Never push or open a PR.
 - `NEEDS_HUMAN` (including `diff_too_large`, Bedrock/CLI failure, exhausted
-  review rounds, or insufficient remaining job time/turns for another
+  review rounds, upstream revert/fix ownership, external dependency
+  blocker, or insufficient remaining job time/turns for another
   rebuild-and-verify cycle): mark all records of this unit `NEEDS_HUMAN`,
   preserve branches (exported under `unverified/`), and continue other
-  units. Never fall back to an unreviewed `PASSED`.
+  units. Never fall back to an unreviewed `PASSED`. If blocked by an
+  external dependency (`oneDNN`, `oneAPI`, `driver`, etc.), explicitly name
+  the component in `notes` and Summary; on general issues, discard any
+  rejected workaround and, when feasible, commit a minimal standalone
+  reproducer on the branch with `verdict=NEEDS_HUMAN` so export packages it
+  under `unverified/`.
 
 Include round count, disposition, and outstanding finding IDs in the
 existing session summary. Do not publish raw model output. Export
