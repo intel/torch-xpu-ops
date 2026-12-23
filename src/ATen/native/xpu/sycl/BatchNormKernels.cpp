@@ -4862,8 +4862,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
       mean.scalar_type() == kFloat && invstd.scalar_type() == kFloat &&
       mean.is_contiguous() && invstd.is_contiguous();
   if (adapt_grad && grad_out.stride(1) == 1 &&
-      grad_out.stride(3) > input.size(1) &&
-      grad_out.stride(3) <= INT32_MAX &&
+      grad_out.stride(3) > input.size(1) && grad_out.stride(3) <= INT32_MAX &&
       grad_out.stride(2) == grad_out.stride(3) * input.size(3) &&
       grad_out.stride(0) == grad_out.stride(2) * input.size(2) &&
       input.size(1) % 2 == 0 && grad_out.stride(3) % 2 == 0 &&
@@ -4885,7 +4884,14 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
         at::detail::IntDivider<unsigned>(c),
         static_cast<unsigned>(grad_out.stride(3) - c)};
     launch_batch_norm_backward_elemt_channels_last_1d<
-        B, float, B, 2, false, false, false, int>(
+        B,
+        float,
+        B,
+        2,
+        false,
+        false,
+        false,
+        int>(
         go,
         input.const_data_ptr<B>(),
         mean.const_data_ptr<float>(),
