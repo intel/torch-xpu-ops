@@ -296,14 +296,18 @@ void short_inner_slm_reduce_kernel(
     uint32_t stack_mask = 0;
     for (uint32_t r = 0; r < R; ++r) {
       acc_t cur = ops.reduce(ident, slm[base + r], r);
-      uint32_t level = 0;
-      while (stack_mask & (1u << level)) {
-        cur = ops.combine(stack[level], cur);
-        stack_mask &= ~(1u << level);
-        ++level;
+#pragma unroll
+      for (uint32_t level = 0; level < 6; ++level) {
+        if (stack_mask & (1u << level)) {
+          cur = ops.combine(stack[level], cur);
+          stack_mask &= ~(1u << level);
+        } else {
+          stack[level] = cur;
+          stack_mask |= (1u << level);
+          break;
+        }
       }
-      stack[level] = cur;
-      stack_mask |= (1u << level);
+    }
     }
     acc_t val = ident;
     bool has_val = false;
