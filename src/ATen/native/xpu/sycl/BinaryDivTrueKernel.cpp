@@ -8,19 +8,51 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Dispatch_v2.h>
 #include <ATen/OpMathType.h>
 #include <ATen/native/TensorIterator.h>
 
 #include <ATen/native/xpu/sycl/BinaryInternal.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 
 #include <ATen/native/xpu/sycl/BinaryKernels.h>
 
 namespace at::native::xpu {
 
-template <typename T>
-class DivExpandKernel;
+// A subgroup writes 32 adjacent 16-byte packs. Keep four such subgroups
+// per group to spread short expanded rows over more groups on B70.
+constexpr int kDivExpandSubgroup = 32;
+constexpr int kDivExpandGroup = 4 * kDivExpandSubgroup;
+
+template <typename T, typename F, int width>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kDivExpandSubgroup>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void div_expand_kernel(
+    const T* RESTRICT in,
+    T* RESTRICT out,
+    uint32_t row,
+    at::detail::IntDivider<uint32_t> divider,
+    uint32_t vectors,
+    F f) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  using vec_t = memory::aligned_vector<T, width>;
+  auto* RESTRICT output = reinterpret_cast<vec_t*>(out);
+  XPU_KERNEL_LOOP_TYPE(item, index, vectors, uint32_t) {
+    // A complete vector spans at most two contiguous input values.
+    const auto pos = divider.divmod(index * width);
+    const uint32_t remaining = row - pos.mod;
+    const T a = f(in[pos.div]);
+    const T b = remaining < width ? f(in[pos.div + 1]) : a;
+    vec_t result;
+#pragma unroll
+    for (int i = 0; i < width; ++i) {
+      result.val[i] = i < remaining ? a : b;
+    }
+    output[index] = result;
+  }
+}
 
 template <typename T, typename F>
 static bool try_div_expand(TensorIteratorBase& iter, F f) {
@@ -45,27 +77,18 @@ static bool try_div_expand(TensorIteratorBase& iter, F f) {
   const uint32_t row = iter.shape()[0];
   const auto divider = at::detail::IntDivider<uint32_t>(row);
   const uint32_t vectors = iter.numel() / width;
-  constexpr int wg = 128;
-  const sycl::nd_range<1> range(ceil_div(vectors, uint32_t(wg)) * wg, wg);
-  getCurrentXPUStream().queue().parallel_for<DivExpandKernel<T>>(
-      range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
-        const uint32_t index = item.get_global_linear_id();
-        if (index >= vectors) {
-          return;
-        }
-        // A complete vector spans at most two contiguous input values.
-        const auto pos = divider.divmod(index * width);
-        const uint32_t remaining = row - pos.mod;
-        const T a = f(in[pos.div]);
-        const T b = remaining < width ? f(in[pos.div + 1]) : a;
-        memory::aligned_vector<T, width> result;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-          result.val[i] = i < remaining ? a : b;
-        }
-        reinterpret_cast<memory::aligned_vector<T, width>*>(out)[index] =
-            result;
-      });
+  const auto groups = xpuKernelLoopGroupRange(vectors, kDivExpandGroup);
+  sycl_kernel_submit<div_expand_kernel<T, F, width>>(
+      groups * kDivExpandGroup,
+      kDivExpandGroup,
+      getCurrentXPUStream(),
+      0,
+      in,
+      out,
+      row,
+      divider,
+      vectors,
+      f);
   return true;
 }
 
