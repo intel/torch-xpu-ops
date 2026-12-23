@@ -37,6 +37,24 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 
 CI failures do not prevent `ready for review`; reviewers still check CI. Bot review is not a merge requirement or a substitute for the two required maintainer approvals.
 
+### Managing PRs with the bot
+
+| Command | What it does |
+|---------|--------------|
+| `@torchxpubot merge` | Lands the PR on its base branch once it is approved and CI passed, then closes it with the `Merged` label. |
+| `@torchxpubot merge -f` | Same, without waiting for CI. |
+| `@torchxpubot revert -m "<reason>"` | Reverts the landed PR on the branch it landed on and reopens it. |
+| `@torchxpubot rebase` | Rebases the PR onto the latest `main`. |
+| `@torchxpubot lint` | Fixes lint errors and pushes the fixes. |
+| `@torchxpubot cherry-pick --onto release/x.xx -c <class>` | Opens a PR that cherry-picks the landed PR onto a release branch. |
+
+### Bot command permissions
+
+| Command | Who |
+|---------|-----|
+| `help` | Anyone |
+| `merge -f`, `fix` | OWNER, MEMBER |
+| Everything else | OWNER, MEMBER, COLLABORATOR |
 
 ## Developing Torch XPU Operators project on XPU
 
