@@ -581,7 +581,6 @@ jobs:
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
-            core.setOutput('mergeable', String(pr.data.mergeable));
 
             // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
             // so the open part of its stack is landed bottom-up.
@@ -774,30 +773,6 @@ jobs:
                 body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`
               });
               core.setFailed('CI checks failed.');
-            }
-
-      # A ghstack PR is checked against main when Merge PR cherry-picks its stack.
-      - name: Check Merge Conflicts
-        if: steps.prinfo.outputs.ghstack != 'true'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            let mergeable = '${{ steps.prinfo.outputs.mergeable }}';
-            if (mergeable === 'null') {
-              await new Promise(r => setTimeout(r, 5000));
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber
-              });
-              mergeable = String(pr.data.mergeable);
-            }
-            if (mergeable === 'false') {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'This PR has conflicts with the target branch. Please resolve the conflicts before merging.'
-              });
-              core.setFailed('PR has merge conflicts.');
             }
 
       - name: Checkout repository
