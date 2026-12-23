@@ -508,6 +508,7 @@ jobs:
       run_id: ${{ github.run_id }}
       # Off unless the repo variable is 'true'; never for on-demand runs
       create_issues: ${{ github.event_name == 'schedule' && vars.MICROBENCH_AUTO_ISSUE_ENABLED == 'true' }}
+      write_db: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
   windows-build:
     name: windows-build

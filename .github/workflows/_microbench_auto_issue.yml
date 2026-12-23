@@ -11,6 +11,8 @@ name: Microbench Issue Auto Creation
 #      GitHub write access; never blocks the nightly
 #   3. microbench_create_issues.py (only with create_issues): verbatim case
 #      rows, dedup by marker and case, labels, split long bodies
+#   4. database-issues (only with write_db): links the filed issues to the
+#      run's verdicts in the microbench database
 
 on:
   workflow_call:
@@ -23,6 +25,10 @@ on:
         type: boolean
         default: false
         description: File issues for real. Off means evidence and drafts only
+      write_db:
+        type: boolean
+        default: false
+        description: Link the filed issues to the run's verdicts in the microbench database
   workflow_dispatch:
     inputs:
       run_id:
@@ -163,3 +169,55 @@ jobs:
           path: ${{ github.workspace }}/mb_auto_issue_report
           if-no-files-found: ignore
           retention-days: 90
+
+  database-issues:
+    name: Link issues in microbench database
+    needs: auto-issue
+    if: ${{ !cancelled() && inputs.write_db && inputs.create_issues && needs.auto-issue.result == 'success' }}
+    runs-on: ${{ vars.MICROBENCH_DB_RUNNER || 'xpu-e2e-db' }}
+    timeout-minutes: 20
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash -e {0}
+    env:
+      MICROBENCH_DB_HOST: ${{ vars.MICROBENCH_DB_HOST || '/var/run/e2e-db' }}
+      MICROBENCH_DB_PORT: ${{ vars.MICROBENCH_DB_PORT || '5432' }}
+      MICROBENCH_DB_AUTH: ${{ secrets.MICROBENCH_DB_AUTH }}
+    steps:
+      - name: Check database access
+        id: access
+        run: |
+          if [ -z "${MICROBENCH_DB_AUTH}" ]; then
+            echo "MICROBENCH_DB_AUTH is not available, skip"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${MICROBENCH_DB_HOST}" == /* ]] && [ ! -S "${MICROBENCH_DB_HOST}/.s.PGSQL.${MICROBENCH_DB_PORT}" ]; then
+            echo "::warning::microbench database socket not found, skip"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Checkout torch-xpu-ops
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: actions/checkout@v7
+      - name: Setup python
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: ./.github/actions/setup-python
+      - name: Download the auto-issue report
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: Microbench-Auto-Issue-Report-${{ inputs.run_id }}
+          path: mb_auto_issue_report
+      - name: Link issues
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        run: |
+          uv pip install 'psycopg[binary]'
+          # the check's database job loads the run at the same time: retry
+          # until its verdict rows exist
+          for _ in $(seq 10); do
+            if python .github/scripts/microbench_db/db.py update --run "${{ inputs.run_id }}" \
+                --issues-from mb_auto_issue_report/filed.json; then
+              exit 0
+            fi
+            sleep 60
+          done
+          exit 1
