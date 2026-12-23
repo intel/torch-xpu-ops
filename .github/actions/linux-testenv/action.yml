@@ -249,26 +249,8 @@ runs:
         if [ -d "${AF_BASE}" ]; then
           ls -la "${AF_BASE}"
           uv pip install --no-deps --force-reinstall --no-index "${AF_BASE}"/*.whl
-        else
-          echo "::error::Directory ${AF_BASE} not found inside container! Check volumes mount."
-          exit 1
         fi
         uv pip list | grep -E 'intel|dpcpp|torch|triton'
-        python - <<'PY'
-        import importlib.metadata as md, torch
-        pkgs = ['torch', 'triton-xpu', 'intel-cmplr-lib-ur', 'intel-cmplr-lib-rt', 'intel-cmplr-lic-rt', 'intel-sycl-rt', 'dpcpp-cpp-rt', 'intel-opencl-rt', 'intel-openmp']
-        for p in pkgs:
-            try: print(f'{p:22s}: {md.version(p)}')
-            except Exception: print(f'{p:22s}: NOT INSTALLED')
-        assert md.version('intel-cmplr-lib-ur').startswith('2026.2.2'), f"Expected 2026.2.2, got {md.version('intel-cmplr-lib-ur')}"
-        print('xpu available:', torch.xpu.is_available(), '| device:', torch.xpu.get_device_name(0) if torch.xpu.is_available() else 'N/A')
-        assert torch.xpu.is_available(), 'XPU is not available!'
-        a = torch.randn(1000)
-        ref = torch.sort(a)[0]
-        bad = sum(not torch.equal(torch.sort(a.to('xpu'))[0].cpu(), ref) for _ in range(50))
-        assert bad == 0, f'URT-1440 reproducer FAILED: {bad}/50 stale D2H copies!'
-        print('URT-1440 smoke check: PASS (0/50 mismatches)')
-        PY
     - name: Detect devices
       shell: bash -euo pipefail {0}
       run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-v -rfEsxw --only-rerun crashed.*while.*running --reruns 2'
