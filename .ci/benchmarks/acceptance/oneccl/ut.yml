@@ -1,0 +1,49 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# oneCCL (XCCL v2) multi-GPU (>= 2 GPUs, 4x B60 target) acceptance UT scope: ProcessGroupXCCL collectives (allreduce/allgather/reduce_scatter/alltoall/broadcast), communicator split & coalescing, multi-stream event dependencies, and distributed FSDP1/FSDP2/DTensor/TP/Pipelining.
+# Budget: <= 6.0h combined (UT + E2E) on 4x Intel Arc Pro B60 GPUs (NUM_GPUS>=2 required for XCCL collectives).
+# Run with: python .ci/benchmarks/run_scope.py --test-scope oneccl
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
+groups:
+  oneccl-xccl:
+    env:
+      BACKEND: "xccl"
+      USE_CCL_V2: "1"
+      ZE_AFFINITY_MASK: "0,1,2,3"
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+      PYTEST_ADDOPTS: "-v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
+    pytorch:
+      test/distributed/test_c10d_logger.py: {}  # ~2 cases
+      test/distributed/test_c10d_functional_native.py: {}  # ~49 cases
+      test/distributed/test_functional_api.py: {}  # ~35 cases
+      test/distributed/_composable/fsdp/test_fully_shard_comm.py: {}  # ~59 cases
+      test/distributed/_composable/fsdp/test_fully_shard_mixed_precision.py: {}  # ~28 cases
+      test/distributed/_composable/fsdp/test_fully_shard_frozen.py: {}  # ~5 cases
+      test/distributed/fsdp/test_fsdp_comm.py: {}  # ~14 cases
+      test/distributed/fsdp/test_fsdp_comm_hooks.py: {}  # ~28 cases
+      test/distributed/fsdp/test_fsdp_exec_order.py: {}  # ~8 cases
+      test/distributed/pipelining/test_stage.py: {}  # ~33 cases
+      test/distributed/pipelining/test_schedule_multiproc.py: {}  # ~57 cases
+      test/distributed/pipelining/test_backward.py: {}  # ~13 cases
+      test/distributed/pipelining/test_microbatch.py: {}  # ~5 cases
+      test/distributed/tensor/parallel/test_tp_examples.py: {}  # ~22 cases
+      test/distributed/tensor/parallel/test_parallelize_api.py: {}  # ~31 cases
+      test/distributed/tensor/test_math_ops.py: {}  # ~218 cases
+      test/distributed/tensor/test_matrix_ops.py: {}  # ~44 cases
+      test/distributed/optim/test_zero_redundancy_optimizer.py: {}  # ~40 cases
+    xpu_ops:
+      test/xpu/distributed/test_c10d_ops_xccl.py: {}  # ~31 cases
+      test/xpu/distributed/test_c10d_xccl.py:  # ~66 cases
+        skip:
+          - "ProcessGroupXCCLTest::test_nan_assert_float64"
+          - "ProcessGroupXCCLTest::test_nan_assert_float16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e5m2"
+          - "ProcessGroupXCCLTest::test_nan_assert_float32"
+          - "ProcessGroupXCCLTest::test_nan_assert_bfloat16"
+          - "ProcessGroupXCCLTest::test_nan_assert_float8_e4m3fn"
