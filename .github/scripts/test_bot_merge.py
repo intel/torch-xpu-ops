@@ -166,11 +166,10 @@ def test_landed_sha_of_ghstack_pr_is_searched_on_main(tmp_path, monkeypatch):
     ("below", "error"),
     [
         (pr(1, "CLOSED", ("Merged",), head="gh/alice/1/head", base="gh/alice/1/base"), None),
-        (pr(1, "MERGED", head="gh/alice/1/head", base="gh/alice/1/base"), "merged on GitHub into gh/alice/1/base"),
         (pr(1, "CLOSED", head="gh/alice/1/head", base="gh/alice/1/base"), "closed without being merged"),
     ],
 )
-def test_ghstack_prs_skips_only_prs_landed_on_main(tmp_path, monkeypatch, below, error):
+def test_ghstack_prs_skips_only_landed_prs(tmp_path, monkeypatch, below, error):
     repo = tmp_path / "repo"
     init_repo(repo)
     git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))

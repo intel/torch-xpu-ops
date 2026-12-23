@@ -633,12 +633,8 @@ jobs:
             const ordered = entries.slice(at).map(m => Number(m[2])).reverse();
             for (const n of ordered) {
               const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
-              // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub.
+              // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub before it.
               // Keep the label regex in sync with MERGED_LABEL_RE in .github/scripts/bot_merge.py.
-              // The GitHub merge button lands a ghstack PR on its gh/<user>/<N>/base, not main.
-              if (p.data.merged && p.data.base.ref !== 'main') {
-                return fail(`#${n} was merged on GitHub into \`${p.data.base.ref}\`, so it is not on main. Remove its \`Pull-Request\` trailer and resubmit the stack with \`ghstack\` to land it in a new PR.`);
-              }
               if (p.data.merged || (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)))) continue;
               if (p.data.state !== 'open') {
                 return fail(`#${n} in this stack is closed without being merged.`);
