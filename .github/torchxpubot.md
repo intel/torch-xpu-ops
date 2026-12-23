@@ -222,3 +222,20 @@ flowchart TD
   or PRs. Results identify the target repository and base commit. Unverified
   patches stay under `unverified/`. A human checks the root cause, diff, and
   verification evidence before submitting a PR.
+
+### Fix options
+
+Owners and members can comment `@torchxpubot fix` on an open issue.
+Use the defaults or combine any of these options:
+
+| Option | Accepted values | Default | Effect |
+|---|---|---|---|
+| `--on <platform>` | `bmg`, `pvc` | `bmg` | Selects the XPU runner for reproduction and verification. |
+| `--with omix <version>` | `latest` or `X.Y.Z` | `latest` | Selects an `intel/omix` image published for the chosen platform. |
+| `--review <boolean>` | `true`, `false` | Repository variable `FIX_REVIEW_ENABLED` (`false` if unset) | Enables or skips independent review of the patch by a second model. It does not disable test verification. |
+
+For example, to run on PVC with a pinned OMIX version and independent review:
+
+```text
+@torchxpubot fix --on pvc --with omix 0.4.0 --review true
+```
