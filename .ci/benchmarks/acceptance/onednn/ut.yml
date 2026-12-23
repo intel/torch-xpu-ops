@@ -9,40 +9,41 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   onednn-eager:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/xpu/test_conv.py: {}
-      test/xpu/test_gemm.py: {}
-      test/xpu/test_fusion.py: {}
-      test/xpu/test_lstm.py: {}
-      test/xpu/test_transformers.py: {}
-      test/test_transformers.py:
+      test/xpu/test_conv.py: {}  # ~75 cases
+      test/xpu/test_gemm.py: {}  # ~830 cases
+      test/xpu/test_fusion.py: {}  # ~4 cases
+      test/xpu/test_lstm.py: {}  # ~21 cases
+      test/xpu/test_transformers.py: {}  # ~12 cases
+      test/test_transformers.py:  # ~2,179 cases
         filter: "onednn"
-      test/test_scaled_matmul_cuda.py: {}
-      test/test_linalg.py:
+      test/test_scaled_matmul_cuda.py: {}  # ~724 cases
+      test/test_linalg.py:  # ~15 cases
         select:
           - "TestGroupedMMDeviceXPU"
-      test/functorch/test_vmap.py:
+      test/functorch/test_vmap.py:  # ~5 cases
         select:
           - "TestVmapBatchedGradientDeviceXPU"
         filter: "sdpa"
-      test/nn/test_convolution.py:
+      test/nn/test_convolution.py:  # ~135 cases
         select:
           - "TestConvolutionNNDeviceXPU"
-      test/nn/test_multihead_attention.py:
+      test/nn/test_multihead_attention.py:  # ~12 cases
         select:
           - "TestMultiheadAttentionNNDeviceTypeXPU"
     xpu_ops:
-      test/xpu/test_matmul_cuda_xpu.py: {}
-      test/xpu/extended/test_linalg_int_mm_xpu.py:
+      test/xpu/test_matmul_cuda_xpu.py: {}  # ~31 cases
+      test/xpu/extended/test_linalg_int_mm_xpu.py:  # ~429 cases
         filter: "test__int4_mm or test_compile_int4_mm or test__int_mm_errors"
-      test/regressions/test_int4pack.py: {}
-      test/regressions/test_conv_transpose_complex32.py: {}
-      test/regressions/test_deform_conv.py: {}
-      test/xpu/test_ops_xpu.py:
+      test/regressions/test_int4pack.py: {}  # ~10 cases
+      test/regressions/test_conv_transpose_complex32.py: {}  # ~10 cases
+      test/regressions/test_deform_conv.py: {}  # ~10 cases
+      test/xpu/test_ops_xpu.py:  # ~121 cases
         select:
           - "TestCommonXPU"
           - "TestCompositeComplianceXPU"
@@ -50,7 +51,7 @@ groups:
         skip:
           # https://github.com/intel/torch-xpu-ops/issues/6116 (intermittent conv3d backward tolerance failure; recurrence of closed #5953)
           - "TestCompositeComplianceXPU::test_backward_nn_functional_conv3d_xpu_float32"
-      test/xpu/test_nn_xpu.py:
+      test/xpu/test_nn_xpu.py:  # ~61 cases
         select:
           - "TestNNDeviceTypeXPU"
         filter: "conv or linear or bilinear or lstm or gru or rnn or attention"
@@ -58,44 +59,44 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/inductor/test_mkldnn_pattern_matcher.py:
+      test/inductor/test_mkldnn_pattern_matcher.py:  # ~18 cases
         select:
           - "TestPatternMatcherGenericXPU"
           - "TestDynamicPatternMatcherGenericXPU"
-      test/inductor/test_fp8.py:
+      test/inductor/test_fp8.py:  # ~283 cases
         filter: "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"
-      test/inductor/test_efficient_conv_bn_eval.py:
+      test/inductor/test_efficient_conv_bn_eval.py:  # ~6 cases
         select:
           - "EfficientConvBNEvalGpuTests"
-      test/inductor/test_inductor_freezing.py:
+      test/inductor/test_inductor_freezing.py:  # ~25 cases
         select:
           - "FreezingGpuTests"
-      test/inductor/test_binary_folding.py:
+      test/inductor/test_binary_folding.py:  # ~3 cases
         select:
           - "FreezingGpuTests"
-      test/inductor/test_group_batch_fusion.py: {}
-      test/inductor/test_select_algorithm.py: {}
-      test/inductor/test_pad_mm.py:
+      test/inductor/test_group_batch_fusion.py: {}  # ~100 cases
+      test/inductor/test_select_algorithm.py: {}  # ~55 cases
+      test/inductor/test_pad_mm.py:  # ~20 cases
         select:
           - "PadMMTest"
-      test/inductor/test_decompose_mem_bound_mm.py:
+      test/inductor/test_decompose_mem_bound_mm.py:  # ~41 cases
         select:
           - "TestDecomposeMemMM"
           - "TestDecomposeAddmmScalarsXPU"
-      test/inductor/test_max_autotune.py:
+      test/inductor/test_max_autotune.py:  # ~122 cases
         select:
           - "TestMaxAutotune"
           - "TestPrologueFusion"
         filter: "addmm or bmm or mm or conv or linear or gemm or layout"
-      test/inductor/test_torchinductor.py:
+      test/inductor/test_torchinductor.py:  # ~182 cases
         select:
           - "GPUTests"
         filter: "(conv or mm or linear or baddbmm or bmm or mkldnn or freezing) and not conv2d_backward_parametrized"
-      test/inductor/test_torchinductor_opinfo.py:
+      test/inductor/test_torchinductor_opinfo.py:  # ~36 cases
         select:
           - "TestInductorOpInfoXPU"
         filter: "(conv or mm or bmm or matmul or linear or bilinear or tensordot or einsum or lstm) and float16"
-      test/inductor/test_aot_inductor.py:
+      test/inductor/test_aot_inductor.py:  # ~41 cases
         select:
           - "AOTInductorTestABICompatibleGpu"
         filter: "conv or mm or linear or bmm or freezing or max_autotune"
