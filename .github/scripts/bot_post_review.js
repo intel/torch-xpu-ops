@@ -70,7 +70,11 @@ function threadDigest(open) {
   return crypto.createHash('sha256').update(JSON.stringify(open)).digest('hex');
 }
 
-async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
+function replySnapshot(c) {
+  return { id: c.id, author: c.user?.login, body: c.body, updatedAt: c.updated_at };
+}
+
+async function fetchBotThreads(github, core, { owner, repo, pull_number }, verifyResolved) {
   if (typeof github.graphql !== 'function') return null;
   const threads = [];
   let cursor = null;
@@ -102,7 +106,7 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
       cursor = conn.pageInfo.endCursor;
     }
     // Reply edits do not change the root comment or the thread's comment count.
-    const discussed = new Map(threads.filter(t => !t.isResolved && t.commentCount > 1)
+    const discussed = new Map(threads.filter(t => (!t.isResolved || verifyResolved?.has(t.id)) && t.commentCount > 1)
       .map(t => [t.rootCommentId, t]));
     if (discussed.size) {
       const comments = await github.paginate(github.rest.pulls.listReviewComments, {
@@ -110,9 +114,7 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
       });
       for (const c of comments) {
         const thread = discussed.get(c.in_reply_to_id);
-        if (thread) (thread.replies ??= []).push({
-          id: c.id, author: c.user?.login, body: c.body, updatedAt: c.updated_at,
-        });
+        if (thread) (thread.replies ??= []).push(replySnapshot(c));
       }
       for (const t of discussed.values()) {
         if (t.replies?.length !== t.commentCount - 1) return null;
@@ -166,7 +168,7 @@ async function withdrawBotChangeRequests(github, core, {
   return { withdrawn, stale: false };
 }
 
-async function resolveThreads(github, core, target, pending, current) {
+async function resolveThreads(github, core, target, pending, current, verifyResolved) {
   let resolved = 0;
   for (const { id } of pending) {
     if (!await current()) return { resolved, stale: true };
@@ -177,7 +179,7 @@ async function resolveThreads(github, core, target, pending, current) {
       core.warning(`Could not resolve bot thread ${id} (${error.message})`);
     }
   }
-  const threads = await fetchBotThreads(github, core, target);
+  const threads = await fetchBotThreads(github, core, target, verifyResolved);
   if (!await current()) return { resolved, stale: true };
   if (!threads) throw new Error('Could not verify bot review threads');
   const confirmed = new Set(threads.filter(t => t.isResolved).map(t => t.id));
@@ -372,7 +374,7 @@ async function postReview(github, core, {
       const body = `${header}**Bot review: incomplete.** ${reason} Please retry.${jobLink}`;
       if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
       else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
-    }
+    } else core.warning(`Review cleanup skipped: ${reason}`);
     return { status: 'incomplete' };
   }
 
@@ -395,7 +397,10 @@ async function postReview(github, core, {
       if (body && resolution !== 'unverified' && author && t.replies?.at(-1)?.author === author) {
         if (!await current()) return stale();
         try {
-          await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+          const { data } = await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+          if (!data?.id || data.user?.login !== BOT_LOGIN) return markIncomplete(`Could not verify reply to ${link(t)}.`);
+          t.replies.push(replySnapshot(data));
+          t.commentCount++;
         } catch (error) {
           core.warning(`Could not reply to ${t.id}: ${error.message}`);
           if (!await current()) return stale();
@@ -406,9 +411,17 @@ async function postReview(github, core, {
       if (canResolve(t)) pending.push(t);
     }
     stage = 'thread resolution';
-    const verified = pending.length ? await resolveThreads(github, core, target, pending, current) : { threads: live };
+    const ids = new Set(pending.map(t => t.id));
+    const matches = (threads, isResolved) => threadDigest(threads.filter(t => ids.has(t.id))) ===
+      threadDigest(pending.map(t => ({ ...t, isResolved })));
+    if (pending.length) {
+      const latest = await fetchBotThreads(github, core, target);
+      if (!latest || !matches(latest, false)) return markIncomplete('Could not verify discussions before resolution.');
+    }
+    const verified = pending.length ? await resolveThreads(github, core, target, pending, current, ids) : { threads: live };
     stage = 'PR status';
     if (verified.stale || !await current()) return stale();
+    if (!matches(verified.threads, true)) return markIncomplete('Review discussions changed during resolution.');
     remaining = verified.threads.filter(t => !t.isResolved);
     if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return markIncomplete('A review thread disappeared.');
     if (clean) {

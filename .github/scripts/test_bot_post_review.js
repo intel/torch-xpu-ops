@@ -118,6 +118,7 @@ async function publish(findings, {
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
   threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish, repliesAfterPublish,
   previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError, calls = [], jobUrl,
+  afterReply, duringResolve,
 } = {}) {
   const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
   const reviewList = reviews.map(r => ({ ...r }));
@@ -126,6 +127,7 @@ async function publish(findings, {
     graphql: async (query, vars) => {
       if (query.includes('resolveReviewThread')) {
         calls.push({ op: 'resolve', id: vars.id });
+        duringResolve?.();
         if (!stickyResolve.includes(vars.id)) threads.find(t => t.id === vars.id).isResolved = true;
         return { resolveReviewThread: { thread: { isResolved: true } } };
       }
@@ -191,7 +193,11 @@ async function publish(findings, {
           calls.push({ op: 'reply', ...request });
           if (replyError) throw replyError;
           threads.find(t => t.comments.nodes[0].databaseId === request.comment_id).comments.totalCount++;
-          restComments.push({ in_reply_to_id: request.comment_id, user: { login: 'torchxpubot' }, body: request.body });
+          const data = { id: 500 + restComments.length, in_reply_to_id: request.comment_id,
+            user: { login: 'torchxpubot' }, body: request.body, updated_at: 'v1' };
+          restComments.push(data);
+          afterReply?.();
+          return { data };
         },
       },
       issues: {
@@ -401,6 +407,38 @@ test('edited or replaced replies invalidate decisions before and during publicat
       assert.match(calls.at(-1).body, /incomplete/);
     }
   }
+});
+
+test('late objections and edits prevent withdrawal even during thread resolution', async () => {
+  for (const phase of ['afterReply', 'duringResolve']) {
+    for (const edit of [false, true]) {
+      const thread = makeThread({ commentCount: 2 });
+      const restComments = [{ id: 201, in_reply_to_id: 101, user: { login: 'author' }, body: 'Checked.' }];
+      const { outcome, calls, reviewList } = await publish([], {
+        verdict: 'ready_for_human_review', summaryText: cleanSummary, threads: [thread], restComments,
+        previous_findings: [{ thread_id: 'T1', resolution: 'accepted_explanation', reason: 'Verified.' }],
+        reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
+        [phase]: () => {
+          if (edit) restComments[0].body = 'Correction: not checked.';
+          else {
+            thread.comments.totalCount++;
+            restComments.push({ id: 900, in_reply_to_id: 101, user: { login: 'maintainer' }, body: 'Still broken.' });
+          }
+        },
+      });
+      assert.equal(outcome.status, 'incomplete');
+      assert.equal(calls.some(c => c.op === 'resolve'), phase === 'duringResolve');
+      assert.equal(reviewList[0].state, 'CHANGES_REQUESTED');
+      assert.match(reviewList[1].body, /incomplete/);
+    }
+  }
+});
+
+test('blocking review keeps findings and warns when discussion changes during publication', async () => {
+  const { outcome, warnings, calls } = await publish([finding], { threads: [makeThread()], threadsAfterPublish: [] });
+  assert.equal(outcome.status, 'incomplete');
+  assert.match(warnings.at(-1), /cleanup skipped.*threads changed/i);
+  assert.deepEqual(calls.map(c => c.event), ['REQUEST_CHANGES']);
 });
 
 test('a new discussion during inference prevents publication and withdrawal', async () => {
