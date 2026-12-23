@@ -2448,8 +2448,12 @@ struct StridedSpatialDesc {
 // global row. Each lane group owns one independent dot product.
 template <int Lanes, int Items, int Vec, typename T, typename SG>
 inline void backward_vectors(
-    SG sg, const T* grad, const T* probs, T* dst,
-    int lane, int vectors) {
+    SG sg,
+    const T* grad,
+    const T* probs,
+    T* dst,
+    int lane,
+    int vectors) {
   using V = memory::aligned_vector<T, Vec>;
   V g[Items], p[Items];
   float dot = 0;
@@ -2487,7 +2491,8 @@ template <
     typename scalar_t,
     typename accscalar_t,
     int kVec,
-    int kMaxVecsPerItem, bool Backward>
+    int kMaxVecsPerItem,
+    bool Backward>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void softmax_nhwc_tile_kernel(
@@ -2552,10 +2557,15 @@ void softmax_nhwc_tile_kernel(
       ((c_local >= kNhwcBankShiftChannel) ? kNhwcBankShiftVecs : 0);
 
   if constexpr (Backward) {
-    const int64_t base = ((n * channels + c_base + c_local) * height + h) * width;
+    const int64_t base =
+        ((n * channels + c_base + c_local) * height + h) * width;
     backward_vectors<32, kMaxVecsPerItem, kVec>(
-        sg, reinterpret_cast<const scalar_t*>(slm_row), probs + base,
-        out_ptr + base, sg_lid, w_vecs);
+        sg,
+        reinterpret_cast<const scalar_t*>(slm_row),
+        probs + base,
+        out_ptr + base,
+        sg_lid,
+        w_vecs);
     return;
   }
   accscalar_t rf[kMaxVecsPerItem][kVec];
@@ -2609,7 +2619,8 @@ template <
     typename outscalar_t,
     typename accscalar_t,
     int kVec,
-    int kItemsPerRow, bool Backward>
+    int kItemsPerRow,
+    bool Backward>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void softmax_subrow_vec_kernel(
@@ -2634,8 +2645,12 @@ void softmax_subrow_vec_kernel(
   if constexpr (Backward) {
     const int64_t base = row_idx < outer_size ? row_idx * num_vecs * kVec : 0;
     backward_vectors<kItemsPerRow, 1, kVec>(
-        sg, in_ptr + base, probs + base, out_ptr + base,
-        item_in_row, row_idx < outer_size ? num_vecs : 0);
+        sg,
+        in_ptr + base,
+        probs + base,
+        out_ptr + base,
+        item_in_row,
+        row_idx < outer_size ? num_vecs : 0);
     return;
   }
   const bool valid = (row_idx < outer_size) && (item_in_row < num_vecs);
@@ -3279,7 +3294,8 @@ template <
     typename outscalar_t,
     typename accscalar_t,
     int kVec,
-    int kItemsPerRow, bool Backward = false>
+    int kItemsPerRow,
+    bool Backward = false>
 inline bool launch_subrow_vec(
     const inscalar_t* in_ptr,
     outscalar_t* out_ptr,
@@ -3291,7 +3307,8 @@ inline bool launch_subrow_vec(
       outscalar_t,
       accscalar_t,
       kVec,
-      kItemsPerRow, Backward>;
+      kItemsPerRow,
+      Backward>;
   const int64_t max_wg =
       static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
   const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
@@ -3309,7 +3326,8 @@ inline bool launch_subrow_vec(
       in_ptr,
       out_ptr,
       outer_size,
-      num_vecs, probs);
+      num_vecs,
+      probs);
   return true;
 }
 
@@ -3518,7 +3536,11 @@ inline bool build_strided_spatial_desc(
   return true;
 }
 
-template <typename scalar_t, typename accscalar_t, int kVec, bool Backward = false>
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kVec,
+    bool Backward = false>
 inline bool try_dispatch_nhwc(
     const at::Tensor& in_work,
     const scalar_t* in_ptr,
@@ -3543,7 +3565,8 @@ inline bool try_dispatch_nhwc(
       scalar_t,
       accscalar_t,
       kVec,
-      kNhwcMaxVecsPerItem, Backward>;
+      kNhwcMaxVecsPerItem,
+      Backward>;
   const int64_t max_wg =
       static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
   int64_t wg_size = static_cast<int64_t>(std::bit_floor(
@@ -3587,7 +3610,8 @@ inline bool try_dispatch_nhwc(
       static_cast<int>(c_tile),
       static_cast<int>(slm_row_vecs),
       stride_n,
-      stride_h, probs);
+      stride_h,
+      probs);
   return true;
 }
 
@@ -3661,15 +3685,16 @@ static void striped(const Tensor& x, const Tensor& y, int width) {
           v[i] = col < width ? in[base + col] : neg_inf;
           mx = sycl::fmax(mx, v[i]);
         }
-        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        mx =
+            sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
         float sum = 0;
 #pragma unroll
         for (int i = 0; i < Items; ++i) {
           v[i] = sycl::exp(v[i] - mx);
           sum += v[i];
         }
-        const float inv = 1.0f / sycl::reduce_over_group(
-            it.get_group(), sum, sycl::plus<float>());
+        const float inv = 1.0f /
+            sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
 #pragma unroll
         for (int i = 0; i < Items; ++i) {
           const int col = lane + i * WG;
@@ -3680,9 +3705,14 @@ static void striped(const Tensor& x, const Tensor& y, int width) {
 }
 
 // Small batches need enough independent lanes to saturate the device.
-inline bool try_striped(const Tensor& x, const Tensor& y, int64_t dim, bool promote) {
-  if (promote || x.scalar_type() != at::kFloat || y.scalar_type() != at::kFloat ||
-      x.dim() == 0 || (dim != -1 && dim != x.dim() - 1) || !x.is_contiguous() ||
+inline bool try_striped(
+    const Tensor& x,
+    const Tensor& y,
+    int64_t dim,
+    bool promote) {
+  if (promote || x.scalar_type() != at::kFloat ||
+      y.scalar_type() != at::kFloat || x.dim() == 0 ||
+      (dim != -1 && dim != x.dim() - 1) || !x.is_contiguous() ||
       !y.is_contiguous() || x.numel() == 0 || x.is_alias_of(y))
     return false;
   const auto width = x.size(-1);
@@ -3705,7 +3735,6 @@ inline bool try_striped(const Tensor& x, const Tensor& y, int64_t dim, bool prom
   return true;
 }
 
-
 template <class T>
 class FiberPair;
 
@@ -3726,7 +3755,6 @@ void fiber_pair(const Tensor& x, const Tensor& y, int inner) {
         out[i + inner] = T(q * inv);
       });
 }
-
 
 template <class T>
 bool try_rows(const Tensor& x, const Tensor& y, int64_t d) {
@@ -3757,21 +3785,25 @@ bool try_rows(const Tensor& x, const Tensor& y, int64_t d) {
     return false;
   if (w % 8 == 0 && w <= 128) {
     const int v = w / 8;
-    if (v <= 2) return launch_subrow_vec<T,T,float,8,2>(in,out,rows,v);
-    if (v <= 4) return launch_subrow_vec<T,T,float,8,4>(in,out,rows,v);
-    if (v <= 8) return launch_subrow_vec<T,T,float,8,8>(in,out,rows,v);
-    return launch_subrow_vec<T,T,float,8,16>(in,out,rows,v);
+    if (v <= 2)
+      return launch_subrow_vec<T, T, float, 8, 2>(in, out, rows, v);
+    if (v <= 4)
+      return launch_subrow_vec<T, T, float, 8, 4>(in, out, rows, v);
+    if (v <= 8)
+      return launch_subrow_vec<T, T, float, 8, 8>(in, out, rows, v);
+    return launch_subrow_vec<T, T, float, 8, 16>(in, out, rows, v);
   }
   if (w <= 16)
-    return launch_slm_multirow<T,float,64,2,8>(in,out,rows,w,slm);
+    return launch_slm_multirow<T, float, 64, 2, 8>(in, out, rows, w, slm);
   if (w <= 64)
-    return launch_slm_multirow<T,float,64,8,8>(in,out,rows,w,slm);
+    return launch_slm_multirow<T, float, 64, 8, 8>(in, out, rows, w, slm);
   if (w <= 256 && w % 8 != 0)
-    return launch_slm_multirow<T,float,16,32,8>(in,out,rows,w,slm);
+    return launch_slm_multirow<T, float, 16, 32, 8>(in, out, rows, w, slm);
   if (w <= 512 && w % 8 != 0)
-    return launch_sg_vec<T,T,float,8,4,false>(in,out,rows,w,4);
+    return launch_sg_vec<T, T, float, 8, 4, false>(in, out, rows, w, 4);
   if (w <= 512)
-    return launch_sg_vec<T,T,float,8,2,true>(in,out,rows,w,rows >= 1024 ? 32 : 4);
+    return launch_sg_vec<T, T, float, 8, 2, true>(
+        in, out, rows, w, rows >= 1024 ? 32 : 4);
   return false;
 }
 
@@ -3794,12 +3826,19 @@ inline bool compact(const Tensor& x, const Tensor& y, int64_t dim) {
     auto* out = y.mutable_data_ptr<float>();
     if (x.is_contiguous() && w <= 256 && w % 4 == 0 &&
         ((uintptr_t(in) | uintptr_t(out)) & 15) == 0)
-      return launch_sg_vec<float,float,float,4,2,true>(in,out,x.numel()/w,w,4);
+      return launch_sg_vec<float, float, float, 4, 2, true>(
+          in, out, x.numel() / w, w, 4);
     OuterStrideDesc desc{};
     if (!x.is_contiguous() && w <= kOuterStridedSgMediumMaxDim &&
-        build_outer_desc(x,d,desc))
-      return launch_outer_strided<float,float,float,18,false>(
-          in,out,x.numel()/w,w,desc,256,at::xpu::getDeviceLocalMemSize());
+        build_outer_desc(x, d, desc))
+      return launch_outer_strided<float, float, float, 18, false>(
+          in,
+          out,
+          x.numel() / w,
+          w,
+          desc,
+          256,
+          at::xpu::getDeviceLocalMemSize());
   }
   return false;
 }
@@ -3813,7 +3852,8 @@ bool try_backward(const Tensor& grad, const Tensor& prob, const Tensor& dst) {
   if ((uintptr_t(in) | uintptr_t(p) | uintptr_t(out)) & 15)
     return false;
   if (!grad.is_contiguous()) {
-    if (grad.dim() != 4 || grad.stride(1) != 1 || grad.stride(3) != grad.size(1))
+    if (grad.dim() != 4 || grad.stride(1) != 1 ||
+        grad.stride(3) != grad.size(1))
       return false;
     return try_dispatch_nhwc<T, float, V, true>(
         grad, in, out, true, at::xpu::getDeviceLocalMemSize(), p);
@@ -3822,10 +3862,13 @@ bool try_backward(const Tensor& grad, const Tensor& prob, const Tensor& dst) {
     return false;
   const int n = w / V;
   const int64_t rows = grad.numel() / w;
-  if (n <= 2) return launch_subrow_vec<T,T,float,V,2,true>(in,out,rows,n,p);
-  if (n <= 8) return launch_subrow_vec<T,T,float,V,8,true>(in,out,rows,n,p);
-  if (n <= 16) return launch_subrow_vec<T,T,float,V,16,true>(in,out,rows,n,p);
-  return launch_subrow_vec<T,T,float,V,32,true>(in,out,rows,n,p);
+  if (n <= 2)
+    return launch_subrow_vec<T, T, float, V, 2, true>(in, out, rows, n, p);
+  if (n <= 8)
+    return launch_subrow_vec<T, T, float, V, 8, true>(in, out, rows, n, p);
+  if (n <= 16)
+    return launch_subrow_vec<T, T, float, V, 16, true>(in, out, rows, n, p);
+  return launch_subrow_vec<T, T, float, V, 32, true>(in, out, rows, n, p);
 }
 } // namespace softmax_fwd_opt
 
@@ -3861,10 +3904,10 @@ void _softmax_backward_kernel(
     bool half_to_float,
     const Tensor& grad_input) {
   if (!half_to_float && grad.dim() > 0 && grad.numel() > 0 &&
-      (dim == -1 || dim == grad.dim() - 1) &&
-      output.is_contiguous() && grad_input.is_contiguous() &&
-      !grad_input.is_alias_of(grad) && !grad_input.is_alias_of(output) &&
-      grad.sizes() == output.sizes() && grad.sizes() == grad_input.sizes() &&
+      (dim == -1 || dim == grad.dim() - 1) && output.is_contiguous() &&
+      grad_input.is_contiguous() && !grad_input.is_alias_of(grad) &&
+      !grad_input.is_alias_of(output) && grad.sizes() == output.sizes() &&
+      grad.sizes() == grad_input.sizes() &&
       grad.scalar_type() == output.scalar_type() &&
       grad.scalar_type() == grad_input.scalar_type() &&
       canUse32BitIndexMath(grad) && canUse32BitIndexMath(output) &&
