@@ -291,19 +291,39 @@ def extract_pytorch_job_ids(text, limit=5):
 
 
 def github_get(path, token=""):
-    """GET a GitHub REST API path, returning decoded JSON or None on error."""
-    headers = {
+    """GET a GitHub REST API path, returning decoded JSON or None on error.
+
+    If a repo-scoped token (e.g. a fine-grained PAT scoped to intel/torch-xpu-ops)
+    returns HTTP 401/403 for a public cross-repo resource like pytorch/pytorch,
+    retry once unauthenticated before failing open.
+    """
+    base_headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "torchxpubot-platform-selector",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request("https://api.github.com" + path, headers=headers)
-    try:
+    url = "https://api.github.com" + path
+
+    def _fetch(use_token):
+        headers = dict(base_headers)
+        if use_token:
+            headers["Authorization"] = f"Bearer {use_token}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.load(resp)
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+
+    try:
+        return _fetch(token)
+    except urllib.error.HTTPError as exc:
+        if token and exc.code in (401, 403):
+            try:
+                return _fetch("")
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as retry_exc:
+                print(f"warning: GitHub API {path} failed (unauth retry): {retry_exc}", file=sys.stderr)
+                return None
+        print(f"warning: GitHub API {path} failed: {exc}", file=sys.stderr)
+        return None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         print(f"warning: GitHub API {path} failed: {exc}", file=sys.stderr)
         return None
 

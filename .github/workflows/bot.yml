@@ -2362,14 +2362,17 @@ jobs:
 
       - name: Run bot script tests
         run: |
-          pip install pytest
+          pip install pytest pyyaml
           python -m pytest .github/scripts/test_bot_*.py -v
           node .github/scripts/test_fold_details.js
           node .github/scripts/test_bot_trigger.js
 
+  # Secrets (MERGE_TOKEN, AWS_BEARER_TOKEN_BEDROCK) are withheld on fork PRs by
+  # GitHub Actions, so run this live token check only on same-repo PRs; static
+  # permission/token gates in `script-tests` still run on every PR including forks.
   token-permission-test:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -2398,19 +2401,31 @@ jobs:
             });
             console.log(`checks.listForRef OK - ${checks.data.total_count} checks`);
 
+            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner, repo: context.repo.repo,
+              run_id: context.runId, per_page: 5
+            });
+            console.log(`actions.listWorkflowRunArtifacts OK - ${artifacts.data.total_count} artifacts`);
+
             const perm = await github.rest.repos.getCollaboratorPermissionLevel({
               owner: context.repo.owner, repo: context.repo.repo,
               username: pr.data.user.login
             });
             console.log(`repos.getCollaboratorPermissionLevel OK - ${pr.data.user.login}: ${perm.data.role_name}`);
 
-            // Test comment create + delete
+            // Test comment create + update (used by BMG->PVC handoff) + react + delete
             const comment = await github.rest.issues.createComment({
               owner: context.repo.owner, repo: context.repo.repo,
               issue_number: context.payload.pull_request.number,
               body: 'Bot token permission test -- this comment will be deleted.'
             });
             console.log(`issues.createComment OK`);
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              comment_id: comment.data.id,
+              body: 'Bot token permission test (updated) -- this comment will be deleted.'
+            });
+            console.log(`issues.updateComment OK`);
             await github.rest.reactions.createForIssueComment({
               owner: context.repo.owner, repo: context.repo.repo,
               comment_id: comment.data.id, content: '+1'
