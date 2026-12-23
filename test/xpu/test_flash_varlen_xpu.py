@@ -361,11 +361,9 @@ class TestFlashVarlen(TestCase):
         torch.testing.assert_close(lse_w, lse_c, atol=0, rtol=0)
 
     @parametrize("is_causal", [False, True])
-    def test_non_compliant_strides_and_inplace_out(self, device, is_causal):
+    def test_non_compliant_strides(self, device, is_causal):
         # Sliced tensors with 64-byte aligned base pointer (would pass the old
-        # base-only check) but non-64B-aligned head/row strides (80 * 2 = 160B),
-        # plus caller-provided non-compliant out exercising
-        # ensure_output_alignment_for_sdpa copy-back.
+        # base-only check) but non-64B-aligned head/row strides (80 * 2 = 160B).
         torch.manual_seed(0)
         lens = [13, 70, 5]
         total = sum(lens)
@@ -391,28 +389,6 @@ class TestFlashVarlen(TestCase):
         out, lse = varlen_fwd(q, k, v, cu, cu, max(lens), max(lens), is_causal)
         torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
         torch.testing.assert_close(lse, ref_lse, atol=0, rtol=0)
-
-        out_big = torch.full((total, 3, 80), 42.0, dtype=torch.bfloat16, device=device)
-        out_nc = out_big[:, :, :64]
-        self.assertEqual(out_nc.data_ptr() % 64, 0)
-        lse_ip = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
-            out_nc,
-            q,
-            k,
-            v,
-            cu,
-            cu,
-            max(lens),
-            max(lens),
-            0.0,
-            is_causal,
-            False,
-            window_size_left=-1,
-            window_size_right=0 if is_causal else -1,
-        )
-        torch.testing.assert_close(out_nc, ref_out, atol=0, rtol=0)
-        torch.testing.assert_close(lse_ip, ref_lse, atol=0, rtol=0)
-        self.assertTrue((out_big[:, :, 64:] == 42.0).all())
 
 
 @unittest.skipIf(
@@ -646,11 +622,11 @@ class TestFlashVarlenBackward(TestCase):
         self.assertEqual(q.data_ptr() % 64, 0)
         self.assertNotEqual((q.stride(0) * q.element_size()) % 64, 0)
 
-        out_big = torch.empty(total, 3, 80, dtype=torch.bfloat16, device=device)
-        out_nc = out_big[:, :, :64]
-        lse = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
-            out_nc, q, k, v, cu, cu, max(lens), max(lens), 0.0, True, False
-        )
+        out, lse = varlen_fwd(q, k, v, cu, cu, max(lens), max(lens), True)
+        out_nc = torch.empty(total, 3, 80, dtype=torch.bfloat16, device=device)[
+            :, :, :64
+        ]
+        out_nc.copy_(out)
         dq, dk, dv = varlen_bwd(
             dout, q, k, v, out_nc, lse, cu, cu, max(lens), max(lens), True
         )

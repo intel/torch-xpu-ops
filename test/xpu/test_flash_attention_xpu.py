@@ -9,9 +9,9 @@
 # Owner(s): ["module: sdpa"]
 """Dense forward and backward regression tests for XPU SYCL-TLA flash attention.
 
-Calls aten::_flash_attention_forward, _flash_attention_forward_no_dropout_inplace,
-and _flash_attention_backward directly with dense [B, S, H, D] inputs and checks
-out, lse, and dq/dk/dv against an fp32 reference.
+Calls aten::_flash_attention_forward and _flash_attention_backward directly
+with dense [B, S, H, D] inputs and checks out, lse, and dq/dk/dv against an
+fp32 reference.
 """
 
 import unittest
@@ -181,10 +181,9 @@ class TestFlashAttention(TestCase):
         torch.testing.assert_close(lse_c, ref_lse, atol=1e-2, rtol=1e-3)
 
     @parametrize("is_causal", [False, True])
-    def test_non_compliant_strides_and_inplace_out(self, device, is_causal):
-        # Inputs and caller-provided out with 64-byte aligned base pointers
-        # (passing the old base-only check) that fail the new stride/pitch
-        # checks:
+    def test_non_compliant_strides(self, device, is_causal):
+        # Inputs with 64-byte aligned base pointers (passing the old base-only
+        # check) that fail the new stride/pitch checks:
         #   1) head_bytes % 64 != 0 (80 * 2 = 160B)
         #   2) row_bytes % 16 != 0  (66 * 2 = 132B with H=1)
         #   3) broadcast input (batch stride == 0)
@@ -206,32 +205,6 @@ class TestFlashAttention(TestCase):
             out, lse = dense_fwd(q, k, v, is_causal)
             torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
             torch.testing.assert_close(lse, ref_lse, atol=0, rtol=0)
-
-            # Caller-provided non-compliant out exercises
-            # ensure_output_alignment_for_sdpa and copy-back.
-            out_big = torch.full(
-                (2, 33, h, padded_d), 42.0, dtype=torch.bfloat16, device=device
-            )
-            out_nc = out_big[:, :, :, :64]
-            self.assertEqual(out_nc.data_ptr() % 64, 0)
-            lse_ip = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
-                out_nc,
-                q,
-                k,
-                v,
-                None,
-                None,
-                33,
-                33,
-                0.0,
-                is_causal,
-                False,
-                window_size_left=-1,
-                window_size_right=0 if is_causal else -1,
-            )
-            torch.testing.assert_close(out_nc, ref_out, atol=0, rtol=0)
-            torch.testing.assert_close(lse_ip, ref_lse, atol=0, rtol=0)
-            self.assertTrue((out_big[:, :, :, 64:] == 42.0).all())
 
         # Broadcast input along batch (stride(0) == 0).
         q_b = torch.randn(1, 33, 4, 64, dtype=torch.bfloat16, device=device).expand(
@@ -355,12 +328,11 @@ class TestFlashAttentionBackward(TestCase):
             ]
             self.assertEqual(q.data_ptr() % 64, 0)
 
+            out, lse = dense_fwd(q, k, v, True)
             out_nc = torch.empty(
                 b, s, h, padded_d, dtype=torch.bfloat16, device=device
             )[:, :, :, :64]
-            lse = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
-                out_nc, q, k, v, None, None, s, s, 0.0, True, False
-            )
+            out_nc.copy_(out)
             dq, dk, dv = dense_bwd(dout, q, k, v, out_nc, lse, True)
             ref_dq, ref_dk, ref_dv = reference_grads(
                 q.contiguous(), k.contiguous(), v.contiguous(), dout.contiguous(), True
