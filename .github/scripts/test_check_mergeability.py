@@ -74,7 +74,7 @@ def test_ghstack_head_out_of_sync_with_orig(stack):
 
 def test_ghstack_skips_landed_lower_pr(stack):
     repo, main, lower, top = stack
-    lower["state"] = "MERGED"
+    lower.update(state="CLOSED", labels=[{"name": "Merged"}])
     move_ref(repo, "main", main, "g.txt", "g\n", f"Add g (#1)\n\nPull Request resolved: {URL}/1")
     assert cm.check_ghstack_pr("intel/torch-xpu-ops", top) == "main"
     assert git(repo, "rev-parse", "HEAD~1") == git(repo, "rev-parse", "origin/main")
