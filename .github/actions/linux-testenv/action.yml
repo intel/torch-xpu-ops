@@ -43,20 +43,6 @@ runs:
       uses: ./.github/actions/setup-python
       with:
         python: ${{ inputs.python }}
-    - name: Upgrade Intel GPU Compute Runtime in PVC container
-      if: contains(inputs.image, 'intelgpu/ubuntu-24.04-lts2')
-      shell: bash -xe {0}
-      run: |
-        dpkg -l | grep -E "intel-opencl-icd|libze1|libze-intel-gpu1|libigc2|xpu-smi"
-        apt-get update && apt-get install -y gnupg wget
-        wget -qO - https://repositories.intel.com/gpu/intel-graphics.key | gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg
-        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/lts/2523 unified" \
-          | tee /etc/apt/sources.list.d/intel-gpu-noble.list
-
-        # 3. update container GPU UMD
-        apt-get update && apt-get upgrade -y
-        apt-get install -y --only-upgrade intel-opencl-icd libze-intel-gpu1 libigc2
-        dpkg -l | grep -E "intel-opencl-icd|libze1|libze-intel-gpu1|libigc2|xpu-smi"
     - name: Checkout torch-xpu-ops
       uses: actions/checkout@v7
       with:
