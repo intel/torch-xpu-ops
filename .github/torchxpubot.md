@@ -154,7 +154,7 @@ block human review. Draft PRs wait until the author marks them ready.
 flowchart TD
     Access{Does the author have triage access or higher?}
     Access -->|Yes: internal| Auto[Bot adds the in progress label]
-    Access -->|No: external| Manual[Wait for a maintainer to trigger review]
+    Access -->|No: external| Manual[Wait for an authorized user to trigger review]
     Auto --> Review["in progress: bot reviews the head commit"]
     Manual --> Review
     Review -->|Blocking findings| Wait["in progress: wait for author"]
@@ -164,17 +164,32 @@ flowchart TD
     Ready -->|Maintainer requests changes| Wait
 ```
 
-- **Entry.** `bot_review_label.yml` checks repository access, not organization
-  membership. For external PRs, a maintainer adds `in progress` or an owner,
-  member, or collaborator comments `@torchxpubot review`.
-  `no automated review` bypasses both paths and goes straight to human review.
-- **Promotion.** Labels track the PR, but `bot.yml` records `bot-review` on
-  the commit it reviewed. `bot_review_promote.py` checks the current head
-  so a pass on an older commit cannot promote a newer one. It flags any
-  author dispute for human reviewers.
-- **Re-review.** Pushes restart review only while `in progress`. After a
-  maintainer requests changes, the bot waits for the author rather than
-  immediately reviewing the same commit again.
+### Trigger review
+
+- **Automatic:** `bot_review_label.yml` adds `in progress` if the author has
+  triage access or higher. It checks repository access, not organization membership.
+- **Manual:** An owner, member, or collaborator can comment `@torchxpubot review`.
+  Anyone with permission to label the PR can also add `in progress`.
+- **Re-review:** Each push while `in progress` triggers a new review. A maintainer
+  requesting changes restores `in progress` but does not rerun review until
+  the next push or explicit command.
+
+`bot.yml` records `bot-review` on the reviewed commit. `bot_review_promote.py`
+checks the current head so a pass on an older commit cannot promote a newer one.
+
+### Skip review
+
+For urgent PRs, an owner, member, or collaborator can comment
+`@torchxpubot review --skip`. This adds `no automated review`. Applying the
+label directly has the same effect: the PR goes straight to `ready for review`.
+
+### Dispute blocking findings
+
+If the bot reports blocking findings on the current head of an `in progress`
+PR, the author can comment `@torchxpubot dispute <reason>` and explain why
+the findings do not apply. The bot marks that commit's `bot-review` status
+as successful and flags the dispute for human reviewers to judge. Unlike
+`--skip`, a dispute does not opt the PR out of future reviews.
 
 ## Issue triage and fix
 
