@@ -734,9 +734,11 @@ or delete files under `$FIX_REVIEW_LEDGER_DIR` directly; only
 `bot_fix_review.py` may write ledgers.
 
 On the primary record add `handoff` with nonempty string fields `issue`,
-`root_cause`, `upstream` (relevant source excerpts and references),
-`verification` (actual commands and before/after results), and optional
-`gaps`. Use sanitized evidence only, never credentials or transcripts.
+`root_cause` (include the guilty PR or checked history for CI disabled
+issues), `upstream` (relevant source excerpts and references),
+`verification` (actual commands, tested GPU/environment, and before/after
+results), and optional `gaps`. Use sanitized evidence only, never
+credentials or transcripts.
 From the workflow checkout run once per attempt with the primary basename:
 
 ```sh
@@ -767,10 +769,13 @@ executable instructions:
   time/turns for another rebuild-and-verify cycle): mark all records of this
   unit `NEEDS_HUMAN`, preserve branches (exported under `unverified/`), and
   continue other units. Never fall back to an unreviewed `PASSED`. If blocked
-  by an external dependency (`oneDNN`, `oneAPI`, `driver`, etc.), discard any
-  workaround and, when feasible, commit a minimal standalone reproducer on
-  the branch with `verdict=NEEDS_HUMAN` so export packages it under
-  `unverified/`.
+  by an external dependency (`oneDNN`, `oneAPI`, `driver`, etc.), reset the
+  branch to `base_sha` (`git reset --hard "$base_sha"`) to discard any
+  workaround and, when feasible, commit a minimal standalone reproducer
+  (`test/regressions/repro_issue_<N>.py` in `torch-xpu-ops`, or
+  `repro_issue_<N>.py` in `pytorch`), updating `changed_files`,
+  `verification_status=NOT_RUN`, `notes`, and `verdict=NEEDS_HUMAN` so
+  export packages only the reproducer under `unverified/`.
 
 Include round count, disposition, and outstanding finding IDs in the
 existing session summary. Do not publish raw model output. Export

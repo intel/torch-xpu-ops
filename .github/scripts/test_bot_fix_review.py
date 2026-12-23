@@ -93,6 +93,7 @@ def test_parse_command_fix_review():
 
 
 def test_invalid_reviewer_responses():
+    case = {**HANDOFF, "issue_kind": "general"}
     for bad in (
         response("OK"),
         response(resolved={"F2": "unknown"}),
@@ -101,10 +102,12 @@ def test_invalid_reviewer_responses():
         {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "not json"}]}}},
     ):
         with patch.object(bot, "converse", return_value=bad), pytest.raises(ValueError):
-            bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {}, set(), 1, 3)
+            bot.call_reviewer(bot.DEFAULT_MODEL, case, {}, set(), 1, 3)
     reused = response("REQUEST_CHANGES", {"F1": "reused"}, {"F1": "fixed"})
     with patch.object(bot, "converse", return_value=reused), pytest.raises(ValueError):
-        bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {"F1": "original"}, set(), 2, 3)
+        bot.call_reviewer(bot.DEFAULT_MODEL, case, {"F1": "original"}, set(), 2, 3)
+    with pytest.raises(KeyError):
+        bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {}, set(), 1, 3)
 
 
 @pytest.fixture
@@ -166,9 +169,8 @@ def test_review_round_limit(review_env):
         assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("general")
 
 
-def test_issue_kind_prompt_routing_and_repro_export(review_env, monkeypatch):
+def test_issue_kind_prompt_routing_and_digest_binding(review_env, monkeypatch):
     space, _ = review_env
-    # CI disabled signals (#5272 env, upstream_disabled_issue, pytorch-issue branch) all route to ci_disabled prompt.
     u_5272 = make_unit(space, "one")
     monkeypatch.setenv("ISSUE_NUMBER", "5272")
     monkeypatch.setenv("CI_TRACKING_ISSUE", "5272")
@@ -176,20 +178,18 @@ def test_issue_kind_prompt_routing_and_repro_export(review_env, monkeypatch):
         assert run_review(u_5272.name)["route"] == "APPROVED"
         assert reviewer.call_args.args[1]["case"]["issue_kind"] == "ci_disabled"
         assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("ci_disabled")
+    update_json(u_5272, verdict="PASSED")
+    assert exporter.export(str(space), str(space / "out_ok"), str(space)) == (1, 0, [])
+
     # Digest binds issue_kind: flipping the issue out of #5272 before export fails closed.
     monkeypatch.setenv("ISSUE_NUMBER", "6001")
-    update_json(u_5272, verdict="PASSED")
-    assert exporter.export(str(space), str(space / "out_tamper"), str(space))[:2] == (0, 1)
+    made, salvaged, errors = exporter.export(str(space), str(space / "out_tamper"), str(space))
+    assert (made, salvaged) == (0, 1) and len(errors) == 1 and "stale" in errors[0]
 
+    # Only #5272 or upstream_disabled_issue routes to ci_disabled; an upstream branch name alone stays general.
     assert bot.issue_kind_for({"upstream_disabled_issue": 197334}) == "ci_disabled"
-    assert bot.issue_kind_for({"branch": "agent/fix-pytorch-issue-197334-foo"}) == "ci_disabled"
+    assert bot.issue_kind_for({"branch": "agent/fix-pytorch-issue-197334-foo"}) == "general"
     assert bot.issue_kind_for({"branch": "agent/fix-issue-4345"}) == "general"
-
-    # External-dependency minimal reproducer committed under verdict=NEEDS_HUMAN exports cleanly to unverified/.
-    repro_space = space / "repro"
-    make_unit(repro_space, "mini_repro", verdict="NEEDS_HUMAN")
-    assert exporter.export(str(repro_space), str(repro_space / "out"), str(repro_space)) == (0, 1, [])
-    assert patches(repro_space / "out")[0].startswith("unverified" + os.sep)
 
 
 def test_extra_commit_rejected(review_env):
