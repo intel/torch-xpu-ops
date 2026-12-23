@@ -8,7 +8,8 @@ name: Linux OP Microbench (check)
 #   nightly   merges the shards, attributes confirmed regressions, appends the
 #             night to the reference state, writes the nightly report, the
 #             coverage report and the issue evidence (microbench-nightly-<id>).
-#             Output has_regressions for the auto-issue job.
+#             Output has_regressions for the auto-issue job. With write_db,
+#             the database job loads the results into the microbench database.
 
 on:
   workflow_call:
@@ -49,6 +50,10 @@ on:
         type: string
         default: ''
         description: "nightly: extend the state of this run instead of the latest valid one (on-demand tests)"
+      write_db:
+        type: boolean
+        default: false
+        description: "nightly: load the results into the microbench database (scheduled main runs only)"
     outputs:
       has_regressions:
         value: ${{ jobs.microbench-check.outputs.has_regressions }}
@@ -73,6 +78,7 @@ jobs:
       actions: read
     outputs:
       has_regressions: ${{ steps.nightly.outputs.has_regressions }}
+      db_bundle: ${{ steps.bundle.outputs.name }}
     env:
       WS: ${{ github.workspace }}
     steps:
@@ -174,6 +180,34 @@ jobs:
           name: ${{ inputs.write_state && 'microbench-reference-state' || 'microbench-reference-state-ondemand' }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/mb_state/reference.jsonl
           retention-days: 90
+      - name: Prepare database bundle
+        id: bundle
+        if: ${{ inputs.write_db && steps.nightly.outcome == 'success' }}
+        run: |
+          # what .github/scripts/microbench_db/db.py load reads: the check's
+          # results and the records of every run job, no raw samples or logs
+          B="${WS}/mb_db"
+          mkdir -p "${B}/shards"
+          (cd test && python -m microbench list --json) > "${B}/cases.json"
+          cp "${WS}/mb_report/nightly_summary.json" "${WS}/mb_state/reference.jsonl" "${B}/"
+          copy() {  # run job directory, bundle directory
+            for f in nightly.json run_meta.json records.jsonl aa/records.jsonl recheck/records.jsonl microbench-env.json.enc; do
+              if [ -f "$1/$f" ]; then install -D -m 644 "$1/$f" "$2/$f"; fi
+            done
+          }
+          for d in "${WS}"/mb_shards/*/; do copy "$d" "${B}/shards/$(basename "$d")"; done
+          if [ -d "${WS}/mb_runs/nightly-xpu-ops-vs-pytorch" ]; then
+            copy "${WS}/mb_runs/nightly-xpu-ops-vs-pytorch" "${B}/attribution"
+          fi
+          du -sh "${B}"
+          echo "name=microbench-db-${{ inputs.artifact_id }}-${{ github.run_attempt }}" >> "${GITHUB_OUTPUT}"
+      - name: Upload database bundle
+        if: ${{ inputs.write_db && steps.nightly.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: ${{ github.workspace }}/mb_db
+          retention-days: 7
       - name: Upload native_functions.yaml
         if: ${{ inputs.scope == 'nightly' && !cancelled() && hashFiles('mb_report/native_functions.yaml') != '' }}
         uses: actions/upload-artifact@v7
@@ -189,3 +223,71 @@ jobs:
           path: ${{ github.workspace }}/mb_report
           retention-days: 90
           overwrite: true
+
+  # nightly with write_db: load the bundle into the microbench database
+  # (torchxpubot/ci-infra services/microbench-db). Never fails the nightly;
+  # skipped without the secrets or the database socket.
+  database:
+    name: Upload results to microbench database
+    needs: microbench-check
+    if: ${{ !cancelled() && inputs.write_db && needs.microbench-check.outputs.db_bundle != '' }}
+    runs-on: ${{ vars.MICROBENCH_DB_RUNNER || 'xpu-e2e-db' }}
+    timeout-minutes: 30
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash -e {0}
+    env:
+      MICROBENCH_DB_HOST: ${{ vars.MICROBENCH_DB_HOST || '/var/run/e2e-db' }}
+      MICROBENCH_DB_PORT: ${{ vars.MICROBENCH_DB_PORT || '5432' }}
+      MICROBENCH_DB_AUTH: ${{ secrets.MICROBENCH_DB_AUTH }}
+      MICROBENCH_ENV_KEY: ${{ secrets.MICROBENCH_ENV_KEY }}
+    steps:
+      - name: Check database access
+        id: access
+        run: |
+          if [ -z "${MICROBENCH_DB_AUTH}" ] || [ -z "${MICROBENCH_ENV_KEY}" ]; then
+            echo "MICROBENCH_DB_AUTH or MICROBENCH_ENV_KEY is not available, skip"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${MICROBENCH_DB_HOST}" == /* ]] && [ ! -S "${MICROBENCH_DB_HOST}/.s.PGSQL.${MICROBENCH_DB_PORT}" ]; then
+            echo "::warning::microbench database socket not found, skip"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Checkout torch-xpu-ops
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: actions/checkout@v7
+      - name: Setup python
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: ./.github/actions/setup-python
+        with:
+          python: ${{ inputs.python }}
+      - name: Download database bundle
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.microbench-check.outputs.db_bundle }}
+          path: mb_db
+      - name: Load results
+        if: ${{ steps.access.outputs.skip != 'true' }}
+        run: |
+          case "${{ inputs.test_type }}" in
+            *weekly*) run_type=weekly ;;
+            *) run_type=nightly ;;
+          esac
+          uv pip install 'psycopg[binary]'
+          envs="$(mktemp -d)"
+          trap 'rm -rf "${envs}"' EXIT
+          # the environment of every run job, decrypted outside the bundle;
+          # a job without one is loaded with placeholders
+          while IFS= read -r f; do
+            out="${envs}/${f#mb_db/}"
+            out="${out%.enc}"
+            mkdir -p "$(dirname "${out}")"
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -pass env:MICROBENCH_ENV_KEY -in "${f}" -out "${out}"; then
+              echo "::warning::cannot decrypt ${f}"
+              rm -f "${out}"
+            fi
+          done < <(find mb_db -name microbench-env.json.enc)
+          python .github/scripts/microbench_db/db.py load --run "${GITHUB_RUN_ID}" --run-type "${run_type}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --bundle mb_db --env-dir "${envs}"

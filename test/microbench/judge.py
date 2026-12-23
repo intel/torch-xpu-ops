@@ -887,7 +887,7 @@ def run_nightly_check(args):
 
     # issue groups: every regression the recheck A/B confirmed, except
     # quarantined cases and ops kept out of gating
-    groups = {}
+    groups, issue_keys = {}, {}
     report_only = []
     for cid, c in sorted(cat.items()):
         case = man.get(cid)
@@ -898,6 +898,7 @@ def run_nightly_check(args):
         key = issue_key(
             c, candidates.get(cid), prev.get("pytorch_sha"), cur.get("pytorch_sha")
         )
+        issue_keys[cid] = key
         g = groups.setdefault(
             key,
             {
@@ -1092,10 +1093,32 @@ def run_nightly_check(args):
     with open(os.path.join(args.out_dir, "nightly_report.md"), "w") as f:
         f.write(md)
     summary = {
+        "cur": cur,
+        "prev": prev,
+        "state_run": args.state_run,
         "detect": detect,
         "recheck": recheck,
-        "attribution": {c: {"attribution": a["attribution"]} for c, a in attr.items()},
+        "attribution": {
+            c: {
+                "attribution": a["attribution"],
+                **{
+                    k: {x: a[k][x] for x in ("ratio", "ci_lo", "ci_hi")}
+                    if a[k]
+                    else None
+                    for k in ("r_xpu", "r_pt")
+                },
+            }
+            for c, a in attr.items()
+        },
         "categories": cat,
+        "inferred": sorted(inferred),
+        "improvements": sorted(improvements),
+        "report_only": {c: w for c, _, w in report_only},
+        "issue_keys": issue_keys,
+        "candidates": {
+            c: None if v is None else [x["sha"] for x in v]
+            for c, v in candidates.items()
+        },
         "false_alarms": false_alarms,
         "unresolved": unresolved,
         "errors": errors,

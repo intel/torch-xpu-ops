@@ -114,6 +114,8 @@ jobs:
       image: ${{ inputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
+        - /etc/hostname:/host/etc/hostname:ro
+        - /etc/os-release:/host/etc/os-release:ro
       options: ${{ inputs.container_options }}
     outputs:
       need_attribution: ${{ steps.run.outputs.need_attribution }}
@@ -276,6 +278,24 @@ jobs:
             ARGS+=(--nightly-dir "${WS}/mb_nightly")
           fi
           python -m microbench ci-run "${ARGS[@]}"
+      - name: Collect test environment
+        # host, container and the PyTorch of N's venv for the microbench
+        # database (_linux_microbench_check.yml database job), encrypted
+        if: ${{ startsWith(inputs.scope, 'nightly-') && !cancelled() }}
+        continue-on-error: true
+        env:
+          MICROBENCH_ENV_KEY: ${{ secrets.MICROBENCH_ENV_KEY }}
+        run: |
+          if [ -z "${MICROBENCH_ENV_KEY}" ]; then
+            echo "MICROBENCH_ENV_KEY is not available, skip"
+            exit 0
+          fi
+          "${MB_PY}" .github/scripts/e2e_db/collect_env.py --output /tmp/mb-env.json \
+            --host-etc /host/etc --container-image "${{ inputs.image }}" --torch-name source
+          mkdir -p "${WS}/mb_out"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:MICROBENCH_ENV_KEY \
+            -in /tmp/mb-env.json -out "${WS}/mb_out/microbench-env.json.enc"
+          rm -f /tmp/mb-env.json
       - name: Case validation and observed ops of this shard (coverage)
         if: ${{ inputs.coverage && !cancelled() }}
         continue-on-error: true

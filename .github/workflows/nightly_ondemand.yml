@@ -489,6 +489,8 @@ jobs:
       # on main (MICROBENCH_REFERENCE_WRITE_DISPATCH), publish the state
       write_state: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (vars.MICROBENCH_REFERENCE_WRITE_DISPATCH == 'true' && (inputs.microbench_base || 'nightly') == 'nightly')) }}
       reference_run: ${{ inputs.microbench_reference_run }}
+      # only scheduled main runs go into the microbench database
+      write_db: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
   # Issues for confirmed nightly regressions
   linux-microbench-auto-issue:
@@ -506,6 +508,7 @@ jobs:
       run_id: ${{ github.run_id }}
       # Off unless the repo variable is 'true'; never for on-demand runs
       create_issues: ${{ github.event_name == 'schedule' && vars.MICROBENCH_AUTO_ISSUE_ENABLED == 'true' }}
+      write_db: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
   windows-build:
     name: windows-build

@@ -178,6 +178,7 @@ def main() -> int:
                 for part in parts:
                     run(["gh", "issue", "comment", str(group["existing_issue"]), "--repo", REPO, "--body",
                          "New cases from nightly " + str(evidence.get("run_id")) + ":\n\n" + part])
+                entry["issue"] = group["existing_issue"]
             continue
         if filed >= MAX_ISSUES_PER_RUN:
             entry["result"] = f"not filed: more than {MAX_ISSUES_PER_RUN} issues in one run"
@@ -190,7 +191,7 @@ def main() -> int:
         for label in group["labels"]:
             cmd += ["--label", label]
         url = run(cmd).strip()
-        entry["result"] = f"created {url}"
+        entry.update(result=f"created {url}", issue=int(url.rsplit("/", 1)[-1]))
         for part in parts[1:]:
             run(["gh", "issue", "comment", url, "--repo", REPO, "--body", part])
     out = Path(args.report_dir)
