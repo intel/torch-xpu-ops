@@ -129,6 +129,11 @@ def test_is_landed(state, labels, expected):
     assert bm.is_landed(pr(state=state, labels=labels)) is expected
 
 
+@pytest.mark.parametrize(("base", "expected"), [("gh/alice/1/base", False), ("main", True)])
+def test_merged_ghstack_pr_is_landed_only_on_main(base, expected):
+    assert bm.is_landed(pr(state="MERGED", head="gh/alice/1/head", base=base)) is expected
+
+
 def test_landed_sha_of_merged_pr():
     assert bm.get_landed_sha(pr(state="MERGED", merge_commit={"oid": "abc"})) == "abc"
     assert bm.get_landed_sha(pr(state="MERGED")) is None
@@ -166,7 +171,8 @@ def test_landed_sha_of_ghstack_pr_is_searched_on_main(tmp_path, monkeypatch):
     ("below", "error"),
     [
         (pr(1, "CLOSED", ("Merged",), head="gh/alice/1/head", base="gh/alice/1/base"), None),
-        (pr(1, "CLOSED", head="gh/alice/1/head", base="gh/alice/1/base"), "closed without being merged"),
+        (pr(1, "CLOSED", head="gh/alice/1/head", base="gh/alice/1/base"), "closed without being merged into main"),
+        (pr(1, "MERGED", head="gh/alice/1/head", base="gh/alice/1/base"), "closed without being merged into main"),
     ],
 )
 def test_ghstack_prs_skips_only_landed_prs(tmp_path, monkeypatch, below, error):
