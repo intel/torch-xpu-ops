@@ -72,28 +72,22 @@ lands atomically.
 1. The PR is open.
 2. Regular PR: the PR head has not changed since the command was posted
    (verified via the PR timeline).
-3. ghstack PR: the stack is read from the `Stack from ghstack` list in the PR
-   description, from the PR down to the bottom. Already-landed PRs are skipped,
-   and a PR closed without landing fails the merge. Each remaining PR must be a
-   ghstack PR whose `head` and `orig` trees match and whose `base` matches the
-   `head` of the PR below it.
+3. ghstack PR: the stack is determined from the commits on the PR's `orig`
+   branch not yet on `main`, each resolving exactly one PR with the target PR
+   at the top. Already-landed PRs are skipped, and a PR closed without landing
+   fails the merge. Each remaining PR must be a ghstack PR whose `head` and
+   `orig` trees match and whose `base` matches the `head` of the PR below it.
 4. Every PR to land has at least **2** approvals, counting each reviewer's latest
    non-comment review.
-5. Unless `-f` is passed, all checks and statuses on the PR head must have
-   completed and passed (`bot-review` is ignored). For a ghstack PR, this checks
-   the head of the PR where the command was posted, which includes the entire
-   stack below it. If any check is still running, the merge fails immediately
-   instead of waiting.
+5. Unless `-f` is passed, all checks and statuses on the head of every PR to
+   land must have completed and passed (`bot-review` is ignored). If any check
+   is still running, the merge fails immediately instead of waiting.
 6. No conflicts with the target branch. For a regular PR, GitHub must report it
-   as mergeable. For a ghstack PR, GitHub's mergeable state only covers its
-   `gh/*/*/base` branch, so a mergeability check runs as a PR check on every
-   push instead: it waits until `orig` is in sync with `head`, then
-   cherry-picks the PR and the open PRs below it onto `main` without pushing.
-   It is enforced by check 5. Since `main` may have moved after it ran, a
-   conflict can still surface when the commits are cherry-picked at landing.
-7. Right before landing, the PR head is re-verified against the one validated
-   above. For a ghstack PR, the stack read from `orig` must also match the stack
-   from the PR description.
+   as mergeable. For a ghstack PR, a dedicated mergeability check runs on every
+   push instead; if `main` moves after it runs, a conflict can still surface
+   during the cherry-pick at landing.
+7. Right before landing, the PR head (and, for a ghstack PR, the stack read from
+   `orig`) is re-verified against what was validated above.
 
 ### Landing commit
 
@@ -134,8 +128,10 @@ and asks for the PR state and labels to be fixed manually so nobody reruns
 
 On GitHub, a landed PR is therefore **Closed** with a `Merged` label rather
 than **Merged**. PRs merged before this design remain in the **Merged** state,
-so the bot treats both as landed. Tools that count merged PRs by state must
-also count Closed PRs with a `Merged` label.
+so the bot treats both as landed. A ghstack PR merged with the merge button
+only lands on its `gh/*/*/base` branch, so it does not count as landed. Tools
+that count merged PRs by state must also count **Closed** PRs with a `Merged`
+label.
 
 ### Known limitations
 
