@@ -1,0 +1,57 @@
+# Copyright 2020-2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+#
+# SYCLTLA acceptance UT scope: CUTLASS/CuTe SYCL Xe FMHA FlashAttention forward & backward (hdim 32..256, causal, GQA, nestedtensor, dropout, LSC 2D block loads), full XPU SDPA backend dispatch (test/test_transformers.py -k xpu), Dynamo/Inductor/AOTInductor FlashAttention compilation, and TorchInductor CUTLASS/SYCL-TLA backend & EVT suites.
+# Budget: <= 6.0h combined (UT + E2E) on 1x Intel Arc Pro B60 GPU.
+# Run with: python .ci/benchmarks/run_scope.py --test-scope sycltla
+#
+# Paths are relative to the repository root (`pytorch` or `xpu_ops`); pytest runs from `<root>/test`.
+# Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
+# pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
+# env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
+groups:
+  sycltla-flash-attn:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/test_transformers.py:  # ~45,538 cases
+        filter: "xpu"
+      test/xpu/test_transformers.py: {}  # ~12 cases
+      test/nn/test_multihead_attention.py:  # ~12 cases
+        select:
+          - "TestMultiheadAttentionNNDeviceTypeXPU"
+      test/functorch/test_vmap.py:  # ~5 cases
+        select:
+          - "TestVmapBatchedGradientDeviceXPU"
+        filter: "sdpa"
+    xpu_ops:
+      test/xpu/test_flash_varlen_xpu.py: {}  # ~24 cases
+      test/xpu/test_transformers_xpu.py:  # ~4,759 cases
+        select:
+          - "TestSDPACudaOnlyXPU"
+          - "TestSDPAXPU"
+          - "TestTransformersXPU"
+        filter: "flash or sdpa"
+  sycltla-compile:
+    env:
+      PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
+    pytorch:
+      test/dynamo/test_sdpa.py:  # ~7 cases
+        select:
+          - "TestSDPA"
+      test/inductor/test_cutlass_backend.py:  # ~69 cases
+        allow_empty: true
+      test/inductor/test_cutlass_evt.py:  # ~11 cases
+        allow_empty: true
+      test/inductor/test_torchinductor.py:  # ~7 cases
+        select:
+          - "GPUTests"
+        filter: "sdpa or flash or attention"
+      test/inductor/test_aot_inductor.py:  # ~3 cases
+        select:
+          - "AOTInductorTestABICompatibleGpu"
+        filter: "sdpa or attention"
+    xpu_ops:
+      test/xpu/dynamo/test_ctx_manager_xpu.py:  # ~7 cases
+        filter: "sdpa or flash"
