@@ -1,4 +1,12 @@
 name: bot
+# Tag review runs with the PR number so `@torchxpubot review` can detect
+# an auto-review or earlier manual review already queued or running.
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && format('bot review PR #{0}', inputs.pr_number)
+  || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null
+  && (startsWith(github.event.comment.body, '@torchxpubot review') || startsWith(github.event.comment.body, '@torchxpubot pr-review'))
+  && !contains(github.event.comment.body, '--skip')) && format('bot review PR #{0}', github.event.issue.number)
+  || 'bot' }}
 
 on:
   issue_comment:
@@ -6,10 +14,19 @@ on:
   pull_request:
     paths:
       - '.github/workflows/bot.yml'
+      - '.github/workflows/bot_review_label.yml'
+      - '.github/scripts/bot_*.js'
+      - '.github/scripts/test_bot_*.js'
       - '.github/scripts/bot_*.py'
       - '.github/scripts/test_bot_*.py'
       - '.github/scripts/fold_details.js'
       - '.github/scripts/test_fold_details.js'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR in the automated review gate
+        required: true
+        type: string
 
 env:
   # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
@@ -27,21 +44,23 @@ permissions:
 # #5272 receives every DISABLED-queue trigger, so give each comment its own group
 # there; runs then wait on the xpu-agent runner pool instead of cancelling each other.
 # Non-command comments (including the bot's own review replies) also get their own
-# group, so they cannot replace a queued `@torchxpubot review` and skip it.
-# The gate's automatic `@torchxpubot review` (bot_review_label.yml, marked by its
-# `_Automated review (` footer) queues apart from other commands, so a push
-# cannot replace a pending maintainer command such as `merge` or `rebase`.
+# group, so they cannot replace a queued command and skip it.
+# Queue automatic reviews separately so a push cannot replace a pending command.
+# Manual `@torchxpubot review` / `pr-review` also get their own workflow group so
+# `parse-command` can immediately reject duplicates while a review is running;
+# the `review` job's own concurrency group serializes any remaining overlap.
 concurrency:
-  group: bot-${{ github.event.issue.number || github.event.pull_request.number }}${{ (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot')) && format('-{0}', github.event.comment.id) || contains(github.event.comment.body, '_Automated review (') && '-auto-review' || '' }}
+  group: bot-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr_number }}${{ github.event_name == 'workflow_dispatch' && '-auto-review' || (github.event.issue.number == 5272 || !startsWith(github.event.comment.body, '@torchxpubot') || startsWith(github.event.comment.body, '@torchxpubot review') || startsWith(github.event.comment.body, '@torchxpubot pr-review')) && format('-{0}', github.event.comment.id) || '' }}
   cancel-in-progress: false
 
 jobs:
   parse-command:
     runs-on: ubuntu-latest
     if: >-
-      github.event_name == 'issue_comment'
-      && startsWith(github.event.comment.body, '@torchxpubot')
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '@torchxpubot'))
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: read
@@ -56,6 +75,9 @@ jobs:
       fixes: ${{ steps.parse.outputs.fixes }}
       fix_runner: ${{ steps.parse.outputs.fix_runner }}
       fix_image: ${{ steps.parse.outputs.fix_image }}
+      fix_review: ${{ steps.parse.outputs.fix_review }}
+      fix_review_model: ${{ steps.parse.outputs.fix_review_model }}
+      fix_review_limit: ${{ steps.parse.outputs.fix_review_limit }}
       container_options: ${{ steps.ci-config.outputs.container_options }}
       omix_note: ${{ steps.parse.outputs.omix_note }}
       dry_run: ${{ steps.parse.outputs.dry_run }}
@@ -77,6 +99,7 @@ jobs:
         id: ci-config
         uses: ./.github/actions/ci-config
       - name: Acknowledge Command
+        if: github.event_name == 'issue_comment'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
@@ -91,8 +114,33 @@ jobs:
       - name: Parse Command
         id: parse
         uses: actions/github-script@v9
+        env:
+          # Rollout: (0) false; (1) compare plain fix vs --review true on 5-10 BMG/PVC cases;
+          # (2) expand opt-in to 20-30 runs including batch, paired repos and rebuilds;
+          # (3) set the repo variable true only after checking patch integrity, downstream
+          # results, timeouts and acceptance. Roll back to false on lost or misapproved fixes.
+          FIX_REVIEW_DEFAULT: ${{ vars.FIX_REVIEW_ENABLED || 'false' }}
+          FIX_REVIEW_MODEL_DEFAULT: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
+          FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
         with:
           script: |
+            if (context.eventName === 'workflow_dispatch') {
+              const number = context.payload.inputs.pr_number;
+              if (!/^[1-9][0-9]*$/.test(number)) return core.setFailed('Invalid PR number');
+              // A queued dispatch can outlive the label that triggered it.
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(number) });
+              const labels = pr.labels.map(l => l.name);
+              if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
+                  labels.includes('ready for review') || labels.includes('no automated review')) return;
+              core.setOutput('command', 'review');
+              core.setOutput('authorized', 'true');
+              core.setOutput('pr_number', number);
+              core.setOutput('issue_number', number);
+              core.setOutput('is_pr', 'true');
+              core.setOutput('actor', context.actor);
+              return;
+            }
             const body = context.payload.comment.body;
             const actor = context.payload.comment.user.login;
             const assoc = context.payload.comment.author_association;
@@ -244,6 +292,35 @@ jobs:
                 dryRun = 'true';
               }
             } else if (command === 'fix') {
+              const words = args ? args.toLowerCase().split(/\s+/) : [];
+              const flags = words.filter(w => /^--review\b/.test(w));
+              const defaultReview = (process.env.FIX_REVIEW_DEFAULT || '').trim().toLowerCase();
+              const review = flags.length ? words[words.indexOf('--review') + 1] : defaultReview;
+              if (flags.length > 1 || (flags.length && flags[0] !== '--review') || !['true', 'false'].includes(review)) {
+                reject('Use `--review true` or `--review false` once, or configure FIX_REVIEW_ENABLED as true or false.');
+                return;
+              }
+              const reviewModel = (process.env.FIX_REVIEW_MODEL_DEFAULT || '').trim();
+              const reviewLimit = (process.env.FIX_REVIEW_LIMIT || '').trim();
+              if (review === 'true') {
+                if (!/^[123]$/.test(reviewLimit)) {
+                  reject('FIX_REVIEW_MAX_ROUNDS must be 1, 2 or 3.');
+                  return;
+                }
+                const canonicalModel = (m) => (m || '').trim().toLowerCase()
+                  .replace(/^(?:global|us|eu|apac|jp|au|ca|sa)\./, '')
+                  .replace(/(?:-\d{8})?(?:-v\d+)?:\d+$/, '');
+                if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?$/.test(reviewModel)
+                    || !canonicalModel(reviewModel)
+                    || !canonicalModel(process.env.FIXER_MODEL)
+                    || canonicalModel(reviewModel) === canonicalModel(process.env.FIXER_MODEL)) {
+                  reject('FIX_REVIEW_MODEL must be a valid Bedrock model ID different from the fixer model.');
+                  return;
+                }
+              }
+              core.setOutput('fix_review', review);
+              core.setOutput('fix_review_model', reviewModel);
+              core.setOutput('fix_review_limit', reviewLimit);
               // Images are the ones OMIX publishes on Docker Hub. PVC hosts run
               // the LTS kernel driver, which the rolling 24.04 image still drives.
               const platforms = {
@@ -289,6 +366,46 @@ jobs:
               const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
                 .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
               omixNote = `OMIX ${ver}${omix === 'latest' ? ' (`latest`)' : ''} · PyTorch CI: OMIX ${ci} · ${ver === ci ? 'same as CI' : '**differs from CI**'}`;
+            } else if (command === 'rebase' || command === 'lint') {
+              // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
+              const { owner, repo } = context.repo;
+              const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
+              if (/^gh\/[^/]+\/\d+\/head$/.test(pr.data.head.ref)) {
+                reject(`\`${command}\` cannot push to a ghstack PR. Run it locally and resubmit the stack with \`ghstack\`.`);
+                return;
+              }
+            }
+
+            // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
+            const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
+            // Reject duplicate manual reviews while an auto-review or earlier
+            // `@torchxpubot review` is already queued or running for this PR.
+            if (authorized && isPR && normalizedCommand === 'review' && !skipReview) {
+              const title = `bot review PR #${issueNumber}`;
+              const activeJobs = ['parse-command', 'review', 'review-post', 'review-enter-gate'];
+              const runs = [];
+              for (const status of ['in_progress', 'queued']) {
+                const { data } = await github.rest.actions.listWorkflowRuns({
+                  ...context.repo, workflow_id: 'bot.yml', status, per_page: 100
+                });
+                runs.push(...data.workflow_runs);
+              }
+              const candidates = runs
+                .filter(r => r.id < context.runId && r.display_title === title)
+                .sort((a, b) => a.id - b.id);
+              for (const run of candidates) {
+                let busy = run.status === 'queued';
+                if (!busy) {
+                  const { data: { jobs } } = await github.rest.actions.listJobsForWorkflowRun({
+                    ...context.repo, run_id: run.id, per_page: 100
+                  });
+                  busy = jobs.length === 0 || jobs.some(j => activeJobs.includes(j.name) && j.status !== 'completed');
+                }
+                if (busy) {
+                  reject(`A bot review is already in progress for this PR ([run](${run.html_url})). Wait for it to finish before requesting another review.`);
+                  return;
+                }
+              }
             }
 
             core.setOutput('command', normalizedCommand);
@@ -308,8 +425,6 @@ jobs:
             // (adds `in progress`) instead of running a one-off review.
             const gateLabels = ['in progress', 'ready for review', 'no automated review'];
             // Drafts stay out of the gate and get the one-off review as before.
-            // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
-            const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
             core.setOutput('skip_review', String(skipReview));
             let enterGate = !skipReview && isPR && normalizedCommand === 'review'
               && context.payload.issue.state === 'open'
@@ -387,9 +502,9 @@ jobs:
 
             | Command | Description |
             |---------|-------------|
-            | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass) |
+            | \`@torchxpubot merge\` | Land PR on its base branch (requires 2 approvals + CI pass) and close it with the \`Merged\` label; on a ghstack PR, also lands the open PRs below it |
             | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
-            | \`@torchxpubot revert -m "reason"\` | Create a revert PR |
+            | \`@torchxpubot revert -m "reason"\` | Revert this PR on the branch it landed on and reopen it, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push |
             | \`@torchxpubot rerun\` | Re-trigger full CI |
@@ -410,6 +525,7 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot fix\` | Reproduce this issue on an XPU host and attempt a fix (OWNER/MEMBER only) |
             | \`@torchxpubot fix --on pvc --with omix 0.4.0\` | Same, on a PVC runner (default \`bmg\`) and/or a pinned \`intel/omix\` version (default \`latest\`) |
+            | \`@torchxpubot fix --review true\` | Enable independent review for this run (\`--review false\` skips it). Omit to use the repo default (off unless enabled). Works with \`--on\` and \`--with\`. |
             | \`@torchxpubot triage\` | Shallow text-only triage: classify, detect reproducer, apply agent labels |
             | \`@torchxpubot label\` | Derive and apply this issue's labels, type, and priority |
             | \`@torchxpubot label --dry-run\` | Same, but only report what it would apply |
@@ -454,71 +570,192 @@ jobs:
       pull-requests: read
       statuses: read
     steps:
+      # TODO: Like pytorchbot, move the stack, review and CI checks into bot_merge.py to drop the JS duplicates.
       - name: Get PR Info
         uses: actions/github-script@v9
         id: prinfo
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: ${{ needs.parse-command.outputs.pr_number }}
-            });
+            const { owner, repo } = context.repo;
+            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
+            const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
-            core.setOutput('mergeable', String(pr.data.mergeable));
+
+            // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
+            // so the open part of its stack is landed bottom-up.
+            // Keep in sync with is_ghstack in .github/scripts/bot_merge.py.
+            const isGhstackPr = (p) => /^gh\/[^/]+\/\d+\/head$/.test(p.data.head.ref)
+              && p.data.head.repo?.full_name === p.data.base.repo.full_name;
+            const isGhstack = isGhstackPr(pr);
+            core.setOutput('ghstack', String(isGhstack));
+            const fail = async (msg) => {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: msg });
+              core.setFailed(msg);
+            };
+            if (pr.data.state !== 'open') {
+              return fail(`Can't merge closed PR #${prNumber}`);
+            }
+            if (!isGhstack) {
+              // Like pytorchbot, land only the head the merge command was posted against. It skips
+              // this for ghstack PRs, as pushing gh/* branches already needs write access.
+              let headAtComment = null;
+              let found = false;
+              const timeline = github.paginate.iterator(github.rest.issues.listEventsForTimeline,
+                { owner, repo, issue_number: prNumber, per_page: 100 });
+              for await (const { data } of timeline) {
+                for (const ev of data) {
+                  if (ev.event === 'committed') headAtComment = ev.sha;
+                  else if (ev.event === 'head_ref_force_pushed') headAtComment = ev.commit_id;
+                  else if (ev.event === 'commented' && ev.id === context.payload.comment.id) {
+                    found = true;
+                    break;
+                  }
+                }
+                if (found) break;
+              }
+              if (!found) {
+                return fail('Cannot find the merge command in the PR timeline. Please rerun the merge command.');
+              }
+              if (headAtComment !== pr.data.head.sha) {
+                return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
+              }
+              core.setOutput('stack', JSON.stringify([[prNumber, pr.data.head.sha]]));
+              return;
+            }
+            const treeOf = async (branch) =>
+              (await github.rest.repos.getBranch({ owner, repo, branch })).data.commit.commit.tree.sha;
+            // Like pytorchbot, the stack is the commits of gh/<user>/<N>/orig not on main, each resolving one PR.
+            // Keep in sync with get_ghstack_prs in .github/scripts/bot_merge.py.
+            const topOrig = pr.data.head.ref.replace(/\/head$/, '/orig');
+            const origSha = (await github.rest.repos.getBranch({ owner, repo, branch: topOrig })).data.commit.sha;
+            const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `main...${origSha}` });
+            const bySha = new Map(cmp.commits.map(c => [c.sha, c]));
+            const revs = [];
+            for (let c = bySha.get(origSha); c; c = bySha.get(c.parents[0]?.sha)) revs.unshift(c);
+            if (revs.length !== cmp.total_commits) {
+              return fail(`\`${topOrig}\` is not a linear stack on main. Resubmit the stack with \`ghstack\`.`);
+            }
+            const ordered = [];
+            for (const c of revs) {
+              const m = [...c.commit.message.matchAll(/(?:Pull Request resolved|Pull-Request-resolved|Pull-Request): https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/g)];
+              if (m.length !== 1 || m[0][1] !== owner || m[0][2] !== repo) {
+                return fail(`Commit ${c.sha} on \`${topOrig}\` does not resolve exactly one PR of this repo. Resubmit the stack with \`ghstack\`.`);
+              }
+              ordered.push(Number(m[0][3]));
+            }
+            if (ordered.at(-1) !== prNumber) {
+              return fail(`Expected #${prNumber} at the top of \`${topOrig}\`, got ${ordered.map(n => `#${n}`).join(', ')}. Resubmit the stack with \`ghstack\`.`);
+            }
+            const stack = [];
+            let below = null;
+            for (const n of ordered) {
+              const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
+              // Keep in sync with is_landed in .github/scripts/bot_merge.py. The merge button on a ghstack PR
+              // only merges it into its gh/<user>/<N>/base, so only a merge into main counts.
+              const landed = (p.data.merged && p.data.base.ref === 'main') ||
+                (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)));
+              if (landed) continue;
+              if (p.data.state !== 'open') {
+                return fail(`#${n} in this stack was closed without being merged into main.`);
+              }
+              if (!isGhstackPr(p)) {
+                return fail(`#${n} in this stack is not a ghstack PR.`);
+              }
+              const headRef = p.data.head.ref;
+              const origRef = headRef.replace(/\/head$/, '/orig');
+              if (await treeOf(headRef) !== await treeOf(origRef)) {
+                return fail(`#${n}: \`${headRef}\` is out of sync with \`${origRef}\`. Resubmit the stack with \`ghstack\`.`);
+              }
+              if (below && await treeOf(p.data.base.ref) !== await treeOf(below.data.head.ref)) {
+                return fail(`#${n} is not stacked on #${below.data.number}. Resubmit the stack with \`ghstack\`.`);
+              }
+              stack.push([n, p.data.head.sha]);
+              below = p;
+            }
+            core.setOutput('stack', JSON.stringify(stack));
+            core.setOutput('ghstack_prs', JSON.stringify(ordered));
 
       - name: Check Reviews
+        id: reviews
         uses: actions/github-script@v9
+        env:
+          STACK: ${{ steps.prinfo.outputs.stack }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const reviews = await github.paginate(
-              github.rest.pulls.listReviews,
-              { owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber }
-            );
-            const latestByUser = new Map();
-            for (const r of reviews) {
-              if (r.state === 'COMMENTED') continue;
-              latestByUser.set(r.user.login, r);
+            const stack = JSON.parse(process.env.STACK);
+            const missing = [];
+            const approvedBy = {};
+            for (const [n] of stack) {
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                { owner: context.repo.owner, repo: context.repo.repo, pull_number: n }
+              );
+              const latestByUser = new Map();
+              for (const r of reviews) {
+                if (r.state === 'COMMENTED') continue;
+                latestByUser.set(r.user.login, r);
+              }
+              const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
+              approvedBy[n] = approvals.map(r => r.user.login);
+              if (approvals.length < 2) {
+                missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
+              }
             }
-            const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
-            if (approvals.length < 2) {
+            core.setOutput('approved_by', JSON.stringify(approvedBy));
+            if (missing.length > 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Not enough approvals (${approvals.length}/2). At least 2 approvals are required to merge.`
+                body: `Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`
               });
-              core.setFailed(`Not enough approvals: ${approvals.length}/2`);
+              core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
             }
 
+      # Like pytorchbot, check the CI of every PR in the stack.
       - name: Check CI Status
         if: needs.parse-command.outputs.force != 'true'
         uses: actions/github-script@v9
+        env:
+          STACK: ${{ steps.prinfo.outputs.stack }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const sha = '${{ steps.prinfo.outputs.head_sha }}';
-            const [checks, statuses] = await Promise.all([
-              github.rest.checks.listForRef({
-                owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
-              }),
-              github.rest.repos.getCombinedStatusForRef({
-                owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
-              })
-            ]);
-            const latestByName = new Map();
-            for (const c of checks.data.check_runs) {
-              const existing = latestByName.get(c.name);
-              if (!existing || new Date(c.started_at) > new Date(existing.started_at)) {
-                latestByName.set(c.name, c);
+            const stack = JSON.parse(process.env.STACK);
+            const acceptable = new Set(['success', 'skipped', 'neutral']);
+            const pending = [];
+            const failedChecks = [];
+            const failedStatuses = [];
+            for (const [n, sha] of stack) {
+              const tag = stack.length > 1 ? `#${n} ` : '';
+              const [checks, statuses] = await Promise.all([
+                github.rest.checks.listForRef({
+                  owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
+                }),
+                github.rest.repos.getCombinedStatusForRef({
+                  owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
+                })
+              ]);
+              const latestByName = new Map();
+              for (const c of checks.data.check_runs) {
+                const existing = latestByName.get(c.name);
+                if (!existing || new Date(c.started_at) > new Date(existing.started_at)) {
+                  latestByName.set(c.name, c);
+                }
+              }
+              for (const c of latestByName.values()) {
+                if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+              }
+              // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+              for (const s of statuses.data.statuses) {
+                if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
               }
             }
-            const latestChecks = [...latestByName.values()];
-            const pending = latestChecks.filter(c => c.status !== 'completed');
             if (pending.length > 0) {
-              const names = pending.map(c => c.name).join(', ');
+              const names = pending.join(', ');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
                 body: `Some checks are still running: ${names}. Please wait for them to complete.`
@@ -526,16 +763,10 @@ jobs:
               core.setFailed(`Checks still in progress: ${names}`);
               return;
             }
-            const acceptable = new Set(['success', 'skipped', 'neutral']);
-            const failedChecks = latestChecks.filter(c => !acceptable.has(c.conclusion));
-            // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-            const blockingStatuses = statuses.data.statuses.filter(s => s.context !== 'bot-review');
-            const statusFailed = blockingStatuses.some(s => s.state !== 'success');
-            if (failedChecks.length > 0 || statusFailed) {
-              const failedNames = failedChecks.map(c => `${c.name}: ${c.conclusion}`).join(', ');
+            if (failedChecks.length > 0 || failedStatuses.length > 0) {
               const msg = [
-                failedChecks.length > 0 ? `Failed checks: ${failedNames}` : '',
-                statusFailed ? `Failed statuses: ${blockingStatuses.filter(s => s.state !== 'success').map(s => `${s.context}: ${s.state}`).join(', ')}` : ''
+                failedChecks.length > 0 ? `Failed checks: ${failedChecks.join(', ')}` : '',
+                failedStatuses.length > 0 ? `Failed statuses: ${failedStatuses.join(', ')}` : ''
               ].filter(Boolean).join('\n');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
@@ -544,53 +775,31 @@ jobs:
               core.setFailed('CI checks failed.');
             }
 
-      - name: Check Merge Conflicts
-        uses: actions/github-script@v9
+      - name: Checkout repository
+        uses: actions/checkout@v7
         with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            let mergeable = '${{ steps.prinfo.outputs.mergeable }}';
-            if (mergeable === 'null') {
-              await new Promise(r => setTimeout(r, 5000));
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber
-              });
-              mergeable = String(pr.data.mergeable);
-            }
-            if (mergeable === 'false') {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'This PR has conflicts with the target branch. Please resolve the conflicts before merging.'
-              });
-              core.setFailed('PR has merge conflicts.');
-            }
+          fetch-depth: 0
+          token: ${{ secrets.MERGE_TOKEN }}
 
+      # Like pytorchbot, push the commits to the branch rather than merging through GitHub.
       - name: Merge PR
         if: success()
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const actor = '${{ needs.parse-command.outputs.actor }}';
-            const force = '${{ needs.parse-command.outputs.force }}' === 'true';
-            try {
-              await github.rest.pulls.merge({
-                owner: context.repo.owner, repo: context.repo.repo,
-                pull_number: prNumber, merge_method: 'squash'
-              });
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `PR has been successfully merged by @${actor}${force ? ' (force merge)' : ''}.`
-              });
-            } catch (e) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Failed to merge PR: ${e.message}`
-              });
-              core.setFailed(`Failed to merge PR: ${e.message}`);
-            }
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          PR_NUMBER: ${{ needs.parse-command.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.prinfo.outputs.head_sha }}
+          APPROVED_BY: ${{ steps.reviews.outputs.approved_by }}
+          GHSTACK_PRS: ${{ steps.prinfo.outputs.ghstack_prs || '[]' }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
+        run: |
+          python3 .github/scripts/bot_merge.py \
+            --pr-number "$PR_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --head-sha "$HEAD_SHA" \
+            --approved-by "$APPROVED_BY" \
+            --ghstack-prs "$GHSTACK_PRS" \
+            --actor "$ACTOR" \
+            ${{ needs.parse-command.outputs.force == 'true' && '--force' || '' }}
 
   revert:
     needs: parse-command
@@ -623,11 +832,16 @@ jobs:
         if: needs.parse-command.outputs.revert_reason != ''
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REVERT_REASON: ${{ needs.parse-command.outputs.revert_reason }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
+          COMMENT_NODE_ID: ${{ github.event.comment.node_id }}
         run: |
           python .github/scripts/bot_revert.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --reason "$REVERT_REASON" \
+            --actor "$ACTOR" \
+            --comment-node-id "$COMMENT_NODE_ID" \
             --repo ${{ github.repository }}
 
   rebase:
@@ -1053,6 +1267,11 @@ jobs:
       && needs.parse-command.outputs.authorized == 'true'
       && needs.parse-command.outputs.enter_gate != 'true'
       && needs.parse-command.outputs.skip_review != 'true'
+    # Never run two reviews for the same PR in parallel (e.g. a push while a
+    # manual review is running queues until the current review finishes).
+    concurrency:
+      group: bot-review-${{ needs.parse-command.outputs.pr_number }}
+      cancel-in-progress: false
     # The model reads untrusted PR text, so it gets a read-only token; posting
     # and labeling happen in the `review-post` job, which holds MERGE_TOKEN.
     permissions:
@@ -1171,7 +1390,7 @@ jobs:
             const job = jobs.data.jobs.find(j => j.name === 'review');
             const jobUrl = job?.html_url || `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const trigger = context.payload.comment;
-            const header = `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n`;
+            const header = trigger ? `> Replying to [this comment](${trigger.html_url}) by @${trigger.user.login}\n\n` : '';
             // require() reads the tree actions/checkout populated, and that
             // checkout pins no ref -- so on issue_comment it lands on the default
             // branch, and a helper added by a PR is absent until that PR merges.
@@ -1529,6 +1748,9 @@ jobs:
       ISSUE_NUMBER: ${{ needs.parse-command.outputs.issue_number }}
       OMIX_NOTE: ${{ needs.parse-command.outputs.omix_note }}
       FIX_IMAGE: ${{ needs.parse-command.outputs.fix_image }}
+      FIX_REVIEW_ENABLED: ${{ needs.parse-command.outputs.fix_review }}
+      FIX_REVIEW_MODEL: ${{ needs.parse-command.outputs.fix_review_model }}
+      FIX_REVIEW_MAX_ROUNDS: ${{ needs.parse-command.outputs.fix_review_limit }}
       GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
       HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
@@ -1567,7 +1789,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: Number(process.env.ISSUE_NUMBER),
-              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\``
+              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\`\n> **Independent review:** ${process.env.FIX_REVIEW_ENABLED === 'true' ? `${process.env.FIX_REVIEW_MODEL}, max ${process.env.FIX_REVIEW_MAX_ROUNDS} rounds` : 'skipped'}`
             });
             // Handed to the agent as SESSION_COMMENT_ID: the pipeline edits this
             // same comment at every stage, so a run leaves exactly one comment.
@@ -1596,7 +1818,7 @@ jobs:
         uses: ./.github/actions/setup-python
 
       - name: Prepare agent scratch dir
-        run: mkdir -p "$AGENT_SPACE"
+        run: mkdir -p "$AGENT_SPACE" "$RUNNER_TEMP/fix-review"
 
       # Fail in seconds if the container lacks a prerequisite, instead of after
       # the agent burns turns (or the whole ~5h job) discovering it. Covers the
@@ -1639,6 +1861,8 @@ jobs:
 
       - name: Run AI fix
         id: ai-fix
+        # Leave room in the 300-minute job for export, redaction and uploads.
+        timeout-minutes: 270
         uses: anthropics/claude-code-action@v1
         with:
           use_bedrock: "true"
@@ -1660,6 +1884,10 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
+
+            Independent fix review: ${{ needs.parse-command.outputs.fix_review }}.
+            When true, follow Stage 5 independent review before reporting any
+            unit verified. The workflow checks approval again at export.
 
             Scope, by issue number:
 
@@ -1737,6 +1965,8 @@ jobs:
           SESSION_COMMENT_ID: ${{ steps.start-comment.outputs.comment_id }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
 
       # Turn the pipeline's fixes into downloadable patch series. The schema
       # gate, the lost-fix cross-check and the salvage rules live in the script
@@ -1744,9 +1974,12 @@ jobs:
       # here: before the reclaim wipes $AGENT_SPACE, and before redaction so
       # the patches it writes are scrubbed too.
       - name: Export fix patch
+        id: fix-export
         if: always()
         env:
           OUT: ${{ runner.temp }}/fixpatch
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
         run: |
           mkdir -p "$OUT"
           python3 .github/scripts/bot_export_fix_patch.py
@@ -1777,7 +2010,8 @@ jobs:
           while IFS= read -r f; do targets+=("$f"); done < <(
             find "$AGENT_SPACE" -maxdepth 1 -type f \
               \( -name 'fix_result*.json' -o -name 'batch_summary.json' \) 2>/dev/null
-            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null)
+            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null
+            find "$RUNNER_TEMP/fix-review" -maxdepth 1 -type f -name 'fix_review*.json' 2>/dev/null || true)
           [ ${#targets[@]} -eq 0 ] && exit 0
           # Fail (not silently skip) if perl is missing, so the upload gates
           # (steps.redact.outcome == 'success') block an unredacted artifact.
@@ -1853,6 +2087,8 @@ jobs:
         continue-on-error: true
         env:
           ID: ${{ steps.start-comment.outputs.comment_id }}
+          EXPORT_OUTCOME: ${{ steps.fix-export.outcome }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         run: |
           [ -n "$ID" ] || exit 0
           C="/repos/${{ github.repository }}/issues/comments/$ID"
@@ -1860,6 +2096,15 @@ jobs:
           grep -q '<!-- agent:review -->' body.md && exit 0
           # Stage 1 replaces the starting text, so restate the environment here.
           printf '\n\n> **Environment:** %s · `%s`\n' "$OMIX_NOTE" "$FIX_IMAGE" >> body.md
+          if [ "$FIX_REVIEW_ENABLED" = true ]; then
+            review_summary="$(python3 .github/scripts/bot_fix_review.py summary --markdown 2>/dev/null || echo 'summary unavailable')"
+            printf '> **Independent review:** `%s` (limit %s) -- %s. Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$review_summary" "$EXPORT_OUTCOME" >> body.md
+            if [ "$EXPORT_OUTCOME" != success ]; then
+              printf '> **Export gate:** `NEEDS_HUMAN` -- export errors supersede earlier FIXED claims. Check final per-unit results and `unverified/`.\n' >> body.md
+            fi
+          else
+            printf '> **Independent review:** skipped.\n' >> body.md
+          fi
           cat >> body.md <<'EOF'
 
           <!-- agent:review -->
@@ -1981,6 +2226,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           COST_TRACKING_TOKEN: ${{ secrets.COST_TRACKING_TOKEN }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -2004,6 +2250,16 @@ jobs:
             const inTok = ((usage.inputTokens || 0) + (usage.cacheReadInputTokens || 0) + (usage.cacheCreationInputTokens || 0)).toLocaleString();
             const outTok = (usage.outputTokens || 0).toLocaleString();
             const status = result.is_error ? 'error' : 'ok';
+            let reviewerNote = '';
+            if (process.env.FIX_REVIEW_ENABLED === 'true') {
+              try {
+                const { execFileSync } = require('child_process');
+                const rev = JSON.parse(execFileSync('python3', ['.github/scripts/bot_fix_review.py', 'summary'], { encoding: 'utf8' }));
+                if (rev.calls > 0) {
+                  reviewerNote = ` + reviewer \`${process.env.FIX_REVIEW_MODEL}\`: ${rev.calls} calls (${rev.input_tokens.toLocaleString()} in / ${rev.output_tokens.toLocaleString()} out)`;
+                }
+              } catch (_) {}
+            }
             const [costOwner, costRepo] = '${{ env.COST_TRACKING_REPO }}'.split('/');
             // The tracker lives in another org, so the row is written with a
             // token scoped to it rather than MERGE_TOKEN, which is not.
@@ -2015,7 +2271,7 @@ jobs:
             await costClient.rest.issues.createComment({
               owner: costOwner, repo: costRepo,
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
-              body: `\`${date}\` [\`fix\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
+              body: `\`${date}\` [\`fix\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out)${reviewerNote} [${status}]`
             });
 
       # Keep the agent transcript (thinking + every tool call/result) for
@@ -2045,6 +2301,16 @@ jobs:
           path: |
             ${{ env.AGENT_SPACE }}/fix_result*.json
             ${{ env.AGENT_SPACE }}/batch_summary.json
+          if-no-files-found: ignore
+
+      # Persist independent review ledgers separately so the `-result` artifact keeps
+      # its flat root layout (`fix_result*.json` at top level) for downstream consumers.
+      - name: Upload fix review ledgers
+        if: always() && steps.redact.outcome == 'success' && needs.parse-command.outputs.fix_review == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-issue-${{ needs.parse-command.outputs.issue_number }}-review
+          path: ${{ runner.temp }}/fix-review/fix_review*.json
           if-no-files-found: ignore
 
       # Persist the fix itself as a downloadable patch (it is never pushed).
@@ -2563,6 +2829,7 @@ jobs:
           pip install pytest
           python -m pytest .github/scripts/test_bot_*.py -v
           node .github/scripts/test_fold_details.js
+          node --test .github/scripts/test_bot_*.js
 
   token-permission-test:
     runs-on: ubuntu-latest
@@ -2594,6 +2861,12 @@ jobs:
               ref: context.payload.pull_request.head.sha
             });
             console.log(`checks.listForRef OK - ${checks.data.total_count} checks`);
+
+            const perm = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner, repo: context.repo.repo,
+              username: pr.data.user.login
+            });
+            console.log(`repos.getCollaboratorPermissionLevel OK - ${pr.data.user.login}: ${perm.data.role_name}`);
 
             // Test comment create + delete
             const comment = await github.rest.issues.createComment({

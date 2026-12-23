@@ -8,6 +8,7 @@ on:
     branches:
       - main
       - release/*
+      - gh/*/*/base
     paths:
       - .github/workflows/pull_dpclang.yml
       - .github/workflows/_linux_build.yml
@@ -174,7 +175,7 @@ jobs:
     with:
       category: dpclang
       runner: build
-      pytorch: ${{ github.base_ref || github.ref_name }}
+      pytorch: ${{ startsWith(github.base_ref, 'gh/') && 'main' || github.base_ref || github.ref_name }}
       torch_xpu_ops: ${{ github.sha }}
 
   linux-ut:
@@ -196,7 +197,7 @@ jobs:
       runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
       container_options: ${{ needs.config.outputs.container_options }}
-      pytorch: ${{ github.base_ref || github.ref_name }}
+      pytorch: ${{ startsWith(github.base_ref, 'gh/') && 'main' || github.base_ref || github.ref_name }}
       torch_xpu_ops: ${{ github.sha }}
       ut: ${{ matrix.ut_name }}
 
