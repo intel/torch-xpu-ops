@@ -504,7 +504,7 @@ jobs:
             |---------|-------------|
             | \`@torchxpubot merge\` | Land PR on its base branch (requires 2 approvals + CI pass) and close it with the \`Merged\` label; on a ghstack PR, also lands the open PRs below it |
             | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
-            | \`@torchxpubot revert -m "reason"\` | Create a revert PR |
+            | \`@torchxpubot revert -m "reason"\` | Revert this PR on the branch it landed on and reopen it, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push |
             | \`@torchxpubot rerun\` | Re-trigger full CI |
@@ -832,11 +832,16 @@ jobs:
         if: needs.parse-command.outputs.revert_reason != ''
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REVERT_REASON: ${{ needs.parse-command.outputs.revert_reason }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
+          COMMENT_NODE_ID: ${{ github.event.comment.node_id }}
         run: |
           python .github/scripts/bot_revert.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --reason "$REVERT_REASON" \
+            --actor "$ACTOR" \
+            --comment-node-id "$COMMENT_NODE_ID" \
             --repo ${{ github.repository }}
 
   rebase:
