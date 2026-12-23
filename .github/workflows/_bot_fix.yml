@@ -424,6 +424,7 @@ jobs:
             --execution-file "$TRANSCRIPT" \
             --session-comment-file "$comment_file" \
             --patch-dir "$RUNNER_TEMP/fixpatch" \
+            --review-dir "$RUNNER_TEMP/fix-review" \
             --handoff-dir "$handoff_dir" \
             --run-url "$RUN_URL" \
             --omix-note "$OMIX_NOTE" \
@@ -478,7 +479,9 @@ jobs:
             --patch-dir "$RUNNER_TEMP/fixpatch" \
             --pvc-execution-file "$TRANSCRIPT" \
             --merged-results-dir "$RUNNER_TEMP/merged_results" \
-            --merged-transcripts-dir "$RUNNER_TEMP/merged_transcripts"
+            --merged-transcripts-dir "$RUNNER_TEMP/merged_transcripts" \
+            --review-dir "$RUNNER_TEMP/fix-review" \
+            --merged-reviews-dir "$RUNNER_TEMP/merged_reviews"
 
       # The prompt cannot guarantee the pipeline actually updated its session
       # comment -- an earlier run left the issue with nothing but the "Starting"
@@ -743,6 +746,16 @@ jobs:
           path: ${{ runner.temp }}/merged_results
           if-no-files-found: ignore
 
+      # Persist independent review ledgers separately so the `-result` artifact keeps
+      # its flat root layout (`fix_result*.json` at top level) for downstream consumers.
+      - name: Upload fix review ledgers
+        id: upload-review
+        if: always() && steps.redact.outcome == 'success' && inputs.fix_review == 'true' && steps.fallback-check.outputs.needs_pvc_fallback != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-issue-${{ inputs.issue_number }}-review
+          path: ${{ inputs.handoff_artifact != '' && format('{0}/merged_reviews', runner.temp) || format('{0}/fix-review/fix_review*.json', runner.temp) }}
+          if-no-files-found: ignore
       - name: Upload fix patch
         id: upload-patch
         if: always() && steps.redact.outcome == 'success' && steps.fallback-check.outputs.needs_pvc_fallback != 'true'
@@ -762,6 +775,7 @@ jobs:
           && steps.merge-handoff.outcome == 'success'
           && steps.upload-transcript.outcome == 'success'
           && steps.upload-merged-results.outcome == 'success'
+          && (inputs.fix_review != 'true' || steps.upload-review.outcome == 'success')
           && steps.upload-patch.outcome == 'success'
         continue-on-error: true
         uses: actions/github-script@v9

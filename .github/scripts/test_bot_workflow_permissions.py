@@ -107,6 +107,7 @@ def test_fix_and_fix_pvc_inherit_secrets_and_gate_writes():
                 "steps.merge-handoff.outcome == 'success'",
                 "steps.upload-transcript.outcome == 'success'",
                 "steps.upload-merged-results.outcome == 'success'",
+                "steps.upload-review.outcome == 'success'",
                 "steps.upload-patch.outcome == 'success'",
             ):
                 assert req in rm_if, f"handoff deletion must be gated on {req}"

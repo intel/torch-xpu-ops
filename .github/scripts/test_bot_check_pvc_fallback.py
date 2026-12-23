@@ -399,3 +399,128 @@ def test_merge_handoff_fail_soft_on_malformed_pvc_batch_summary(tmp_path):
     assert json.loads((merged_results / "batch_summary.json").read_text())["issue"] == 5272
     assert (merged_transcripts / "bmg-execution.json").is_file()
     assert (merged_transcripts / "pvc-execution.json").is_file()
+
+
+def test_mixed_batch_preserves_bmg_and_pvc_review_ledgers_without_overwriting(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_patch_dir = tmp_path / "bmg_patch"
+    bmg_reviews = tmp_path / "bmg_reviews"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    pvc_reviews = tmp_path / "pvc_reviews"
+    merged_results = tmp_path / "merged_results"
+    merged_transcripts = tmp_path / "merged_transcripts"
+    merged_reviews = tmp_path / "merged_reviews"
+    for d in (bmg_space, bmg_reviews, pvc_space, pvc_reviews):
+        d.mkdir()
+
+    # Batch with independent review enabled: BMG fixes & gets approval for item A,
+    # cannot reproduce item B (also writes a review ledger for B before fallback).
+    bmg_batch = {
+        "issue": 5272,
+        "sub_items": [
+            {"seq": 1, "slug": "item_a", "outcome": "FIXED"},
+            {"seq": 2, "slug": "item_b", "outcome": "CANNOT_VERIFY"},
+        ],
+    }
+    (bmg_space / "batch_summary.json").write_text(json.dumps(bmg_batch))
+    (bmg_space / "fix_result-item_a.json").write_text(json.dumps({"verdict": "PASSED"}))
+    (bmg_patch_dir / "fix-a").mkdir(parents=True)
+    (bmg_patch_dir / "fix-a" / "0001-a.patch").write_text("approved-patch-a")
+    (bmg_reviews / "fix_review-item_a.json").write_text(
+        json.dumps({"unit": "fix_result-item_a.json", "route": "APPROVED", "platform": "bmg"})
+    )
+    (bmg_reviews / "fix_review-item_b.json").write_text(
+        json.dumps({"unit": "fix_result-item_b.json", "route": "NEEDS_HUMAN", "platform": "bmg"})
+    )
+
+    dec = fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        patch_dir=str(bmg_patch_dir),
+        review_dir=str(bmg_reviews),
+        handoff_dir=str(handoff),
+    )
+    assert dec["needs_pvc_fallback"] is True
+    assert [it["slug"] for it in dec["fallback_items"]] == ["item_b"]
+
+    # PVC retries ONLY item B and gets independent review approval for B.
+    pvc_batch = {
+        "issue": 5272,
+        "sub_items": [{"seq": 2, "slug": "item_b", "outcome": "FIXED"}],
+    }
+    (pvc_space / "batch_summary.json").write_text(json.dumps(pvc_batch))
+    (pvc_space / "fix_result-item_b.json").write_text(json.dumps({"verdict": "PASSED"}))
+    (pvc_patch_dir / "fix-b").mkdir(parents=True)
+    (pvc_patch_dir / "fix-b" / "0001-b.patch").write_text("approved-patch-b")
+    (pvc_reviews / "fix_review-item_b.json").write_text(
+        json.dumps({"unit": "fix_result-item_b.json", "route": "APPROVED", "platform": "pvc"})
+    )
+
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+        merged_results_dir=str(merged_results),
+        merged_transcripts_dir=str(merged_transcripts),
+        review_dir=str(pvc_reviews),
+        merged_reviews_dir=str(merged_reviews),
+    )
+
+    # Both item A (from BMG) and item B (from PVC) patches and review ledgers exist,
+    # and BMG's same-named ledger for B is preserved with `-bmg` suffix without overwrite.
+    assert (pvc_patch_dir / "fix-a" / "0001-a.patch").is_file()
+    assert (pvc_patch_dir / "fix-b" / "0001-b.patch").is_file()
+    assert json.loads((merged_reviews / "fix_review-item_a.json").read_text()) == {
+        "unit": "fix_result-item_a.json",
+        "route": "APPROVED",
+        "platform": "bmg",
+    }
+    assert json.loads((merged_reviews / "fix_review-item_b.json").read_text()) == {
+        "unit": "fix_result-item_b.json",
+        "route": "APPROVED",
+        "platform": "pvc",
+    }
+    assert json.loads((merged_reviews / "fix_review-item_b-bmg.json").read_text()) == {
+        "unit": "fix_result-item_b.json",
+        "route": "NEEDS_HUMAN",
+        "platform": "bmg",
+    }
+
+
+def test_single_bug_merge_preserves_same_named_review_ledgers(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_reviews = tmp_path / "bmg_reviews"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_reviews = tmp_path / "pvc_reviews"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    merged_reviews = tmp_path / "merged_reviews"
+    for d in (bmg_space, bmg_reviews, pvc_space, pvc_reviews):
+        d.mkdir()
+
+    (bmg_reviews / "fix_review.json").write_text(json.dumps({"route": "NEEDS_HUMAN", "platform": "bmg"}))
+    fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        session_comment="**Outcome:** `NEEDS_HUMAN(cannot_verify)`",
+        review_dir=str(bmg_reviews),
+        handoff_dir=str(handoff),
+    )
+
+    (pvc_reviews / "fix_review.json").write_text(json.dumps({"route": "APPROVED", "platform": "pvc"}))
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+        review_dir=str(pvc_reviews),
+        merged_reviews_dir=str(merged_reviews),
+    )
+
+    assert json.loads((merged_reviews / "fix_review.json").read_text())["platform"] == "pvc"
+    assert json.loads((merged_reviews / "fix_review-bmg.json").read_text())["platform"] == "bmg"

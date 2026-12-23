@@ -178,7 +178,7 @@ def _truncate_markdown_safely(body, max_chars):
     return trimmed + suffix
 
 
-def _stage_handoff(handoff_dir, *, agent_space, patch_dir, execution_file, meta):
+def _stage_handoff(handoff_dir, *, agent_space, patch_dir, execution_file, meta, review_dir=""):
     if not handoff_dir:
         return
     if os.path.exists(handoff_dir):
@@ -194,6 +194,12 @@ def _stage_handoff(handoff_dir, *, agent_space, patch_dir, execution_file, meta)
         for pattern in ("fix_result*.json", "batch_summary.json"):
             for path in sorted(glob.glob(os.path.join(agent_space, pattern))):
                 shutil.copy2(path, os.path.join(results_dst, os.path.basename(path)))
+
+    reviews_dst = os.path.join(handoff_dir, "reviews")
+    os.makedirs(reviews_dst, exist_ok=True)
+    if review_dir and os.path.isdir(review_dir):
+        for path in sorted(glob.glob(os.path.join(review_dir, "fix_review*.json"))):
+            shutil.copy2(path, os.path.join(reviews_dst, os.path.basename(path)))
 
     transcripts_dst = os.path.join(handoff_dir, "transcripts")
     os.makedirs(transcripts_dst, exist_ok=True)
@@ -272,6 +278,7 @@ def decide_fallback(
     execution_file="",
     session_comment="",
     patch_dir="",
+    review_dir="",
     handoff_dir="",
     run_url="",
     omix_note="",
@@ -339,6 +346,7 @@ def decide_fallback(
                 patch_dir=patch_dir,
                 execution_file=execution_file,
                 meta=meta,
+                review_dir=review_dir,
             )
             comment = build_bmg_handoff_comment(
                 session_comment,
@@ -382,6 +390,7 @@ def decide_fallback(
         patch_dir=patch_dir,
         execution_file=execution_file,
         meta=meta,
+        review_dir=review_dir,
     )
     comment = build_bmg_handoff_comment(
         session_comment,
@@ -458,6 +467,8 @@ def merge_handoff(
     pvc_execution_file="",
     merged_results_dir="",
     merged_transcripts_dir="",
+    review_dir="",
+    merged_reviews_dir="",
 ):
     """Merge BMG handoff bundle with PVC outputs into unified artifact dirs."""
     meta = _load_json_dict(os.path.join(handoff_dir, "bmg_meta.json")) if handoff_dir else {}
@@ -531,6 +542,29 @@ def merge_handoff(
                 os.path.join(merged_transcripts_dir, "pvc-execution.json"),
             )
 
+    # 4. Independent review ledgers: preserve BMG review ledgers (e.g. batch
+    # sub-items approved on BMG and not retried on PVC) alongside PVC's records
+    # without overwriting same-named files.
+    if merged_reviews_dir:
+        os.makedirs(merged_reviews_dir, exist_ok=True)
+        bmg_reviews = os.path.join(handoff_dir, "reviews") if handoff_dir else ""
+        pvc_review_names = set()
+        if review_dir and os.path.isdir(review_dir):
+            for path in sorted(glob.glob(os.path.join(review_dir, "fix_review*.json"))):
+                pvc_review_names.add(os.path.basename(path))
+        if bmg_reviews and os.path.isdir(bmg_reviews):
+            for path in sorted(glob.glob(os.path.join(bmg_reviews, "fix_review*.json"))):
+                bname = os.path.basename(path)
+                if bname in pvc_review_names:
+                    stem, ext = os.path.splitext(bname)
+                    dst_name = f"{stem}-bmg{ext}"
+                else:
+                    dst_name = bname
+                shutil.copy2(path, os.path.join(merged_reviews_dir, dst_name))
+        if review_dir and os.path.isdir(review_dir):
+            for path in sorted(glob.glob(os.path.join(review_dir, "fix_review*.json"))):
+                shutil.copy2(path, os.path.join(merged_reviews_dir, os.path.basename(path)))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -544,6 +578,7 @@ def main():
     p_dec.add_argument("--execution-file", default="")
     p_dec.add_argument("--session-comment-file", default="")
     p_dec.add_argument("--patch-dir", default="")
+    p_dec.add_argument("--review-dir", default="")
     p_dec.add_argument("--handoff-dir", default="")
     p_dec.add_argument("--run-url", default="")
     p_dec.add_argument("--omix-note", default="")
@@ -558,6 +593,8 @@ def main():
     p_mrg.add_argument("--pvc-execution-file", default="")
     p_mrg.add_argument("--merged-results-dir", required=True)
     p_mrg.add_argument("--merged-transcripts-dir", required=True)
+    p_mrg.add_argument("--review-dir", default="")
+    p_mrg.add_argument("--merged-reviews-dir", default="")
 
     args = parser.parse_args()
 
@@ -574,6 +611,7 @@ def main():
             execution_file=args.execution_file,
             session_comment=comment_body,
             patch_dir=args.patch_dir,
+            review_dir=args.review_dir,
             handoff_dir=args.handoff_dir,
             run_url=args.run_url,
             omix_note=args.omix_note,
@@ -594,6 +632,8 @@ def main():
             pvc_execution_file=args.pvc_execution_file,
             merged_results_dir=args.merged_results_dir,
             merged_transcripts_dir=args.merged_transcripts_dir,
+            review_dir=args.review_dir,
+            merged_reviews_dir=args.merged_reviews_dir,
         )
 
 
