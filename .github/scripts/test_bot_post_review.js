@@ -116,8 +116,8 @@ async function publish(findings, {
   verdict = 'changes_requested', summaryText = summary,
   errors = [], head = sha, labels = inProgress, draft = false,
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
-  threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish,
-  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError, calls = [],
+  threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish, repliesAfterPublish,
+  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError, calls = [], jobUrl,
 } = {}) {
   const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
   const reviewList = reviews.map(r => ({ ...r }));
@@ -150,13 +150,15 @@ async function publish(findings, {
     rest: {
       pulls: {
         get: async () => {
-          if (live.length) currentPr = { ...currentPr, ...live.shift() };
+          const next = live.shift();
+          if (next instanceof Error) throw next;
+          if (next) currentPr = { ...currentPr, ...next };
           return { data: currentPr };
         },
         listReviews: async () => reviewList.map(r => ({ ...r })),
         listReviewComments: async () => {
           if (restCommentsError) throw Object.assign(new Error('comments error'), { status: 500 });
-          return restComments.map(c => ({ ...c }));
+          return (calls.length && repliesAfterPublish ? repliesAfterPublish : restComments).map(c => ({ ...c }));
         },
         createReview: async (request) => {
           calls.push(request);
@@ -201,7 +203,7 @@ async function publish(findings, {
   const warnings = [];
   const outcome = await run(github, { warning: m => warnings.push(m) }, {
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr,
-    verdict, summary: summaryText, findings, previous_findings, expectedDigest,
+    verdict, summary: summaryText, findings, previous_findings, expectedDigest, jobUrl,
   });
   return { calls, warnings, outcome, reviewList };
 }
@@ -362,6 +364,45 @@ test('opt-out withdrawal dismisses bot requests, spares humans, and fails if unv
   assert.equal(reviews[1].state, 'CHANGES_REQUESTED');
 });
 
+test('thread pagination reads later pages and rejects partial results or invalid cursors', async () => {
+  for (const mode of ['success', 'offline', 'missing', 'repeated']) {
+    const cursors = [];
+    const github = { graphql: async (_, { cursor }) => {
+      cursors.push(cursor);
+      if (cursor && mode === 'offline') throw new Error('offline');
+      const nodes = [makeThread({ id: cursor ? 'T2' : 'T1', rootId: cursor ? 102 : 101 })];
+      const pageInfo = { hasNextPage: !cursor || (mode === 'repeated' && cursors.length === 2),
+        endCursor: mode === 'missing' ? null : 'next' };
+      return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo } } } };
+    } };
+    const threads = await postReview.fetchBotThreads(github, { warning() {} }, {});
+    assert.deepEqual(cursors, mode === 'missing' ? [null] : [null, 'next']);
+    if (mode === 'success') assert.deepEqual(threads.map(t => t.id), ['T1', 'T2']);
+    else assert.equal(threads, null);
+  }
+});
+
+test('edited or replaced replies invalidate decisions before and during publication', async () => {
+  const reply = { id: 201, in_reply_to_id: 101, user: { login: 'author' }, body: 'Checked.', updated_at: 'v1' };
+  const threads = [makeThread({ commentCount: 2 })];
+  const snapshot = await publish([], { threads, restComments: [reply], run: postReview.fetchBotThreads });
+  const expectedDigest = postReview.threadDigest(snapshot.outcome);
+  for (const change of [{ body: 'Not checked.' }, { updated_at: 'v2' }, { id: 202 }, { user: { login: 'other' } }]) {
+    for (const during of [false, true]) {
+      const changed = [{ ...reply, ...change }];
+      const { calls, outcome } = await publish([], {
+        threads, expectedDigest, verdict: 'ready_for_human_review', summaryText: cleanSummary,
+        previous_findings: [{ thread_id: 'T1', resolution: 'accepted_explanation', reason: 'Verified.' }],
+        restComments: during ? [reply] : changed, repliesAfterPublish: changed,
+        reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
+      });
+      assert.equal(outcome.status, 'incomplete');
+      assert.deepEqual(calls.map(c => c.op || c.event || 'issue'), during ? ['COMMENT', 'fold'] : ['issue']);
+      assert.match(calls.at(-1).body, /incomplete/);
+    }
+  }
+});
+
 test('a new discussion during inference prevents publication and withdrawal', async () => {
   const { calls, outcome } = await publish([], {
     verdict: 'ready_for_human_review', expectedDigest: postReview.threadDigest([]),
@@ -379,6 +420,7 @@ test('clean publication fails closed for missing decisions, unverified state and
     {}, { graphqlErrors: ['offline'] }, { previous_findings: [{ thread_id: 'T1', resolution: 'unverified' }] },
     { previous_findings: [{ thread_id: 'T1', resolution: 'still_present' }] },
     { previous_findings: fixed, threads: [makeThread({ commentCount: 2 })], restCommentsError: true },
+    { previous_findings: fixed, threads: [makeThread({ commentCount: 2 })] },
     { previous_findings: fixed, threads: [makeThread({ commentCount: 2 })],
       restComments: [{ in_reply_to_id: 101, user: { login: 'maintainer' } }] },
   ]) {
@@ -391,27 +433,37 @@ test('clean publication fails closed for missing decisions, unverified state and
 });
 
 test('failed cleanup corrects the published clean review or fallback before returning or throwing', async () => {
+  const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/42';
   for (const fallback of [false, true]) {
-    for (const [options, error] of [
+    const beforePost = fallback ? [{}, {}] : [{}];
+    const offline = new Error('GET 503');
+    const discussion = { threads: [makeThread({ commentCount: 2 })],
+      restComments: [{ in_reply_to_id: 101, user: { login: 'author' } }] };
+    for (const [options, error, stage] of [
+      [{ live: [...beforePost, offline] }, /GET 503/, /PR status/],
+      [{ ...discussion, live: [...beforePost, {}, offline] }, /GET 503/, /PR status/],
+      [{ ...discussion, replyError: new Error('403'), live: [...beforePost, {}, {}, offline] }, /GET 503/, /PR status/],
       [{ graphqlErrors: [null, 'offline'] }],
       [{ threadsAfterPublish: [] }],
       [{ threadsAfterPublish: [makeThread({ commentCount: 2 })] }],
-      [{ stickyResolve: ['T1'] }, /resolution.*T1/],
-      [{ stickyDismiss: new Set([1]) }, /withdrawal.*1/],
+      [{ stickyResolve: ['T1'] }, /resolution.*T1/, /thread resolution/],
+      [{ stickyDismiss: new Set([1]) }, /withdrawal.*1/, /withdrawal/],
     ]) {
       const calls = [];
       const result = publish([], {
         verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: fallback ? [422] : [],
         threads: [makeThread()], previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
         reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
-        calls, ...options,
+        calls, jobUrl, ...options,
       });
       if (error) await assert.rejects(result, error);
       else assert.equal((await result).outcome.status, 'incomplete');
       const update = calls.at(-1);
       assert.equal(fallback ? update.comment_id : update.review_id, fallback ? 700 : 10);
       assert.match(update.body, /incomplete/);
-      assert.doesNotMatch(update.body, /ready for human review/);
+      assert.doesNotMatch(update.body, /ready for human review|GET 503/);
+      assert.ok(update.body.includes(`[review job](${jobUrl})`));
+      if (stage) assert.match(update.body, stage);
     }
   }
 });
@@ -453,12 +505,15 @@ test('fallback also replies to accepted explanations, resolves settled threads a
 });
 
 test('opt-out verifies every bot root including replied threads, never human roots, and rechecks label', async () => {
-  const opts = { run: postReview.resolveOptedOutBotThreads, labels: [{ name: 'no automated review' }] };
+  const restComments = [201, 202].map(id => ({ id, in_reply_to_id: 101, user: { login: 'author' },
+    body: `Reply ${id}`, updated_at: 'v1' }));
+  const opts = { run: postReview.resolveOptedOutBotThreads, labels: [{ name: 'no automated review' }], restComments };
   const threads = [makeThread({ commentCount: 3 }), makeThread({ id: 'T2', rootId: 102 }),
     makeThread({ id: 'H', author: 'maintainer' }), makeThread({ id: 'R', isResolved: true })];
-  const fetched = await publish([], { run: postReview.fetchBotThreads, threads });
+  const fetched = await publish([], { run: postReview.fetchBotThreads, threads, restComments });
   assert.deepEqual(fetched.outcome[0], { id: 'T1', isResolved: false, rootCommentId: 101, reviewId: 1,
-    commentCount: 3, body: 'Use int64.', path: 'a.cpp', line: 11, updatedAt: undefined });
+    commentCount: 3, body: 'Use int64.', path: 'a.cpp', line: 11, updatedAt: undefined,
+    replies: restComments.map(c => ({ id: c.id, author: 'author', body: c.body, updatedAt: 'v1' })) });
   assert.equal(fetched.outcome.length, 3);
   const stale = await publish([], { ...opts, threads, live: [{}, { labels: [] }] });
   assert.deepEqual(stale.outcome, { resolved: 0, stale: true });

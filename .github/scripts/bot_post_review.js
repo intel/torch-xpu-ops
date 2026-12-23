@@ -97,10 +97,28 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }) {
           reviewId: Number(review.databaseId),
         });
       }
-      if (!conn.pageInfo.hasNextPage) return threads;
+      if (!conn.pageInfo.hasNextPage) break;
       if (!conn.pageInfo.endCursor || cursor === conn.pageInfo.endCursor) return null;
       cursor = conn.pageInfo.endCursor;
     }
+    // Reply edits do not change the root comment or the thread's comment count.
+    const discussed = new Map(threads.filter(t => !t.isResolved && t.commentCount > 1)
+      .map(t => [t.rootCommentId, t]));
+    if (discussed.size) {
+      const comments = await github.paginate(github.rest.pulls.listReviewComments, {
+        owner, repo, pull_number, per_page: 100, sort: 'created', direction: 'asc',
+      });
+      for (const c of comments) {
+        const thread = discussed.get(c.in_reply_to_id);
+        if (thread) (thread.replies ??= []).push({
+          id: c.id, author: c.user?.login, body: c.body, updatedAt: c.updated_at,
+        });
+      }
+      for (const t of discussed.values()) {
+        if (t.replies?.length !== t.commentCount - 1) return null;
+      }
+    }
+    return threads;
   } catch (error) {
     core.warning(`Could not read review threads (${error.message})`);
     return null;
@@ -222,16 +240,15 @@ async function postReview(github, core, {
     return { status };
   };
 
+  const jobLink = jobUrl ? ` ([review job](${jobUrl}))` : '';
   if (!VERDICTS.has(verdict) || !summary || !sha) {
-    const link = jobUrl ? ` ([review job](${jobUrl}))` : '';
     return issueComment(
-      `${header}**Bot review: did not finish.** No valid structured verdict was produced, so it does not count as a review. Comment \`@torchxpubot review\` to re-run it.${link}`, 'incomplete'
+      `${header}**Bot review: did not finish.** No valid structured verdict was produced, so it does not count as a review. Comment \`@torchxpubot review\` to re-run it.${jobLink}`, 'incomplete'
     );
   }
   if (!isCurrentPR(pr, sha)) {
-    const link = jobUrl ? ` ([review job](${jobUrl}))` : '';
     return issueComment(
-      `${header}**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.${link}`,
+      `${header}**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.${jobLink}`,
       'stale'
     );
   }
@@ -256,9 +273,10 @@ async function postReview(github, core, {
   });
   const settled = t => ['fixed', 'accepted_explanation', 'downgraded'].includes(decisions.get(t.id)?.resolution) &&
     !findings.some(f => f.previous_thread_id === t.id && f.severity === 'blocking');
-  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}`, 'incomplete');
+  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}${jobLink}`, 'incomplete');
   if (!before) return incomplete('Could not read review threads. Please retry.');
-  if (expectedDigest !== undefined && (threadDigest([...open.values()]) !== expectedDigest ||
+  const beforeDigest = threadDigest([...open.values()]);
+  if (expectedDigest !== undefined && (beforeDigest !== expectedDigest ||
       [...decisions.keys()].some(id => !open.has(id)))) {
     return incomplete('Review threads changed during the run. Please retry against the latest discussion.');
   }
@@ -270,27 +288,8 @@ async function postReview(github, core, {
 
   // An objection from anyone other than the PR author needs human resolution.
   const candidates = [...open.values()].filter(t => decisions.has(t.id));
-  const replies = new Map();
-  if (candidates.some(t => t.commentCount > 1)) {
-    try {
-      const discussion = await github.paginate(pulls.listReviewComments, {
-        ...target, per_page: 100, sort: 'created', direction: 'asc',
-      });
-      for (const c of discussion) {
-        if (!c.in_reply_to_id) continue;
-        if (!replies.has(c.in_reply_to_id)) replies.set(c.in_reply_to_id, []);
-        replies.get(c.in_reply_to_id).push(c);
-      }
-    } catch (error) {
-      core.warning(`Could not verify replies: ${error.message}`);
-      if (clean) return incomplete('Could not verify thread replies. Please retry.');
-    }
-  }
-  const canResolve = t => {
-    const comments = replies.get(t.rootCommentId) || [];
-    return settled(t) && comments.length === t.commentCount - 1 &&
-      comments.every(c => c.user?.login === BOT_LOGIN || (author && c.user?.login === author));
-  };
+  const canResolve = t => settled(t) && (t.replies || []).every(c =>
+    c.author === BOT_LOGIN || (author && c.author === author));
   if (clean) {
     const manual = candidates.filter(t => !canResolve(t));
     if (manual.length) return incomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
@@ -366,58 +365,64 @@ async function postReview(github, core, {
     });
     return { status: 'retracted' };
   }
-  if (!await current()) return stale();
   const outcome = posted ? { status: 'published', reviewId: posted.id, event: request.event } : { status: 'comment' };
 
-  async function markIncomplete(reason = 'Could not verify review cleanup.') {
+  async function markIncomplete(reason) {
     if (clean) {
-      const body = `${header}**Bot review: incomplete.** ${reason} Please retry.`;
+      const body = `${header}**Bot review: incomplete.** ${reason} Please retry.${jobLink}`;
       if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
       else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
     }
     return { status: 'incomplete' };
   }
 
-  // Never act on a discussion that changed during publication.
-  const live = await fetchBotThreads(github, core, target);
-  if (!live) return markIncomplete('Could not read review threads.');
-  const pending = [];
-  for (const t of candidates) {
-    const now = live.find(other => other.id === t.id);
-    const comments = replies.get(t.rootCommentId) || [];
-    if (!now || now.isResolved || now.rootCommentId !== t.rootCommentId || now.commentCount !== t.commentCount ||
-        comments.length !== t.commentCount - 1) continue;
-    const { resolution, reason } = decisions.get(t.id);
-    const body = neutralize(reason, MAX_MESSAGE);
-    if (body && resolution !== 'unverified' && author && comments.at(-1)?.user?.login === author) {
-      if (!await current()) return stale();
-      try {
-        await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
-      } catch (error) {
-        core.warning(`Could not reply to ${t.id}: ${error.message}`);
-        if (!await current()) return stale();
-        if (!clean) continue;
-        return markIncomplete(`Could not reply to ${link(t)}.`);
-      }
-    }
-    if (canResolve(t)) pending.push(t);
-  }
   let remaining;
+  let stage = 'PR status';
   try {
+    if (!await current()) return stale();
+    // Never act on a discussion that changed during publication.
+    const live = await fetchBotThreads(github, core, target);
+    if (!live) return markIncomplete('Could not read review threads.');
+    // Exclude new inline threads created by this publication.
+    const existing = live.filter(t => !t.isResolved && t.reviewId !== posted?.id);
+    if (threadDigest(existing) !== beforeDigest) {
+      return markIncomplete('Review threads changed during publication.');
+    }
+    const pending = [];
+    for (const t of candidates) {
+      const { resolution, reason } = decisions.get(t.id);
+      const body = neutralize(reason, MAX_MESSAGE);
+      if (body && resolution !== 'unverified' && author && t.replies?.at(-1)?.author === author) {
+        if (!await current()) return stale();
+        try {
+          await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+        } catch (error) {
+          core.warning(`Could not reply to ${t.id}: ${error.message}`);
+          if (!await current()) return stale();
+          if (!clean) continue;
+          return markIncomplete(`Could not reply to ${link(t)}.`);
+        }
+      }
+      if (canResolve(t)) pending.push(t);
+    }
+    stage = 'thread resolution';
     const verified = pending.length ? await resolveThreads(github, core, target, pending, current) : { threads: live };
+    stage = 'PR status';
     if (verified.stale || !await current()) return stale();
     remaining = verified.threads.filter(t => !t.isResolved);
     if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return markIncomplete('A review thread disappeared.');
     if (clean) {
       if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
+      stage = 'withdrawal of earlier bot change requests';
       const result = await withdrawBotChangeRequests(github, core, {
         ...target, sha, olderThan: posted?.id,
         reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
       });
+      stage = 'PR status';
       if (result.stale || !await current()) return stale();
     }
   } catch (error) {
-    await markIncomplete().catch(e => core.warning(`Could not update incomplete review: ${e.message}`));
+    await markIncomplete(`Could not verify ${stage}.`).catch(e => core.warning(`Could not update incomplete review: ${e.message}`));
     throw error;
   }
   if (posted) {
