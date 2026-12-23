@@ -194,14 +194,44 @@ as successful and flags the dispute for human reviewers to judge. Unlike
 
 ## Issue triage and fix
 
-`triage` and `fix` share the `issue-handler` skill's text-only classification
-step. `triage` stops after reporting the classification and applying labels.
-`fix` investigates each actionable failure on the selected XPU runner.
+### Issue routing
+
+The bot listens for comments in `intel/torch-xpu-ops`. Both repositories
+use the same fix pipeline, but the trigger goes on a different issue.
 
 ```mermaid
 flowchart TD
-    T[Classify issue and check for a reproducer] -->|triage| Labels[Report and label]
-    T -->|fix| R{Reproduced on nightly?}
+    Source{Issue repository?} -->|torch-xpu-ops| Local[Comment on the issue]
+    Source -->|pytorch/pytorch| Upstream{In the CI DISABLED queue?}
+    Upstream -->|Yes| Queue["Automatic trigger from CI report #5490"]
+    Upstream -->|No| Manual[Manual trigger]
+    Queue --> Tracker["Tracking issue #5272"]
+    Manual --> Tracker
+    Local -->|triage| Labels[Classify and label only]
+    Local -->|fix| Fix[Fix pipeline]
+    Tracker -->|fix| Fix
+```
+
+**torch-xpu-ops:** Comment `@torchxpubot triage` to classify the issue without
+running the reproducer, or `@torchxpubot fix` to investigate it on an XPU.
+
+**PyTorch:** For a manual run, comment on [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
+Only the upstream issues listed in that comment enter the batch. For example:
+
+```text
+@torchxpubot fix
+`pytorch/pytorch#197334`
+```
+
+### Fix pipeline
+
+`fix` starts with the same text-only classification as `triage`. For each
+actionable failure, `issue-handler` reproduces it on the selected runner
+and determines where the fix belongs, regardless of where it was reported.
+
+```mermaid
+flowchart TD
+    T[Triage] --> R{Reproduced on nightly?}
     R -->|No| Report[Report outcome on the issue]
     R -->|Yes| Cause[Identify root cause and target repository]
     Cause --> Patch[Implement candidate fix]
@@ -213,16 +243,18 @@ flowchart TD
     Export --> Report
 ```
 
-- **Routing.** The bot listens in torch-xpu-ops. Manual and CI DISABLED
-  triggers for upstream PyTorch issues use [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
-  Only the triggering comment defines the batch, so old batches do not rerun.
-- **Isolation.** The bot prepares the nightly environment once per batch,
-  processes failures sequentially, and uses separate local branches for
-  independent fixes. One failure needing human help does not stop the batch.
-- **Delivery.** `bot.yml` publishes workflow artifacts, not remote branches
-  or PRs. Results identify the target repository and base commit. Unverified
-  patches stay under `unverified/`. A human checks the root cause, diff, and
-  verification evidence before submitting a PR.
+### Batch handling
+
+The bot prepares the nightly environment once per batch, processes failures
+sequentially, and uses separate local branches for independent fixes. If one
+failure needs human help, the bot records the outcome and continues.
+
+### Results and artifacts
+
+`bot.yml` publishes workflow artifacts, not remote branches or PRs. Results
+identify the target repository and base commit. Unverified patches stay under
+`unverified/`. A human checks the root cause, diff, and verification evidence
+before submitting a PR.
 
 ### Fix options
 
