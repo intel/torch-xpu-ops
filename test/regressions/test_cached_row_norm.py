@@ -29,15 +29,11 @@ class TestCachedRowNorm(unittest.TestCase):
     def check_layer(self, x, eps=1e-5):
         width = x.size(-1)
         w, b = torch.randn(2, width, dtype=x.dtype)
-        actual = torch.ops.aten.native_layer_norm(
-            x, [width], w.xpu(), b.xpu(), eps
-        )
+        actual = torch.ops.aten.native_layer_norm(x, [width], w.xpu(), b.xpu(), eps)
         y, mean, rstd = torch.ops.aten.native_layer_norm(
             x.cpu().double(), [width], w.double(), b.double(), eps
         )
-        self.check_outputs(
-            actual, (y.to(x.dtype), mean.float(), rstd.float()), x.dtype
-        )
+        self.check_outputs(actual, (y.to(x.dtype), mean.float(), rstd.float()), x.dtype)
 
     def test_layer_norm_strides(self):
         for dtype in (torch.float16, torch.bfloat16):

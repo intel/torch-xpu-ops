@@ -131,9 +131,9 @@ struct CachedRowNormFunctor {
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          out.val[i] = float(gamma.val[i]) *
-                  (inv * (float(data[k].val[i]) - mu))
-              + float(beta.val[i]);
+          out.val[i] =
+              float(gamma.val[i]) * (inv * (float(data[k].val[i]) - mu)) +
+              float(beta.val[i]);
         }
         y[row * cols + j] = out;
       }

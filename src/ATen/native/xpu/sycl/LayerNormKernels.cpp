@@ -991,9 +991,8 @@ bool try_cached_layer_norm(
       at::xpu::getDeviceMaxSubGroupSize() != 32) {
     return false;
   }
-  const bool transposed = input.dim() == 3 && N <= 32 &&
-      input.stride(1) == 1 && input.stride(2) == input.size(1) &&
-      input.stride(0) == input.size(1) * N;
+  const bool transposed = input.dim() == 3 && N <= 32 && input.stride(1) == 1 &&
+      input.stride(2) == input.size(1) && input.stride(0) == input.size(1) * N;
   if (!transposed && !has_regular_rows(input, M)) {
     return false;
   }

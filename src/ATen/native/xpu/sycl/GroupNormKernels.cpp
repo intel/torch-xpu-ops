@@ -1054,11 +1054,10 @@ void group_norm_kernel_impl(
   // dimensions let each lane find its affine channel by mask and shift.
   if constexpr (std::is_same_v<T, at::Half>) {
     if (!channels_last && simd == 32 && DS > 0 && DS <= 512 && DS % 8 == 0 &&
-        G > 0 && G <= 65536 && (G & (G - 1)) == 0 &&
-        (HxW & (HxW - 1)) == 0 && gamma.defined() && beta.defined() &&
-        gamma.scalar_type() == kHalf && beta.scalar_type() == kHalf &&
-        gamma.is_contiguous() && beta.is_contiguous() &&
-        row_norm::aligned(X) && row_norm::aligned(Y) &&
+        G > 0 && G <= 65536 && (G & (G - 1)) == 0 && (HxW & (HxW - 1)) == 0 &&
+        gamma.defined() && beta.defined() && gamma.scalar_type() == kHalf &&
+        beta.scalar_type() == kHalf && gamma.is_contiguous() &&
+        beta.is_contiguous() && row_norm::aligned(X) && row_norm::aligned(Y) &&
         row_norm::aligned(gamma) && row_norm::aligned(beta)) {
       int shift = 0;
       for (auto size = HxW; size > 1; size >>= 1) {
