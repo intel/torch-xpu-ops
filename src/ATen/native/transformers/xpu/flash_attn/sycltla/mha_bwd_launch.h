@@ -16,6 +16,8 @@
 
 #include <sycltla/mha_bwd.h>
 #include <sycltla/mha_common.h>
+#include <array>
+#include <atomic>
 #include <numbers>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -1011,6 +1013,45 @@ class MhaBackwardName;
 template <class...>
 class MhaConvertDqName;
 
+template <class Trait>
+inline int get_bwd_max_active_wgs() {
+  constexpr size_t kMaxCachedDevices = 64;
+  static std::array<std::atomic<int>, kMaxCachedDevices> cache{};
+
+  const auto dev_idx = c10::xpu::current_device();
+  if (dev_idx >= 0 && static_cast<size_t>(dev_idx) < kMaxCachedDevices) {
+    const int cached = cache[dev_idx].load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
+  }
+
+  // Query the compiled kernel's max work-group size on this device so the
+  // estimate accounts for the actual GRF mode chosen by IGC across Xe
+  // architectures (e.g., 128-GRF vs 256-GRF / variable GRF), and bound by SLM
+  // capacity when used.
+  const size_t max_wg_size =
+      at::xpu::getKernelMaxWorkGroupSize<MhaBackwardName<Trait>>(dev_idx);
+  const size_t wg_size =
+      static_cast<size_t>(Trait::kNSGs) * Trait::SubgroupSize;
+  size_t wgs_per_xecore = std::max<size_t>(1, max_wg_size / wg_size);
+  if constexpr (Trait::smem_size > 0) {
+    wgs_per_xecore = std::min<size_t>(
+        wgs_per_xecore,
+        std::max<size_t>(
+            1, at::xpu::getDeviceLocalMemSize(dev_idx) / Trait::smem_size));
+  }
+  const int max_wgs = std::max<int>(
+      1,
+      static_cast<int>(
+          at::xpu::getDeviceXeCoreCount(dev_idx) * wgs_per_xecore));
+
+  if (dev_idx >= 0 && static_cast<size_t>(dev_idx) < kMaxCachedDevices) {
+    cache[dev_idx].store(max_wgs, std::memory_order_relaxed);
+  }
+  return max_wgs;
+}
+
 template <
     typename T,
     int kBlockM,
@@ -1045,12 +1086,10 @@ void run_mha_bwd_specialized(
   const int tail_n = SEQ_LEN_KV % kBlockN;
   const int M_BLOCK = ceil_div(SEQ_LEN_Q, kBlockM);
   const int tail_m = SEQ_LEN_Q % kBlockM;
-  // Cap concurrent work-groups to the device's hardware residency
-  // (gpu_eu_count * gpu_hw_threads_per_eu / kNSGs) so the per-WG P/dP scratch
-  // buffer stays small enough to remain resident in L2 cache regardless of
-  // batch size or sequence length.
-  const int max_wgs =
-      std::max<int>(1, static_cast<int>(at::xpu::getDeviceHWThreads()) / kNSGs);
+  // Cap concurrent work-groups to one resident wave based on the compiled
+  // kernel's actual occupancy so the per-WG P/dP scratch buffer stays bounded
+  // independently of batch size and sequence length.
+  const int max_wgs = get_bwd_max_active_wgs<Trait>();
   const int64_t total_n_tiles =
       static_cast<int64_t>(N_BLOCK) * NUM_HEAD_Q * BATCH;
   const int num_wgs =

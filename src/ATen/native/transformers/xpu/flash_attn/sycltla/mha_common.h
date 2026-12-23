@@ -149,8 +149,8 @@ struct FLASH_FWD_params : public QKV_params {
   at::PhiloxXpuState philox_args;
 
   // Pointer to the RNG seed and offset.
-  void* rng_seed;
-  void* rng_offset;
+  void* rng_seed = nullptr;
+  void* rng_offset = nullptr;
 
   // Varlen: cumulative sequence lengths [batch + 1] and total packed Q rows.
   int* cu_seqlens_q = nullptr;
