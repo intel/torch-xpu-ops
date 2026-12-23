@@ -286,6 +286,24 @@ class TestLayerNormWideRows(TestCase):
         self.assertEqual(actual.cpu().float(), expected, atol=5e-2, rtol=1e-2)
 
 
+class TestLayerNormConstantInput(TestCase):
+    # https://github.com/intel/torch-xpu-ops/issues/6738: merging two partial
+    # Welford results with unequal counts drifted the mean by an ulp. M=4
+    # takes the vectorized kernel, M=4096 with narrow rows the multi-row one.
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("M,max_n", [(4, 4096), (4096, 128)])
+    def test_layer_norm_constant_input_exact(self, device, dtype, M, max_n):
+        bad = []
+        for n in range(4, max_n + 1, 4):
+            x = torch.ones(M, n, device=device, dtype=dtype)
+            out, mean, rstd = torch.ops.aten.native_layer_norm(
+                x, (n,), None, None, 1e-5
+            )
+            if (mean != 1).any().item() or (out != 0).any().item():
+                bad.append(n)
+        self.assertEqual(bad, [])
+
+
 class TestLayerNormGammaBetaBackward(TestCase):
     # N == 1 used to divide by zero in the host-side tile selection; the
     # small-M shapes take the two-stage gamma/beta column reduction.
@@ -525,6 +543,9 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestLayerNormWideRows, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormConstantInput, globals(), only_for="xpu", allow_xpu=True
 )
 
 
