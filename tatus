@@ -1,0 +1,89 @@
+[1mdiff --git a/.github/actions/linux-testenv/action.yml b/.github/actions/linux-testenv/action.yml[m
+[1mindex aade8cdf..166cb92e 100644[m
+[1m--- a/.github/actions/linux-testenv/action.yml[m
+[1m+++ b/.github/actions/linux-testenv/action.yml[m
+[36m@@ -76,7 +76,8 @@[m [mruns:[m
+       run: |[m
+         # install pytorch[m
+         if [ $(echo "${{ inputs.pytorch }}" |grep -w "release_wheel" -c) -ne 0 ];then[m
+[31m-          uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/xpu[m
+[32m+[m[32m          uv pip install torch==2.16.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu --index-url https://download.pytorch.org/whl/xpu[m
+[32m+[m[32m          uv pip install --no-deps triton-xpu==3.9.1 --index-url https://download.pytorch.org/whl/xpu[m
+         elif [ $(echo "${{ inputs.pytorch }}" |grep -w "test_wheel" -c) -ne 0 ];then[m
+           uv pip install torch torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/test/xpu[m
+         elif [ $(echo "${{ inputs.pytorch }}" |grep -w "nightly_wheel" -c) -ne 0 ];then[m
+[36m@@ -241,6 +242,33 @@[m [mruns:[m
+         if [[ "${{ inputs.suite }}" =~ huggingface|timm_models|torchbench|pt2e ]];then[m
+           uv pip install "numpy<2" pandas scipy scikit-learn opencv-python numba ml_dtypes[m
+         fi[m
+[32m+[m[32m    - name: Install oneAPI Compiler 2026.2.2 wheels[m
+[32m+[m[32m      shell: ci-as-user bash -xe {0}[m
+[32m+[m[32m      run: |[m
+[32m+[m[32m        AF_BASE="/home/jenkins/compiler_2026.2.2"[m
+[32m+[m[32m        if [ -d "${AF_BASE}" ]; then[m
+[32m+[m[32m          ls -la "${AF_BASE}"[m
+[32m+[m[32m          uv pip install --no-deps --force-reinstall --no-index "${AF_BASE}"/*.whl[m
+[32m+[m[32m        else[m
+[32m+[m[32m          echo "::error::Directory ${AF_BASE} not found inside container! Check volumes mount."[m
+[32m+[m[32m          exit 1[m
+[32m+[m[32m        fi[m
+[32m+[m[32m        uv pip list | grep -E 'intel|dpcpp|torch|triton'[m
+[32m+[m[32m        python - <<'PY'[m
+[32m+[m[32m        import importlib.metadata as md, torch[m
+[32m+[m[32m        pkgs = ['torch', 'triton-xpu', 'intel-cmplr-lib-ur', 'intel-cmplr-lib-rt', 'intel-cmplr-lic-rt', 'intel-sycl-rt', 'dpcpp-cpp-rt', 'intel-opencl-rt', 'intel-openmp'][m
+[32m+[m[32m        for p in pkgs:[m
+[32m+[m[32m            try: print(f'{p:22s}: {md.version(p)}')[m
+[32m+[m[32m            except Exception: print(f'{p:22s}: NOT INSTALLED')[m
+[32m+[m[32m        assert md.version('intel-cmplr-lib-ur').startswith('2026.2.2'), f"Expected 2026.2.2, got {md.version('intel-cmplr-lib-ur')}"[m
+[32m+[m[32m        print('xpu available:', torch.xpu.is_available(), '| device:', torch.xpu.get_device_name(0) if torch.xpu.is_available() else 'N/A')[m
+[32m+[m[32m        assert torch.xpu.is_available(), 'XPU is not available!'[m
+[32m+[m[32m        a = torch.randn(1000)[m
+[32m+[m[32m        ref = torch.sort(a)[0][m
+[32m+[m[32m        bad = sum(not torch.equal(torch.sort(a.to('xpu'))[0].cpu(), ref) for _ in range(50))[m
+[32m+[m[32m        assert bad == 0, f'URT-1440 reproducer FAILED: {bad}/50 stale D2H copies!'[m
+[32m+[m[32m        print('URT-1440 smoke check: PASS (0/50 mismatches)')[m
+[32m+[m[32m        PY[m
+     - name: Detect devices[m
+       shell: bash -euo pipefail {0}[m
+       run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-v -rfEsxw --only-rerun crashed.*while.*running --reruns 2'[m
+[1mdiff --git a/.github/ci-config/defaults.yaml b/.github/ci-config/defaults.yaml[m
+[1mindex cac1f755..07715771 100644[m
+[1m--- a/.github/ci-config/defaults.yaml[m
+[1m+++ b/.github/ci-config/defaults.yaml[m
+[36m@@ -5,9 +5,9 @@[m [mcommon:[m
+ [m
+ runner:[m
+   # Linux runner labels per job type[m
+[31m-  runner_ut: bmg[m
+[31m-  runner_accuracy: bmg-b60[m
+[31m-  runner_performance: bmg-b70[m
+[32m+[m[32m  runner_ut: pvc[m
+[32m+[m[32m  runner_accuracy: pvc[m
+[32m+[m[32m  runner_performance: pvc-1550[m
+ [m
+ image:[m
+   # Linux test container image: BMG (CI default) uses OMIX, on-demand PVC runners use LTS2[m
+[1mdiff --git a/.github/workflows/_linux_e2e.yml b/.github/workflows/_linux_e2e.yml[m
+[1mindex 1da8567a..109e2e03 100644[m
+[1m--- a/.github/workflows/_linux_e2e.yml[m
+[1m+++ b/.github/workflows/_linux_e2e.yml[m
+[36m@@ -83,6 +83,7 @@[m [mjobs:[m
+         - /opt/xpu-test/_dataset:/opt/_dataset/:rw[m
+         - /etc/hostname:/host/etc/hostname:ro[m
+         - /etc/os-release:/host/etc/os-release:ro[m
+[32m+[m[32m        - /home/jenkins/compiler_2026.2.2:/home/jenkins/compiler_2026.2.2:ro[m
+       options: ${{ inputs.container_options }}[m
+       env:[m
+         MODEL_ONLY_NAME: ${{ inputs.model }}[m
+[1mdiff --git a/.github/workflows/_linux_ut.yml b/.github/workflows/_linux_ut.yml[m
+[1mindex 0b5f61ee..f6c0fc77 100644[m
+[1m--- a/.github/workflows/_linux_ut.yml[m
+[1m+++ b/.github/workflows/_linux_ut.yml[m
+[36m@@ -64,6 +64,7 @@[m [mjobs:[m
+       volumes:[m
+         - ${{ github.workspace }}:${{ github.workspace }}[m
+         - /opt/xpu-test/_cache:/github/home/.cache/:rw[m
+[32m+[m[32m        - /home/jenkins/compiler_2026.2.2:/home/jenkins/compiler_2026.2.2/:rw[m
+       options: ${{ inputs.container_options }}[m
+     steps:[m
+       - name: Checkout torch-xpu-ops[m
