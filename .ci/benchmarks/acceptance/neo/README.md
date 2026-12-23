@@ -44,26 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---:|---:|---:|
 | `neo-umd` | 16 | 851 | 10.2 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `neo-umd` | `pytorch` | `test/test_xpu.py` | full file | 174 |
-| `neo-umd` | `pytorch` | `test/test_xpu_expandable_segments.py` | full file | 100 |
-| `neo-umd` | `pytorch` | `test/test_multiprocessing.py` | `-k "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or ..."` | 7 |
-| `neo-umd` | `pytorch` | `test/inductor/test_memory_planning.py` | full file | 23 |
-| `neo-umd` | `pytorch` | `test/inductor/test_move_constructors_to_gpu.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/xpu/test_tensor_creation_ops_xpu.py` | classes: `TestTensorCreationXPU`, `TestLikeTensorCreationXPU`, `TestAsArrayXPU` | 429 |
-| `neo-umd` | `xpu_ops` | `test/xpu/test_utils_xpu.py` | classes: `TestDeviceUtilsXPU`, `TestDeviceLazyInitXPU`, `TestCheckpointDeviceTypeXPU` | 10 |
-| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full file | 25 |
-| `neo-umd` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full file | 3 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_copy.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_copy_downcast_fp8.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_transpose_alignment.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 10 |
-| `neo-umd` | `xpu_ops` | `test/regressions/test_sleep.py` | full file | 10 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -73,15 +54,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 5 models | 5 models | 20 |
 | `huggingface` | 7 models | 4 models | 22 |
 | **Total** | **26 models** | **21 models** | **94** |
-
-### `torchbench` (14 inference, 12 training)
-
-`Background_Matting` (inf+trn), `basic_gnn_edgecnn` (inf+trn), `BERT_pytorch` (inf+trn), `dlrm` (inf+trn), `drq` (inf+trn), `llama` (inf-only), `microbench_unbacked_tolist_sum` (inf+trn), `moondream` (inf-only), `nanogpt` (inf+trn), `pytorch_unet` (inf+trn), `resnet50` (inf+trn), `soft_actor_critic` (inf+trn), `Super_SloMo` (inf+trn), `yolov3` (inf+trn)
-
-### `timm_models` (5 inference, 5 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `dm_nfnet_f0` (inf+trn), `mobilevit_s` (inf+trn), `swin_base_patch4_window7_224` (inf+trn)
-
-### `huggingface` (7 inference, 4 training)
-
-`AllenaiLongformerBase` (inf+trn), `BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `openai/whisper-tiny` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn)
