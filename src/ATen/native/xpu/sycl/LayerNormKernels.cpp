@@ -1497,6 +1497,8 @@ void launch_gamma_beta_reduce_kernel(
 
 // TODO: Determine the optimal maximum N for fused layer norm backward kernel.
 constexpr int kLayerNormBwdFusedMaxN = 1024;
+// Rows per inner dgamma / dbeta partial for bounding accumulation chains.
+constexpr int kLayerNormBwdFusedRowsPerFold = 16;
 
 // dX and per-work-group dgamma / dbeta partials from a single read of x and dY.
 // Each lane holds one vector of a row in registers; a row spans kLanesInSg
@@ -1559,6 +1561,20 @@ void layer_norm_bwd_fused_kernel(
 
   accscalar_t dg_sum[kVec] = {};
   accscalar_t db_sum[kVec] = {};
+  accscalar_t dg_part[kVec] = {};
+  accscalar_t db_part[kVec] = {};
+  int rows_in_part = 0;
+  auto fold_partials = [&]() {
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+      dg_sum[v] += dg_part[v];
+      dg_part[v] = accscalar_t(0);
+      if constexpr (!rms_norm) {
+        db_sum[v] += db_part[v];
+        db_part[v] = accscalar_t(0);
+      }
+    }
+  };
   struct RowData {
     vec_t x;
     vec_t dy;
@@ -1608,11 +1624,15 @@ void layer_norm_bwd_fused_kernel(
       x_hat[v] = (static_cast<accscalar_t>(cur.x[v]) - mean_val) * rstd_val;
       g_dy[v] = dy * gamma_val[v];
       sum2 += g_dy[v] * x_hat[v];
-      dg_sum[v] += dy * x_hat[v];
+      dg_part[v] += dy * x_hat[v];
       if constexpr (!rms_norm) {
         sum1 += g_dy[v];
-        db_sum[v] += dy;
+        db_part[v] += dy;
       }
+    }
+    if (++rows_in_part == kLayerNormBwdFusedRowsPerFold) {
+      fold_partials();
+      rows_in_part = 0;
     }
 #pragma unroll
     for (int mask = 1; mask < kLanesInSg; mask <<= 1) {
@@ -1653,6 +1673,7 @@ void layer_norm_bwd_fused_kernel(
       reinterpret_cast<vec_t*>(dX)[offset] = dx_vec;
     }
   }
+  fold_partials();
 
   // Rows are summed through SLM: cross-lane shuffles of kVec values lower to
   // slow indirect register moves.
