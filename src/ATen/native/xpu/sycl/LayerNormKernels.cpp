@@ -21,12 +21,15 @@
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/Norm.h>
 #include <comm/SYCLContext.h>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <ATen/native/xpu/sycl/LayerNormKernels.h>
 
 namespace at {
 namespace native {
 namespace xpu {
+
+namespace intelex = sycl::ext::intel::experimental;
 
 template <typename scalar_t, typename mean_t, typename weight_t, bool rms_norm>
 class LayerNormBackward
@@ -1514,6 +1517,7 @@ template <
     bool rms_norm>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((intelex::grf_size<256>))
 void layer_norm_bwd_fused_kernel(
     const scalar_t* X,
     const scalar_t* dY,
@@ -1759,62 +1763,6 @@ void layer_norm_bwd_fused_kernel(
   }
 }
 
-// Work-groups of kernel `kptr` that fit on the current device at once. The
-// runtime accounts for the GRF mode IGC picked, which the host cannot predict.
-// Cached per device: wg_size and slm_bytes are fixed per kernel and device.
-template <auto* kptr>
-int64_t get_max_resident_work_groups(int wg_size, size_t slm_bytes) {
-  static std::vector<std::atomic<int64_t>> cache(c10::xpu::device_count());
-  auto& cached = cache[c10::xpu::current_device()];
-  int64_t n = cached.load(std::memory_order_relaxed);
-  if (n == 0) {
-    auto bundle =
-        syclexp::get_kernel_bundle<kptr, sycl::bundle_state::executable>(
-            c10::xpu::get_device_context());
-    sycl::kernel k = bundle.template ext_oneapi_get_kernel<kptr>();
-    n = std::max<int64_t>(
-        k.ext_oneapi_get_info<
-            syclexp::info::kernel_queue_specific::max_num_work_groups>(
-            getCurrentXPUStream().queue(), sycl::range<1>(wg_size), slm_bytes),
-        1);
-    cached.store(n, std::memory_order_relaxed);
-  }
-  return n;
-}
-
-template <
-    typename scalar_t,
-    typename mean_t,
-    typename weight_t,
-    typename accscalar_t,
-    bool rms_norm>
-int64_t layer_norm_bwd_fused_max_resident_work_groups(
-    int lanes_in_sg,
-    int wg_size,
-    size_t slm_bytes) {
-#define FUSED_MAX_RESIDENT_WG(LANES)                                 \
-  case LANES:                                                        \
-    return get_max_resident_work_groups<layer_norm_bwd_fused_kernel< \
-        scalar_t,                                                    \
-        mean_t,                                                      \
-        weight_t,                                                    \
-        accscalar_t,                                                 \
-        LANES,                                                       \
-        rms_norm>>(wg_size, slm_bytes);
-
-  switch (lanes_in_sg) {
-    FUSED_MAX_RESIDENT_WG(1)
-    FUSED_MAX_RESIDENT_WG(2)
-    FUSED_MAX_RESIDENT_WG(4)
-    FUSED_MAX_RESIDENT_WG(8)
-    FUSED_MAX_RESIDENT_WG(16)
-    FUSED_MAX_RESIDENT_WG(32)
-    default:
-      TORCH_INTERNAL_ASSERT(false, "unexpected lanes_in_sg ", lanes_in_sg);
-  }
-#undef FUSED_MAX_RESIDENT_WG
-}
-
 template <typename scalar_t, typename mean_t, typename weight_t, bool rms_norm>
 void launch_layer_norm_bwd_fused_kernel(
     const scalar_t* X_data,
@@ -1833,12 +1781,15 @@ void launch_layer_norm_bwd_fused_kernel(
   const int64_t rows_per_wg = wg_size / lanes_per_row;
   const size_t slm_bytes =
       (rms_norm ? 1 : 2) * wg_size * vec_size<scalar_t> * sizeof(accscalar_t);
-  const int64_t max_num_wg = layer_norm_bwd_fused_max_resident_work_groups<
-      scalar_t,
-      mean_t,
-      weight_t,
-      accscalar_t,
-      rms_norm>(std::min(lanes_per_row, SIMD), wg_size, slm_bytes);
+  // The device reports HW threads per EU in 128-GRF mode; the kernel is pinned
+  // to 256-GRF mode, which halves them.
+  const int64_t sg_per_wg = wg_size / SIMD;
+  const int64_t max_num_wg = std::max<int64_t>(
+      std::min<int64_t>(
+          at::xpu::getDeviceHWThreads() / 2 / sg_per_wg,
+          at::xpu::getDeviceXeCoreCount() *
+              (at::xpu::getDeviceLocalMemSize() / slm_bytes)),
+      1);
   const int64_t num_wg =
       std::min((M + rows_per_wg - 1) / rows_per_wg, max_num_wg);
 
