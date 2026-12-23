@@ -1535,12 +1535,8 @@ def _test_batchnorm_nchw_backward_channel_tiles(self, device):
             weight_base = torch.randn(
                 stats_size, dtype=param_dtype, generator=generator
             )
-            mean_base = torch.randn(
-                stats_size, dtype=param_dtype, generator=generator
-            )
-            invstd_base = torch.rand(
-                stats_size, dtype=param_dtype, generator=generator
-            )
+            mean_base = torch.randn(stats_size, dtype=param_dtype, generator=generator)
+            invstd_base = torch.rand(stats_size, dtype=param_dtype, generator=generator)
             weight = weight_base[::2] if strided_stats else weight_base
             mean = mean_base[::2] if strided_stats else mean_base
             invstd = (invstd_base[::2] if strided_stats else invstd_base) + 0.5
@@ -1666,9 +1662,11 @@ def _test_batchnorm_nchw_backward_channel_tiles_variants(self, device):
             actual = torch.ops.aten.native_batch_norm_backward(
                 grad_xpu,
                 x_xpu,
-                weight.to(device)
-                if has_weight is True
-                else (torch.empty(0, device=device) if has_weight else None),
+                (
+                    weight.to(device)
+                    if has_weight is True
+                    else (torch.empty(0, device=device) if has_weight else None)
+                ),
                 running_mean.to(device),
                 running_var.to(device),
                 mean.to(device),
