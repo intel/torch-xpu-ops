@@ -60,8 +60,6 @@ _flash_attention_forward(
       "num_splits > 1 requires FA3. Register FA3 with `register_flash_attention_fa3()` to set num_splits.");
 
   const auto softmax_scale = sdp::calculate_scale(query, scale).expect_float();
-  std::optional<at::Tensor> seqused_k = _seqused_k;
-  std::optional<at::Tensor> block_table = _block_table;
   std::optional<at::Tensor> alibi_slopes = _alibi_slopes;
   const float softcap = 0.0;
   const int window_left = window_size_left.value_or(-1);
@@ -79,10 +77,10 @@ _flash_attention_forward(
       philox_offset, debug_attn_mask;
   if (cumulative_sequence_length_q.has_value()) {
     TORCH_CHECK(
-        !seqused_k.has_value(),
+        !_seqused_k.has_value(),
         "_flash_attention_forward on xpu does not support seqused_k yet");
     TORCH_CHECK(
-        !block_table.has_value(),
+        !_block_table.has_value(),
         "_flash_attention_forward on xpu does not support block_table yet");
     std::tie(
         output,
