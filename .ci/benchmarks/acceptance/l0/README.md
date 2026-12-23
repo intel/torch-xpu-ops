@@ -44,25 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---:|---:|---:|
 | `l0-runtime` | 15 | 539 | 5.6 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `l0-runtime` | `pytorch` | `test/test_xpu.py` | full file | 174 |
-| `l0-runtime` | `pytorch` | `test/test_xpu_expandable_segments.py` | full file | 100 |
-| `l0-runtime` | `pytorch` | `test/test_multiprocessing.py` | `-k "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or ..."` | 7 |
-| `l0-runtime` | `pytorch` | `test/test_dlpack.py` | classes: `TestTorchDlPackDeviceXPU` | 115 |
-| `l0-runtime` | `pytorch` | `test/test_gpu_trace.py` | classes: `TestGpuTraceDeviceXPU` | 11 |
-| `l0-runtime` | `pytorch` | `test/inductor/test_user_streams.py` | classes: `TestUserStreamCompile`, `TestAOTIUserStreams` | 43 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_cudagraphs_xpu.py` | full file | 8 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_streams_xpu.py` | full file | 25 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/dynamo/test_deviceguard_xpu.py` | full file | 3 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/test_cuda_nvml_based_avail_xpu.py` | full file | 3 |
-| `l0-runtime` | `xpu_ops` | `test/xpu/test_utils_xpu.py` | classes: `TestDeviceUtilsXPU`, `TestDeviceLazyInitXPU`, `TestCheckpointDeviceTypeXPU` | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_pin_memory.py` | full file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_record_stream.py` | full file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_copy.py` | full file | 10 |
-| `l0-runtime` | `xpu_ops` | `test/regressions/test_zero_xpu.py` | full file | 10 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -72,15 +54,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 4 models | 4 models | 16 |
 | `huggingface` | 6 models | 3 models | 18 |
 | **Total** | **24 models** | **20 models** | **88** |
-
-### `torchbench` (14 inference, 13 training)
-
-`Background_Matting` (inf+trn), `BERT_pytorch` (inf+trn), `dlrm` (inf+trn), `drq` (inf+trn), `llama` (inf-only), `maml_omniglot` (inf+trn), `microbench_unbacked_tolist_sum` (inf+trn), `nanogpt` (inf+trn), `pytorch_unet` (inf+trn), `resnet50` (inf+trn), `soft_actor_critic` (inf+trn), `speech_transformer` (inf+trn), `Super_SloMo` (inf+trn), `torch_multimodal_clip` (inf+trn)
-
-### `timm_models` (4 inference, 4 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `mobilevit_s` (inf+trn), `swin_base_patch4_window7_224` (inf+trn)
-
-### `huggingface` (6 inference, 3 training)
-
-`BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `openai/whisper-tiny` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn)

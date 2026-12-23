@@ -44,20 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 |---|---:|---:|---:|
 | `onemkl-dft-lapack-spblas` | 10 | 2,204 | 17.6 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `onemkl-dft-lapack-spblas` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`; `-k "fft or linalg_lu or solve_triangular or householder or (_dot_xpu and ..."` | 138 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_spectral_ops_xpu.py` | deselects `TestFFTXPU::test_cufft_plan_cache_xpu_float64` | 311 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_sparse_csr_xpu.py` | classes: `TestSparseCSRDeviceXPU`, `TestSparseCompressedDeviceXPU`; `-k "float32 or float16 or bfloat16"` | 1,271 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 233 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/xpu/extended/test_ops_xpu.py` | `-k "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or ..."`; excludes `_compare_cpu_argsort_xpu_` | 120 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_c2c_sycl_kernel.py` | full file | 8 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_out.py` | full file | 111 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_fft_r2c_bf16.py` | full file | 1 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_linalg.py` | full file | 3 |
-| `onemkl-dft-lapack-spblas` | `xpu_ops` | `test/regressions/test_triangular_solve_sparse.py` | full file | 8 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -67,15 +54,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 3 models | 3 models | 12 |
 | `huggingface` | 6 models | 3 models | 18 |
 | **Total** | **20 models** | **15 models** | **70** |
-
-### `torchbench` (11 inference, 9 training)
-
-`Background_Matting` (inf+trn), `BERT_pytorch` (inf+trn), `demucs` (inf+trn), `dlrm` (inf+trn), `llama` (inf-only), `nanogpt` (inf+trn), `pyhpc_turbulent_kinetic_energy` (inf-only), `pytorch_unet` (inf+trn), `resnet50` (inf+trn), `speech_transformer` (inf+trn), `tts_angular` (inf+trn)
-
-### `timm_models` (3 inference, 3 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `swin_base_patch4_window7_224` (inf+trn)
-
-### `huggingface` (6 inference, 3 training)
-
-`BertForMaskedLM` (inf+trn), `GoogleFnet` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `openai/whisper-tiny` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn)
