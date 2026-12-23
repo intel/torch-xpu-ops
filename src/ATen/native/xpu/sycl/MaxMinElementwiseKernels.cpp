@@ -47,6 +47,10 @@ struct MaximumFunctor {
   }
 };
 
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, MaximumFunctor<double>>> = true;
+
 void maximum_kernel(TensorIteratorBase& iter) {
   if (iter.common_dtype() == ScalarType::Bool) {
     opmath_symmetric_gpu_kernel_with_scalars<bool>(
@@ -102,6 +106,10 @@ struct MinimumFunctor {
   }
 };
 
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, MinimumFunctor<double>>> = true;
+
 void minimum_kernel(TensorIteratorBase& iter) {
   if (iter.common_dtype() == ScalarType::Bool) {
     opmath_symmetric_gpu_kernel_with_scalars<bool>(
@@ -136,6 +144,10 @@ struct FmaxFunctor {
   }
 };
 
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, FmaxFunctor<double>>> = true;
+
 void fmax_kernel(TensorIteratorBase& iter) {
   if (isFloatingType(iter.common_dtype())) {
     AT_DISPATCH_V2(
@@ -159,6 +171,10 @@ struct FminFunctor {
     return std::fmin(a, b);
   }
 };
+
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, FminFunctor<double>>> = true;
 
 void fmin_kernel(TensorIteratorBase& iter) {
   if (isFloatingType(iter.common_dtype())) {
