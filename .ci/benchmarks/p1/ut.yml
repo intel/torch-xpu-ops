@@ -10,12 +10,13 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   op_ut:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     xpu_ops:
-      test/xpu/test_ops_xpu.py:
+      test/xpu/test_ops_xpu.py:  # ~25,701 cases
         filter: "(TestFakeTensorXPU or TestForwardADWithScalarsXPU or TestMathBitsXPU) or not (((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward or test_dtypes or test_inplace or test_memory_format) and not float64 and not complex64 and not complex128 and not __refs_) or ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_))"
         exclude:
           - "_jiterator_"
@@ -38,14 +39,14 @@ groups:
           - "TestCompositeComplianceXPU::test_forward_ad_nn_functional_grid_sample_xpu_float32"
           # https://github.com/intel/torch-xpu-ops/issues/5453 (unexpected success)
           - "TestCommonXPU::test_numpy_ref_linalg_tensorinv_xpu_float64"
-      test/xpu/test_meta_xpu.py:
+      test/xpu/test_meta_xpu.py:  # ~25,279 cases
         exclude:
           - "narrow_copy"
           - "histogramdd"
           - "_jiterator_"
           # https://github.com/intel/torch-xpu-ops/issues/2285
           - "_efficient_attention_forward"
-      test/xpu/test_decomp_xpu.py:
+      test/xpu/test_decomp_xpu.py:  # ~8,540 cases
         exclude:
           - "test_quick_core_backward_baddbmm_xpu_float64"
           - "test_quick_core_backward__unsafe_masked_index_put_accumulate_xpu_float64"
@@ -54,7 +55,7 @@ groups:
           - "test_quick_core_backward_clamp_max_xpu_float64"
           - "test_quick_core_backward_clamp_min_xpu_float64"
           - "test_quick_core_backward__unsafe_masked_index_xpu_float64"
-      test/xpu/test_sparse_xpu.py:
+      test/xpu/test_sparse_xpu.py:  # ~270 cases
         select:
           - "TestSparseAnyXPU"
           - "TestSparseMaskedReductionsXPU"
@@ -74,12 +75,12 @@ groups:
           - "test_binary_operation_mul_SparseCSC_xpu_float64"
           - "test_binary_operation_mul_SparseCSR_xpu_complex128"
           - "test_binary_operation_mul_SparseCSR_xpu_float64"
-      test/xpu/test_schema_check_xpu.py: {}
-      test/xpu/test_binary_ufuncs_xpu.py:
+      test/xpu/test_schema_check_xpu.py: {}  # ~6,057 cases
+      test/xpu/test_binary_ufuncs_xpu.py:  # ~6,055 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/xpu/test_sparse_csr_xpu.py:
+      test/xpu/test_sparse_csr_xpu.py:  # ~1,159 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/xpu/extended/test_ops_xpu.py:
+      test/xpu/extended/test_ops_xpu.py:  # ~866 cases
         filter: "not ((not float64 and not complex64 and not complex128) or (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))))"
         exclude:
           - "test_compare_cpu_log_xpu_complex64"
@@ -115,13 +116,13 @@ groups:
           # https://github.com/intel/torch-xpu-ops/issues/781
           - "test_compare_cpu_square_xpu_complex64"
           - "test_compare_cpu_square_xpu_complex128"
-      test/xpu/test_nn_xpu.py:
+      test/xpu/test_nn_xpu.py:  # ~46 cases
         select:
           - "TestConstantPadNd"
           - "TestNN"
           - "TestNNDeviceTypeXPU"
         filter: "not ((not float64 and not complex64 and not complex128 and not __refs_) or (TestNNDeviceTypeXPU and (conv or linear or bilinear or lstm or gru or rnn or attention)))"
-      test/xpu/test_transformers_xpu.py:
+      test/xpu/test_transformers_xpu.py:  # ~3 cases
         select:
           - "TestAttnBiasXPU"
           - "TestSDPACudaOnlyXPU"
@@ -134,7 +135,7 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_unary_ufuncs.py:
+      test/test_unary_ufuncs.py:  # ~14,106 cases
         filter: "xpu and (float64 or complex64 or complex128 or __refs_)"
         skip:
           - "TestUnaryUfuncsXPU::test_reference_numerics_extremal__refs_tan_xpu_complex64"
@@ -161,90 +162,90 @@ groups:
           - "TestUnaryUfuncsXPU::test_reference_numerics_large_asinh_xpu_complex128"
           - "TestUnaryUfuncsXPU::test_reference_numerics_large_asinh_xpu_complex64"
           - "TestUnaryUfuncsXPU::test_reference_numerics_extremal__refs_nn_functional_tanhshrink_xpu_complex64"
-      test/test_ops_gradients.py:
+      test/test_ops_gradients.py:  # ~1,415 cases
         filter: "complex128 or complex64 or gradgrad"
-      test/test_ops_fwd_gradients.py:
+      test/test_ops_fwd_gradients.py:  # ~698 cases
         filter: "complex128 or complex64 or gradgrad"
-      test/test_foreach.py:
+      test/test_foreach.py:  # ~990 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/test_binary_ufuncs.py:
+      test/test_binary_ufuncs.py:  # ~6,061 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/export/test_export_training_ir_to_run_decomp.py: {}
-      test/dynamo/test_regional_inductor.py: {}
-      test/export/test_retraceability.py: {}
-      test/dynamo/test_callback.py: {}
-      test/dynamo/test_structured_trace.py: {}
-      test/test_linalg.py:
+      test/export/test_export_training_ir_to_run_decomp.py: {}  # ~993 cases
+      test/dynamo/test_regional_inductor.py: {}  # ~48 cases
+      test/export/test_retraceability.py: {}  # ~991 cases
+      test/dynamo/test_callback.py: {}  # ~4 cases
+      test/dynamo/test_structured_trace.py: {}  # ~28 cases
+      test/test_linalg.py:  # ~4 cases
         select:
           - "TestLinalg"
-      test/test_reductions.py:
+      test/test_reductions.py:  # ~1,134 cases
         select:
           - "TestReductionsDeviceXPU"
         filter: "float64 or complex64 or complex128"
-      test/export/test_serdes.py: {}
-      test/custom_operator/test_inplace_tag.py: {}
-      test/dynamo/test_modes.py: {}
-      test/test_sparse_csr.py:
+      test/export/test_serdes.py: {}  # ~987 cases
+      test/custom_operator/test_inplace_tag.py: {}  # ~21 cases
+      test/dynamo/test_modes.py: {}  # ~58 cases
+      test/test_sparse_csr.py:  # ~1,157 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/export/test_export_strict.py: {}
-      test/export/test_strict_export_v2.py: {}
-      test/dynamo/test_activation_offloading.py: {}
-      test/export/test_cpp_serdes.py: {}
-      test/dynamo/test_autograd_function.py: {}
-      test/dynamo/test_subclasses.py: {}
-      test/test_public_bindings.py: {}
-      test/dynamo/test_dicts.py: {}
-      test/test_fx_experimental.py: {}
-      test/dynamo/test_backward_higher_order_ops.py: {}
-      test/export/test_unflatten.py: {}
-      test/dynamo/test_input_attr_tracking.py: {}
-      test/dynamo/test_recompile_ux.py: {}
-      test/functorch/test_dims.py: {}
-      test/higher_order_ops/test_print.py: {}
-      test/dynamo/test_compile.py: {}
-      test/dynamo/test_profiler.py: {}
-      test/higher_order_ops/test_invoke_quant.py: {}
-      test/functorch/test_leaf_function.py: {}
-      test/test_stateless.py: {}
-      test/custom_operator/test_out_variant.py: {}
-      test/dynamo/test_skip_guard_eval_unsafe.py: {}
-      test/higher_order_ops/test_local_map.py: {}
-      test/dynamo/test_reconstruct.py: {}
-      test/test_functionalization.py: {}
-      test/dynamo/test_decorators.py: {}
-      test/dynamo/test_guard_manager.py: {}
-      test/dynamo/test_tp_getattro.py: {}
-      test/dynamo/test_trace_rules.py: {}
-      test/dynamo/test_user_defined_object.py: {}
-      test/dynamo/test_dynamic_shapes.py:
+      test/export/test_export_strict.py: {}  # ~498 cases
+      test/export/test_strict_export_v2.py: {}  # ~471 cases
+      test/dynamo/test_activation_offloading.py: {}  # ~22 cases
+      test/export/test_cpp_serdes.py: {}  # ~487 cases
+      test/dynamo/test_autograd_function.py: {}  # ~124 cases
+      test/dynamo/test_subclasses.py: {}  # ~205 cases
+      test/test_public_bindings.py: {}  # ~5 cases
+      test/dynamo/test_dicts.py: {}  # ~692 cases
+      test/test_fx_experimental.py: {}  # ~68 cases
+      test/dynamo/test_backward_higher_order_ops.py: {}  # ~7 cases
+      test/export/test_unflatten.py: {}  # ~33 cases
+      test/dynamo/test_input_attr_tracking.py: {}  # ~12 cases
+      test/dynamo/test_recompile_ux.py: {}  # ~55 cases
+      test/functorch/test_dims.py: {}  # ~65 cases
+      test/higher_order_ops/test_print.py: {}  # ~34 cases
+      test/dynamo/test_compile.py: {}  # ~24 cases
+      test/dynamo/test_profiler.py: {}  # ~21 cases
+      test/higher_order_ops/test_invoke_quant.py: {}  # ~13 cases
+      test/functorch/test_leaf_function.py: {}  # ~103 cases
+      test/test_stateless.py: {}  # ~44 cases
+      test/custom_operator/test_out_variant.py: {}  # ~26 cases
+      test/dynamo/test_skip_guard_eval_unsafe.py: {}  # ~6 cases
+      test/higher_order_ops/test_local_map.py: {}  # ~15 cases
+      test/dynamo/test_reconstruct.py: {}  # ~112 cases
+      test/test_functionalization.py: {}  # ~109 cases
+      test/dynamo/test_decorators.py: {}  # ~118 cases
+      test/dynamo/test_guard_manager.py: {}  # ~134 cases
+      test/dynamo/test_tp_getattro.py: {}  # ~175 cases
+      test/dynamo/test_trace_rules.py: {}  # ~11 cases
+      test/dynamo/test_user_defined_object.py: {}  # ~140 cases
+      test/dynamo/test_dynamic_shapes.py:  # ~1 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/functorch/test_control_flow.py:
+      test/functorch/test_control_flow.py:  # ~4 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/functorch/test_vmap.py:
+      test/functorch/test_vmap.py:  # ~7 cases
         filter: "float64 or complex64 or complex128 or __refs_"
-      test/dynamo/test_fake_distributed.py: {}
-      test/dynamo/test_interop.py: {}
-      test/dynamo/test_optimizers.py: {}
-      test/test_import_stats.py: {}
-      test/benchmark_utils/test_benchmark_utils.py: {}
-      test/dynamo/test_graph_region_tracker.py: {}
-      test/functorch/test_minifier.py: {}
-      test/functorch/test_source_emit.py: {}
-      test/test_hop_infra.py: {}
-      test/test_numa_binding.py: {}
-      test/test_torch_config_hash_determinism.py: {}
-      test/test_kernel_launch_checks.py: {}
-      test/export/test_package.py: {}
-      test/test_extension_utils.py: {}
-      test/test_appending_byte_serializer.py: {}
-      test/functorch/test_ops.py:
+      test/dynamo/test_fake_distributed.py: {}  # ~20 cases
+      test/dynamo/test_interop.py: {}  # ~5 cases
+      test/dynamo/test_optimizers.py: {}  # ~5 cases
+      test/test_import_stats.py: {}  # ~2 cases
+      test/benchmark_utils/test_benchmark_utils.py: {}  # ~5 cases
+      test/dynamo/test_graph_region_tracker.py: {}  # ~13 cases
+      test/functorch/test_minifier.py: {}  # ~7 cases
+      test/functorch/test_source_emit.py: {}  # ~41 cases
+      test/test_hop_infra.py: {}  # ~28 cases
+      test/test_numa_binding.py: {}  # ~21 cases
+      test/test_torch_config_hash_determinism.py: {}  # ~3 cases
+      test/test_kernel_launch_checks.py: {}  # ~2 cases
+      test/export/test_package.py: {}  # ~9 cases
+      test/test_extension_utils.py: {}  # ~2 cases
+      test/test_appending_byte_serializer.py: {}  # ~3 cases
+      test/functorch/test_ops.py:  # ~18 cases
         filter: "not ((not float64 and not complex64 and not complex128 and not __refs_) or (grid_sampler))"
-      test/test_modules.py:
+      test/test_modules.py:  # ~15 cases
         select:
           - "TestModuleXPU"
   basic:
     xpu_ops:
-      test/profiling/test_llama_profiling.py:
+      test/profiling/test_llama_profiling.py:  # ~1 cases
         env:
           ZE_AFFINITY_MASK: "0"
           PYTEST_ADDOPTS: "-s -v --timeout=3600 --timeout_method=thread"
@@ -257,101 +258,101 @@ groups:
       ZE_AFFINITY_MASK: "0,1,2,3,4,5,6,7"
       PYTEST_ADDOPTS: "-v --timeout=1800 --timeout_method=thread -n 1 --max-worker-restart=10000"
     pytorch:
-      test/distributed/_composable/fsdp/test_fully_shard_training.py: {}
-      test/distributed/test_aten_comm_compute_reordering.py: {}
-      test/distributed/tensor/test_view_ops.py: {}
-      test/distributed/fsdp/test_fsdp_use_orig_params.py: {}
-      test/distributed/checkpoint/e2e/test_e2e_save_and_load.py:
+      test/distributed/_composable/fsdp/test_fully_shard_training.py: {}  # ~67 cases
+      test/distributed/test_aten_comm_compute_reordering.py: {}  # ~44 cases
+      test/distributed/tensor/test_view_ops.py: {}  # ~47 cases
+      test/distributed/fsdp/test_fsdp_use_orig_params.py: {}  # ~25 cases
+      test/distributed/checkpoint/e2e/test_e2e_save_and_load.py:  # ~18 cases
         select:
           - "TestCheckpointOrderingAndOverwrite"
           - "TestE2ESaveAndLoad"
           - "TestInitStateDict"
-      test/distributed/tensor/test_optimizers.py: {}
-      test/distributed/_composable/test_replicate_training.py: {}
-      test/distributed/test_pg_wrapper.py: {}
-      test/distributed/test_c10d_object_collectives.py: {}
-      test/distributed/test_c10d_common.py: {}
-      test/distributed/test_compute_comm_reordering.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_dtensor.py: {}
-      test/distributed/tensor/test_tensor_ops.py: {}
-      test/distributed/test_c10d_spawn_nccl.py: {}
-      test/distributed/tensor/test_utils.py: {}
-      test/distributed/_composable/test_composability/test_2d_composability.py: {}
-      test/distributed/fsdp/test_fsdp_mixed_precision.py: {}
-      test/distributed/algorithms/test_join.py: {}
-      test/distributed/checkpoint/test_checkpoint.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_memory.py: {}
-      test/distributed/tensor/test_convolution_ops.py: {}
-      test/distributed/test_composability.py: {}
-      test/distributed/_shard/sharded_tensor/ops/test_binary_cmp.py: {}
-      test/distributed/checkpoint/test_dtensor_resharding.py: {}
-      test/distributed/checkpoint/test_hf_safetensor_e2e.py: {}
-      test/distributed/_shard/sharded_tensor/ops/test_tensor_ops.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_extensions.py: {}
-      test/distributed/tensor/debug/test_comm_mode_features.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_autograd.py: {}
-      test/distributed/fsdp/test_fsdp_optim_state.py: {}
-      test/distributed/_shard/sharded_tensor/ops/test_init.py: {}
-      test/distributed/tensor/test_dynamic.py: {}
-      test/distributed/tensor/experimental/test_register_sharding.py: {}
-      test/distributed/test_collective_utils.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_init.py: {}
-      test/distributed/fsdp/test_fsdp_state_dict.py: {}
-      test/distributed/tensor/test_op_strategy.py: {}
-      test/distributed/fsdp/test_fsdp_hybrid_shard.py: {}
-      test/distributed/checkpoint/test_file_system_checkpoint.py: {}
-      test/distributed/fsdp/test_fsdp_grad_acc.py: {}
-      test/distributed/checkpoint/test_state_dict_stager.py: {}
-      test/distributed/test_c10d_pypg.py: {}
-      test/distributed/_composable/test_replicate_mixed_precision.py: {}
-      test/distributed/_shard/sharded_tensor/ops/test_embedding_bag.py: {}
-      test/distributed/fsdp/test_fsdp_memory.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_overlap.py: {}
-      test/distributed/_composable/test_replicate.py: {}
-      test/distributed/tensor/test_dtensor_logging.py: {}
-      test/distributed/tensor/test_dtensor_ops.py: {}
-      test/distributed/tensor/test_single_dim_strategy.py: {}
-      test/distributed/tensor/test_strategy_validation.py: {}
-      test/distributed/test_decomp_comms.py: {}
-      test/distributed/test_nan_check.py: {}
-      test/distributed/checkpoint/test_consolidate_hf_safetensors.py: {}
-      test/distributed/fsdp/test_fsdp_overlap.py: {}
-      test/distributed/checkpoint/test_fsspec.py: {}
-      test/distributed/test_store.py: {}
-      test/distributed/checkpoint/fsdp/test_fsdp_dsd.py: {}
-      test/distributed/tensor/test_embedding_ops.py: {}
-      test/distributed/tensor/test_api.py: {}
-      test/distributed/_shard/test_sharder.py: {}
-      test/distributed/checkpoint/test_format_utils.py: {}
-      test/distributed/tensor/test_init.py: {}
-      test/distributed/checkpoint/test_hsdp_checkpoint.py: {}
-      test/distributed/checkpoint/test_save_load_api.py: {}
-      test/distributed/fsdp/test_shard_utils.py: {}
-      test/distributed/test_functional_differentials.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_grad_scaler.py: {}
-      test/distributed/algorithms/ddp_comm_hooks/test_ddp_hooks.py: {}
-      test/distributed/fsdp/test_fsdp_backward_prefetch.py: {}
-      test/distributed/fsdp/test_hsdp_dtensor_state_dict.py: {}
-      test/distributed/checkpoint/test_fsdp_optim_state.py: {}
-      test/distributed/fsdp/test_fsdp_dtensor_state_dict.py: {}
-      test/distributed/fsdp/test_fsdp_freezing_weights.py: {}
-      test/distributed/fsdp/test_fsdp_ignored_modules.py: {}
-      test/distributed/fsdp/test_fsdp_pure_fp16.py: {}
-      test/distributed/fsdp/test_fsdp_tp_integration.py: {}
-      test/distributed/checkpoint/test_fsdp_model_state.py: {}
-      test/distributed/fsdp/test_fsdp_meta.py: {}
-      test/distributed/_shard/sharded_tensor/ops/test_embedding.py: {}
-      test/distributed/checkpoint/e2e/test_fine_tuning.py: {}
-      test/distributed/checkpoint/test_file_system_checkpoint_cpu.py: {}
-      test/distributed/checkpoint/test_fsdp_tp_checkpoint_conversion.py: {}
-      test/distributed/checkpoint/test_tp_checkpoint.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_ignore_params.py: {}
-      test/distributed/_shard/sharded_optim/test_sharded_optim.py: {}
-      test/distributed/algorithms/quantization/test_quantization.py: {}
-      test/distributed/checkpoint/test_utils.py: {}
-      test/distributed/tensor/experimental/test_local_map.py: {}
-      test/distributed/tensor/test_placement_types.py: {}
-      test/distributed/checkpoint/test_pg_transport.py:
+      test/distributed/tensor/test_optimizers.py: {}  # ~28 cases
+      test/distributed/_composable/test_replicate_training.py: {}  # ~17 cases
+      test/distributed/test_pg_wrapper.py: {}  # ~20 cases
+      test/distributed/test_c10d_object_collectives.py: {}  # ~15 cases
+      test/distributed/test_c10d_common.py: {}  # ~186 cases
+      test/distributed/test_compute_comm_reordering.py: {}  # ~9 cases
+      test/distributed/_composable/fsdp/test_fully_shard_dtensor.py: {}  # ~10 cases
+      test/distributed/tensor/test_tensor_ops.py: {}  # ~147 cases
+      test/distributed/test_c10d_spawn_nccl.py: {}  # ~10 cases
+      test/distributed/tensor/test_utils.py: {}  # ~66 cases
+      test/distributed/_composable/test_composability/test_2d_composability.py: {}  # ~16 cases
+      test/distributed/fsdp/test_fsdp_mixed_precision.py: {}  # ~66 cases
+      test/distributed/algorithms/test_join.py: {}  # ~9 cases
+      test/distributed/checkpoint/test_checkpoint.py: {}  # ~8 cases
+      test/distributed/_composable/fsdp/test_fully_shard_memory.py: {}  # ~4 cases
+      test/distributed/tensor/test_convolution_ops.py: {}  # ~15 cases
+      test/distributed/test_composability.py: {}  # ~21 cases
+      test/distributed/_shard/sharded_tensor/ops/test_binary_cmp.py: {}  # ~4 cases
+      test/distributed/checkpoint/test_dtensor_resharding.py: {}  # ~10 cases
+      test/distributed/checkpoint/test_hf_safetensor_e2e.py: {}  # ~24 cases
+      test/distributed/_shard/sharded_tensor/ops/test_tensor_ops.py: {}  # ~5 cases
+      test/distributed/_composable/fsdp/test_fully_shard_extensions.py: {}  # ~23 cases
+      test/distributed/tensor/debug/test_comm_mode_features.py: {}  # ~3 cases
+      test/distributed/_composable/fsdp/test_fully_shard_autograd.py: {}  # ~5 cases
+      test/distributed/fsdp/test_fsdp_optim_state.py: {}  # ~58 cases
+      test/distributed/_shard/sharded_tensor/ops/test_init.py: {}  # ~3 cases
+      test/distributed/tensor/test_dynamic.py: {}  # ~2 cases
+      test/distributed/tensor/experimental/test_register_sharding.py: {}  # ~4 cases
+      test/distributed/test_collective_utils.py: {}  # ~8 cases
+      test/distributed/_composable/fsdp/test_fully_shard_init.py: {}  # ~46 cases
+      test/distributed/fsdp/test_fsdp_state_dict.py: {}  # ~132 cases
+      test/distributed/tensor/test_op_strategy.py: {}  # ~56 cases
+      test/distributed/fsdp/test_fsdp_hybrid_shard.py: {}  # ~2 cases
+      test/distributed/checkpoint/test_file_system_checkpoint.py: {}  # ~9 cases
+      test/distributed/fsdp/test_fsdp_grad_acc.py: {}  # ~6 cases
+      test/distributed/checkpoint/test_state_dict_stager.py: {}  # ~20 cases
+      test/distributed/test_c10d_pypg.py: {}  # ~95 cases
+      test/distributed/_composable/test_replicate_mixed_precision.py: {}  # ~10 cases
+      test/distributed/_shard/sharded_tensor/ops/test_embedding_bag.py: {}  # ~2 cases
+      test/distributed/fsdp/test_fsdp_memory.py: {}  # ~2 cases
+      test/distributed/_composable/fsdp/test_fully_shard_overlap.py: {}  # ~2 cases
+      test/distributed/_composable/test_replicate.py: {}  # ~2 cases
+      test/distributed/tensor/test_dtensor_logging.py: {}  # ~2 cases
+      test/distributed/tensor/test_dtensor_ops.py: {}  # ~10 cases
+      test/distributed/tensor/test_single_dim_strategy.py: {}  # ~37 cases
+      test/distributed/tensor/test_strategy_validation.py: {}  # ~78 cases
+      test/distributed/test_decomp_comms.py: {}  # ~9 cases
+      test/distributed/test_nan_check.py: {}  # ~21 cases
+      test/distributed/checkpoint/test_consolidate_hf_safetensors.py: {}  # ~8 cases
+      test/distributed/fsdp/test_fsdp_overlap.py: {}  # ~1 cases
+      test/distributed/checkpoint/test_fsspec.py: {}  # ~34 cases
+      test/distributed/test_store.py: {}  # ~203 cases
+      test/distributed/checkpoint/fsdp/test_fsdp_dsd.py: {}  # ~6 cases
+      test/distributed/tensor/test_embedding_ops.py: {}  # ~10 cases
+      test/distributed/tensor/test_api.py: {}  # ~19 cases
+      test/distributed/_shard/test_sharder.py: {}  # ~2 cases
+      test/distributed/checkpoint/test_format_utils.py: {}  # ~3 cases
+      test/distributed/tensor/test_init.py: {}  # ~17 cases
+      test/distributed/checkpoint/test_hsdp_checkpoint.py: {}  # ~4 cases
+      test/distributed/checkpoint/test_save_load_api.py: {}  # ~2 cases
+      test/distributed/fsdp/test_shard_utils.py: {}  # ~2 cases
+      test/distributed/test_functional_differentials.py: {}  # ~244 cases
+      test/distributed/_composable/fsdp/test_fully_shard_grad_scaler.py: {}  # ~1 cases
+      test/distributed/algorithms/ddp_comm_hooks/test_ddp_hooks.py: {}  # ~6 cases
+      test/distributed/fsdp/test_fsdp_backward_prefetch.py: {}  # ~1 cases
+      test/distributed/fsdp/test_hsdp_dtensor_state_dict.py: {}  # ~8 cases
+      test/distributed/checkpoint/test_fsdp_optim_state.py: {}  # ~3 cases
+      test/distributed/fsdp/test_fsdp_dtensor_state_dict.py: {}  # ~15 cases
+      test/distributed/fsdp/test_fsdp_freezing_weights.py: {}  # ~32 cases
+      test/distributed/fsdp/test_fsdp_ignored_modules.py: {}  # ~8 cases
+      test/distributed/fsdp/test_fsdp_pure_fp16.py: {}  # ~2 cases
+      test/distributed/fsdp/test_fsdp_tp_integration.py: {}  # ~3 cases
+      test/distributed/checkpoint/test_fsdp_model_state.py: {}  # ~2 cases
+      test/distributed/fsdp/test_fsdp_meta.py: {}  # ~8 cases
+      test/distributed/_shard/sharded_tensor/ops/test_embedding.py: {}  # ~2 cases
+      test/distributed/checkpoint/e2e/test_fine_tuning.py: {}  # ~1 cases
+      test/distributed/checkpoint/test_file_system_checkpoint_cpu.py: {}  # ~18 cases
+      test/distributed/checkpoint/test_fsdp_tp_checkpoint_conversion.py: {}  # ~1 cases
+      test/distributed/checkpoint/test_tp_checkpoint.py: {}  # ~2 cases
+      test/distributed/_composable/fsdp/test_fully_shard_ignore_params.py: {}  # ~1 cases
+      test/distributed/_shard/sharded_optim/test_sharded_optim.py: {}  # ~2 cases
+      test/distributed/algorithms/quantization/test_quantization.py: {}  # ~2 cases
+      test/distributed/checkpoint/test_utils.py: {}  # ~18 cases
+      test/distributed/tensor/experimental/test_local_map.py: {}  # ~6 cases
+      test/distributed/tensor/test_placement_types.py: {}  # ~17 cases
+      test/distributed/checkpoint/test_pg_transport.py:  # ~18 cases
         select:
           - "PgTransportGPU"
           - "TestCastTensor"
@@ -359,28 +360,28 @@ groups:
           - "TestPGTransportMocked"
           - "TestPrepareStateDict"
           - "TestPrepareTensor"
-      test/distributed/tensor/test_decompositions.py: {}
-      test/distributed/tensor/test_dtensor_export.py: {}
-      test/distributed/checkpoint/test_dtensor_checkpoint.py: {}
-      test/distributed/checkpoint/test_state_dict_utils.py: {}
-      test/distributed/tensor/test_dtensor_dispatch_overhead.py: {}
-      test/distributed/test_debug.py: {}
-      test/distributed/fsdp/test_fsdp_traversal.py: {}
-      test/distributed/tensor/test_dtensor_testbase.py: {}
-      test/distributed/tensor/test_common_rules.py: {}
-      test/distributed/fsdp/test_checkpoint_wrapper.py: {}
-      test/distributed/test_data_parallel.py: {}
-      test/distributed/test_local_tensor.py: {}
-      test/distributed/tensor/debug/test_comm_mode.py: {}
-      test/distributed/tensor/debug/test_debug_mode.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_state.py: {}
-      test/distributed/test_backends.py:
+      test/distributed/tensor/test_decompositions.py: {}  # ~8 cases
+      test/distributed/tensor/test_dtensor_export.py: {}  # ~10 cases
+      test/distributed/checkpoint/test_dtensor_checkpoint.py: {}  # ~1 cases
+      test/distributed/checkpoint/test_state_dict_utils.py: {}  # ~8 cases
+      test/distributed/tensor/test_dtensor_dispatch_overhead.py: {}  # ~1 cases
+      test/distributed/test_debug.py: {}  # ~40 cases
+      test/distributed/fsdp/test_fsdp_traversal.py: {}  # ~1 cases
+      test/distributed/tensor/test_dtensor_testbase.py: {}  # ~4 cases
+      test/distributed/tensor/test_common_rules.py: {}  # ~10 cases
+      test/distributed/fsdp/test_checkpoint_wrapper.py: {}  # ~8 cases
+      test/distributed/test_data_parallel.py: {}  # ~4 cases
+      test/distributed/test_local_tensor.py: {}  # ~63 cases
+      test/distributed/tensor/debug/test_comm_mode.py: {}  # ~7 cases
+      test/distributed/tensor/debug/test_debug_mode.py: {}  # ~39 cases
+      test/distributed/_composable/fsdp/test_fully_shard_state.py: {}  # ~5 cases
+      test/distributed/test_backends.py:  # ~2 cases
         select:
           - "TestMiscCollectiveUtilsXPU"
-      test/distributed/checkpoint/test_quantized_hf_storage.py: {}
-      test/distributed/flight_recorder/test_fr_analysis.py: {}
-      test/distributed/optim/test_apply_optimizer_in_backward.py: {}
-      test/distributed/_composable/fsdp/test_fully_shard_logging.py: {}
+      test/distributed/checkpoint/test_quantized_hf_storage.py: {}  # ~2 cases
+      test/distributed/flight_recorder/test_fr_analysis.py: {}  # ~23 cases
+      test/distributed/optim/test_apply_optimizer_in_backward.py: {}  # ~5 cases
+      test/distributed/_composable/fsdp/test_fully_shard_logging.py: {}  # ~1 cases
   upstream_inductor:
     env:
       BUILD_ENVIRONMENT: "linux-noble-xpu-n-py3.10-client"
@@ -388,38 +389,38 @@ groups:
       CI: ""
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_ops.py:
+      test/test_ops.py:  # ~40 cases
         env:
           PYTORCH_TEST_WITH_INDUCTOR: "1"
         filter: "(TestFakeTensorXPU or TestMathBitsXPU or TestForwardADWithScalarsXPU or TestSelfKwarg) or not ((test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward or test_dtypes) and not float64 and not complex64 and not complex128 and not __refs_)"
-      test/inductor/test_torchinductor_dynamic_shapes.py: {}
-      test/inductor/test_torchinductor_codegen_dynamic_shapes.py: {}
-      test/test_modules.py:
+      test/inductor/test_torchinductor_dynamic_shapes.py: {}  # ~1,484 cases
+      test/inductor/test_torchinductor_codegen_dynamic_shapes.py: {}  # ~1,269 cases
+      test/test_modules.py:  # ~8 cases
         env:
           PYTORCH_TEST_WITH_INDUCTOR: "1"
         select:
           - "TestModuleXPU"
         filter: "float64 or complex64 or complex128"
-      test/inductor/test_torchinductor_opinfo.py:
+      test/inductor/test_torchinductor_opinfo.py:  # ~1,030 cases
         select:
           - "TestInductorOpInfoXPU"
           - "TestInductorNextafterXPU"
         filter: "not ((not float64 and not complex64 and not complex128 and not int64) or fft or linalg_lu or solve_triangular or householder or (_dot_xpu and not multi_dot) or _vdot_xpu or nextafter or test_comprehensive_bfloat16)"
         skip:
           - "TestInductorOpInfoXPU::test_comprehensive_nn_functional_max_pool3d_xpu_float64"
-      test/inductor/test_aot_inductor.py:
+      test/inductor/test_aot_inductor.py:  # ~391 cases
         select:
           - "AOTInductorTestDualWrapper"
         skip:
           - "AOTInductorTestDualWrapper::test_update_user_managed_buffer_xpu"
-      test/test_ops_gradients.py:
+      test/test_ops_gradients.py:  # ~1,415 cases
         env:
           PYTORCH_TEST_WITH_INDUCTOR: "1"
         select:
           - "TestBwdGradientsXPU"
         filter: "complex128 or complex64 or gradgrad"
-      test/inductor/test_control_flow.py: {}
-      test/inductor/test_max_autotune.py:
+      test/inductor/test_control_flow.py: {}  # ~813 cases
+      test/inductor/test_max_autotune.py:  # ~42 cases
         select:
           - "TestEpilogueFusionStaticAnalysis"
           - "TestMaxAutotunePrecompile"
@@ -429,42 +430,42 @@ groups:
           - "TestTensorDescriptorCompatibility"
           - "TestTuningProcess"
           - "TestTuningProcessPool"
-      test/inductor/test_compile_subprocess.py: {}
-      test/inductor/test_deterministic.py: {}
-      test/inductor/test_flex_decoding.py:
+      test/inductor/test_compile_subprocess.py: {}  # ~1,218 cases
+      test/inductor/test_deterministic.py: {}  # ~40 cases
+      test/inductor/test_flex_decoding.py:  # ~451 cases
         select:
           - "TestFlexDecodingXPU"
         filter: "not ((test_builtin_score_mods and float16) or test_padded_dense_causal or test_gqa_block_m_fits_sparse_q_block)"
-      test/inductor/test_compiled_optimizers.py: {}
-      test/inductor/test_analysis.py: {}
-      test/inductor/test_op_dtype_prop.py: {}
-      test/inductor/test_nested_reduction.py:
+      test/inductor/test_compiled_optimizers.py: {}  # ~749 cases
+      test/inductor/test_analysis.py: {}  # ~37 cases
+      test/inductor/test_op_dtype_prop.py: {}  # ~672 cases
+      test/inductor/test_nested_reduction.py:  # ~179 cases
         filter: "not (float16 or bfloat16 or Persistent)"
-      test/inductor/test_codecache.py: {}
-      test/inductor/test_minifier.py: {}
-      test/inductor/test_torchinductor_opinfo_properties.py:
+      test/inductor/test_codecache.py: {}  # ~318 cases
+      test/inductor/test_minifier.py: {}  # ~14 cases
+      test/inductor/test_torchinductor_opinfo_properties.py:  # ~321 cases
         select:
           - "TestOpInfoPropertiesXPU"
         filter: "not (float16)"
-      test/test_torch.py:
+      test/test_torch.py:  # ~264 cases
         env:
           PYTORCH_TEST_WITH_INDUCTOR: "1"
         select:
           - "TestTorchDeviceTypeXPU"
           - "TestDevicePrecisionXPU"
         filter: "float64 or complex64 or complex128"
-      test/inductor/test_pattern_matcher.py: {}
-      test/inductor/test_minifier_isolate.py:
+      test/inductor/test_pattern_matcher.py: {}  # ~171 cases
+      test/inductor/test_minifier_isolate.py:  # ~1 cases
         select:
           - "MinifierIsolateTestsAcceleratorXPU"
-      test/inductor/test_mmdecomp.py: {}
-      test/inductor/test_padding.py: {}
-      test/inductor/test_perf.py: {}
-      test/inductor/test_inplacing_pass.py: {}
-      test/inductor/test_pad_mm.py:
+      test/inductor/test_mmdecomp.py: {}  # ~116 cases
+      test/inductor/test_padding.py: {}  # ~50 cases
+      test/inductor/test_perf.py: {}  # ~72 cases
+      test/inductor/test_inplacing_pass.py: {}  # ~144 cases
+      test/inductor/test_pad_mm.py:  # ~21 cases
         select:
           - "PadMMDeviceAgnosticTest"
-      test/inductor/test_provenance_tracing.py:
+      test/inductor/test_provenance_tracing.py:  # ~34 cases
         select:
           - "TestProvenanceTracingArtifact"
           - "TestProvenanceTracingKernelContextGpu"
@@ -472,88 +473,88 @@ groups:
           - "TestProvenanceTracingNodeMapping"
           - "TestProvenanceTracingNodeMeta"
           - "TestProvenanceTracingStackTraces"
-      test/inductor/test_compile_worker.py: {}
-      test/inductor/test_fxir_backend.py: {}
-      test/inductor/test_auto_chunker.py: {}
-      test/inductor/test_fp8.py:
+      test/inductor/test_compile_worker.py: {}  # ~55 cases
+      test/inductor/test_fxir_backend.py: {}  # ~127 cases
+      test/inductor/test_auto_chunker.py: {}  # ~14 cases
+      test/inductor/test_fp8.py:  # ~59 cases
         filter: "not (TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice)"
-      test/inductor/test_extension_backend.py: {}
-      test/inductor/test_external_callables.py: {}
-      test/inductor/test_split_cat_fx_passes.py: {}
-      test/inductor/test_triton_extension_backend.py: {}
-      test/inductor/test_aot_inductor_custom_ops.py:
+      test/inductor/test_extension_backend.py: {}  # ~13 cases
+      test/inductor/test_external_callables.py: {}  # ~3 cases
+      test/inductor/test_split_cat_fx_passes.py: {}  # ~11 cases
+      test/inductor/test_triton_extension_backend.py: {}  # ~4 cases
+      test/inductor/test_aot_inductor_custom_ops.py:  # ~1 cases
         select:
           - "AOTInductorLoggingTest"
-      test/inductor/test_compile_to_python.py: {}
-      test/inductor/test_auto_functionalize.py: {}
-      test/inductor/test_custom_op_out_lowering.py: {}
-      test/inductor/test_torchbind.py: {}
-      test/inductor/test_backward_symint_guards.py: {}
-      test/inductor/test_reorder_for_locality_in_training.py: {}
-      test/inductor/test_inplace_padding.py: {}
-      test/inductor/test_split_cat_fx_aten_passes.py: {}
-      test/inductor/test_device_assert.py:
+      test/inductor/test_compile_to_python.py: {}  # ~18 cases
+      test/inductor/test_auto_functionalize.py: {}  # ~59 cases
+      test/inductor/test_custom_op_out_lowering.py: {}  # ~14 cases
+      test/inductor/test_torchbind.py: {}  # ~16 cases
+      test/inductor/test_backward_symint_guards.py: {}  # ~1 cases
+      test/inductor/test_reorder_for_locality_in_training.py: {}  # ~4 cases
+      test/inductor/test_inplace_padding.py: {}  # ~10 cases
+      test/inductor/test_split_cat_fx_aten_passes.py: {}  # ~8 cases
+      test/inductor/test_device_assert.py:  # ~10 cases
         select:
           - "TestTorchDeviceAssertTriggerGeneric"
-      test/inductor/test_aoti_torchbind_constants.py: {}
-      test/inductor/test_embedding.py: {}
-      test/inductor/test_memory.py: {}
-      test/inductor/test_profiler.py: {}
-      test/inductor/test_quantization.py: {}
-      test/inductor/test_snode_runtime.py: {}
-      test/inductor/test_custom_post_grad_passes.py: {}
-      test/inductor/test_torchinductor_codegen_config_overrides.py: {}
-      test/inductor/test_config.py: {}
-      test/inductor/test_kernel_optimization.py: {}
-      test/inductor/test_subgraph_choice.py: {}
-      test/inductor/test_debug_trace.py: {}
-      test/inductor/test_pad_as_cat.py: {}
-      test/inductor/test_gpu_select_algorithm.py: {}
-      test/inductor/test_needs_exact_strides.py: {}
-      test/inductor/test_aoti_cache_dir.py: {}
-      test/inductor/test_custom_partitioner_fn.py: {}
-      test/inductor/test_metrics.py: {}
-      test/inductor/test_smoke.py: {}
-      test/inductor/test_best_config.py: {}
-      test/inductor/test_cooperative_reductions.py:
+      test/inductor/test_aoti_torchbind_constants.py: {}  # ~3 cases
+      test/inductor/test_embedding.py: {}  # ~3 cases
+      test/inductor/test_memory.py: {}  # ~15 cases
+      test/inductor/test_profiler.py: {}  # ~9 cases
+      test/inductor/test_quantization.py: {}  # ~3 cases
+      test/inductor/test_snode_runtime.py: {}  # ~25 cases
+      test/inductor/test_custom_post_grad_passes.py: {}  # ~9 cases
+      test/inductor/test_torchinductor_codegen_config_overrides.py: {}  # ~6 cases
+      test/inductor/test_config.py: {}  # ~39 cases
+      test/inductor/test_kernel_optimization.py: {}  # ~1 cases
+      test/inductor/test_subgraph_choice.py: {}  # ~3 cases
+      test/inductor/test_debug_trace.py: {}  # ~4 cases
+      test/inductor/test_pad_as_cat.py: {}  # ~6 cases
+      test/inductor/test_gpu_select_algorithm.py: {}  # ~58 cases
+      test/inductor/test_needs_exact_strides.py: {}  # ~5 cases
+      test/inductor/test_aoti_cache_dir.py: {}  # ~1 cases
+      test/inductor/test_custom_partitioner_fn.py: {}  # ~1 cases
+      test/inductor/test_metrics.py: {}  # ~6 cases
+      test/inductor/test_smoke.py: {}  # ~3 cases
+      test/inductor/test_best_config.py: {}  # ~1 cases
+      test/inductor/test_cooperative_reductions.py:  # ~35 cases
         select:
           - "CooperativeReductionTests"
         filter: "not (float16)"
-      test/inductor/test_cache.py: {}
-      test/inductor/test_caching.py: {}
-      test/inductor/test_distributed_patterns.py: {}
-      test/inductor/test_selective_lowering.py: {}
-      test/inductor/test_fuzzer.py: {}
-      test/inductor/test_symm_mem_registry.py: {}
-      test/inductor/test_benchmarking.py: {}
-      test/inductor/test_interval_mask_packing.py: {}
-      test/inductor/test_aoti_cross_compile_windows.py: {}
-      test/inductor/test_exc_lowering_stack_trace.py: {}
-      test/inductor/test_max_autotune_blackwell.py: {}
-      test/inductor/test_ordered_set.py: {}
-      test/inductor/test_simd_range_trees.py: {}
-      test/inductor/test_block_analysis.py: {}
-      test/inductor/test_flex_aux_vectorization.py: {}
-      test/inductor/test_flex_flash.py: {}
-      test/inductor/test_fusion_regions.py: {}
-      test/inductor/test_fx_fusion.py: {}
-      test/inductor/test_minifier_utils.py: {}
-      test/inductor/test_pad_mm_utils.py: {}
-      test/inductor/test_template_heuristics_registry.py: {}
-      test/inductor/test_template_registration.py: {}
-      test/inductor/test_wrapper_codegen.py: {}
-      test/inductor/test_debug_graph_dump.py: {}
-      test/inductor/test_dependencies.py: {}
-      test/inductor/test_inductor_utils.py: {}
-      test/inductor/test_low_contention_collectives.py: {}
-      test/inductor/test_op_completeness.py: {}
-      test/inductor/test_augmented_graph_helper.py: {}
-      test/inductor/test_cache_dir_utils.py: {}
-      test/inductor/test_comm_analysis.py: {}
-      test/inductor/test_compiled_fx_graph_serialization.py: {}
-      test/inductor/test_cpp_wrapper_hipify.py: {}
-      test/inductor/test_decompose_shard_dim_alltoall.py: {}
-      test/inductor/test_mem_estimation.py: {}
-      test/inductor/test_optimize_indexing.py: {}
-      test/inductor/test_remote_cache.py: {}
-      test/inductor/test_segmented_tree.py: {}
+      test/inductor/test_cache.py: {}  # ~728 cases
+      test/inductor/test_caching.py: {}  # ~213 cases
+      test/inductor/test_distributed_patterns.py: {}  # ~20 cases
+      test/inductor/test_selective_lowering.py: {}  # ~2 cases
+      test/inductor/test_fuzzer.py: {}  # ~10 cases
+      test/inductor/test_symm_mem_registry.py: {}  # ~19 cases
+      test/inductor/test_benchmarking.py: {}  # ~40 cases
+      test/inductor/test_interval_mask_packing.py: {}  # ~18 cases
+      test/inductor/test_aoti_cross_compile_windows.py: {}  # ~11 cases
+      test/inductor/test_exc_lowering_stack_trace.py: {}  # ~2 cases
+      test/inductor/test_max_autotune_blackwell.py: {}  # ~29 cases
+      test/inductor/test_ordered_set.py: {}  # ~386 cases
+      test/inductor/test_simd_range_trees.py: {}  # ~28 cases
+      test/inductor/test_block_analysis.py: {}  # ~10 cases
+      test/inductor/test_flex_aux_vectorization.py: {}  # ~24 cases
+      test/inductor/test_flex_flash.py: {}  # ~7 cases
+      test/inductor/test_fusion_regions.py: {}  # ~7 cases
+      test/inductor/test_fx_fusion.py: {}  # ~6 cases
+      test/inductor/test_minifier_utils.py: {}  # ~6 cases
+      test/inductor/test_pad_mm_utils.py: {}  # ~1 cases
+      test/inductor/test_template_heuristics_registry.py: {}  # ~9 cases
+      test/inductor/test_template_registration.py: {}  # ~6 cases
+      test/inductor/test_wrapper_codegen.py: {}  # ~43 cases
+      test/inductor/test_debug_graph_dump.py: {}  # ~7 cases
+      test/inductor/test_dependencies.py: {}  # ~11 cases
+      test/inductor/test_inductor_utils.py: {}  # ~10 cases
+      test/inductor/test_low_contention_collectives.py: {}  # ~1 cases
+      test/inductor/test_op_completeness.py: {}  # ~4 cases
+      test/inductor/test_augmented_graph_helper.py: {}  # ~20 cases
+      test/inductor/test_cache_dir_utils.py: {}  # ~3 cases
+      test/inductor/test_comm_analysis.py: {}  # ~4 cases
+      test/inductor/test_compiled_fx_graph_serialization.py: {}  # ~3 cases
+      test/inductor/test_cpp_wrapper_hipify.py: {}  # ~3 cases
+      test/inductor/test_decompose_shard_dim_alltoall.py: {}  # ~5 cases
+      test/inductor/test_mem_estimation.py: {}  # ~4 cases
+      test/inductor/test_optimize_indexing.py: {}  # ~18 cases
+      test/inductor/test_remote_cache.py: {}  # ~8 cases
+      test/inductor/test_segmented_tree.py: {}  # ~12 cases
