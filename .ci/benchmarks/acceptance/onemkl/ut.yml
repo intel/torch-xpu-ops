@@ -9,35 +9,36 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   onemkl-dft-lapack-spblas:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/inductor/test_torchinductor_opinfo.py:
+      test/inductor/test_torchinductor_opinfo.py:  # ~138 cases
         select:
           - "TestInductorOpInfoXPU"
         filter: "fft or linalg_lu or solve_triangular or householder or (_dot_xpu and not multi_dot) or _vdot_xpu"
     xpu_ops:
-      test/xpu/test_spectral_ops_xpu.py:
+      test/xpu/test_spectral_ops_xpu.py:  # ~311 cases
         skip:
           - "TestFFTXPU::test_cufft_plan_cache_xpu_float64"
-      test/xpu/test_sparse_csr_xpu.py:
+      test/xpu/test_sparse_csr_xpu.py:  # ~1,271 cases
         select:
           - "TestSparseCSRDeviceXPU"
           - "TestSparseCompressedDeviceXPU"
         filter: "float32 or float16 or bfloat16"
-      test/xpu/test_ops_xpu.py:
+      test/xpu/test_ops_xpu.py:  # ~233 cases
         select:
           - "TestCommonXPU"
           - "TestCompositeComplianceXPU"
         filter: "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_backward) and (fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))) and not __refs_"
-      test/xpu/extended/test_ops_xpu.py:
+      test/xpu/extended/test_ops_xpu.py:  # ~120 cases
         filter: "fft or stft or istft or linalg_lu or lu_solve or solve_triangular or householder or orgqr or (_dot_xpu and not multi_dot) or _vdot_xpu or ((_mm_xpu or _bmm_xpu or _addmm_xpu or _baddbmm_xpu) and (complex64 or complex128))"
         exclude:
           - "_compare_cpu_argsort_xpu_"
-      test/regressions/test_fft_c2c_sycl_kernel.py: {}
-      test/regressions/test_fft_out.py: {}
-      test/regressions/test_fft_r2c_bf16.py: {}
-      test/regressions/test_linalg.py: {}
-      test/regressions/test_triangular_solve_sparse.py: {}
+      test/regressions/test_fft_c2c_sycl_kernel.py: {}  # ~8 cases
+      test/regressions/test_fft_out.py: {}  # ~111 cases
+      test/regressions/test_fft_r2c_bf16.py: {}  # ~1 cases
+      test/regressions/test_linalg.py: {}  # ~3 cases
+      test/regressions/test_triangular_solve_sparse.py: {}  # ~8 cases

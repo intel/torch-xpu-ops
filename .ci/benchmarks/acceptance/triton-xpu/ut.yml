@@ -9,72 +9,73 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   triton-core:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/inductor/test_triton_heuristics.py: {}
-      test/inductor/test_triton_kernels.py: {}
-      test/inductor/test_triton_syntax.py: {}
-      test/inductor/test_triton_wrapper.py: {}
-      test/inductor/test_codegen_triton.py: {}
-      test/inductor/test_triton_helpers.py: {}
-      test/inductor/test_static_triton_launcher.py:
+      test/inductor/test_triton_heuristics.py: {}  # ~208 cases
+      test/inductor/test_triton_kernels.py: {}  # ~440 cases
+      test/inductor/test_triton_syntax.py: {}  # ~1 cases
+      test/inductor/test_triton_wrapper.py: {}  # ~3 cases
+      test/inductor/test_codegen_triton.py: {}  # ~97 cases
+      test/inductor/test_triton_helpers.py: {}  # ~63 cases
+      test/inductor/test_static_triton_launcher.py:  # ~20 cases
         select:
           - "TestStaticTritonCompileResultXPU"
           - "TestFastLauncherXPU"
-      test/inductor/test_kernel_benchmark.py: {}
-      test/inductor/test_native_matmul.py: {}
-      test/inductor/test_fp8.py:
+      test/inductor/test_kernel_benchmark.py: {}  # ~20 cases
+      test/inductor/test_native_matmul.py: {}  # ~44 cases
+      test/inductor/test_fp8.py:  # ~283 cases
         filter: "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"
-      test/test_linalg.py:
+      test/test_linalg.py:  # ~382 cases
         select:
           - "TestGroupedMMDeviceXPU"
-      test/inductor/test_max_autotune.py:
+      test/inductor/test_max_autotune.py:  # ~141 cases
         select:
           - "TestMaxAutotune"
           - "TestPrologueFusion"
         filter: "triton or prologue or broadcast or flex or dynamic"
-      test/inductor/test_benchmark_fusion.py:
+      test/inductor/test_benchmark_fusion.py:  # ~18 cases
         select:
           - "BenchmarkFusionGpuTest"
           - "MultiTemplateFusionDecisionGpuTest"
           - "BenchmarkMultiTemplateFusionGpuTest"
-      test/inductor/test_combo_kernels.py:
+      test/inductor/test_combo_kernels.py:  # ~41 cases
         select:
           - "ComboKernelTests"
           - "ComboKernelDynamicShapesTests"
-      test/inductor/test_cooperative_reductions.py:
+      test/inductor/test_cooperative_reductions.py:  # ~10 cases
         select:
           - "CooperativeReductionTests"
         filter: "float16"
-      test/inductor/test_coordinate_descent_tuner.py: {}
-      test/inductor/test_block_ptr_store_dtype.py: {}
+      test/inductor/test_coordinate_descent_tuner.py: {}  # ~41 cases
+      test/inductor/test_block_ptr_store_dtype.py: {}  # ~5 cases
   triton-inductor:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/inductor/test_flex_attention.py:
+      test/inductor/test_flex_attention.py:  # ~16 cases
         select:
           - "TestFlexAttentionXPU"
         filter: "(test_builtin_score_mods or test_GQA) and float16 and not seqlen_lt and not dynamic and not different_seqlen and not different_block_size and not paged"
-      test/inductor/test_flex_decoding.py:
+      test/inductor/test_flex_decoding.py:  # ~64 cases
         select:
           - "TestFlexDecodingXPU"
         filter: "(test_builtin_score_mods and float16) or test_padded_dense_causal or test_gqa_block_m_fits_sparse_q_block"
-      test/inductor/test_online_softmax.py: {}
-      test/inductor/test_nested_reduction.py:
+      test/inductor/test_online_softmax.py: {}  # ~39 cases
+      test/inductor/test_nested_reduction.py:  # ~231 cases
         filter: "float16 or bfloat16 or Persistent"
-      test/inductor/test_loop_ordering.py: {}
-      test/inductor/test_torchinductor_strided_blocks.py: {}
-      test/inductor/test_multi_kernel.py: {}
-      test/inductor/test_alignment.py: {}
-      test/inductor/test_torchinductor_opinfo_properties.py:
+      test/inductor/test_loop_ordering.py: {}  # ~130 cases
+      test/inductor/test_torchinductor_strided_blocks.py: {}  # ~61 cases
+      test/inductor/test_multi_kernel.py: {}  # ~21 cases
+      test/inductor/test_alignment.py: {}  # ~21 cases
+      test/inductor/test_torchinductor_opinfo_properties.py:  # ~756 cases
         select:
           - "TestOpInfoPropertiesXPU"
         filter: "float16"
-      test/inductor/test_torchinductor.py:
+      test/inductor/test_torchinductor.py:  # ~1,390 cases
         select:
           - "GPUTests"
           - "TritonCodeGenTests"
@@ -84,7 +85,7 @@ groups:
           # Additional failures observed in the 2.15 BMG CI run 40892572474.
           # https://github.com/intel/torch-xpu-ops/issues/5860
           - "TritonCodeGenTests::test_indirect_device_assert"
-      test/inductor/test_torchinductor_opinfo.py:
+      test/inductor/test_torchinductor_opinfo.py:  # ~443 cases
         select:
           - "TestInductorOpInfoXPU"
           - "TestInductorNextafterXPU"
@@ -96,13 +97,13 @@ groups:
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_False_xpu_float64"
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_True_xpu_float32"
           - "TestInductorNextafterXPU::test_nextafter_noncontiguous_True_xpu_float64"
-      test/dynamo/test_fx_graph_runnable.py:
+      test/dynamo/test_fx_graph_runnable.py:  # ~5 cases
         select:
           - "FxGraphRunnableTritonTestXPU"
     xpu_ops:
-      test/xpu/dynamo/test_regional_inductor_xpu.py: {}
-      test/xpu/dynamo/test_wrap_inductor_compiled_regions_xpu.py: {}
-      test/xpu/test_sparse_csr_xpu.py:
+      test/xpu/dynamo/test_regional_inductor_xpu.py: {}  # ~32 cases
+      test/xpu/dynamo/test_wrap_inductor_compiled_regions_xpu.py: {}  # ~20 cases
+      test/xpu/test_sparse_csr_xpu.py:  # ~47 cases
         select:
           - "TestSparseCompressedTritonKernelsDeviceXPU"
         filter: "float16"

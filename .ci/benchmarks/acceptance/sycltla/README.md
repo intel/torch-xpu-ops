@@ -45,22 +45,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `sycltla-flash-attn` | 6 | 50,350 | 15.2 min |
 | `sycltla-compile` | 6 | 104 | 3.1 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `sycltla-flash-attn` | `pytorch` | `test/test_transformers.py` | `-k "xpu"` | 45,538 |
-| `sycltla-flash-attn` | `pytorch` | `test/xpu/test_transformers.py` | full file | 12 |
-| `sycltla-flash-attn` | `pytorch` | `test/nn/test_multihead_attention.py` | classes: `TestMultiheadAttentionNNDeviceTypeXPU` | 12 |
-| `sycltla-flash-attn` | `pytorch` | `test/functorch/test_vmap.py` | classes: `TestVmapBatchedGradientDeviceXPU`; `-k "sdpa"` | 5 |
-| `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_flash_varlen_xpu.py` | full file | 24 |
-| `sycltla-flash-attn` | `xpu_ops` | `test/xpu/test_transformers_xpu.py` | classes: `TestSDPACudaOnlyXPU`, `TestSDPAXPU`, `TestTransformersXPU`; `-k "flash or sdpa"` | 4,759 |
-| `sycltla-compile` | `pytorch` | `test/dynamo/test_sdpa.py` | classes: `TestSDPA` | 7 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_backend.py` | full file | 69 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_cutlass_evt.py` | full file | 11 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`; `-k "sdpa or flash or attention"` | 7 |
-| `sycltla-compile` | `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorTestABICompatibleGpu`; `-k "sdpa or attention"` | 3 |
-| `sycltla-compile` | `xpu_ops` | `test/xpu/dynamo/test_ctx_manager_xpu.py` | `-k "sdpa or flash"` | 7 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -70,15 +55,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 6 models | 6 models | 24 |
 | `huggingface` | 17 models | 13 models | 60 |
 | **Total** | **32 models** | **23 models** | **110** |
-
-### `torchbench` (9 inference, 4 training)
-
-`BERT_pytorch` (inf+trn), `cm3leon_generate` (inf-only), `doctr_reco_predictor` (inf-only), `llama` (inf-only), `moondream` (inf-only), `nanogpt` (inf+trn), `sam` (inf-only), `speech_transformer` (inf+trn), `torch_multimodal_clip` (inf+trn)
-
-### `timm_models` (6 inference, 6 training)
-
-`beit_base_patch16_224` (inf+trn), `mobilevit_s` (inf+trn), `swin_base_patch4_window7_224` (inf+trn), `visformer_small` (inf+trn), `vit_base_patch14_dinov2.lvd142m` (inf+trn), `vit_base_patch16_siglip_256` (inf+trn)
-
-### `huggingface` (17 inference, 13 training)
-
-`AllenaiLongformerBase` (inf+trn), `BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `GPT2ForSequenceClassification` (inf+trn), `M2M100ForConditionalGeneration` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `MobileBertForMaskedLM` (inf+trn), `MT5ForConditionalGeneration` (inf+trn), `openai/whisper-tiny` (inf-only), `PegasusForCausalLM` (inf+trn), `Qwen/Qwen3.5-0.8B` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn), `TrOCRForCausalLM` (inf+trn), `XGLMForCausalLM` (inf+trn), `XLNetLMHeadModel` (inf+trn), `YituTechConvBert` (inf+trn)
