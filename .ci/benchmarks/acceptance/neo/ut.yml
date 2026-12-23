@@ -9,34 +9,35 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   neo-umd:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_xpu.py: {}
-      test/test_xpu_expandable_segments.py: {}
-      test/test_multiprocessing.py:
+      test/test_xpu.py: {}  # ~174 cases
+      test/test_xpu_expandable_segments.py: {}  # ~100 cases
+      test/test_multiprocessing.py:  # ~7 cases
         filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
-      test/inductor/test_memory_planning.py: {}
-      test/inductor/test_move_constructors_to_gpu.py: {}
+      test/inductor/test_memory_planning.py: {}  # ~23 cases
+      test/inductor/test_move_constructors_to_gpu.py: {}  # ~10 cases
     xpu_ops:
-      test/xpu/test_tensor_creation_ops_xpu.py:
+      test/xpu/test_tensor_creation_ops_xpu.py:  # ~429 cases
         select:
           - "TestTensorCreationXPU"
           - "TestLikeTensorCreationXPU"
           - "TestAsArrayXPU"
-      test/xpu/test_utils_xpu.py:
+      test/xpu/test_utils_xpu.py:  # ~10 cases
         select:
           - "TestDeviceUtilsXPU"
           - "TestDeviceLazyInitXPU"
           - "TestCheckpointDeviceTypeXPU"
-      test/xpu/dynamo/test_streams_xpu.py: {}
-      test/xpu/dynamo/test_deviceguard_xpu.py: {}
-      test/regressions/test_pin_memory.py: {}
-      test/regressions/test_record_stream.py: {}
-      test/regressions/test_copy.py: {}
-      test/regressions/test_copy_downcast_fp8.py: {}
-      test/regressions/test_transpose_alignment.py: {}
-      test/regressions/test_zero_xpu.py: {}
-      test/regressions/test_sleep.py: {}
+      test/xpu/dynamo/test_streams_xpu.py: {}  # ~25 cases
+      test/xpu/dynamo/test_deviceguard_xpu.py: {}  # ~3 cases
+      test/regressions/test_pin_memory.py: {}  # ~10 cases
+      test/regressions/test_record_stream.py: {}  # ~10 cases
+      test/regressions/test_copy.py: {}  # ~10 cases
+      test/regressions/test_copy_downcast_fp8.py: {}  # ~10 cases
+      test/regressions/test_transpose_alignment.py: {}  # ~10 cases
+      test/regressions/test_zero_xpu.py: {}  # ~10 cases
+      test/regressions/test_sleep.py: {}  # ~10 cases
