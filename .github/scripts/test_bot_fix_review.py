@@ -113,6 +113,8 @@ def test_invalid_reviewer_responses():
 @pytest.fixture
 def review_env(tmp_path, monkeypatch):
     space, ledger_dir = tmp_path / "space", tmp_path / "ledgers"
+    monkeypatch.delenv("ISSUE_NUMBER", raising=False)
+    monkeypatch.delenv("CI_TRACKING_ISSUE", raising=False)
     for k, v in {
         "AGENT_SPACE": str(space),
         "FIX_REVIEW_ENABLED": "true",
@@ -171,25 +173,49 @@ def test_review_round_limit(review_env):
 
 def test_issue_kind_prompt_routing_and_digest_binding(review_env, monkeypatch):
     space, _ = review_env
-    u_5272 = make_unit(space, "one")
+    disabled_title = "DISABLED test_double_xpu (__main__.TestDoubleXPU)"
+    u_5272 = make_unit(space, "one", upstream_disabled_issue=210348)
     monkeypatch.setenv("ISSUE_NUMBER", "5272")
     monkeypatch.setenv("CI_TRACKING_ISSUE", "5272")
-    with patch.object(bot, "converse", return_value=response()) as reviewer:
-        assert run_review(u_5272.name)["route"] == "APPROVED"
-        assert reviewer.call_args.args[1]["case"]["issue_kind"] == "ci_disabled"
-        assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("ci_disabled")
-    update_json(u_5272, verdict="PASSED")
-    assert exporter.export(str(space), str(space / "out_ok"), str(space)) == (1, 0, [])
+    with patch.object(bot, "fetch_upstream_issue_title", return_value=disabled_title):
+        with patch.object(bot, "converse", return_value=response()) as reviewer:
+            assert run_review(u_5272.name)["route"] == "APPROVED"
+            case = reviewer.call_args.args[1]["case"]
+            assert case["issue_kind"] == "ci_disabled"
+            assert case["upstream_disabled_issue"] == f"pytorch/pytorch#210348: {disabled_title}"
+            assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("ci_disabled")
+        update_json(u_5272, verdict="PASSED")
+        assert exporter.export(str(space), str(space / "out_ok"), str(space)) == (1, 0, [])
 
-    # Digest binds issue_kind: flipping the issue out of #5272 before export fails closed.
-    monkeypatch.setenv("ISSUE_NUMBER", "6001")
-    made, salvaged, errors = exporter.export(str(space), str(space / "out_tamper"), str(space))
-    assert (made, salvaged) == (0, 1) and len(errors) == 1 and "stale" in errors[0]
+        # Digest binds issue_kind: flipping the issue out of #5272 before export fails closed.
+        monkeypatch.setenv("ISSUE_NUMBER", "6001")
+        made, salvaged, errors = exporter.export(str(space), str(space / "out_tamper"), str(space))
+        assert (made, salvaged) == (0, 1) and len(errors) == 1 and "stale" in errors[0]
 
-    # Only #5272 or upstream_disabled_issue routes to ci_disabled; an upstream branch name alone stays general.
-    assert bot.issue_kind_for({"upstream_disabled_issue": 197334}) == "ci_disabled"
-    assert bot.issue_kind_for({"branch": "agent/fix-pytorch-issue-197334-foo"}) == "general"
-    assert bot.issue_kind_for({"branch": "agent/fix-issue-4345"}) == "general"
+    # Outside #5272, upstream_disabled_issue never unlocks ci_disabled (and makes no GitHub API call).
+    with patch.object(bot, "fetch_upstream_issue_title", side_effect=AssertionError("unexpected fetch")):
+        assert bot.issue_kind_for({"upstream_disabled_issue": 210348}) == ("general", None)
+        assert bot.issue_kind_for({"branch": "agent/fix-pytorch-issue-210348"}) == ("general", None)
+
+    # On #5272, non-DISABLED upstream titles (e.g. regular pytorch/pytorch bugs) or missing ID stay general.
+    monkeypatch.setenv("ISSUE_NUMBER", "5272")
+    assert bot.issue_kind_for({}) == ("general", None)
+    with patch.object(bot, "fetch_upstream_issue_title", return_value="[XPU] boolean-mask indexing returns empty"):
+        assert bot.issue_kind_for({"upstream_disabled_issue": 199163}) == ("general", None)
+    with patch.object(bot, "fetch_upstream_issue_title", return_value=disabled_title) as fetch:
+        assert bot.issue_kind_for({"upstream_disabled_issue": "https://github.com/pytorch/pytorch/issues/210348"})[0] == "ci_disabled"
+        fetch.assert_called_once_with("210348")
+
+    # Upstream title lookup rejects PRs and treats 404 as None.
+    replies = [
+        io.BytesIO(json.dumps({"title": disabled_title}).encode()),
+        io.BytesIO(json.dumps({"title": disabled_title, "pull_request": {}}).encode()),
+        bot.urllib.error.HTTPError("", 404, "not found", {}, None),
+    ]
+    with patch.object(bot.urllib.request, "urlopen", side_effect=replies):
+        assert bot.fetch_upstream_issue_title("210348") == disabled_title
+        assert bot.fetch_upstream_issue_title("210348") is None
+        assert bot.fetch_upstream_issue_title("999999") is None
 
 
 def test_extra_commit_rejected(review_env):

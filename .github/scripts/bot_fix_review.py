@@ -36,6 +36,8 @@ DEFAULT_MODEL = "global.openai.gpt-6.3-astra"
 MODEL_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?$")
 UNIT_NAME_RE = re.compile(r"^fix_result(?:-[A-Za-z0-9._-]+)?\.json$")
 FINDING_ID_RE = re.compile(r"F[1-9]\d*")
+UPSTREAM_ISSUE_RE = re.compile(r"^(?:https://github\.com/pytorch/pytorch/issues/|pytorch/pytorch#)?([1-9]\d*)$")
+DISABLED_TITLE_RE = re.compile(r"^DISABLED\s+\S+\s+\([^()]+\)$")
 HANDOFF_FIELDS = ("issue", "root_cause", "upstream", "verification")
 RETRY = ("NEED_EVIDENCE", "REQUEST_CHANGES", "WRONG_ROOT_CAUSE")
 VERDICTS = (*RETRY, "APPROVED", "NEEDS_HUMAN")
@@ -87,11 +89,44 @@ def prompt_for(issue_kind):
     return f"{PROMPT_COMMON}\n\n{PROFILE_PROMPTS[issue_kind]}"
 
 
+def fetch_upstream_issue_title(issue_num):
+    url = f"https://api.github.com/repos/pytorch/pytorch/issues/{issue_num}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "torch-xpu-ops-bot-fix-review"}
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.load(resp)
+            if not isinstance(data, dict) or "pull_request" in data:
+                return None
+            title = data.get("title")
+            return title.strip() if isinstance(title, str) else None
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 404:
+                return None
+            if attempt == 2 or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            time.sleep(2 ** attempt)
+
+
 def issue_kind_for(primary):
     num, tracking = os.environ.get("ISSUE_NUMBER", "").strip(), os.environ.get("CI_TRACKING_ISSUE", "").strip()
-    up = primary.get("upstream_disabled_issue")
-    has_up = up is not None and not isinstance(up, bool) and bool(str(up).strip())
-    return "ci_disabled" if (num and num == tracking) or has_up else "general"
+    if not (num and num == tracking):
+        return "general", None
+    raw_up = primary.get("upstream_disabled_issue")
+    if raw_up is None or isinstance(raw_up, bool):
+        return "general", None
+    match = UPSTREAM_ISSUE_RE.fullmatch(str(raw_up).strip())
+    if not match:
+        return "general", None
+    title = fetch_upstream_issue_title(match.group(1))
+    if title and DISABLED_TITLE_RE.fullmatch(title):
+        return "ci_disabled", f"pytorch/pytorch#{match.group(1)}: {title}"
+    return "general", None
 
 
 class LocalValidationError(ValueError):
@@ -268,7 +303,10 @@ def candidate(records, unit):
         isinstance(raw_handoff.get(k), str) and raw_handoff[k].strip() for k in HANDOFF_FIELDS
     ):
         raise LocalValidationError("primary handoff missing required nonempty fields")
-    case = {"issue_kind": issue_kind_for(primary), **{k: raw_handoff[k] for k in HANDOFF_FIELDS}}
+    issue_kind, upstream_title = issue_kind_for(primary)
+    case = {"issue_kind": issue_kind, **{k: raw_handoff[k] for k in HANDOFF_FIELDS}}
+    if upstream_title:
+        case["upstream_disabled_issue"] = upstream_title
     if isinstance(raw_handoff.get("gaps"), str) and raw_handoff["gaps"].strip():
         case["gaps"] = raw_handoff["gaps"]
 
@@ -520,7 +558,7 @@ def main(argv=None):
         except LocalValidationError as exc:
             print(json.dumps({"error": "local_validation", "detail": str(exc)}), flush=True)
             return 2
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, OSError, HTTPException) as exc:
             print(json.dumps({"route": "NEEDS_HUMAN", "error": str(exc)}), flush=True)
             return 1
         print(json.dumps(res), flush=True)
