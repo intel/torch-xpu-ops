@@ -1447,8 +1447,9 @@ void batch_norm_transform_input_channels_last_1d_kernel(
     const index_t total_vecs = total_elems / 2;
     accscalar_t m[2], inv[2], w[2], b[2];
     if constexpr (REUSE_PAIR) {
-      const int channel = divider.divmod(
-          static_cast<unsigned int>(item.get_global_id(0) * 2)).mod;
+      const int channel =
+          divider.divmod(static_cast<unsigned int>(item.get_global_id(0) * 2))
+              .mod;
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
         m[k] = mean[channel + k];
@@ -1467,7 +1468,14 @@ void batch_norm_transform_input_channels_last_1d_kernel(
         for (int k = 0; k < 2; ++k) {
           out_vec[k] =
               batch_norm_transform_channels_last_1d_elem<scalar_t, accscalar_t>(
-                  in_vec[k], scalar_t(0), false, m[k], inv[k], w[k], b[k], false);
+                  in_vec[k],
+                  scalar_t(0),
+                  false,
+                  m[k],
+                  inv[k],
+                  w[k],
+                  b[k],
+                  false);
         }
       } else {
         const int c0 = static_cast<int>(
@@ -1622,12 +1630,19 @@ static void batch_norm_transform_channels_last_1d(
     const bool use_slm = stride < MAX_SLM_STRIDE &&
         4 * stride * static_cast<int64_t>(sizeof(accscalar_t)) <=
             static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
-    if constexpr (std::is_same_v<scalar_t, layerscalar_t> &&
-                  std::is_same_v<index_t, int32_t>) {
+    if constexpr (
+        std::is_same_v<scalar_t, layerscalar_t> &&
+        std::is_same_v<index_t, int32_t>) {
       if (can_vec && weight_ptr && shift_ptr && !z_ptr && !fuse_relu &&
           reuse_channel_pairs(stride, reduction_size, use_slm)) {
         launch_batch_norm_transform_channels_last_1d<
-            scalar_t, accscalar_t, layerscalar_t, 2, false, index_t, true>(
+            scalar_t,
+            accscalar_t,
+            layerscalar_t,
+            2,
+            false,
+            index_t,
+            true>(
             input_ptr,
             z_ptr,
             mean_ptr,
@@ -3438,8 +3453,9 @@ static void batch_norm_backward_elemt_channels_last_1d(
       use_slm = slm_bytes_per_wg * active_wgs_per_xecore <=
           static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
     }
-    if constexpr (!USE_COUNTS && std::is_same_v<index_t, int32_t> &&
-                  std::is_same_v<scalar_t, layerscalar_t>) {
+    if constexpr (
+        !USE_COUNTS && std::is_same_v<index_t, int32_t> &&
+        std::is_same_v<scalar_t, layerscalar_t>) {
       if (can_vec && weight_ptr &&
           reuse_channel_pairs(stride, reduction_size, use_slm)) {
         launch_batch_norm_backward_elemt_channels_last_1d<

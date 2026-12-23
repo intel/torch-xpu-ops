@@ -286,7 +286,9 @@ class TestBatchNormChannelPairs(TestCase):
         # A grid of whole work-groups need not contain whole rows. Use
         # distinct channel parameters and enough rows to revisit each pair.
         shape = (1, channels, rows, 1)
-        x = torch.randn(shape, dtype=dtype).contiguous(memory_format=torch.channels_last)
+        x = torch.randn(shape, dtype=dtype).contiguous(
+            memory_format=torch.channels_last
+        )
         dy = torch.randn_like(x)
         weight = torch.randn(channels, dtype=dtype)
         bias = torch.randn_like(weight)
