@@ -152,7 +152,7 @@ block human review. Draft PRs wait until the author marks them ready.
 
 ```mermaid
 flowchart TD
-    PR[Open PR] --> Access{Triage access or higher?}
+    PR[Open PR] --> Access{Internal contributor?}
     Access -->|Yes| Auto[Automatic trigger]
     Access -->|No| Manual[Wait for manual trigger]
     Auto --> Review["in progress: bot reviews the head commit"]
@@ -166,8 +166,9 @@ flowchart TD
 
 ### Trigger review
 
-- **Automatic:** `bot_review_label.yml` adds `in progress` if the author has
-  triage access or higher. It checks repository access, not organization membership.
+- **Automatic:** `bot_review_label.yml` adds `in progress` for internal contributors.
+  It identifies them by repository role (`triage`, `write`, `maintain`, or
+  `admin`), not organization membership.
 - **Manual:** An owner, member, or collaborator can comment `@torchxpubot review`.
   Anyone with permission to label the PR can also add `in progress`.
 - **Re-review:** Each push while `in progress` triggers a new review. A maintainer
