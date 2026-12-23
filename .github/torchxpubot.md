@@ -155,27 +155,34 @@ flowchart TD
     PR[Open PR] --> Access{Internal contributor?}
     Access -->|Yes| Auto[Automatic trigger]
     Access -->|No| Manual[Wait for manual trigger]
-    Auto --> Review["in progress: bot reviews the head commit"]
+    Auto --> Review["in progress: review head commit"]
     Manual --> Review
     Review -->|Blocking findings| Wait["in progress: wait for author"]
     Wait -->|Push or explicit review request| Review
-    Review -->|Current head passes| Ready["ready for review: request human reviewers"]
+    PR -->|Skip bot review| Ready[ready for review]
+    Review -->|Current head passes| Ready
     Review -->|Author disputes bot findings| Ready
-    Ready -->|Maintainer requests changes| Wait
+    Ready --> Human[Human review]
+    Human -->|Maintainer requests changes| Wait
+    Human -->|Approved| Merge[Merge checks]
 ```
 
 ### Trigger review
 
-- **Automatic:** `bot_review_label.yml` adds `in progress` for internal contributors.
+- **Automatic:** [`bot_review_label.yml`](workflows/bot_review_label.yml)
+  adds `in progress` for internal contributors.
   It identifies them by repository role (`triage`, `write`, `maintain`, or
   `admin`), not organization membership.
 - **Manual:** An owner, member, or collaborator can comment `@torchxpubot review`.
   Anyone with permission to label the PR can also add `in progress`.
-- **Re-review:** Each push while `in progress` triggers a new review. A maintainer
-  requesting changes restores `in progress` but does not rerun review until
-  the next push or explicit command.
+- **Re-review:** Each push while `in progress` triggers a new review.
+  [`bot_review_demote.yml`](workflows/bot_review_demote.yml) captures change
+  requests. If a maintainer's request is still outstanding, the label workflow
+  restores `in progress` and waits for the next push or explicit command.
 
-`bot.yml` records `bot-review` on the reviewed commit. `bot_review_promote.py`
+[`bot.yml`](workflows/bot.yml) runs the [PR review skill](../.claude/skills/pr-review/SKILL.md)
+and records `bot-review` on the reviewed commit.
+[`bot_review_promote.py`](scripts/bot_review_promote.py)
 checks the current head so a pass on an older commit cannot promote a newer one.
 
 ### Skip review
@@ -215,7 +222,9 @@ flowchart TD
 **torch-xpu-ops:** Comment `@torchxpubot triage` to classify the issue without
 running the reproducer, or `@torchxpubot fix` to investigate it on an XPU.
 
-**PyTorch:** For a manual run, comment on [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
+**PyTorch:** The [CI DISABLED queue](workflows/ci_disabled_queue.yml) posts
+fix requests on [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
+For a manual run, comment on the same issue.
 Only the upstream issues listed in that comment enter the batch. For example:
 
 ```text
@@ -225,9 +234,9 @@ Only the upstream issues listed in that comment enter the batch. For example:
 
 ### Fix pipeline
 
-`fix` starts with the same text-only classification as `triage`. For each
-actionable failure, `issue-handler` reproduces it on the selected runner
-and determines where the fix belongs, regardless of where it was reported.
+`fix` and `triage` share the same [text-only classification](../.claude/skills/issue-handler/references/triage.md).
+For each actionable failure, [`issue-handler`](../.claude/skills/issue-handler/SKILL.md)
+tries to reproduce it and identifies which repository needs the fix.
 
 ```mermaid
 flowchart TD
@@ -239,8 +248,8 @@ flowchart TD
     Verify -->|No, retries remain| Cause
     Verify -->|Cannot verify or attempts exhausted| Human[NEEDS_HUMAN]
     Human --> Report
-    Verify -->|Yes| Export[Export patch and verification results]
-    Export --> Report
+    Verify -->|Yes| Candidate[Review and export verified candidate]
+    Candidate --> Report
 ```
 
 ### Batch handling
@@ -249,12 +258,61 @@ The bot prepares the nightly environment once per batch, processes failures
 sequentially, and uses separate local branches for independent fixes. If one
 failure needs human help, the bot records the outcome and continues.
 
+### Independent fix review
+
+Verification checks whether the reproducer passes. With `--review true`,
+[`bot_fix_review.py`](scripts/bot_fix_review.py) asks a second model whether
+the patch addresses the root cause and the evidence supports the fix.
+
+```mermaid
+flowchart TD
+    Candidate[Verified candidate] --> Enabled{Review enabled?}
+    Enabled -->|No| Export[Export verified patch]
+    Enabled -->|Yes| Review[Independent review]
+    Review -->|Approved| Export
+    Review -->|Need evidence| Check[Run missing checks]
+    Review -->|Wrong root cause| Diagnose[Revisit root cause]
+    Diagnose --> Revise[Revise and verify]
+    Review -->|Changes requested| Revise
+    Check -->|Checks pass| Review
+    Check -->|Checks fail| Revise
+    Revise -->|Verified| Review
+    Review -->|Cannot decide or rounds exhausted| Human[NEEDS_HUMAN]
+```
+
+`FIX_REVIEW_MODEL` must differ from the fixer model. `FIX_REVIEW_MAX_ROUNDS`
+limits each fix to 1, 2, or 3 review rounds (default: 3). When review is
+enabled, [patch export](scripts/bot_export_fix_patch.py) checks that approval
+matches the exact commits and verification attempt. An amended commit needs
+fresh verification and review.
+
 ### Results and artifacts
 
-`bot.yml` publishes workflow artifacts, not remote branches or PRs. Results
-identify the target repository and base commit. Unverified patches stay under
-`unverified/`. A human checks the root cause, diff, and verification evidence
-before submitting a PR.
+The bot never pushes fix branches or opens PRs. The issue comment links to
+the workflow run. Artifact names use the triggering issue number `<N>`
+(5272 for upstream batches).
+
+| Artifact | Contents |
+|---|---|
+| `fix-issue-<N>-patch` | Patch series, with unverified candidates under `unverified/`. |
+| `fix-issue-<N>-result` | Target repository, base commit, verification results, and batch summary when applicable. |
+| `fix-issue-<N>-transcript` | Redacted agent session for diagnosing failures. |
+| `fix-issue-<N>-review` | Independent review decisions and outstanding findings, when enabled. |
+
+### Human feedback
+
+Record a [human verdict](https://github.com/intel/torch-xpu-ops/wiki/torchxpubot-User-Guide#how-to-post-a-review-verdict)
+on the issue separately from the automated result. For batches, review each
+sub-item. If the fix is sound, a human submits the PR. If the agent made a
+mistake, trace it to the first incorrect stage, update that stage's instructions
+with a reusable rule, and rerun a similar case after the change lands.
+
+### Known limitations
+
+- A failure may still occur on hardware or software not covered by the runner.
+- All sub-items and review rounds share the fix job's 300-minute limit.
+- Passing tests and independent review cannot replace human judgment about
+  the root cause and the scope of the change.
 
 ### Fix options
 
