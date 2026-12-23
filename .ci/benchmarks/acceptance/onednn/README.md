@@ -45,41 +45,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `onednn-eager` | 18 | 4,684 | 16.2 min |
 | `onednn-inductor` | 13 | 932 | 83.7 min |
 
-### Included UT Files & Case Selectors
-
-| Group | Repo | Test File | Selected Classes / Filter | Est. Cases |
-|---|---|---|---|---:|
-| `onednn-eager` | `pytorch` | `test/xpu/test_conv.py` | full file | 75 |
-| `onednn-eager` | `pytorch` | `test/xpu/test_gemm.py` | full file | 830 |
-| `onednn-eager` | `pytorch` | `test/xpu/test_fusion.py` | full file | 4 |
-| `onednn-eager` | `pytorch` | `test/xpu/test_lstm.py` | full file | 21 |
-| `onednn-eager` | `pytorch` | `test/xpu/test_transformers.py` | full file | 12 |
-| `onednn-eager` | `pytorch` | `test/test_transformers.py` | `-k "onednn"` | 2,179 |
-| `onednn-eager` | `pytorch` | `test/test_scaled_matmul_cuda.py` | full file | 724 |
-| `onednn-eager` | `pytorch` | `test/test_linalg.py` | classes: `TestGroupedMMDeviceXPU` | 15 |
-| `onednn-eager` | `pytorch` | `test/functorch/test_vmap.py` | classes: `TestVmapBatchedGradientDeviceXPU`; `-k "sdpa"` | 5 |
-| `onednn-eager` | `pytorch` | `test/nn/test_convolution.py` | classes: `TestConvolutionNNDeviceXPU` | 135 |
-| `onednn-eager` | `pytorch` | `test/nn/test_multihead_attention.py` | classes: `TestMultiheadAttentionNNDeviceTypeXPU` | 12 |
-| `onednn-eager` | `xpu_ops` | `test/xpu/test_matmul_cuda_xpu.py` | full file | 31 |
-| `onednn-eager` | `xpu_ops` | `test/xpu/extended/test_linalg_int_mm_xpu.py` | `-k "test__int4_mm or test_compile_int4_mm or test__int_mm_errors"` | 429 |
-| `onednn-eager` | `xpu_ops` | `test/regressions/test_int4pack.py` | full file | 10 |
-| `onednn-eager` | `xpu_ops` | `test/regressions/test_conv_transpose_complex32.py` | full file | 10 |
-| `onednn-eager` | `xpu_ops` | `test/regressions/test_deform_conv.py` | full file | 10 |
-| `onednn-eager` | `xpu_ops` | `test/xpu/test_ops_xpu.py` | classes: `TestCommonXPU`, `TestCompositeComplianceXPU`; `-k "(test_compare_cpu or test_out_ or test_noncontiguous_samples or test_..."` | 121 |
-| `onednn-eager` | `xpu_ops` | `test/xpu/test_nn_xpu.py` | classes: `TestNNDeviceTypeXPU`; `-k "conv or linear or bilinear or lstm or gru or rnn or attention"` | 61 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_mkldnn_pattern_matcher.py` | classes: `TestPatternMatcherGenericXPU`, `TestDynamicPatternMatcherGenericXPU` | 18 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_fp8.py` | `-k "TestFP8LoweringXPU or TestFP8TypesXPU or TestScaledMMNativeChoice"` | 283 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_efficient_conv_bn_eval.py` | classes: `EfficientConvBNEvalGpuTests` | 6 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_inductor_freezing.py` | classes: `FreezingGpuTests` | 25 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_binary_folding.py` | classes: `FreezingGpuTests` | 3 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_group_batch_fusion.py` | full file | 100 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_select_algorithm.py` | full file | 55 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_pad_mm.py` | classes: `PadMMTest` | 20 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_decompose_mem_bound_mm.py` | classes: `TestDecomposeMemMM`, `TestDecomposeAddmmScalarsXPU` | 41 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_max_autotune.py` | classes: `TestMaxAutotune`, `TestPrologueFusion`; `-k "addmm or bmm or mm or conv or linear or gemm or layout"` | 122 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_torchinductor.py` | classes: `GPUTests`; `-k "(conv or mm or linear or baddbmm or bmm or mkldnn or freezing) and no..."` | 182 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_torchinductor_opinfo.py` | classes: `TestInductorOpInfoXPU`; `-k "(conv or mm or bmm or matmul or linear or bilinear or tensordot or ei..."` | 36 |
-| `onednn-inductor` | `pytorch` | `test/inductor/test_aot_inductor.py` | classes: `AOTInductorTestABICompatibleGpu`; `-k "conv or mm or linear or bmm or freezing or max_autotune"` | 41 |
+Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
 ## E2E Benchmark Cases (`e2e.yaml`)
 
@@ -89,15 +55,3 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | `timm_models` | 14 models | 13 models | 54 |
 | `huggingface` | 17 models | 13 models | 60 |
 | **Total** | **59 models** | **49 models** | **216** |
-
-### `torchbench` (28 inference, 23 training)
-
-`Background_Matting` (inf+trn), `BERT_pytorch` (inf+trn), `cm3leon_generate` (inf-only), `dcgan` (inf+trn), `demucs` (inf-only), `densenet121` (inf+trn), `dlrm` (inf+trn), `doctr_det_predictor` (inf-only), `doctr_reco_predictor` (inf-only), `LearningToPaint` (inf+trn), `llama` (inf-only), `mobilenet_v3_large` (inf+trn), `moondream` (inf-only), `nanogpt` (inf+trn), `nvidia_deeprecommender` (inf+trn), `pytorch_stargan` (inf+trn), `pytorch_unet` (inf+trn), `resnet50` (inf+trn), `resnext50_32x4d` (inf+trn), `sam` (inf-only), `shufflenet_v2_x1_0` (inf+trn), `speech_transformer` (inf+trn), `Super_SloMo` (inf+trn), `torch_multimodal_clip` (inf+trn), `tts_angular` (inf+trn), `vgg16` (inf+trn), `vision_maskrcnn` (inf+trn), `yolov3` (inf+trn), `mobilenet_v2_quantized_qat` (trn-only), `resnet50_quantized_qat` (trn-only)
-
-### `timm_models` (14 inference, 13 training)
-
-`beit_base_patch16_224` (inf+trn), `convnextv2_nano.fcmae_ft_in22k_in1k` (inf+trn), `dm_nfnet_f0` (inf+trn), `ghostnet_100` (inf+trn), `inception_v3` (inf+trn), `mobilenetv3_large_100` (inf+trn), `mobilevit_s` (inf+trn), `nfnet_l0` (inf+trn), `repvgg_a2` (inf+trn), `swin_base_patch4_window7_224` (inf+trn), `tf_efficientnet_b0` (inf+trn), `visformer_small` (inf+trn), `vit_base_patch14_dinov2.lvd142m` (inf-only), `vit_base_patch16_siglip_256` (inf+trn)
-
-### `huggingface` (17 inference, 13 training)
-
-`AllenaiLongformerBase` (inf+trn), `BartForCausalLM` (inf+trn), `BertForMaskedLM` (inf+trn), `GPT2ForSequenceClassification` (inf+trn), `M2M100ForConditionalGeneration` (inf+trn), `meta-llama/Llama-3.2-1B` (inf-only), `MobileBertForMaskedLM` (inf+trn), `MT5ForConditionalGeneration` (inf+trn), `openai/whisper-tiny` (inf-only), `PegasusForCausalLM` (inf+trn), `Qwen/Qwen3.5-0.8B` (inf-only), `Qwen/Qwen3-0.6B` (inf-only), `T5ForConditionalGeneration` (inf+trn), `TrOCRForCausalLM` (inf+trn), `XGLMForCausalLM` (inf+trn), `XLNetLMHeadModel` (inf+trn), `YituTechConvBert` (inf+trn)
