@@ -15,8 +15,8 @@
 
 namespace at::native::xpu {
 
-// SIMD16 keeps the live pack of eight values per work-item small enough
-// for the B70 exp path. Cap groups at 32 subgroups to limit the padded tail.
+// Subgroup size 16 limits the live values for eight-element packs on B70.
+// Cap groups at 32 subgroups to limit the padded tail.
 constexpr int kSpanSubgroup = 16;
 constexpr int kSpanGroupLimit = 32 * kSpanSubgroup;
 

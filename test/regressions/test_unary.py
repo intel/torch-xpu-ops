@@ -180,10 +180,10 @@ class TestSimpleUnary(TestCase):
                     self.assertEqual(out[-1].item(), -7)
 
     def test_exp_neg_dense_spans(self):
-        # Exercise both sides of the 64 MiB threshold and a partial group.
+        # Cover the 64 MiB threshold, a partial pack and a partial group.
         for dtype in (torch.half, torch.bfloat16):
             for op in (torch.exp, torch.neg):
-                for extra in (-8, 0, 8):
+                for extra in (-8, 0, 4, 8):
                     with self.subTest(dtype=dtype, op=op.__name__, extra=extra):
                         n = (1 << 25) + extra
                         x = torch.randn(n, dtype=dtype, device="xpu")
