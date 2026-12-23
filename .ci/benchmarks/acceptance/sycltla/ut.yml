@@ -9,24 +9,25 @@
 # Key semantics: `{}` = full file; `select` = Class or Class::test node IDs; `filter` / `exclude` =
 # pytest `-k` substring expressions; `skip` = exact pytest `--deselect` node IDs; `env` = subprocess
 # env overrides; `allow_empty` = allow 0 executed tests (otherwise 0 executed tests fails).
+# Trailing `# ~N cases` comments on file keys are estimated XPU test case counts after selection.
 groups:
   sycltla-flash-attn:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/test_transformers.py:
+      test/test_transformers.py:  # ~45,538 cases
         filter: "xpu"
-      test/xpu/test_transformers.py: {}
-      test/nn/test_multihead_attention.py:
+      test/xpu/test_transformers.py: {}  # ~12 cases
+      test/nn/test_multihead_attention.py:  # ~12 cases
         select:
           - "TestMultiheadAttentionNNDeviceTypeXPU"
-      test/functorch/test_vmap.py:
+      test/functorch/test_vmap.py:  # ~5 cases
         select:
           - "TestVmapBatchedGradientDeviceXPU"
         filter: "sdpa"
     xpu_ops:
-      test/xpu/test_flash_varlen_xpu.py: {}
-      test/xpu/test_transformers_xpu.py:
+      test/xpu/test_flash_varlen_xpu.py: {}  # ~24 cases
+      test/xpu/test_transformers_xpu.py:  # ~4,759 cases
         select:
           - "TestSDPACudaOnlyXPU"
           - "TestSDPAXPU"
@@ -36,21 +37,21 @@ groups:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
     pytorch:
-      test/dynamo/test_sdpa.py:
+      test/dynamo/test_sdpa.py:  # ~7 cases
         select:
           - "TestSDPA"
-      test/inductor/test_cutlass_backend.py:
+      test/inductor/test_cutlass_backend.py:  # ~69 cases
         allow_empty: true
-      test/inductor/test_cutlass_evt.py:
+      test/inductor/test_cutlass_evt.py:  # ~11 cases
         allow_empty: true
-      test/inductor/test_torchinductor.py:
+      test/inductor/test_torchinductor.py:  # ~7 cases
         select:
           - "GPUTests"
         filter: "sdpa or flash or attention"
-      test/inductor/test_aot_inductor.py:
+      test/inductor/test_aot_inductor.py:  # ~3 cases
         select:
           - "AOTInductorTestABICompatibleGpu"
         filter: "sdpa or attention"
     xpu_ops:
-      test/xpu/dynamo/test_ctx_manager_xpu.py:
+      test/xpu/dynamo/test_ctx_manager_xpu.py:  # ~7 cases
         filter: "sdpa or flash"
