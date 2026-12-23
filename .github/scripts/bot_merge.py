@@ -57,7 +57,7 @@ def get_pr(repo, pr_number):
     return json.loads(
         run(
             f"gh pr view {pr_number} --repo {repo} "
-            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,labels"
+            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,author,labels"
         )
     )
 
@@ -97,25 +97,31 @@ def get_landed_sha(pr):
     return shas[0] if shas else None
 
 
+def get_stacked_pr(repo, pr, rev):
+    """The PR that the orig commit rev of pr's stack resolves."""
+    matches = list(RE_PULL_REQUEST_RESOLVED.finditer(run(f"git log -1 --format=%B {rev}")))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Found {len(matches)} PRs mentioned in commit {rev}, expected 1. "
+            "Please update ghstack and resubmit your PRs"
+        )
+    m = matches[0]
+    owner, name = repo.split("/")
+    if (m.group("owner"), m.group("repo")) != (owner, name):
+        raise RuntimeError(f"PR {m.group('number')} resolved to wrong owner/repo pair")
+    number = int(m.group("number"))
+    return pr if number == pr["number"] else get_pr(repo, number)
+
+
 def get_ghstack_prs(repo, pr):
     """The open PRs of pr's stack from the bottom up to pr, with their orig commits."""
     user, number = GHSTACK_HEAD_RE.match(pr["headRefName"]).groups()
     orig_ref = f"origin/gh/{user}/{number}/orig"
     rev_list = run(f"git rev-list origin/{DEFAULT_BRANCH}..{orig_ref} -- .").split()
-    owner, name = repo.split("/")
     stack = []
     for rev in reversed(rev_list):
-        matches = list(RE_PULL_REQUEST_RESOLVED.finditer(run(f"git log -1 --format=%B {rev}")))
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"Found {len(matches)} PRs mentioned in commit {rev}, expected 1. "
-                "Please update ghstack and resubmit your PRs"
-            )
-        m = matches[0]
-        if (m.group("owner"), m.group("repo")) != (owner, name):
-            raise RuntimeError(f"PR {m.group('number')} resolved to wrong owner/repo pair")
-        stacked_number = int(m.group("number"))
-        stacked = pr if stacked_number == pr["number"] else get_pr(repo, stacked_number)
+        stacked = get_stacked_pr(repo, pr, rev)
+        stacked_number = stacked["number"]
         if stacked["state"] != "OPEN":
             if not is_landed(stacked):
                 raise RuntimeError(f"PR #{stacked_number} in the stack was closed without being merged into main")
