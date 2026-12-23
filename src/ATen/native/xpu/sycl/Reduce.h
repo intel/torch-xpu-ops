@@ -420,11 +420,7 @@ bool try_short_inner_reduce(
 
     // Collect non-trivial outer dimensions and sort by ascending input stride
     // to verify that the input is physically contiguous as [num_rows, R].
-    int perm[MAX_DIMS];
-    int outer_dims = 0;
-    for (int d = 1; d < ndim; ++d) {
-      if (shape[d] > 1) {
-        if (out_strides_iter[d] < 0) {
+        if (out_strides_iter[d] < 0 || outer_dims >= MAX_DIMS) {
           return false;
         }
         perm[outer_dims++] = d;
