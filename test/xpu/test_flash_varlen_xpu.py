@@ -336,6 +336,84 @@ class TestFlashVarlen(TestCase):
         with self.assertRaisesRegex(RuntimeError, "seqused_k"):
             varlen_fwd(q, q, q, cu, cu, 300, 300, True, seqused_k=cu[1:].contiguous())
 
+    def test_window_causal(self, device):
+        # window (-1, 0) without is_causal=True must match is_causal=True.
+        torch.manual_seed(0)
+        lens = [17, 130, 5]
+        q = torch.randn(sum(lens), 4, 64, dtype=torch.bfloat16, device=device)
+        k = torch.randn(sum(lens), 2, 64, dtype=torch.bfloat16, device=device)
+        v = torch.randn(sum(lens), 2, 64, dtype=torch.bfloat16, device=device)
+        cu = make_cu(lens, device)
+        out_c, lse_c = varlen_fwd(q, k, v, cu, cu, max(lens), max(lens), True)
+        out_w, lse_w = varlen_fwd(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max(lens),
+            max(lens),
+            False,
+            window_size_left=-1,
+            window_size_right=0,
+        )
+        torch.testing.assert_close(out_w, out_c, atol=0, rtol=0)
+        torch.testing.assert_close(lse_w, lse_c, atol=0, rtol=0)
+
+    @parametrize("is_causal", [False, True])
+    def test_non_compliant_strides_and_inplace_out(self, device, is_causal):
+        # Sliced tensors with 64-byte aligned base pointer (would pass the old
+        # base-only check) but non-64B-aligned head/row strides (80 * 2 = 160B),
+        # plus caller-provided non-compliant out exercising
+        # ensure_output_alignment_for_sdpa copy-back.
+        torch.manual_seed(0)
+        lens = [13, 70, 5]
+        total = sum(lens)
+        cu = make_cu(lens, device)
+        q_big = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)
+        k_big = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)
+        v_big = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)
+        q, k, v = q_big[:, :, :64], k_big[:, :, :64], v_big[:, :, :64]
+        self.assertEqual(q.data_ptr() % 64, 0)
+        self.assertNotEqual((q.stride(0) * q.element_size()) % 64, 0)
+        self.assertNotEqual((q.stride(1) * q.element_size()) % 64, 0)
+
+        ref_out, ref_lse = varlen_fwd(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            cu,
+            cu,
+            max(lens),
+            max(lens),
+            is_causal,
+        )
+        out, lse = varlen_fwd(q, k, v, cu, cu, max(lens), max(lens), is_causal)
+        torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+        torch.testing.assert_close(lse, ref_lse, atol=0, rtol=0)
+
+        out_big = torch.full((total, 3, 80), 42.0, dtype=torch.bfloat16, device=device)
+        out_nc = out_big[:, :, :64]
+        self.assertEqual(out_nc.data_ptr() % 64, 0)
+        lse_ip = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
+            out_nc,
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max(lens),
+            max(lens),
+            0.0,
+            is_causal,
+            False,
+            window_size_left=-1,
+            window_size_right=0 if is_causal else -1,
+        )
+        torch.testing.assert_close(out_nc, ref_out, atol=0, rtol=0)
+        torch.testing.assert_close(lse_ip, ref_lse, atol=0, rtol=0)
+        self.assertTrue((out_big[:, :, 64:] == 42.0).all())
+
 
 @unittest.skipIf(
     not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "SYCL-TLA flash attention unsupported"
@@ -521,6 +599,122 @@ class TestFlashVarlenBackward(TestCase):
             varlen_bwd(*args, cu, cu, 300, 300, True, window_size_left=5)
         with self.assertRaisesRegex(RuntimeError, "softmax_lse must be contiguous"):
             varlen_bwd(*args[:5], lse.transpose(0, 1), cu, cu, 300, 300, True)
+
+    def test_window_causal(self, device):
+        # window (-1, 0) without is_causal=True must match is_causal=True.
+        torch.manual_seed(0)
+        lens = [17, 130, 5]
+        q = torch.randn(sum(lens), 4, 64, dtype=torch.bfloat16, device=device)
+        k = torch.randn(sum(lens), 2, 64, dtype=torch.bfloat16, device=device)
+        v = torch.randn(sum(lens), 2, 64, dtype=torch.bfloat16, device=device)
+        dout = torch.randn_like(q)
+        cu = make_cu(lens, device)
+        out, lse = varlen_fwd(q, k, v, cu, cu, max(lens), max(lens), True)
+        dq_c, dk_c, dv_c = varlen_bwd(
+            dout, q, k, v, out, lse, cu, cu, max(lens), max(lens), True
+        )
+        dq_w, dk_w, dv_w = varlen_bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu,
+            cu,
+            max(lens),
+            max(lens),
+            False,
+            window_size_left=-1,
+            window_size_right=0,
+        )
+        torch.testing.assert_close(dq_w, dq_c)
+        torch.testing.assert_close(dk_w, dk_c, atol=0, rtol=0)
+        torch.testing.assert_close(dv_w, dv_c, atol=0, rtol=0)
+
+    def test_non_compliant_strides(self, device):
+        # Sliced tensors with 64-byte aligned base pointer but non-64B-aligned
+        # row/head strides in varlen backward.
+        torch.manual_seed(0)
+        lens = [13, 70, 5]
+        total = sum(lens)
+        cu = make_cu(lens, device)
+        q = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)[:, :, :64]
+        k = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)[:, :, :64]
+        v = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)[:, :, :64]
+        dout = torch.randn(total, 3, 80, dtype=torch.bfloat16, device=device)[:, :, :64]
+        self.assertEqual(q.data_ptr() % 64, 0)
+        self.assertNotEqual((q.stride(0) * q.element_size()) % 64, 0)
+
+        out_big = torch.empty(total, 3, 80, dtype=torch.bfloat16, device=device)
+        out_nc = out_big[:, :, :64]
+        lse = torch.ops.aten._flash_attention_forward_no_dropout_inplace(
+            out_nc, q, k, v, cu, cu, max(lens), max(lens), 0.0, True, False
+        )
+        dq, dk, dv = varlen_bwd(
+            dout, q, k, v, out_nc, lse, cu, cu, max(lens), max(lens), True
+        )
+        ref_dq, ref_dk, ref_dv = reference_grads(q, k, v, dout, lens, lens, True)
+        self._assert_grad_close(dq, ref_dq)
+        self._assert_grad_close(dk, ref_dk)
+        self._assert_grad_close(dv, ref_dv)
+
+    @parametrize("is_causal", [False, True])
+    @parametrize("d", [64, 128])
+    def test_multi_wave_tail_m_gqa_dropout(self, device, d, is_causal):
+        # Many tiles (B * Hq * N_BLOCK >> num_wgs) with non-multiple-of-kBlockM
+        # document lengths, GQA, and dropout to exercise persistent per-WG
+        # pb_ptr reuse and unpadded tail-M dqaccum paths.
+        torch.manual_seed(0)
+        p_drop = 0.2
+        hq, hkv = 8, 2
+        lens_q = [7, 65, 133, 200, 19, 129, 77, 150, 3, 195, 68, 131]
+        lens_k = [33, 192, 260, 128, 67, 257, 130, 193, 17, 256, 99, 200]
+        q = torch.randn(sum(lens_q), hq, d, dtype=torch.bfloat16, device=device)
+        k = torch.randn(sum(lens_k), hkv, d, dtype=torch.bfloat16, device=device)
+        v = torch.randn(sum(lens_k), hkv, d, dtype=torch.bfloat16, device=device)
+        dout = torch.randn_like(q)
+        cu_q, cu_k = make_cu(lens_q, device), make_cu(lens_k, device)
+        max_q, max_k = max(lens_q), max(lens_k)
+
+        out, lse, rng_state, philox_offset, debug = (
+            torch.ops.aten._flash_attention_forward(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                p_drop,
+                is_causal,
+                True,
+                window_size_left=-1,
+                window_size_right=0 if is_causal else -1,
+            )
+        )
+        dq, dk, dv = varlen_bwd(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_q,
+            cu_k,
+            max_q,
+            max_k,
+            is_causal,
+            dropout_p=p_drop,
+            rng_state=rng_state,
+            philox_offset=philox_offset,
+        )
+        ref_dq, ref_dk, ref_dv = reference_grads(
+            q, k, v, dout, lens_q, lens_k, is_causal, p_drop, debug >= 0
+        )
+        self._assert_grad_close(dq, ref_dq)
+        self._assert_grad_close(dk, ref_dk)
+        self._assert_grad_close(dv, ref_dv)
 
 
 instantiate_device_type_tests(
