@@ -249,8 +249,8 @@ Tensor nan_to_num_xpu(
     std::optional<double> neginf) {
   const auto n = self.numel();
   if (nan || posinf || neginf || self.scalar_type() != kHalf ||
-      !self.is_non_overlapping_and_dense() || self.is_neg() ||
-      n == 0 || n > std::numeric_limits<int32_t>::max()) {
+      !self.is_non_overlapping_and_dense() || self.is_neg() || n == 0 ||
+      n > std::numeric_limits<int32_t>::max()) {
     return at::native::nan_to_num(self, nan, posinf, neginf);
   }
 

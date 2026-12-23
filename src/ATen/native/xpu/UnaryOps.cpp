@@ -47,8 +47,7 @@ namespace at {
 namespace native {
 TORCH_LIBRARY_IMPL(aten, XPU, m) {
   m.impl(
-      TORCH_SELECTIVE_NAME("aten::nan_to_num"),
-      TORCH_FN(xpu::nan_to_num_xpu));
+      TORCH_SELECTIVE_NAME("aten::nan_to_num"), TORCH_FN(xpu::nan_to_num_xpu));
 }
 
 REGISTER_XPU_DISPATCH(abs_stub, &xpu::abs_kernel);
