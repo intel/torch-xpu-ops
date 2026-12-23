@@ -152,9 +152,9 @@ block human review. Draft PRs wait until the author marks them ready.
 
 ```mermaid
 flowchart TD
-    Access{Does the author have triage access or higher?}
-    Access -->|Yes: internal| Auto[Bot adds the in progress label]
-    Access -->|No: external| Manual[Wait for an authorized user to trigger review]
+    PR[Open PR] --> Access{Triage access or higher?}
+    Access -->|Yes| Auto[Automatic trigger]
+    Access -->|No| Manual[Wait for manual trigger]
     Auto --> Review["in progress: bot reviews the head commit"]
     Manual --> Review
     Review -->|Blocking findings| Wait["in progress: wait for author"]
