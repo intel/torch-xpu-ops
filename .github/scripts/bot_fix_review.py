@@ -114,9 +114,6 @@ def fetch_upstream_issue_title(issue_num):
 
 
 def issue_kind_for(primary):
-    num, tracking = os.environ.get("ISSUE_NUMBER", "").strip(), os.environ.get("CI_TRACKING_ISSUE", "").strip()
-    if not (num and num == tracking):
-        return "general", None
     raw_up = primary.get("upstream_disabled_issue")
     if raw_up is None or isinstance(raw_up, bool):
         return "general", None
@@ -290,7 +287,7 @@ def _write_json_atomic(path, data):
         raise
 
 
-def candidate(records, unit):
+def candidate(records, unit, issue_kind, upstream_title):
     primary = records.get(unit)
     if not primary or primary.get("depends_on"):
         raise LocalValidationError(f"expected primary fix_result record: {unit}")
@@ -303,9 +300,8 @@ def candidate(records, unit):
         isinstance(raw_handoff.get(k), str) and raw_handoff[k].strip() for k in HANDOFF_FIELDS
     ):
         raise LocalValidationError("primary handoff missing required nonempty fields")
-    issue_kind, upstream_title = issue_kind_for(primary)
     case = {"issue_kind": issue_kind, **{k: raw_handoff[k] for k in HANDOFF_FIELDS}}
-    if upstream_title:
+    if upstream_title is not None:
         case["upstream_disabled_issue"] = upstream_title
     if isinstance(raw_handoff.get("gaps"), str) and raw_handoff["gaps"].strip():
         case["gaps"] = raw_handoff["gaps"]
@@ -350,7 +346,8 @@ def candidate(records, unit):
     case["diff"] = "\n".join(diffs)
     if len(case["diff"].encode("utf-8")) > MAX_DIFF_BYTES:
         raise DiffTooLargeError(f"combined diff exceeds {MAX_DIFF_BYTES} bytes")
-    digest = hashlib.sha256(json.dumps([revisions, case], sort_keys=True).encode("utf-8")).hexdigest()
+    inputs = [revisions, case, primary.get("upstream_disabled_issue")]
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
     return digest, case, revisions
 
 
@@ -435,7 +432,8 @@ def review_unit(unit, *, agent_space, ledger_dir, model, fixer_model, limit, run
     # Validate local preconditions BEFORE writing the ledger so metadata mistakes do not lock the unit.
     records, round_number = load_records(agent_space), len(ledger["rounds"]) + 1
     try:
-        digest, case, revisions = candidate(records, unit)
+        issue_kind, upstream_title = issue_kind_for(records.get(unit, {}))
+        digest, case, revisions = candidate(records, unit, issue_kind, upstream_title)
     except DiffTooLargeError as exc:
         entry = {"round": round_number, "status": "error", "route": "NEEDS_HUMAN", "error": "diff_too_large", "detail": str(exc), "open": pending.copy()}
         ledger["rounds"].append(entry)
@@ -466,7 +464,10 @@ def review_unit(unit, *, agent_space, ledger_dir, model, fixer_model, limit, run
         _write_json_atomic(path, ledger)
         return entry
 
-    entry = {"status": "completed", **result, "digest": digest, "attempts": attempts}
+    entry = {
+        "status": "completed", **result, "digest": digest, "attempts": attempts,
+        "issue_kind": issue_kind, "upstream_title": upstream_title,
+    }
     ledger["rounds"][-1] = entry
     _write_json_atomic(path, ledger)
     return entry
@@ -483,9 +484,6 @@ def verify_ledger(records, ledger_dir, *, run_id, run_attempt, expected_model, f
         if rec.get("depends_on") or str(rec.get("verdict", "")).upper() != "PASSED":
             continue
         try:
-            digest, _, revisions = candidate(records, unit)
-            if not all(str(records[k].get("verdict", "")).upper() == "PASSED" for k in revisions):
-                raise ValueError("not all paired records are PASSED")
             path = ledger_path(ledger_dir, unit)
             if not path.is_file():
                 raise ValueError(f"missing review ledger {path.name}")
@@ -501,6 +499,9 @@ def verify_ledger(records, ledger_dir, *, run_id, run_attempt, expected_model, f
             if not ledger["rounds"] or last_route != "APPROVED" or pending:
                 raise ValueError(f"ledger not approved (route={last_route}, open={sorted(pending)})")
             last = ledger["rounds"][-1]
+            digest, _, revisions = candidate(records, unit, last["issue_kind"], last["upstream_title"])
+            if not all(str(records[k].get("verdict", "")).upper() == "PASSED" for k in revisions):
+                raise ValueError("not all paired records are PASSED")
             if last.get("digest") != digest or last.get("attempts") != {k: rev[4] for k, rev in revisions.items()}:
                 raise ValueError("approved digest or verification_attempt is stale")
             approved.update({member: rev[3] for member, rev in revisions.items()})
