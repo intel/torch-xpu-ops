@@ -7,11 +7,9 @@ This document describes how it works. For a quick usage guide, see
 
 ## Manage PR
 
-The design follows pytorchbot wherever the two repos have the same needs; deviations are
-listed in [Differences from pytorchbot](#differences-from-pytorchbot).
-
-PRs targeting `main` must not be merged with the GitHub merge button; only the
-bot lands PRs.
+The design follows pytorchbot wherever the two repos have the same needs; PRs
+targeting `main` must not be merged with the GitHub merge button; only the bot
+lands PRs.
 
 - `merge`: for a regular PR, the bot squashes it into one commit on top of its
   base branch and pushes that commit. For a ghstack PR, it cherry-picks all open
