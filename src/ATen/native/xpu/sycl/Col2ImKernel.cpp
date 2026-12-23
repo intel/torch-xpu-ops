@@ -160,20 +160,12 @@ constexpr int kCacheLineBytes = 64;
 // Sentinel offset for out-of-bounds window entries; clamped to zero slot.
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
-constexpr int kMaxPlannedWgSize = 256;
-constexpr int64_t kMinSlmBudgetBytes = 24 * 1024;
-constexpr int64_t kSlmBudgetNum = 3;
-constexpr int64_t kSlmBudgetDen = 16;
-constexpr int64_t kTableReserveBytes = 4 * 1024;
-constexpr int64_t kMinTileBytes = 256;
 constexpr int64_t kMinPermutedChannelBytes = 256;
 constexpr int kMaxRowTiles = 4096;
 constexpr int kMaxCandidateLinearSteps = 64;
 constexpr int kLinearPrefixSteps = 32;
 constexpr size_t kPlanCacheLimit = 1024;
 constexpr double kCostTolerance = 1.03;
-constexpr std::array<int64_t, 13> kSlmAllocClassesKb =
-    {1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256};
 
 // Parameters for col2im_tiled_kernel_impl: each work-group handles one
 // (batch, channel_tile, row_tile) task staged in SLM (slm_tile_vecs 16-byte
@@ -450,15 +442,6 @@ inline std::vector<int> bounded_candidates(int step, int limit, int full_dim) {
   return vals;
 }
 
-inline int64_t compute_slm_class_kb(int64_t slm_bytes, int64_t dev_slm_kb) {
-  for (int64_t alloc_kb : kSlmAllocClassesKb) {
-    if (alloc_kb * 1024 >= slm_bytes) {
-      return alloc_kb;
-    }
-  }
-  return dev_slm_kb;
-}
-
 inline double compute_wg_iter_overhead(
     int channels,
     int out_height,
@@ -518,12 +501,12 @@ inline int compute_max_input_rows(
 }
 
 // Select (channels_per_tile, rows_per_tile, wg_size) balancing halo overlap,
-// work-item tail efficiency, and SLM-constrained occupancy on the active GPU.
-// Caps each work-group to <= 3/16 of device local memory size (24 KB on
-// 128 KB devices; larger devices scale proportionally and keep at least 24 KB,
-// clamped to dev_slm_bytes, on 64 KB devices).
+// work-item tail efficiency, and full-GPU effective occupancy (combining
+// thread-slot/SLM residency per Xe-core with multi-wave fill across all
+// Xe-cores).
 inline TilePlan make_tile_plan(
     bool is_permuted,
+    int batch_size,
     int channels,
     int kernel_h,
     int kernel_w,
@@ -537,15 +520,16 @@ inline TilePlan make_tile_plan(
     int max_cover_h,
     int max_cover_w,
     int64_t dev_slm_bytes,
+    int64_t num_xe_cores,
     int64_t slots_per_core,
     int max_wg_cand) {
-  const int64_t max_slm_bytes = std::min<int64_t>(
-      dev_slm_bytes,
-      std::max<int64_t>(
-          kMinSlmBudgetBytes, (dev_slm_bytes * kSlmBudgetNum) / kSlmBudgetDen));
+  const int64_t col_table_bytes = static_cast<int64_t>(out_width) *
+      max_cover_w * static_cast<int64_t>(sizeof(int));
+  const int64_t min_row_table_bytes =
+      static_cast<int64_t>(max_cover_h) * static_cast<int64_t>(sizeof(int));
   const int64_t max_tile_bytes =
-      std::max<int64_t>(0, max_slm_bytes - kTableReserveBytes);
-  if (max_tile_bytes < kMinTileBytes || max_wg_cand < kSubgroupSize) {
+      dev_slm_bytes - kVecBytes - col_table_bytes - min_row_table_bytes;
+  if (max_tile_bytes <= 0 || max_wg_cand < kSubgroupSize) {
     return TilePlan{};
   }
 
@@ -581,8 +565,8 @@ inline TilePlan make_tile_plan(
     return TilePlan{};
   }
   const int64_t max_rows_for_table =
-      ((max_slm_bytes - kVecBytes) / static_cast<int64_t>(sizeof(int)) -
-       static_cast<int64_t>(out_width) * max_cover_w) /
+      ((dev_slm_bytes - kVecBytes - col_table_bytes) /
+       static_cast<int64_t>(sizeof(int))) /
       std::max(1, max_cover_h);
   if (max_rows_for_table < 1) {
     return TilePlan{};
@@ -606,12 +590,15 @@ inline TilePlan make_tile_plan(
             static_cast<int64_t>(channels) * kernel_area * elem_bytes,
             kMinPermutedChannelBytes)
       : unit_ch_bytes;
-  const int64_t dev_slm_kb = std::max<int64_t>(1, dev_slm_bytes / 1024);
-  const double target_active_sgs =
-      static_cast<double>(std::max<int64_t>(1, slots_per_core / 4));
+  // Kernels are built with auto-large-GRF mode, where large-GRF registers
+  // halve hardware threads per EU; latency hiding saturates by half the
+  // nominal slot count, while higher active_sgs still wins tie-breaks.
+  const double sat_slots_per_core =
+      static_cast<double>(std::max<int64_t>(1, slots_per_core / 2));
 
   struct PlanCandidate {
     double cost;
+    int64_t active_sgs;
     int wg_size;
     int ch_tile;
     int row_tile;
@@ -622,6 +609,13 @@ inline TilePlan make_tile_plan(
   for (int row_tile : row_cands) {
     const int num_row_tiles = static_cast<int>(ceil_div(out_height, row_tile));
     if (num_row_tiles > kMaxRowTiles) {
+      continue;
+    }
+    const int64_t table_bytes = col_table_bytes +
+        static_cast<int64_t>(row_tile) * max_cover_h *
+            static_cast<int64_t>(sizeof(int));
+    const int64_t row_tile_budget = dev_slm_bytes - kVecBytes - table_bytes;
+    if (row_tile_budget <= 0) {
       continue;
     }
     int max_in_rows = 1;
@@ -639,7 +633,7 @@ inline TilePlan make_tile_plan(
           &total_in_rows);
       if (max_in_rows <= 0 ||
           static_cast<int64_t>(max_in_rows) * col_width * min_ch_bytes >
-              max_tile_bytes) {
+              row_tile_budget) {
         continue;
       }
       total_in_blocks = total_in_rows * col_width;
@@ -658,7 +652,7 @@ inline TilePlan make_tile_plan(
           : static_cast<int64_t>(ch_tile) * kernel_area * num_blocks *
                   elem_bytes +
               kVecBytes;
-      if (tile_bytes > max_tile_bytes) {
+      if (tile_bytes > row_tile_budget) {
         break;
       }
       if (tile_bytes <= 0) {
@@ -669,17 +663,12 @@ inline TilePlan make_tile_plan(
           ? static_cast<double>(total_in_blocks) /
               static_cast<double>(std::max(1, num_blocks))
           : 1.0;
-      const int64_t table_bytes =
-          (static_cast<int64_t>(out_width) * max_cover_w +
-           static_cast<int64_t>(row_tile) * max_cover_h) *
-          static_cast<int64_t>(sizeof(int));
       const int64_t slm_bytes = tile_bytes + kVecBytes + table_bytes;
-      if (slm_bytes > max_slm_bytes) {
-        continue;
-      }
-      const int64_t slm_class_kb = compute_slm_class_kb(slm_bytes, dev_slm_kb);
       const int64_t max_wgs_slm =
-          std::max<int64_t>(1, dev_slm_kb / slm_class_kb);
+          std::max<int64_t>(1, dev_slm_bytes / slm_bytes);
+      const int64_t total_tasks = static_cast<int64_t>(batch_size) *
+          static_cast<int64_t>(num_ch_tiles) *
+          static_cast<int64_t>(num_row_tiles);
       for (int wg_size = kSubgroupSize; wg_size <= max_wg_cand;
            wg_size += kSubgroupSize) {
         const double iter_overhead = compute_wg_iter_overhead(
@@ -692,12 +681,22 @@ inline TilePlan make_tile_plan(
             row_tile,
             num_row_tiles,
             wg_size);
+        const int64_t sgs_per_wg = wg_size / kSubgroupSize;
+        const int64_t wgs_per_core = std::min(
+            std::max<int64_t>(1, slots_per_core / sgs_per_wg), max_wgs_slm);
         const int64_t active_sgs =
-            std::min(slots_per_core, max_wgs_slm * (wg_size / kSubgroupSize));
-        const double occ_penalty =
-            std::max(1.0, target_active_sgs / static_cast<double>(active_sgs));
+            std::min<int64_t>(slots_per_core, wgs_per_core * sgs_per_wg);
+        const int64_t max_resident_wgs =
+            std::max<int64_t>(1, num_xe_cores * wgs_per_core);
+        const int64_t waves = ceil_div(total_tasks, max_resident_wgs);
+        const double wave_fill = static_cast<double>(total_tasks) /
+            static_cast<double>(waves * max_resident_wgs);
+        const double core_occ =
+            std::min(1.0, static_cast<double>(active_sgs) / sat_slots_per_core);
+        const double eff_occ = core_occ * wave_fill;
         candidates.push_back(
-            {halo_factor * iter_overhead * occ_penalty,
+            {(halo_factor * iter_overhead) / eff_occ,
+             active_sgs,
              wg_size,
              ch_tile,
              row_tile,
@@ -719,8 +718,11 @@ inline TilePlan make_tile_plan(
     if (cand.cost > min_cost * kCostTolerance) {
       continue;
     }
-    if (!best || cand.wg_size > best->wg_size ||
-        (cand.wg_size == best->wg_size && cand.tile_bytes > best->tile_bytes)) {
+    if (!best || cand.active_sgs > best->active_sgs ||
+        (cand.active_sgs == best->active_sgs &&
+         (cand.wg_size > best->wg_size ||
+          (cand.wg_size == best->wg_size &&
+           cand.tile_bytes > best->tile_bytes)))) {
       best = &cand;
     }
   }
@@ -1113,12 +1115,14 @@ const col2im_detail::TilePlan& get_or_create_tile_plan(
     int max_cover_h,
     int max_cover_w,
     int64_t dev_slm_bytes,
+    int64_t num_xe_cores,
     int64_t slots_per_core,
     int max_wg_cand) {
-  using PlanKey = std::array<int64_t, 16>;
+  using PlanKey = std::array<int64_t, 18>;
   static thread_local std::map<PlanKey, col2im_detail::TilePlan> plan_cache;
   const PlanKey key{
       shape.is_permuted ? 1 : 0,
+      shape.batch_size,
       shape.channels,
       kernel_h,
       kernel_w,
@@ -1132,6 +1136,7 @@ const col2im_detail::TilePlan& get_or_create_tile_plan(
       max_cover_h,
       max_cover_w,
       dev_slm_bytes,
+      num_xe_cores,
       slots_per_core,
       max_wg_cand};
   auto it = plan_cache.find(key);
@@ -1144,6 +1149,7 @@ const col2im_detail::TilePlan& get_or_create_tile_plan(
                  key,
                  col2im_detail::make_tile_plan(
                      shape.is_permuted,
+                     static_cast<int>(shape.batch_size),
                      static_cast<int>(shape.channels),
                      static_cast<int>(kernel_h),
                      static_cast<int>(kernel_w),
@@ -1157,6 +1163,7 @@ const col2im_detail::TilePlan& get_or_create_tile_plan(
                      max_cover_h,
                      max_cover_w,
                      dev_slm_bytes,
+                     num_xe_cores,
                      slots_per_core,
                      max_wg_cand))
              .first;
@@ -1317,13 +1324,16 @@ bool try_col2im_fast_path(
 
   const int64_t dev_slm_bytes =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  const int64_t num_xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
+  const int64_t eu_per_xc = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()));
   const int64_t slots_per_core = std::max<int64_t>(
-      1,
-      static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()) *
-          static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+      1, eu_per_xc * static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+  // Cap candidate work-group size at one subgroup per XVE of an Xe-core.
   const int max_wg_cand =
       (std::min<int>(
-           col2im_detail::kMaxPlannedWgSize,
+           static_cast<int>(eu_per_xc) * col2im_detail::kSubgroupSize,
            static_cast<int>(at::xpu::getDeviceMaxWorkGroupSize())) /
        col2im_detail::kSubgroupSize) *
       col2im_detail::kSubgroupSize;
@@ -1339,6 +1349,7 @@ bool try_col2im_fast_path(
       max_cover_h,
       max_cover_w,
       dev_slm_bytes,
+      num_xe_cores,
       slots_per_core,
       max_wg_cand);
   if (!plan.valid) {
