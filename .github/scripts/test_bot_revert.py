@@ -18,6 +18,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import bot_merge as bm  # noqa: E402
 import bot_revert as br  # noqa: E402
 from test_bot_merge import URL, commit, git, init_repo, pr  # noqa: E402
 
@@ -55,12 +56,12 @@ def revert(monkeypatch, remote, prs, races=0, gh_errors=None):
     pushes = []
     real_run = br.run
 
-    def run(cmd, check=True, env=None):
+    def run(cmd):
         if cmd.startswith("gh "):
             calls.append(("gh", cmd))
             for pattern, stderr in (gh_errors or {}).items():
                 if pattern in cmd:
-                    raise br.CommandError(cmd, stderr)
+                    raise RuntimeError(f"Command failed: {cmd}\n{stderr}")
             return ""
         if cmd.startswith("git push"):
             pushes.append(cmd)
@@ -68,12 +69,12 @@ def revert(monkeypatch, remote, prs, races=0, gh_errors=None):
                 git(other, "pull", "-q", "--rebase")
                 commit(other, f"race {len(pushes)}", f"race{len(pushes)}.txt")
                 git(other, "push", "-q")
-        return real_run(cmd, check=check, env=env)
+        return real_run(cmd)
 
     monkeypatch.setattr(br, "run", run)
     monkeypatch.setattr(br, "get_comment", lambda node_id: ("https://c", False))
     monkeypatch.setattr(br, "get_pr", lambda repo, n: prs[n])
-    monkeypatch.setattr(br, "comment_on_pr", lambda repo, n, body: calls.append(("comment", n, body)))
+    monkeypatch.setattr(br, "comment", lambda repo, n, body: calls.append(("comment", n, body)))
     monkeypatch.setattr(br, "add_numbered_label", lambda repo, p, label: calls.append(("label", p["number"])))
     monkeypatch.chdir(work)
     args = argparse.Namespace(
@@ -106,7 +107,7 @@ def test_revert_rebases_when_branch_moves(monkeypatch, remote):
 
 
 def test_revert_gives_up_when_branch_keeps_moving(monkeypatch, remote):
-    with pytest.raises(br.CommandError, match="git push"):
+    with pytest.raises(RuntimeError, match="git push"):
         revert(monkeypatch, remote, {7: landed_pr()}, races=br.PUSH_ATTEMPTS)
 
 
@@ -136,6 +137,28 @@ def test_revert_refuses_commit_not_on_landing_branch(monkeypatch, remote):
     assert git(origin, "rev-parse", "main") == main
 
 
+def test_revert_of_fork_pr_ignores_ghstack_branch_name(monkeypatch, remote):
+    stack_lookups = []
+    monkeypatch.setattr(br, "get_ghstack_dependent_prs", lambda repo, p: stack_lookups.append(p) or [])
+    p = landed_pr(head="gh/alice/7/head")
+    p["isCrossRepository"] = True
+    revert(monkeypatch, remote, {7: p})
+    assert not stack_lookups
+    assert git(remote[0], "log", "-1", "--format=%s", "main") == 'Revert "Add g (#7)"'
+
+
+def test_revert_falls_back_to_single_and_says_so(monkeypatch, remote):
+    def lookup(repo, p):
+        raise RuntimeError("orig branch is gone")
+
+    monkeypatch.setattr(br, "get_ghstack_dependent_prs", lookup)
+    calls, _ = revert(monkeypatch, remote, {7: landed_pr(head="gh/alice/7/head")})
+    assert git(remote[0], "log", "-1", "--format=%s", "main") == 'Revert "Add g (#7)"'
+    (body,) = [rest[-1] for kind, *rest in calls if kind == "comment"]
+    assert body.startswith("@alice your PR has been successfully reverted.")
+    assert "Only this PR was reverted" in body and "orig branch is gone" in body
+
+
 def test_revert_tolerates_deleted_head_branch(monkeypatch, remote):
     calls, _ = revert(monkeypatch, remote, {7: landed_pr()}, gh_errors={"PATCH": "gh: Validation Failed (HTTP 422)"})
     assert ("label", 7) in calls
@@ -159,7 +182,7 @@ def test_ghstack_dependent_prs_top_down(tmp_path, monkeypatch):
         git(repo, "update-ref", f"refs/remotes/origin/gh/alice/{n}/orig", sha)
     prs = {n: landed_pr(n, head=f"gh/alice/{n}/head") for n in (1, 2)}
     prs[3] = landed_pr(3, state="OPEN", head="gh/alice/3/head")
-    monkeypatch.setattr(br, "get_pr", lambda repo, n: prs[n])
+    monkeypatch.setattr(bm, "get_pr", lambda repo, n: prs[n])
     monkeypatch.chdir(repo)
     result = br.get_ghstack_dependent_prs("intel/torch-xpu-ops", prs[1])
     assert [(sha, p["number"]) for sha, p in result] == [(landed[1], 2), (landed[0], 1)]
