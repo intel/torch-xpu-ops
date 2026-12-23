@@ -14,6 +14,9 @@
 
 namespace at::native::xpu {
 
+template <typename T, int width, typename F>
+class UnarySpanKernel;
+
 // Assign one contiguous span to each lane. A two-half row can start at
 // half alignment when the pitch is odd. Only dense spans use aligned vectors.
 template <typename T, int width, typename F>
@@ -26,7 +29,7 @@ static void launch_unary_span(TensorIteratorBase& iter, F f) {
   const uint32_t wg = std::min<size_t>(
       512, at::xpu::getCurrentDeviceProperties()->max_work_group_size);
   const sycl::nd_range<1> range(((count + wg - 1) / wg) * wg, wg);
-  getCurrentXPUStream().queue().parallel_for(
+  getCurrentXPUStream().queue().parallel_for<UnarySpanKernel<T, width, F>>(
       range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
         const uint32_t i = item.get_global_id(0);
         if (i >= count) {
