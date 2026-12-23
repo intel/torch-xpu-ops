@@ -27,24 +27,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/5638 (not XPU-specific, fix: pytorch/pytorch#200914)
         "test_source_multithreaded",
     ),
-    "quantization/core/test_quantized_op_xpu.py": (
-        # AssertionError: Tensor-likes are not close!
-        # RuntimeError: value cannot be converted to type int without overflow
-        "test_add_scalar_relu_xpu",
-        # AssertionError: Tensor-likes are not close!
-        "test_cat_nhwc_xpu",
-        # AssertionError: Quantized tensor-likes are not close!
-        # Rounding mismatch at quantization midpoint due to hypothesis
-        # derandomize seed difference from _xpu suffix.
-        # https://github.com/intel/torch-xpu-ops/issues/3482
-        "test_leaky_relu_observed_output_xpu",
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_max_pool2d_cudnn_xpu",
-        "test_qgelu_xpu",
-        "test_qrelu_xpu",
-        # CPU-only qnnpack backend, not applicable to XPU
-        "test_qsoftmax_qnnpack_xpu",
-    ),
     "quantization/core/test_workflow_module_xpu.py": None,
     "quantization/core/test_workflow_ops_xpu.py": (
         # AssertionError:
@@ -245,6 +227,15 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/nn/test_pruning.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_execution_trace.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_memory_profiler.py": None,
+    f"{PYTORCH_TEST_DIR}/quantization/core/test_quantized_op.py": (
+        # CPU-only tests, not related to XPU
+        # https://github.com/intel/torch-xpu-ops/issues/6204
+        "test_add_scalar_relu",
+        "test_cat_nhwc",
+        "test_qthreshold",
+        # https://github.com/intel/torch-xpu-ops/issues/6435
+        "test_qconv2d_fp8",
+    ),
     f"{PYTORCH_TEST_DIR}/test_ao_sparsity.py": None,
     f"{PYTORCH_TEST_DIR}/custom_backend/test_custom_backend.py": {
         # Requires "custom_backend" target to be build
