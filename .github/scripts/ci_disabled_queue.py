@@ -32,11 +32,6 @@ SOURCE_REPO, SOURCE_ISSUE = "intel/torch-xpu-ops", 5490
 TARGET_REPO, TARGET_ISSUE = "intel/torch-xpu-ops", 5272
 # bot.yml serves every @torchxpubot command; only its `fix` / `fix-pvc` jobs are exclusive.
 BOT_WORKFLOW = "bot.yml"
-
-
-def is_fix_job(name):
-    """Match `fix` and `fix-pvc` jobs, including reusable-workflow prefixes (`fix / fix`)."""
-    return name in ("fix", "fix-pvc") or name.startswith(("fix / ", "fix-pvc / "))
 # The day SOURCE moved into this repo. Earlier batches are the hand-triaged
 # backlog: whether one of those already has a PR lives in a spreadsheet, not in
 # anything GitHub can be asked. Move START back only to hand over more history.
@@ -47,6 +42,11 @@ ISSUE_RE = re.compile(r"https://github\.com/pytorch/pytorch/issues/(\d+)")
 # '@torchxpubot')` plus `/^@torchxpubot\s+(\S+)/i`): start-anchored, so a comment
 # that merely quotes the command is not a trigger.
 FIX_CMD_RE = re.compile(r"@torchxpubot\s+fix\b", re.I)
+
+
+def is_fix_job(name):
+    """Match `fix` and `fix-pvc` jobs, including reusable-workflow prefixes (`fix / fix`)."""
+    return name in ("fix", "fix-pvc") or name.startswith(("fix / ", "fix-pvc / "))
 
 
 def api(path, body=None):

@@ -83,6 +83,12 @@ def test_fix_and_fix_pvc_inherit_secrets_and_gate_writes():
     assert "needs.fix.result != 'cancelled'" in fix_pvc_if
     assert "needs.fix.outputs.needs_pvc_fallback == 'true'" in fix_pvc_if
 
+    for step in bot["jobs"]["parse-command"]["steps"]:
+        if step.get("name") == "Parse Command":
+            assert step.get("env", {}).get("GH_TOKEN") == "${{ github.token }}", (
+                "Parse Command runs on any comment and must not expose secrets.MERGE_TOKEN"
+            )
+
     fix_wf = _load_workflow("_bot_fix.yml")
     fix_job = fix_wf["jobs"]["fix"]
     assert fix_job.get("env", {}).get("GH_TOKEN") == "${{ secrets.MERGE_TOKEN }}"
@@ -96,6 +102,14 @@ def test_fix_and_fix_pvc_inherit_secrets_and_gate_writes():
             )
         if step.get("name") == "Remove temporary BMG handoff artifact":
             assert step.get("continue-on-error") is True
+            rm_if = str(step.get("if", ""))
+            for req in (
+                "steps.merge-handoff.outcome == 'success'",
+                "steps.upload-transcript.outcome == 'success'",
+                "steps.upload-merged-results.outcome == 'success'",
+                "steps.upload-patch.outcome == 'success'",
+            ):
+                assert req in rm_if, f"handoff deletion must be gated on {req}"
 
 
 def test_github_get_retries_unauthenticated_on_403_for_cross_repo_read():

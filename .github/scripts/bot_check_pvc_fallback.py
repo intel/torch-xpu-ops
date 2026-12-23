@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import sys
 
 _BATCH_RETRYABLE_OUTCOMES = frozenset({
     "ALREADY_FIXED",
@@ -433,6 +434,22 @@ def _merge_batch_summaries(bmg_summary, pvc_summary):
     return merged
 
 
+def _load_json_dict(path):
+    """Load a JSON object from `path`, returning None on missing/malformed/non-dict."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"warning: ignoring malformed JSON {path}: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(loaded, dict):
+        print(f"warning: ignoring non-object JSON {path}", file=sys.stderr)
+        return None
+    return loaded
+
+
 def merge_handoff(
     *,
     handoff_dir,
@@ -443,28 +460,12 @@ def merge_handoff(
     merged_transcripts_dir="",
 ):
     """Merge BMG handoff bundle with PVC outputs into unified artifact dirs."""
-    meta = {}
-    meta_path = os.path.join(handoff_dir, "bmg_meta.json") if handoff_dir else ""
-    if meta_path and os.path.isfile(meta_path):
-        try:
-            with open(meta_path, encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                meta = loaded
-        except (OSError, ValueError):
-            meta = {}
+    meta = _load_json_dict(os.path.join(handoff_dir, "bmg_meta.json")) if handoff_dir else {}
+    meta = meta or {}
 
     bmg_results = os.path.join(handoff_dir, "results") if handoff_dir else ""
-    bmg_batch_path = os.path.join(bmg_results, "batch_summary.json") if bmg_results else ""
-    pvc_batch_path = os.path.join(agent_space, "batch_summary.json") if agent_space else ""
-    bmg_batch = None
-    pvc_batch = None
-    if bmg_batch_path and os.path.isfile(bmg_batch_path):
-        with open(bmg_batch_path, encoding="utf-8") as f:
-            bmg_batch = json.load(f)
-    if pvc_batch_path and os.path.isfile(pvc_batch_path):
-        with open(pvc_batch_path, encoding="utf-8") as f:
-            pvc_batch = json.load(f)
+    bmg_batch = _load_json_dict(os.path.join(bmg_results, "batch_summary.json")) if bmg_results else None
+    pvc_batch = _load_json_dict(os.path.join(agent_space, "batch_summary.json")) if agent_space else None
 
     mode = str(meta.get("mode") or "").lower()
     is_single = mode == "single" or (not mode and not bmg_batch and not pvc_batch)

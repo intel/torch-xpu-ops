@@ -466,6 +466,7 @@ jobs:
           path: ${{ runner.temp }}/bmg_handoff
 
       - name: Merge BMG carryover into unified outputs
+        id: merge-handoff
         if: always() && steps.redact.outcome == 'success' && inputs.handoff_artifact != ''
         shell: bash
         env:
@@ -715,6 +716,7 @@ jobs:
       # Publish the 3 canonical artifacts ONCE per workflow run (skipped on BMG
       # when handing off to fix-pvc; fix-pvc publishes the merged set).
       - name: Upload agent transcript
+        id: upload-transcript
         if: always() && steps.redact.outcome == 'success' && steps.fallback-check.outputs.needs_pvc_fallback != 'true' && (steps.ai-fix.outputs.execution_file || inputs.handoff_artifact != '')
         uses: actions/upload-artifact@v4
         with:
@@ -733,6 +735,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload fix result metadata (merged BMG + PVC)
+        id: upload-merged-results
         if: always() && steps.redact.outcome == 'success' && steps.fallback-check.outputs.needs_pvc_fallback != 'true' && inputs.handoff_artifact != ''
         uses: actions/upload-artifact@v4
         with:
@@ -741,6 +744,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload fix patch
+        id: upload-patch
         if: always() && steps.redact.outcome == 'success' && steps.fallback-check.outputs.needs_pvc_fallback != 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -748,11 +752,17 @@ jobs:
           path: ${{ runner.temp }}/fixpatch/**/*.patch
           if-no-files-found: ignore
 
-      # Best-effort cleanup of the internal BMG handoff artifact after fix-pvc
-      # has merged and published the canonical artifacts, so the run UI lists
-      # only the clean final set.
+      # Best-effort cleanup of the internal BMG handoff artifact ONLY after
+      # fix-pvc has successfully merged and uploaded all canonical artifacts, so
+      # a failed merge or upload never deletes the only remaining BMG copy.
       - name: Remove temporary BMG handoff artifact
-        if: always() && inputs.handoff_artifact != ''
+        if: >-
+          always()
+          && inputs.handoff_artifact != ''
+          && steps.merge-handoff.outcome == 'success'
+          && steps.upload-transcript.outcome == 'success'
+          && steps.upload-merged-results.outcome == 'success'
+          && steps.upload-patch.outcome == 'success'
         continue-on-error: true
         uses: actions/github-script@v9
         with:

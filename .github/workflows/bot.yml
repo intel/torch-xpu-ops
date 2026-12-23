@@ -123,6 +123,10 @@ jobs:
         id: parse
         uses: actions/github-script@v9
         env:
+          # Use read-only github.token (not MERGE_TOKEN): Parse Command runs on
+          # comments from any user, and bot_select_platform.py only reads public
+          # issues/jobs (with unauth retry on 401/403 for cross-repo reads).
+          GH_TOKEN: ${{ github.token }}
           # Rollout: (0) false; (1) compare plain fix vs --review true on 5-10 BMG/PVC cases;
           # (2) expand opt-in to 20-30 runs including batch, paired repos and rebuilds;
           # (3) set the repo variable true only after checking patch integrity, downstream
@@ -131,7 +135,6 @@ jobs:
           FIX_REVIEW_MODEL_DEFAULT: ${{ vars.FIX_REVIEW_MODEL || 'global.openai.gpt-6.3-astra' }}
           FIX_REVIEW_LIMIT: ${{ vars.FIX_REVIEW_MAX_ROUNDS || '3' }}
           FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
-          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         with:
           script: |
             if (context.eventName === 'workflow_dispatch') {
@@ -363,88 +366,100 @@ jobs:
                 return;
               }
 
-              // Resolve `--on auto` (default) from issue/comment/CI-job signals.
-              let selection = {
-                platform: requested === 'auto' ? 'bmg' : requested,
-                pvc_fallback_allowed: requested === 'auto',
-                reason: requested === 'auto' ? 'auto (default)' : `explicit --on ${requested}`,
-              };
-              if (requested === 'auto') {
-                const { execFileSync } = require('child_process');
-                try {
-                  const raw = execFileSync('python3', [
-                    '.github/scripts/bot_select_platform.py',
-                    '--repo', `${context.repo.owner}/${context.repo.repo}`,
-                    '--issue-number', String(issueNumber),
-                    '--comment-id', String(context.payload.comment.id),
-                    '--requested-platform', 'auto',
-                    '--ci-tracking-issue', '5272',
-                  ], { encoding: 'utf8', env: process.env });
-                  const parsed = JSON.parse(raw);
-                  if (Object.hasOwn(platforms, parsed.platform)) {
-                    selection = parsed;
+              // Skip external API / Docker Hub lookups when the commenter is not
+              // authorized to run `fix`.
+              if (authorized) {
+                // Resolve `--on auto` (default) from issue/comment/CI-job signals.
+                let selection = {
+                  platform: requested === 'auto' ? 'bmg' : requested,
+                  pvc_fallback_allowed: requested === 'auto',
+                  reason: requested === 'auto' ? 'auto (default)' : `explicit --on ${requested}`,
+                };
+                if (requested === 'auto') {
+                  const { execFileSync } = require('child_process');
+                  try {
+                    const raw = execFileSync('python3', [
+                      '.github/scripts/bot_select_platform.py',
+                      '--repo', `${context.repo.owner}/${context.repo.repo}`,
+                      '--issue-number', String(issueNumber),
+                      '--comment-id', String(context.payload.comment.id),
+                      '--requested-platform', 'auto',
+                      '--ci-tracking-issue', '5272',
+                    ], { encoding: 'utf8', env: process.env });
+                    const parsed = JSON.parse(raw);
+                    if (Object.hasOwn(platforms, parsed.platform)) {
+                      selection = parsed;
+                    }
+                  } catch (e) {
+                    core.warning(`bot_select_platform.py failed (${e.message}); falling back to bmg with PVC fallback`);
                   }
-                } catch (e) {
-                  core.warning(`bot_select_platform.py failed (${e.message}); falling back to bmg with PVC fallback`);
                 }
+
+                const platform = selection.platform;
+                let allowPvcFallback = Boolean(selection.pvc_fallback_allowed) && platform === 'bmg';
+                routingNote = selection.reason || '';
+
+                const hub = await fetch('https://hub.docker.com/v2/repositories/intel/omix/tags?page_size=100')
+                  .then(r => r.json()).then(d => d.results, () => []);
+                const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
+                  .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
+
+                const resolveOmix = async (plat) => {
+                  const { runner, os } = platforms[plat];
+                  const tag = `${omix}-devel-${os}`;
+                  const tagUrl = `https://hub.docker.com/v2/repositories/intel/omix/tags/${tag}`;
+                  let res;
+                  try {
+                    res = await fetch(tagUrl);
+                  } catch (e) {
+                    return { error: `Could not check \`intel/omix:${tag}\`: Docker Hub (${tagUrl}) is unreachable (${e.cause?.code || e.message}). Retry later.` };
+                  }
+                  if (res.status === 404) {
+                    return { error: `\`intel/omix:${tag}\` does not exist. See https://hub.docker.com/r/intel/omix/tags for published versions.` };
+                  }
+                  if (!res.ok) {
+                    return { error: `Could not check \`intel/omix:${tag}\`: Docker Hub (${tagUrl}) returned HTTP ${res.status}. Retry later.` };
+                  }
+                  const digest = (await res.json()).digest;
+                  const ver = hub.find(t => t.digest === digest && /^\d+\.\d+\.\d+-/.test(t.name))?.name.split('-')[0] || omix;
+                  const note = `OMIX ${ver}${omix === 'latest' ? ' (`latest`)' : ''} · PyTorch CI: OMIX ${ci} · ${ver === ci ? 'same as CI' : '**differs from CI**'}`;
+                  return { runner, image: `intel/omix:${tag}`, note };
+                };
+
+                const primary = await resolveOmix(platform);
+                if (primary.error) {
+                  reject(primary.error);
+                  return;
+                }
+                fixRunner = primary.runner;
+                fixImage = primary.image;
+                fixPlatform = platform;
+                omixNote = primary.note;
+
+                if (allowPvcFallback) {
+                  const pvcInfo = await resolveOmix('pvc');
+                  if (pvcInfo.error) {
+                    core.warning(`Disabling automatic PVC fallback: ${pvcInfo.error}`);
+                    allowPvcFallback = false;
+                    routingNote = routingNote
+                      ? `${routingNote}; PVC fallback unavailable (${omix}-devel-ubuntu24.04 missing)`
+                      : 'PVC fallback unavailable';
+                  } else {
+                    pvcRunner = pvcInfo.runner;
+                    pvcImage = pvcInfo.image;
+                    pvcOmixNote = pvcInfo.note;
+                  }
+                }
+                pvcFallbackAllowed = String(allowPvcFallback);
               }
-
-              const platform = selection.platform;
-              let allowPvcFallback = Boolean(selection.pvc_fallback_allowed) && platform === 'bmg';
-              routingNote = selection.reason || '';
-
-              const hub = await fetch('https://hub.docker.com/v2/repositories/intel/omix/tags?page_size=100')
-                .then(r => r.json()).then(d => d.results, () => []);
-              const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
-                .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
-
-              const resolveOmix = async (plat) => {
-                const { runner, os } = platforms[plat];
-                const tag = `${omix}-devel-${os}`;
-                const tagUrl = `https://hub.docker.com/v2/repositories/intel/omix/tags/${tag}`;
-                let res;
-                try {
-                  res = await fetch(tagUrl);
-                } catch (e) {
-                  return { error: `Could not check \`intel/omix:${tag}\`: Docker Hub (${tagUrl}) is unreachable (${e.cause?.code || e.message}). Retry later.` };
-                }
-                if (res.status === 404) {
-                  return { error: `\`intel/omix:${tag}\` does not exist. See https://hub.docker.com/r/intel/omix/tags for published versions.` };
-                }
-                if (!res.ok) {
-                  return { error: `Could not check \`intel/omix:${tag}\`: Docker Hub (${tagUrl}) returned HTTP ${res.status}. Retry later.` };
-                }
-                const digest = (await res.json()).digest;
-                const ver = hub.find(t => t.digest === digest && /^\d+\.\d+\.\d+-/.test(t.name))?.name.split('-')[0] || omix;
-                const note = `OMIX ${ver}${omix === 'latest' ? ' (`latest`)' : ''} · PyTorch CI: OMIX ${ci} · ${ver === ci ? 'same as CI' : '**differs from CI**'}`;
-                return { runner, image: `intel/omix:${tag}`, note };
-              };
-
-              const primary = await resolveOmix(platform);
-              if (primary.error) {
-                reject(primary.error);
+            } else if (command === 'rebase' || command === 'lint') {
+              // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
+              const { owner, repo } = context.repo;
+              const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
+              if (/^gh\/[^/]+\/\d+\/head$/.test(pr.data.head.ref)) {
+                reject(`\`${command}\` cannot push to a ghstack PR. Run it locally and resubmit the stack with \`ghstack\`.`);
                 return;
               }
-              fixRunner = primary.runner;
-              fixImage = primary.image;
-              fixPlatform = platform;
-              omixNote = primary.note;
-
-              if (allowPvcFallback) {
-                const pvcInfo = await resolveOmix('pvc');
-                if (pvcInfo.error) {
-                  core.warning(`Disabling automatic PVC fallback: ${pvcInfo.error}`);
-                  allowPvcFallback = false;
-                  routingNote = routingNote
-                    ? `${routingNote}; PVC fallback unavailable (${omix}-devel-ubuntu24.04 missing)`
-                    : 'PVC fallback unavailable';
-                } else {
-                  pvcRunner = pvcInfo.runner;
-                  pvcImage = pvcInfo.image;
-                  pvcOmixNote = pvcInfo.note;
-                }
-              }
-              pvcFallbackAllowed = String(allowPvcFallback);
             }
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).

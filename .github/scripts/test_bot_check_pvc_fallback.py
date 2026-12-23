@@ -342,3 +342,60 @@ def test_bmg_handoff_comment_truncation_closes_fence_and_details():
     assert out.count("<details>") == out.count("</details>")
     fence_lines = sum(1 for line in out.splitlines() if line.lstrip().startswith("```"))
     assert fence_lines % 2 == 0
+
+
+def test_merge_handoff_fail_soft_on_malformed_pvc_batch_summary(tmp_path):
+    handoff = tmp_path / "bmg_handoff"
+    bmg_space = tmp_path / "bmg_space"
+    bmg_patch_dir = tmp_path / "bmg_patch"
+    pvc_space = tmp_path / "pvc_space"
+    pvc_patch_dir = tmp_path / "pvc_patch"
+    merged_results = tmp_path / "merged_results"
+    merged_transcripts = tmp_path / "merged_transcripts"
+    bmg_space.mkdir()
+    pvc_space.mkdir()
+
+    bmg_batch = {
+        "issue": 5272,
+        "sub_items": [
+            {"seq": 1, "slug": "test_a", "outcome": "FIXED"},
+            {"seq": 2, "slug": "test_b", "outcome": "ALREADY_FIXED"},
+        ],
+    }
+    (bmg_space / "batch_summary.json").write_text(json.dumps(bmg_batch))
+    (bmg_space / "fix_result-test_a.json").write_text(json.dumps({"verdict": "PASSED"}))
+    (bmg_patch_dir / "fix-a").mkdir(parents=True)
+    (bmg_patch_dir / "fix-a" / "0001-a.patch").write_text("patch-a")
+    bmg_exec = tmp_path / "bmg.json"
+    bmg_exec.write_text('{"run": "bmg"}')
+
+    fb.decide_fallback(
+        platform="bmg",
+        fallback_allowed=True,
+        ai_outcome="success",
+        agent_space=str(bmg_space),
+        execution_file=str(bmg_exec),
+        patch_dir=str(bmg_patch_dir),
+        handoff_dir=str(handoff),
+    )
+
+    # PVC writes an unterminated batch_summary.json; merge must still preserve
+    # transcripts, BMG results, BMG batch_summary.json, and patches.
+    (pvc_space / "batch_summary.json").write_text('{"sub_items": [')
+    pvc_exec = tmp_path / "pvc.json"
+    pvc_exec.write_text('{"run": "pvc"}')
+
+    fb.merge_handoff(
+        handoff_dir=str(handoff),
+        agent_space=str(pvc_space),
+        patch_dir=str(pvc_patch_dir),
+        pvc_execution_file=str(pvc_exec),
+        merged_results_dir=str(merged_results),
+        merged_transcripts_dir=str(merged_transcripts),
+    )
+
+    assert (pvc_patch_dir / "fix-a" / "0001-a.patch").is_file()
+    assert (merged_results / "fix_result-test_a.json").is_file()
+    assert json.loads((merged_results / "batch_summary.json").read_text())["issue"] == 5272
+    assert (merged_transcripts / "bmg-execution.json").is_file()
+    assert (merged_transcripts / "pvc-execution.json").is_file()

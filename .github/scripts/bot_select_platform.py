@@ -65,10 +65,13 @@ _FALLBACK_HW_KEYWORDS = {
 # shapes and line numbers in free-form logs; require explicit model context.
 _UNSAFE_BARE_KEYWORDS = frozenset({"1550", "1100", "arc"})
 
-# Extra BMG/PVC tokens common in PyTorch CI logs and BMG Pro cards.
+# Extra BMG Pro card tokens not always listed in labels.json. Leave CI runner
+# labels (`linux.idc.xpu`, `linux.client.xpu`, `pvc_card`, `bmg_card`) to
+# `classify_ci_job` so pasting a `linux.idc.xpu` job name in an ordinary bug
+# still goes through the 6b/6c PVC-sensitivity split instead of skipping BMG.
 _EXTRA_HW_KEYWORDS = {
-    "PVC": ["linux.idc.xpu", "_pvc_card_", "pvc_card"],
-    "BMG": ["linux.client.xpu", "_bmg_card_", "bmg_card", "arc pro b60", "arc pro b70", "b60", "b70"],
+    "PVC": [],
+    "BMG": ["arc pro b60", "arc pro b70", "b60", "b70"],
 }
 
 _UPSTREAM_ISSUE_RE = re.compile(
@@ -98,7 +101,7 @@ _PVC_SENSITIVE_PATTERNS = [
         re.I,
     )),
     ("fp64/double", re.compile(
-        r"(?<![a-z0-9])(?:float64|complex128|fp64|torch\.double|torch\.float64|double)(?![a-z0-9])",
+        r"(?<![a-z0-9])(?:float64|complex128|fp64|torch\.double|torch\.float64)(?![a-z0-9])",
         re.I,
     )),
     ("distributed/xccl", re.compile(

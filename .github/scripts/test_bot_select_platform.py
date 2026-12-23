@@ -98,8 +98,11 @@ def test_boilerplate_lines_are_ignored():
 def test_pytorch_ci_job_pvc_ordinary_vs_sensitive():
     pvc_job = [{"id": "144888159871", "platform": "pvc", "labels": ["linux.idc.xpu"], "runner": "dut7366_pvc_card_1"}]
 
-    # Ordinary bf16 UT on linux.idc.xpu -> try BMG first with auto PVC fallback.
+    # Ordinary bf16 UT on linux.idc.xpu (even when the job label is pasted in
+    # the issue text or uses English "double-check") -> try BMG first with auto
+    # PVC fallback instead of routing straight to PVC.
     r = sp.decide_platform(
+        local_text="Failed on test (default, 2, 12, linux.idc.xpu); please double-check bf16 mismatch",
         upstream_texts=["DISABLED test_sigmoid_backward_reduced_precision_xpu_bfloat16\nPlatforms: xpu"],
         ci_jobs=pvc_job,
     )
