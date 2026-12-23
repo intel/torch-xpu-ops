@@ -143,3 +143,111 @@ also count Closed PRs with a `Merged` label.
   second can cherry-pick a commit the first already landed. The cherry-pick
   is empty and fails with a "does not apply cleanly" error; nothing wrong
   lands, and rerunning `merge` succeeds.
+
+## PR review
+
+Bot review determines when to request human review, not whether a PR can
+land. CI failures do not block human review, and a passing bot review does
+not count towards the two approvals required by the [merge checks](#merge-checks).
+
+### Review lifecycle
+
+`bot_review_label.yml` tracks the review stage with PR labels. Draft PRs
+wait until the author marks them ready. For a non-draft PR without a review
+label, the author's repository access determines how review starts:
+
+- With triage access or higher, opening or reopening the PR, pushing a commit,
+  or marking the PR ready adds `in progress` automatically.
+- Otherwise, a maintainer adds `in progress` or comments `@torchxpubot review`.
+
+While the PR is `in progress`, each push triggers another review. Once the
+bot replaces `in progress` with `ready for review`, pushes no longer restart
+bot review. This lets the author and human reviewers iterate without waiting
+for the bot on every revision.
+
+If a maintainer requests changes, `bot_review_demote.yml` records the PR
+number. A separate job in `bot_review_label.yml` checks that the request
+is still outstanding before restoring `in progress`. Splitting the two steps
+lets the bot update labels even for fork PRs, where the review event has no
+access to repository secrets. The bot waits for the next push or explicit
+review command rather than reviewing the unchanged commit again.
+
+### Promotion to human review
+
+Automatic and manual reviews run the same `review` job in `bot.yml`. The
+`pr-review` skill examines the diff and reports findings. For a PR in the
+review process, the job records the result as a `bot-review` commit status.
+
+The labels belong to the PR, but the result belongs to the commit. If the
+author pushes commit B while the bot is reviewing A, a pass on A must not
+move B to human review. `bot_review_promote.py` therefore checks for a
+successful `bot-review` status on the current head before changing labels.
+It also requests reviewers named in the PR description's `Reviewers:` line
+and re-requests reviewers with outstanding change requests.
+
+Blocking findings keep the PR `in progress`. The author can dispute them
+with `@torchxpubot dispute <reason>`. This records a successful status but
+flags the dispute for human reviewers to decide. A separate opt-out,
+`no automated review` or `@torchxpubot review --skip`, sends the PR directly
+to human review without requiring a bot verdict.
+
+## Issue triage and fix
+
+`triage` and `fix` share the triage instructions in
+`.claude/skills/issue-handler/references/triage.md`. Triage classifies the
+issue as a single bug, a batch of failures, or a non-bug and checks the
+report for a reproducer. The standalone `triage` command reports the result
+and applies labels without running the reproducer. `fix` uses the same
+classification to decide how to investigate the issue on an XPU runner.
+
+### Fix triggers
+
+For a torch-xpu-ops issue, the command goes on the issue itself. Since
+`bot.yml` listens for comments in this repository, fixes for upstream
+PyTorch issues go through [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
+Each triggering comment identifies the upstream issues for one batch.
+The bot reads the references from that comment, not the entire history of
+#5272, so a new batch does not rerun previous ones. The CI DISABLED queue
+uses the same entry point as a manual trigger.
+
+### Fix pipeline
+
+The `fix` job selects the XPU runner and OMIX image. The `issue-handler`
+skill then coordinates the investigation. For a single bug:
+
+1. **Reproduce.** Run the reproducer against a nightly PyTorch build. If
+   the failure does not reproduce, report that result rather than changing
+   the code. The result describes the selected environment, not every XPU
+   platform.
+2. **Find the root cause.** Identify the defect and the repository that owns
+   the fix. A failure reported in PyTorch may require a change in
+   torch-xpu-ops rather than PyTorch itself.
+3. **Implement and verify.** Make the change and rerun the reproducer against
+   a build from the modified source. If verification fails, the bot can
+   revisit the root cause with the new evidence. If it exhausts its attempts
+   or cannot verify the change, it reports `NEEDS_HUMAN`.
+
+### Batch issues
+
+For a batch, the bot prepares the nightly environment once and processes
+sub-items sequentially. Independent fixes use separate local branches so
+one change does not affect reproduction of the next failure. The bot records
+each outcome separately and can continue when one sub-item needs human help.
+
+A passing reproducer has different implications depending on the batch.
+For a reported failure, the bot records `ALREADY_FIXED`. For a skipped test,
+it records `STALE_SKIP`: the test now passes, but the skip still needs to be
+reviewed for removal.
+
+### Patch delivery
+
+The bot updates a session comment on the issue as the investigation proceeds.
+The branches exist only on the runner. To preserve the work after the job
+ends, `bot.yml` exports patches and structured results as workflow artifacts.
+The results identify the target repository and base commit for each patch.
+Patches that did not pass verification are kept separately under `unverified/`.
+
+The bot does not push the branches or open PRs. A human reviews the root
+cause, diff, and verification evidence before deciding whether to submit a
+patch. Passing the reproducer alone does not establish that a change fixes
+the underlying defect.
