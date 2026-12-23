@@ -347,10 +347,8 @@ inline void short_scan_kernel(
   const uint64_t first = Full || column < width ? input[index] : identity;
   const uint64_t second =
       Full || column + 1 < width ? input[index + 1] : identity;
-  using Combine = std::conditional_t<
-      Product,
-      std::multiplies<uint64_t>,
-      std::plus<uint64_t>>;
+  using Combine = std::
+      conditional_t<Product, std::multiplies<uint64_t>, std::plus<uint64_t>>;
   const auto prefix = subgroup_inclusive_scan<kShortScanLanes>(
       group, Combine{}(first, second), Combine{});
   // Addition can undo the second element. Products need the previous pair's
