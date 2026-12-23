@@ -79,9 +79,10 @@ def landing_branch(pr):
 
 def is_landed(pr):
     """Landed by `@torchxpubot merge`, or merged on GitHub before the bot pushed PRs itself."""
-    return pr["state"] == "MERGED" or (
-        pr["state"] == "CLOSED" and any(MERGED_LABEL_RE.match(label["name"]) for label in pr["labels"])
-    )
+    if pr["state"] == "MERGED":
+        # The merge button on a ghstack PR only merges it into its gh/<user>/<N>/base.
+        return pr["baseRefName"] == landing_branch(pr)
+    return pr["state"] == "CLOSED" and any(MERGED_LABEL_RE.match(label["name"]) for label in pr["labels"])
 
 
 def get_landed_sha(pr):
@@ -117,7 +118,7 @@ def get_ghstack_prs(repo, pr):
         stacked = pr if stacked_number == pr["number"] else get_pr(repo, stacked_number)
         if stacked["state"] != "OPEN":
             if not is_landed(stacked):
-                raise RuntimeError(f"PR #{stacked_number} in the stack was closed without being merged")
+                raise RuntimeError(f"PR #{stacked_number} in the stack was closed without being merged into main")
             print(f"Skipping PR #{stacked_number} as it is already merged")
             continue
         stack.append((stacked, rev))
@@ -194,8 +195,8 @@ def land(repo, pr, head_sha, approved_by, ghstack_prs):
         numbers = [stacked["number"] for stacked, _ in stack]
         if sorted(numbers) != sorted(map(int, approved_by)):
             raise RuntimeError(
-                f"The stack to land is {numbers}, but the PR description lists {list(approved_by)}. "
-                "Resubmit the stack with `ghstack`."
+                f"The stack to land is {numbers}, but the merge checks covered {list(approved_by)}. "
+                "Please rerun the merge command."
             )
         commits = []
         for stacked, rev in stack:

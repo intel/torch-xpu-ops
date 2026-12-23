@@ -15,7 +15,8 @@ on:
     paths:
       - '.github/workflows/bot.yml'
       - '.github/workflows/bot_review_label.yml'
-      - '.github/scripts/test_bot_trigger.js'
+      - '.github/scripts/bot_*.js'
+      - '.github/scripts/test_bot_*.js'
       - '.github/scripts/bot_*.py'
       - '.github/scripts/test_bot_*.py'
       - '.github/scripts/fold_details.js'
@@ -569,6 +570,7 @@ jobs:
       pull-requests: read
       statuses: read
     steps:
+      # TODO: Like pytorchbot, move the stack, review and CI checks into bot_merge.py to drop the JS duplicates.
       - name: Get PR Info
         uses: actions/github-script@v9
         id: prinfo
@@ -619,27 +621,44 @@ jobs:
               if (headAtComment !== pr.data.head.sha) {
                 return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
               }
-              core.setOutput('stack', JSON.stringify([prNumber]));
+              core.setOutput('stack', JSON.stringify([[prNumber, pr.data.head.sha]]));
               return;
             }
             const treeOf = async (branch) =>
               (await github.rest.repos.getBranch({ owner, repo, branch })).data.commit.commit.tree.sha;
-            // ghstack lists the stack newest first and marks this PR with `__->__`.
-            const entries = [...(pr.data.body || '').matchAll(/^\* (__->__ )?#(\d+)\s*$/gm)];
-            const at = entries.findIndex(m => m[1]);
-            if (at < 0 || Number(entries[at][2]) !== prNumber) {
-              return fail('Cannot find the ghstack stack in the PR description. Resubmit the stack with `ghstack`.');
+            // Like pytorchbot, the stack is the commits of gh/<user>/<N>/orig not on main, each resolving one PR.
+            // Keep in sync with get_ghstack_prs in .github/scripts/bot_merge.py.
+            const topOrig = pr.data.head.ref.replace(/\/head$/, '/orig');
+            const origSha = (await github.rest.repos.getBranch({ owner, repo, branch: topOrig })).data.commit.sha;
+            const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `main...${origSha}` });
+            const bySha = new Map(cmp.commits.map(c => [c.sha, c]));
+            const revs = [];
+            for (let c = bySha.get(origSha); c; c = bySha.get(c.parents[0]?.sha)) revs.unshift(c);
+            if (revs.length !== cmp.total_commits) {
+              return fail(`\`${topOrig}\` is not a linear stack on main. Resubmit the stack with \`ghstack\`.`);
+            }
+            const ordered = [];
+            for (const c of revs) {
+              const m = [...c.commit.message.matchAll(/(?:Pull Request resolved|Pull-Request-resolved|Pull-Request): https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/g)];
+              if (m.length !== 1 || m[0][1] !== owner || m[0][2] !== repo) {
+                return fail(`Commit ${c.sha} on \`${topOrig}\` does not resolve exactly one PR of this repo. Resubmit the stack with \`ghstack\`.`);
+              }
+              ordered.push(Number(m[0][3]));
+            }
+            if (ordered.at(-1) !== prNumber) {
+              return fail(`Expected #${prNumber} at the top of \`${topOrig}\`, got ${ordered.map(n => `#${n}`).join(', ')}. Resubmit the stack with \`ghstack\`.`);
             }
             const stack = [];
             let below = null;
-            const ordered = entries.slice(at).map(m => Number(m[2])).reverse();
             for (const n of ordered) {
               const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
-              // Landed by `@torchxpubot merge` (closed with a `Merged` label), or merged on GitHub before it.
-              // Keep the label regex in sync with MERGED_LABEL_RE in .github/scripts/bot_merge.py.
-              if (p.data.merged || (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)))) continue;
+              // Keep in sync with is_landed in .github/scripts/bot_merge.py. The merge button on a ghstack PR
+              // only merges it into its gh/<user>/<N>/base, so only a merge into main counts.
+              const landed = (p.data.merged && p.data.base.ref === 'main') ||
+                (p.data.state === 'closed' && p.data.labels.some(l => /^Merged(X\d+)?$/.test(l.name)));
+              if (landed) continue;
               if (p.data.state !== 'open') {
-                return fail(`#${n} in this stack is closed without being merged.`);
+                return fail(`#${n} in this stack was closed without being merged into main.`);
               }
               if (!isGhstackPr(p)) {
                 return fail(`#${n} in this stack is not a ghstack PR.`);
@@ -652,7 +671,7 @@ jobs:
               if (below && await treeOf(p.data.base.ref) !== await treeOf(below.data.head.ref)) {
                 return fail(`#${n} is not stacked on #${below.data.number}. Resubmit the stack with \`ghstack\`.`);
               }
-              stack.push(n);
+              stack.push([n, p.data.head.sha]);
               below = p;
             }
             core.setOutput('stack', JSON.stringify(stack));
@@ -670,7 +689,7 @@ jobs:
             const stack = JSON.parse(process.env.STACK);
             const missing = [];
             const approvedBy = {};
-            for (const n of stack) {
+            for (const [n] of stack) {
               const reviews = await github.paginate(
                 github.rest.pulls.listReviews,
                 { owner: context.repo.owner, repo: context.repo.repo, pull_number: n }
@@ -695,33 +714,49 @@ jobs:
               core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
             }
 
+      # Like pytorchbot, check the CI of every PR in the stack.
       - name: Check CI Status
         if: needs.parse-command.outputs.force != 'true'
         uses: actions/github-script@v9
+        env:
+          STACK: ${{ steps.prinfo.outputs.stack }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const sha = '${{ steps.prinfo.outputs.head_sha }}';
-            const [checks, statuses] = await Promise.all([
-              github.rest.checks.listForRef({
-                owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
-              }),
-              github.rest.repos.getCombinedStatusForRef({
-                owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
-              })
-            ]);
-            const latestByName = new Map();
-            for (const c of checks.data.check_runs) {
-              const existing = latestByName.get(c.name);
-              if (!existing || new Date(c.started_at) > new Date(existing.started_at)) {
-                latestByName.set(c.name, c);
+            const stack = JSON.parse(process.env.STACK);
+            const acceptable = new Set(['success', 'skipped', 'neutral']);
+            const pending = [];
+            const failedChecks = [];
+            const failedStatuses = [];
+            for (const [n, sha] of stack) {
+              const tag = stack.length > 1 ? `#${n} ` : '';
+              const [checks, statuses] = await Promise.all([
+                github.rest.checks.listForRef({
+                  owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
+                }),
+                github.rest.repos.getCombinedStatusForRef({
+                  owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
+                })
+              ]);
+              const latestByName = new Map();
+              for (const c of checks.data.check_runs) {
+                const existing = latestByName.get(c.name);
+                if (!existing || new Date(c.started_at) > new Date(existing.started_at)) {
+                  latestByName.set(c.name, c);
+                }
+              }
+              for (const c of latestByName.values()) {
+                if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+              }
+              // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+              for (const s of statuses.data.statuses) {
+                if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
               }
             }
-            const latestChecks = [...latestByName.values()];
-            const pending = latestChecks.filter(c => c.status !== 'completed');
             if (pending.length > 0) {
-              const names = pending.map(c => c.name).join(', ');
+              const names = pending.join(', ');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
                 body: `Some checks are still running: ${names}. Please wait for them to complete.`
@@ -729,16 +764,10 @@ jobs:
               core.setFailed(`Checks still in progress: ${names}`);
               return;
             }
-            const acceptable = new Set(['success', 'skipped', 'neutral']);
-            const failedChecks = latestChecks.filter(c => !acceptable.has(c.conclusion));
-            // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-            const blockingStatuses = statuses.data.statuses.filter(s => s.context !== 'bot-review');
-            const statusFailed = blockingStatuses.some(s => s.state !== 'success');
-            if (failedChecks.length > 0 || statusFailed) {
-              const failedNames = failedChecks.map(c => `${c.name}: ${c.conclusion}`).join(', ');
+            if (failedChecks.length > 0 || failedStatuses.length > 0) {
               const msg = [
-                failedChecks.length > 0 ? `Failed checks: ${failedNames}` : '',
-                statusFailed ? `Failed statuses: ${blockingStatuses.filter(s => s.state !== 'success').map(s => `${s.context}: ${s.state}`).join(', ')}` : ''
+                failedChecks.length > 0 ? `Failed checks: ${failedChecks.join(', ')}` : '',
+                failedStatuses.length > 0 ? `Failed statuses: ${failedStatuses.join(', ')}` : ''
               ].filter(Boolean).join('\n');
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
@@ -2845,7 +2874,7 @@ jobs:
           pip install pytest
           python -m pytest .github/scripts/test_bot_*.py -v
           node .github/scripts/test_fold_details.js
-          node .github/scripts/test_bot_trigger.js
+          node --test .github/scripts/test_bot_*.js
 
   token-permission-test:
     runs-on: ubuntu-latest
