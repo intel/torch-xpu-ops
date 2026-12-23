@@ -172,6 +172,7 @@ class TestSimpleUnary(TestCase):
                     x = torch.randn(rows, pitch, device="xpu", dtype=torch.half)
                     view = x[:, offset : offset + 2]
                     expected = op(view.contiguous())
+                    self.assertEqual(op(view), expected)
                     out = x.new_full((2 * rows + 2,), -7)
                     op(view, out=out[1:-1].view_as(view))
                     self.assertEqual(out[1:-1].view_as(view), expected)
