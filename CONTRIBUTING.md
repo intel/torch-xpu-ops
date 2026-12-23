@@ -17,6 +17,37 @@ Thank you for your interest in contributing to this project. Before you begin wr
 
 Once you implement and test your feature or bug-fix, submit a Pull Request to https://github.com/intel/torch-xpu-ops.
 
+## Working with torchxpubot
+
+### Bot commands
+
+Comment `@torchxpubot help` on a PR or issue for the full list.
+
+| Command | What it does |
+|---------|--------------|
+| `@torchxpubot merge` | Lands the PR on its base branch once it is approved and CI passed, then closes it with the `Merged` label. |
+| `@torchxpubot merge -f` | Same, without waiting for CI. |
+| `@torchxpubot revert -m "<reason>"` | Reverts the landed PR on the branch it landed on and reopens it. |
+| `@torchxpubot rebase` | Rebases the PR onto the latest `main`. |
+| `@torchxpubot lint` | Fixes lint errors and pushes the fixes. |
+| `@torchxpubot cherry-pick --onto release/x.xx -c <class>` | Opens a PR that cherry-picks the landed PR onto a release branch. |
+| `@torchxpubot review` | Runs the bot review on the latest commit; see [Bot review before human review](#bot-review-before-human-review). |
+| `@torchxpubot dispute <reason>` | PR author: the bot review's blocking findings stop blocking `ready for review`; reviewers judge the reason. |
+| `@torchxpubot rerun` | Reruns the full CI. Add `failed` to rerun only failed jobs, or `-b <branch_or_commit>` to run against a PyTorch ref. |
+| `@torchxpubot ut-check` | Analyzes UT results: new failures, relevance, and coverage. |
+| `@torchxpubot fix` | On an issue: reproduces it on an XPU host and attempts a fix. |
+| `@torchxpubot triage` | On an issue: classifies it, detects a reproducer, and applies agent labels. |
+| `@torchxpubot label` | On an issue: applies its labels, type, and priority. Add `--dry-run` to only report them. |
+
+### Bot command permissions
+
+| Command | Who |
+|---------|-----|
+| `help` | Anyone |
+| `merge -f`, `fix` | OWNER, MEMBER |
+| `dispute` | PR author, OWNER, MEMBER, COLLABORATOR |
+| Everything else | OWNER, MEMBER, COLLABORATOR |
+
 ### Bot review before human review
 
 Draft PRs wait until you mark them ready. For a non-draft PR, check the review labels:
@@ -37,27 +68,7 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 
 CI failures do not prevent `ready for review`; reviewers still check CI. Bot review is not a merge requirement or a substitute for the two required maintainer approvals.
 
-### Managing PRs with the bot
-
-| Command | What it does |
-|---------|--------------|
-| `@torchxpubot merge` | Lands the PR on its base branch once it is approved and CI passed, then closes it with the `Merged` label. |
-| `@torchxpubot merge -f` | Same, without waiting for CI. |
-| `@torchxpubot revert -m "<reason>"` | Reverts the landed PR on the branch it landed on and reopens it. |
-| `@torchxpubot rebase` | Rebases the PR onto the latest `main`. |
-| `@torchxpubot lint` | Fixes lint errors and pushes the fixes. |
-| `@torchxpubot cherry-pick --onto release/x.xx -c <class>` | Opens a PR that cherry-picks the landed PR onto a release branch. |
-
-### Bot command permissions
-
-| Command | Who |
-|---------|-----|
-| `help` | Anyone |
-| `merge -f`, `fix` | OWNER, MEMBER |
-| Everything else | OWNER, MEMBER, COLLABORATOR |
-
 ## Developing Torch XPU Operators project on XPU
-
 
 To develop on your machine, you need to build this project as a submodule of PyTorch, after installing Intel GPU Driver and oneAPI Base Toolkit Packages.
 Here are some tips:
