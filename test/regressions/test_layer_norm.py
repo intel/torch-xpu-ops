@@ -460,7 +460,7 @@ class TestNormBackwardFusedOverLLC(TestCase):
 
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize("rms_norm,has_bias", [(False, True), (False, False), (True, False)])
-    @parametrize("N", [64, 768, 1024])
+    @parametrize("N", [64, 128, 256, 512, 768, 1024])
     def test_norm_backward_fused_over_llc(self, device, dtype, rms_norm, has_bias, N):
         llc = torch.xpu.get_device_properties(device).last_level_cache_size
         M = -(-llc // (2 * N * dtype.itemsize)) | 1
@@ -479,7 +479,7 @@ class TestNormBackwardFusedOverLLC(TestCase):
                 out = nn.functional.layer_norm(inputs[0], (N,), *inputs[1:])
             return torch.autograd.grad(out, inputs, grad.to(dev, ref_dtype))
 
-        tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 2e-2}[dtype]
+        tol = {torch.float32: 1e-5, torch.float16: 1e-3, torch.bfloat16: 1e-2}[dtype]
         for actual, expected in zip(grads(device, dtype), grads("cpu", torch.float)):
             self.assertEqual(
                 actual.cpu().float(),
