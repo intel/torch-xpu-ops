@@ -32,7 +32,10 @@ class TestMixedDoubleExtrema(unittest.TestCase):
                 for op in self.ops:
                     for args in ((x, bound), (bound, x)):
                         with self.subTest(
-                            op=op.__name__, n=n, value=value, bound_first=args[0] is bound
+                            op=op.__name__,
+                            n=n,
+                            value=value,
+                            bound_first=args[0] is bound,
                         ):
                             actual = op(*args)
                             expected = op(*(arg.cpu() for arg in args))
@@ -43,7 +46,8 @@ class TestMixedDoubleExtrema(unittest.TestCase):
                                 # Compare zero signs with the same-dtype XPU path.
                                 ref = op(*(arg.double() for arg in args))
                                 torch.testing.assert_close(
-                                    actual.signbit()[actual == 0], ref.signbit()[ref == 0]
+                                    actual.signbit()[actual == 0],
+                                    ref.signbit()[ref == 0],
                                 )
 
     def test_strided_out(self):

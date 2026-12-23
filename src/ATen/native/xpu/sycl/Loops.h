@@ -1172,7 +1172,8 @@ constexpr bool enable_mixed_double_broadcast = false;
 
 template <typename low_t, int float_mask, typename func_t>
 struct MixedDtypeScalarBroadcastKernel {
-  static constexpr int work_group_size = std::is_same_v<low_t, double> ? 64 : 256;
+  static constexpr int work_group_size =
+      std::is_same_v<low_t, double> ? 64 : 256;
   using traits = function_traits<func_t>;
   using output_t = typename traits::result_type;
   static constexpr int arity = traits::arity;
