@@ -323,11 +323,13 @@ def worker_accuracy(spec: dict, args: argparse.Namespace) -> dict:
     import torch
     import torch._inductor.config as inductor_config
 
-    # Some XPU kernels (e.g. math SDPA for head_dim 640 or split-K matmul) are not
-    # bitwise deterministic; iterative samplers such as Cosmos' flow matching then
-    # amplify one-ULP differences into seed-dependent outliers. Make the eager
-    # reference and the compiled run reproducible before building either policy.
-    torch.use_deterministic_algorithms(True)
+    # Match the upstream dynamo accuracy setup. Some XPU kernels are not bitwise
+    # deterministic, and iterative samplers such as Cosmos' flow matching amplify
+    # one-ULP differences into seed-dependent outliers. warn_only keeps an op
+    # without a deterministic path from turning an accuracy case into a worker
+    # failure, while XPU oneDNN matmul/conv still take their deterministic path.
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.mkldnn.deterministic = True
     # Compiled graphs draw random numbers like eager, so a seed fixes the flow-matching noise
     inductor_config.fallback_random = True
     seeds = [SEED + i for i in range(NUM_SEEDS)]
