@@ -34,8 +34,8 @@ inline void memcpyHostToDevice(
   if (!async) {
     c10::xpu::memcpy_and_sync(dst, src, n_bytes, queue);
   } else {
-    queue.memcpy(dst, src, n_bytes);
     if (is_pinned) {
+      queue.memcpy(dst, src, n_bytes);
       at::getHostAllocator(at::kXPU)->record_event(
           const_cast<void*>(src),
           const_cast<void*>(hctx),

@@ -8,7 +8,8 @@ The signature list below is a curated set of known-misleading
 failure patterns — cases where the error surface looks like a
 backend bug but the fix is in framework code. **It is not
 exhaustive.** If the failure does not match any signature here,
-fall back to the standard investigation in `fix-root-cause` Step 3;
+fall back to the standard investigation in
+`issue-handler/references/root-cause.md` Step 3;
 do not force-fit an unmatched failure to the closest signature.
 
 ## Common signatures that belong here

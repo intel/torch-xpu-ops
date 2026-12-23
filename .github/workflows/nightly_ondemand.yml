@@ -33,7 +33,7 @@ on:
       ut:
         type: string
         default: ''
-        description: UT scope. 'op_regression,op_extended,op_ut,skipped_ut,xpu_profiling,torch_xpu,op_regression_dev1,xpu_distributed,upstream_distributed,upstream_inductor,upstream_default,microbench,windows'. Delimiter is comma
+        description: UT scope. 'op_regression,op_extended,op_ut,skipped_ut,xpu_profiling,torch_xpu,op_regression_dev1,xpu_distributed,xpu_distributed_weekly,upstream_distributed,upstream_inductor,upstream_default,microbench,windows'. Delimiter is comma
       suite:
         type: string
         default: ''
@@ -89,6 +89,8 @@ jobs:
       image_accuracy: ${{ steps.ci-config.outputs.accuracy_image }}
       runner_performance: ${{ steps.ci-config.outputs.performance }}
       image_performance: ${{ steps.ci-config.outputs.performance_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
+      container_options_sysfs: ${{ steps.ci-config.outputs.container_options_sysfs }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
@@ -133,6 +135,9 @@ jobs:
             # weekly also runs the upstream UT scopes
             if [[ "${test_type}" == *-weekly ]]; then
               ut_list+=",upstream_distributed,upstream_inductor,upstream_default"
+            fi
+            if [[ "${test_type}" == "wheel-weekly" ]]; then
+              ut_list+=",xpu_distributed_weekly"
             fi
             ut="$(to_json "${ut_list}")"
             suite="$(to_json huggingface,timm_models,torchbench)"
@@ -203,6 +208,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_ut }}
       image: ${{ needs.config.outputs.image_ut }}
+      container_options: ${{ needs.config.outputs.container_options }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
@@ -222,6 +228,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs[format('runner_{0}', matrix.scenario)] }}
       image: ${{ needs.config.outputs[format('image_{0}', matrix.scenario)] }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       test_type: ${{ needs.config.outputs.test_type }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
@@ -246,6 +253,7 @@ jobs:
     with:
       runner: ${{ needs.config.outputs.runner_performance }}
       image: ${{ needs.config.outputs.image_performance }}
+      container_options: ${{ needs.config.outputs.container_options_sysfs }}
       pytorch: ${{ needs.config.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.config.outputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}

@@ -10,6 +10,7 @@ on:
     branches:
       - main
       - release/*
+      - gh/*/*/base
   workflow_dispatch:
     inputs:
       pytorch_ref:
@@ -54,6 +55,8 @@ jobs:
       image_accuracy: ${{ steps.ci-config.outputs.accuracy_image }}
       runner_performance: ${{ steps.ci-config.outputs.performance }}
       image_performance: ${{ steps.ci-config.outputs.performance_image }}
+      container_options: ${{ steps.ci-config.outputs.container_options }}
+      container_options_sysfs: ${{ steps.ci-config.outputs.container_options_sysfs }}
     steps:
       - name: Resolve PR context
         id: pr-context
@@ -75,6 +78,10 @@ jobs:
             PR_NUMBER="${PR_NUM_EVENT}"
             HEAD_SHA="${HEAD_SHA_EVENT}"
             BASE_REF="${BASE_REF_EVENT:-${GITHUB_REF_NAME}}"
+          fi
+          # ghstack PRs target gh/<user>/<N>/base, which has no PyTorch counterpart.
+          if [[ "${BASE_REF}" =~ ^gh/[^/]+/[0-9]+/base$ ]]; then
+            BASE_REF=main
           fi
           {
             echo "pr_number=${PR_NUMBER}"
@@ -318,6 +325,8 @@ jobs:
     uses: ./.github/workflows/_linux_reproducer.yml
     with:
       runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
+      image: ${{ needs.preci-lint-check.outputs.image_ut }}
+      container_options: ${{ needs.preci-lint-check.outputs.container_options }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
       pr_body_cmd: ${{ needs.preci-lint-check.outputs.pr_body_cmd }}
@@ -339,6 +348,7 @@ jobs:
     with:
       runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
       image: ${{ needs.preci-lint-check.outputs.image_ut }}
+      container_options: ${{ needs.preci-lint-check.outputs.container_options }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
       ut: ${{ matrix.ut_name }}
@@ -360,6 +370,7 @@ jobs:
     with:
       runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
       image: ${{ needs.preci-lint-check.outputs.image_ut }}
+      container_options: ${{ needs.preci-lint-check.outputs.container_options }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
       ut: ${{ matrix.ut_name }}
@@ -378,6 +389,7 @@ jobs:
     with:
       runner: ${{ needs.preci-lint-check.outputs[format('runner_{0}', matrix.scenario)] }}
       image: ${{ needs.preci-lint-check.outputs[format('image_{0}', matrix.scenario)] }}
+      container_options: ${{ needs.preci-lint-check.outputs.container_options_sysfs }}
       test_type: ${{ needs.preci-lint-check.outputs.e2e_test_type }}
       pytorch: ${{ needs.preci-lint-check.outputs.pytorch }}
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}

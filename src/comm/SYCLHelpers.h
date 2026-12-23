@@ -21,6 +21,9 @@ DISABLE_SYCL_DEPRECATED_WARNING_BEGIN
 #undef SYCL_DISABLE_FSYCL_SYCLHPP_WARNING
 DISABLE_SYCL_DEPRECATED_WARNING_END
 
+// Must follow the guarded <sycl/sycl.hpp> above; it includes sycl.hpp itself.
+#include <ATen/xpu/XPUContext.h>
+
 namespace syclext = sycl::ext::oneapi;
 namespace syclexp = sycl::ext::oneapi::experimental;
 
@@ -277,11 +280,30 @@ struct KernelLaunch<void (*)(Params...)> {
     static_assert(
         (std::is_convertible_v<Args&&, Params> && ...),
         "Kernel arguments must be implicitly convertible to its parameters");
-    syclexp::nd_launch(
-        queue,
-        config,
-        kernel,
-        static_cast<Params>(std::forward<Args>(args))...);
+    // Free-function `nd_launch` uses eventless submission, which hits a UR
+    // adapter v1 bug on pre-BMG GPUs (excluding PVC, though we omit a separate
+    // PVC check for simplicity) where cache flush is skipped and a subsequent
+    // D2H copy on the copy engine can read stale data
+    // (https://github.com/pytorch/pytorch/issues/208961). Submit via
+    // `queue.submit` (with an event) until the runtime fix lands
+    // (https://github.com/intel/llvm/pull/24155).
+    bool is_pre_xe2 = at::xpu::getCurrentDeviceProperties()->architecture <
+        syclexp::architecture::intel_gpu_bmg_g21;
+    if (is_pre_xe2) {
+      queue.submit([&](sycl::handler& cgh) {
+        syclexp::nd_launch(
+            cgh,
+            config,
+            kernel,
+            static_cast<Params>(std::forward<Args>(args))...);
+      });
+    } else {
+      syclexp::nd_launch(
+          queue,
+          config,
+          kernel,
+          static_cast<Params>(std::forward<Args>(args))...);
+    }
   }
 };
 
