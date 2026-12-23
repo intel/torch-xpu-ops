@@ -185,8 +185,9 @@ struct FA2Runner {
       return;
     }
 
-    CUTLASS_CHECK(FMHAPrefillKernel::initialize_workspace(
-        arguments, workspace_tensor.data_ptr()));
+    CUTLASS_CHECK(
+        FMHAPrefillKernel::initialize_workspace(
+            arguments, workspace_tensor.data_ptr()));
 
     auto kernel_params = FMHAPrefillKernel::to_underlying_arguments(
         arguments, workspace_tensor.data_ptr());

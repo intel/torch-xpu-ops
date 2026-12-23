@@ -44,8 +44,9 @@ class FMHAFwdEpilogue {
       cute::take<1, 4>(cute::shape(typename TiledMMAPV::ThrLayoutVMNK{}))));
 
   using TensorO = TensorO_;
-  using TensorO2D = decltype(TensorO_{}(
-      cute::append<cute::rank_v<TensorO_>>(cute::make_coord(cute::_, cute::_), 0)));
+  using TensorO2D = decltype(TensorO_{}(cute::append<cute::rank_v<TensorO_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
   using ElementO = typename TensorO_::value_type;
 
   using FragA = typename CollectiveMainloop::FragA;
@@ -60,22 +61,24 @@ class FMHAFwdEpilogue {
     using namespace cute;
     constexpr auto v_total_sg = get<1>(SGTileShapeA{}) / intel::_SGSize{};
     constexpr auto v_avail_sg = ReduceK{} / ReduceSGQ{};
-    return Int < (v_total_sg > v_avail_sg) ? cute::gcd(v_total_sg, v_avail_sg)
-                                           : v_total_sg > {};
+    return Int<
+        (v_total_sg > v_avail_sg) ? cute::gcd(v_total_sg, v_avail_sg)
+                                  : v_total_sg>{};
   }
 
   using SGTileShapeA = decltype(cute::atuple_coshape(FragA{}.tv_layout()));
   using ReduceSGQ =
       decltype(cute::gcd(cute::get<0>(SGTileShapeA{}), ReduceK{}));
   using ReduceSGV = decltype(reduce_sg_v_helper());
-  using ReduceSGLayout = decltype(cute::make_identity_layout(
-      cute::Shape<ReduceSGQ, ReduceSGV>{}));
+  using ReduceSGLayout =
+      decltype(cute::make_identity_layout(cute::Shape<ReduceSGQ, ReduceSGV>{}));
 
   using SGTileShapeO = decltype(cute::shape_div(
-      cute::take<0, 2>(SGTileShapeA{}), cute::shape(ReduceSGLayout{})));
+      cute::take<0, 2>(SGTileShapeA{}),
+      cute::shape(ReduceSGLayout{})));
 
-  using ReduceFragA = decltype(cute::make_subgroup_tensor<ElementA>(
-      cute::make_layout(
+  using ReduceFragA =
+      decltype(cute::make_subgroup_tensor<ElementA>(cute::make_layout(
           cute::select<1, 0>(SGTileShapeO{}),
           cute::Stride<cute::E<1>, cute::E<0>>{})));
   using ReduceFragARow =

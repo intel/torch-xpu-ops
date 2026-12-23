@@ -618,8 +618,7 @@ void dq_dk_dv_1colblock(
   const index_t lse_offset = bofst.lse_offset(bidb, bidh, first_m_row);
   // Each work-group owns a dedicated [2, kBlockM, kBlockN] scratch slot in
   // pb_ptr, reused across all (bidb, bidhq, n_block) tiles it processes.
-  const index_t pb_offset =
-      static_cast<index_t>(wg_id) * 2 * kBlockN * kBlockM;
+  const index_t pb_offset = static_cast<index_t>(wg_id) * 2 * kBlockN * kBlockM;
   const index_t dsb_offset = pb_offset + kBlockN * kBlockM;
 
   // P = S = Q * K^t
@@ -854,8 +853,7 @@ void mha_backward_seq(Param<typename T::DType> param) {
   const int wg_id = BlockIdxX();
   const int num_wgs = GridDimX();
   const bool is_dropout = param.p_dropout < 1.0f;
-  const int64_t bh_total =
-      static_cast<int64_t>(param.batch) * param.num_head_q;
+  const int64_t bh_total = static_cast<int64_t>(param.batch) * param.num_head_q;
   const int64_t total_tiles = static_cast<int64_t>(param.n_block) * bh_total;
 
   // Iterate with (bidhq, bidb) inner and n_block outer so concurrent WGs spread

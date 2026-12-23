@@ -94,12 +94,15 @@ struct FMHAFwdMainloop<
   using TensorK = TensorK_;
   using TensorV = TensorV_;
 
-  using TensorQ2D = decltype(TensorQ_{}(
-      cute::append<cute::rank_v<TensorQ_>>(cute::make_coord(cute::_, cute::_), 0)));
-  using TensorK2D = decltype(TensorK_{}(
-      cute::append<cute::rank_v<TensorK_>>(cute::make_coord(cute::_, cute::_), 0)));
-  using TensorV2D = decltype(TensorV_{}(
-      cute::append<cute::rank_v<TensorV_>>(cute::make_coord(cute::_, cute::_), 0)));
+  using TensorQ2D = decltype(TensorQ_{}(cute::append<cute::rank_v<TensorQ_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
+  using TensorK2D = decltype(TensorK_{}(cute::append<cute::rank_v<TensorK_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
+  using TensorV2D = decltype(TensorV_{}(cute::append<cute::rank_v<TensorV_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
 
   using TiledCopyQ = cute::conditional_t<
       cute::is_void_v<TiledCopyQ_>,

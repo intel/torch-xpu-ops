@@ -548,8 +548,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
   dv_work = ensure_output_alignment_for_sdpa(dv_work, /*is_varlen=*/true);
 
   auto softmax_d = at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
-  auto tensor_dqaccum = at::empty(
-      {numhead_qo, total_q, headsize_padded}, opts.dtype(at::kFloat));
+  auto tensor_dqaccum =
+      at::empty({numhead_qo, total_q, headsize_padded}, opts.dtype(at::kFloat));
 
   // [1, total, heads, dim] views give set_params_dgrad the row stride in
   // dim 1 and the head stride in dim 2, as for dense; the batch stride is

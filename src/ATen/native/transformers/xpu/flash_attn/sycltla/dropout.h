@@ -56,7 +56,7 @@ struct Dropout {
             (uint64_t(block_row_start) << 32) | uint64_t(block_col_start + n);
         at::native::xpu::uint4 random_uint4 =
             sycltla::detail::philox(seed, rowcol, offset);
-        uint16_t(&rnd_16)[8] = reinterpret_cast<uint16_t(&)[8]>(random_uint4);
+        uint16_t (&rnd_16)[8] = reinterpret_cast<uint16_t (&)[8]>(random_uint4);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
           tensor(i, m, n) = encode_dropout(

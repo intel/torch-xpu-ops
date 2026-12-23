@@ -178,7 +178,8 @@ mha_fwd(
     at::Tensor philox_offset = at::empty({}, opts.dtype(at::kLong));
     at::Tensor p = at::empty({0}, opts);
     if (return_softmax) {
-      p = at::empty({0, numhead_qo, seqlen_qo, seqlen_kv}, opts.dtype(at::kFloat));
+      p = at::empty(
+          {0, numhead_qo, seqlen_qo, seqlen_kv}, opts.dtype(at::kFloat));
     }
     return {
         std::move(out),
@@ -242,7 +243,8 @@ mha_fwd(
   q_padded = ensure_alignment_for_sdpa(q_padded, /*is_varlen=*/false);
   k_padded = ensure_alignment_for_sdpa(k_padded, /*is_varlen=*/false);
   v_padded = ensure_alignment_for_sdpa(v_padded, /*is_varlen=*/false);
-  out_padded = ensure_output_alignment_for_sdpa(out_padded, /*is_varlen=*/false);
+  out_padded =
+      ensure_output_alignment_for_sdpa(out_padded, /*is_varlen=*/false);
 
   at::Tensor logsumexp =
       at::empty({batch_size, numhead_qo, seqlen_qo}, opts.dtype(at::kFloat));
