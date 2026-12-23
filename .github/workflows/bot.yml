@@ -389,7 +389,6 @@ jobs:
                 .then(r => r.json()).then(d => d.results, () => []);
               const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
                 .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
-
               const resolveOmix = async (plat) => {
                 const { runner, os } = platforms[plat];
                 const tag = `${omix}-devel-${os}`;
@@ -437,6 +436,14 @@ jobs:
                 }
               }
               pvcFallbackAllowed = String(allowPvcFallback);
+            } else if (command === 'rebase' || command === 'lint') {
+              // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
+              const { owner, repo } = context.repo;
+              const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
+              if (/^gh\/[^/]+\/\d+\/head$/.test(pr.data.head.ref)) {
+                reject(`\`${command}\` cannot push to a ghstack PR. Run it locally and resubmit the stack with \`ghstack\`.`);
+                return;
+              }
             }
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
@@ -571,7 +578,7 @@ jobs:
 
             | Command | Description |
             |---------|-------------|
-            | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass) |
+            | \`@torchxpubot merge\` | Merge PR (requires 2 approvals + CI pass); on a ghstack PR, also merges the open PRs below it |
             | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
             | \`@torchxpubot revert -m "reason"\` | Create a revert PR |
             | \`@torchxpubot rebase\` | Rebase onto latest main |
@@ -645,36 +652,94 @@ jobs:
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: ${{ needs.parse-command.outputs.pr_number }}
-            });
+            const { owner, repo } = context.repo;
+            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
+            const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             core.setOutput('head_sha', pr.data.head.sha);
             core.setOutput('mergeable', String(pr.data.mergeable));
 
+            // A ghstack PR (head gh/<user>/<N>/head) targets the PR below it, not main,
+            // so the open part of its stack is landed bottom-up.
+            const ghstackHead = /^gh\/[^/]+\/\d+\/head$/;
+            const isGhstack = ghstackHead.test(pr.data.head.ref);
+            core.setOutput('ghstack', String(isGhstack));
+            if (!isGhstack) {
+              core.setOutput('stack', JSON.stringify([prNumber]));
+              return;
+            }
+            const fail = async (msg) => {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: msg });
+              core.setFailed(msg);
+            };
+            const treeOf = async (branch) =>
+              (await github.rest.repos.getBranch({ owner, repo, branch })).data.commit.commit.tree.sha;
+            // ghstack lists the stack newest first and marks this PR with `__->__`.
+            const entries = [...(pr.data.body || '').matchAll(/^\* (__->__ )?#(\d+)\s*$/gm)];
+            const at = entries.findIndex(m => m[1]);
+            if (at < 0 || Number(entries[at][2]) !== prNumber) {
+              return fail('Cannot find the ghstack stack in the PR description. Resubmit the stack with `ghstack`.');
+            }
+            const stack = [];
+            let below = null;
+            const ordered = entries.slice(at).map(m => Number(m[2])).reverse();
+            for (const n of ordered) {
+              const p = n === prNumber ? pr : await github.rest.pulls.get({ owner, repo, pull_number: n });
+              if (p.data.merged) continue;
+              if (p.data.state !== 'open') {
+                return fail(`#${n} in this stack is closed without being merged.`);
+              }
+              const headRef = p.data.head.ref;
+              if (!ghstackHead.test(headRef)) {
+                return fail(`#${n} in this stack is not a ghstack PR.`);
+              }
+              const origRef = headRef.replace(/\/head$/, '/orig');
+              if (await treeOf(headRef) !== await treeOf(origRef)) {
+                return fail(`#${n}: \`${headRef}\` is out of sync with \`${origRef}\`. Resubmit the stack with \`ghstack\`.`);
+              }
+              if (below && await treeOf(p.data.base.ref) !== await treeOf(below.data.head.ref)) {
+                return fail(`#${n} is not stacked on #${below.data.number}. Resubmit the stack with \`ghstack\`.`);
+              }
+              stack.push(n);
+              below = p;
+            }
+            core.setOutput('stack', JSON.stringify(stack));
+            core.setOutput('ghstack_prs', JSON.stringify(ordered));
+
       - name: Check Reviews
+        id: reviews
         uses: actions/github-script@v9
+        env:
+          STACK: ${{ steps.prinfo.outputs.stack }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const reviews = await github.paginate(
-              github.rest.pulls.listReviews,
-              { owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber }
-            );
-            const latestByUser = new Map();
-            for (const r of reviews) {
-              if (r.state === 'COMMENTED') continue;
-              latestByUser.set(r.user.login, r);
+            const stack = JSON.parse(process.env.STACK);
+            const missing = [];
+            const approvedBy = {};
+            for (const n of stack) {
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                { owner: context.repo.owner, repo: context.repo.repo, pull_number: n }
+              );
+              const latestByUser = new Map();
+              for (const r of reviews) {
+                if (r.state === 'COMMENTED') continue;
+                latestByUser.set(r.user.login, r);
+              }
+              const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
+              approvedBy[n] = approvals.map(r => r.user.login);
+              if (approvals.length < 2) {
+                missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
+              }
             }
-            const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
-            if (approvals.length < 2) {
+            core.setOutput('approved_by', JSON.stringify(approvedBy));
+            if (missing.length > 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Not enough approvals (${approvals.length}/2). At least 2 approvals are required to merge.`
+                body: `Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`
               });
-              core.setFailed(`Not enough approvals: ${approvals.length}/2`);
+              core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
             }
 
       - name: Check CI Status
@@ -729,7 +794,9 @@ jobs:
               core.setFailed('CI checks failed.');
             }
 
+      # A ghstack PR is only checked against main after it is retargeted in Merge PR.
       - name: Check Merge Conflicts
+        if: steps.prinfo.outputs.ghstack != 'true'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
@@ -754,25 +821,73 @@ jobs:
       - name: Merge PR
         if: success()
         uses: actions/github-script@v9
+        env:
+          GHSTACK: ${{ steps.prinfo.outputs.ghstack }}
+          STACK: ${{ steps.prinfo.outputs.stack }}
+          GHSTACK_PRS: ${{ steps.prinfo.outputs.ghstack_prs }}
+          APPROVED_BY: ${{ steps.reviews.outputs.approved_by }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
+            const { owner, repo } = context.repo;
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const actor = '${{ needs.parse-command.outputs.actor }}';
             const force = '${{ needs.parse-command.outputs.force }}' === 'true';
+            const merged = [];
             try {
-              await github.rest.pulls.merge({
-                owner: context.repo.owner, repo: context.repo.repo,
-                pull_number: prNumber, merge_method: 'squash'
-              });
+              if (process.env.GHSTACK !== 'true') {
+                await github.rest.pulls.merge({
+                  owner, repo, pull_number: prNumber, merge_method: 'squash'
+                });
+              } else {
+                // Squash each PR into main bottom-up. After the PR below lands, the
+                // three-way merge drops its already-applied changes from this one.
+                const ghstackPrs = JSON.parse(process.env.GHSTACK_PRS);
+                const approvedBy = JSON.parse(process.env.APPROVED_BY);
+                for (const n of JSON.parse(process.env.STACK)) {
+                  await github.rest.pulls.update({ owner, repo, pull_number: n, base: 'main' });
+                  let pr;
+                  for (let i = 0; i < 10; i++) {
+                    pr = await github.rest.pulls.get({ owner, repo, pull_number: n });
+                    if (pr.data.mergeable !== null) break;
+                    await new Promise(r => setTimeout(r, 3000));
+                  }
+                  if (pr.data.mergeable !== true) {
+                    throw new Error(`#${n} cannot be merged into main (mergeable: ${pr.data.mergeable}).`);
+                  }
+                  const body = (pr.data.body || '').replace(/^Stack from \[ghstack\].*\n(\* .*\n?)*/m, '').trim();
+                  const deps = ghstackPrs.slice(0, ghstackPrs.indexOf(n));
+                  const trailers = [`Approved by: ${approvedBy[n].map(u => `https://github.com/${u}`).join(', ')}`];
+                  if (deps.length > 0) {
+                    trailers.push(`ghstack dependencies: ${deps.map(d => `#${d}`).join(', ')}`);
+                  }
+                  const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n });
+                  const coauthors = new Set(commits
+                    .filter(c => c.author?.login !== pr.data.user.login)
+                    .map(c => `Co-authored-by: ${c.commit.author.name} <${c.commit.author.email}>`));
+                  const message = [body, trailers.join('\n'), [...coauthors].join('\n')].filter(Boolean).join('\n\n');
+                  await github.rest.pulls.merge({
+                    owner, repo, pull_number: n, merge_method: 'squash', sha: pr.data.head.sha,
+                    commit_title: `${pr.data.title} (#${n})`, commit_message: message
+                  });
+                  merged.push(n);
+                  if (n !== prNumber) {
+                    await github.rest.issues.createComment({
+                      owner, repo, issue_number: n,
+                      body: `Merged as part of the ghstack landed from #${prNumber} by @${actor}.`
+                    });
+                  }
+                }
+              }
               await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
+                owner, repo, issue_number: prNumber,
                 body: `PR has been successfully merged by @${actor}${force ? ' (force merge)' : ''}.`
               });
             } catch (e) {
+              const done = merged.length > 0 ? ` Already merged: ${merged.map(n => `#${n}`).join(', ')}.` : '';
               await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Failed to merge PR: ${e.message}`
+                owner, repo, issue_number: prNumber,
+                body: `Failed to merge PR: ${e.message}${done}`
               });
               core.setFailed(`Failed to merge PR: ${e.message}`);
             }
