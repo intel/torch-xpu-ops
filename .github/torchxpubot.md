@@ -148,22 +148,26 @@ also count Closed PRs with a `Merged` label.
 
 Bot review determines when to request human review. It does not replace
 human approvals or the [merge checks](#merge-checks). CI failures do not
-block human review.
+block human review. Draft PRs wait until the author marks them ready.
 
 ```mermaid
 flowchart TD
-    PR[Non-draft PR] -->|Automatic or maintainer trigger| Review["in progress: bot reviews the head commit"]
+    Access{Does the author have triage access or higher?}
+    Access -->|Yes: internal| Auto[Bot adds the in progress label]
+    Access -->|No: external| Manual[Wait for a maintainer to trigger review]
+    Auto --> Review["in progress: bot reviews the head commit"]
+    Manual --> Review
     Review -->|Blocking findings| Wait["in progress: wait for author"]
     Wait -->|Push or explicit review request| Review
     Review -->|Current head passes| Ready["ready for review: request human reviewers"]
     Review -->|Author disputes bot findings| Ready
-    PR -->|Opt out| Ready
     Ready -->|Maintainer requests changes| Wait
 ```
 
-- **Entry.** `bot_review_label.yml` starts review automatically for authors
-  with triage access or higher. Otherwise a maintainer adds `in progress`
-  or comments `@torchxpubot review`. `no automated review` skips bot review.
+- **Entry.** `bot_review_label.yml` checks repository access, not organization
+  membership. For external PRs, a maintainer adds `in progress` or an owner,
+  member, or collaborator comments `@torchxpubot review`.
+  `no automated review` bypasses both paths and goes straight to human review.
 - **Promotion.** Labels track the PR, but `bot.yml` records `bot-review` on
   the commit it reviewed. `bot_review_promote.py` checks the current head
   so a pass on an older commit cannot promote a newer one. It flags any
