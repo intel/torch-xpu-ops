@@ -8,6 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/native/TensorIterator.h>
@@ -164,7 +165,7 @@ Tensor try_dense_scalar(const Tensor& self, F op) {
   }
   const auto n = self.numel();
   if (n == 0 || n > INT32_MAX || !self.is_non_overlapping_and_dense() ||
-      self.is_neg() || n % kScalarTile != 0 ||
+      self.is_neg() || self._is_zerotensor() || n % kScalarTile != 0 ||
       reinterpret_cast<uintptr_t>(self.data_ptr()) % kScalarBytes != 0) {
     return {};
   }

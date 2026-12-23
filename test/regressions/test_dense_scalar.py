@@ -42,6 +42,7 @@ class TestDenseScalar(unittest.TestCase):
                 x[:1025],
                 x[1:1025],
                 x[8:1032],
+                x,
                 x.view(32, 128).t(),
                 x.as_strided((32, 1, 128), (128, 0, 1)),
                 x[::2],
@@ -49,6 +50,25 @@ class TestDenseScalar(unittest.TestCase):
             ):
                 with self.subTest(dtype=dtype, size=view.size(), stride=view.stride()):
                     self.check_ops(view)
+
+    def test_mul_preserves_zero_tensor(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            x = torch._efficientzerotensor((1024,), dtype=dtype, device="xpu")
+            result = torch.ops.aten.mul.Scalar(x, 2)
+            self.assertTrue(result._is_zerotensor())
+            self.assertEqual(result.dtype, dtype)
+            self.assertEqual(result.device, x.device)
+            self.assertEqual(result.shape, x.shape)
+
+    def test_dense_mul_avoids_tensor_redispatch(self):
+        x = torch.arange(4096, device="xpu", dtype=torch.float32)
+        # The composite fallback wraps the scalar and dispatches aten::mul again.
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            result = torch.ops.aten.mul.Scalar(x, 2)
+        self.assertEqual(sum(e.name == "aten::mul" for e in prof.events()), 1)
+        torch.testing.assert_close(result.cpu(), torch.arange(4096).float() * 2)
 
     def test_scalar_promotion_and_gradients(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
