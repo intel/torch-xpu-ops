@@ -12,11 +12,11 @@ performance: one timed iteration is one fresh ``policy.predict_action_chunk``
   call on the first observation. eager_latency / abs_latency are the eager /
   compiled median latency in ms per action chunk, speedup is their ratio.
 accuracy: eager (``compile_model`` off) and compiled outputs are both compared
-  with a float32 eager golden under the same seeds (Inductor ``fallback_random``),
-  after checking that two eager runs agree. The check follows the PyTorch
-  dynamo benchmark ``same()``: ``allclose`` first, else the compiled RMSE to
-  the golden must stay within a multiplier of the eager RMSE to the golden.
-  Every observation and seed must pass.
+  with a float32 eager golden under the same seeds (Inductor ``fallback_random``,
+  deterministic algorithms), after checking that two eager runs agree. The check
+  follows the PyTorch dynamo benchmark ``same()``: ``allclose`` first, else the
+  compiled RMSE to the golden must stay within a multiplier of the eager RMSE to
+  the golden. Every observation and seed must pass.
 
 dtypes follow the E2E suites: bfloat16 and float16 cast the policy and its
 inputs, amp_bf16 and amp_fp16 keep float32 weights. Both run under
@@ -323,6 +323,11 @@ def worker_accuracy(spec: dict, args: argparse.Namespace) -> dict:
     import torch
     import torch._inductor.config as inductor_config
 
+    # Some XPU kernels (e.g. math SDPA for head_dim 640 or split-K matmul) are not
+    # bitwise deterministic; iterative samplers such as Cosmos' flow matching then
+    # amplify one-ULP differences into seed-dependent outliers. Make the eager
+    # reference and the compiled run reproducible before building either policy.
+    torch.use_deterministic_algorithms(True)
     # Compiled graphs draw random numbers like eager, so a seed fixes the flow-matching noise
     inductor_config.fallback_random = True
     seeds = [SEED + i for i in range(NUM_SEEDS)]
