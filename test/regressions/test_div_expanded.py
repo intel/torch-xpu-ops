@@ -26,7 +26,9 @@ class TestExpandedDiv(unittest.TestCase):
                         torch.testing.assert_close(x / 3.5, expected, rtol=0, atol=0)
 
                         # A dense but misaligned output must use the fallback.
-                        buf = torch.full((x.numel() + 2,), 42, device="xpu", dtype=dtype)
+                        buf = torch.full(
+                            (x.numel() + 2,), 42, device="xpu", dtype=dtype
+                        )
                         out = buf[1:-1].view_as(x)
                         torch.div(x, 3.5, out=out)
                         torch.testing.assert_close(out, expected, rtol=0, atol=0)

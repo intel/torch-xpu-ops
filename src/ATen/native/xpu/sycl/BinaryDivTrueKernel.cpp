@@ -28,16 +28,17 @@ static bool try_div_expand(TensorIteratorBase& iter, F f) {
   constexpr int width = store_bytes / sizeof(T);
   if (iter.numel() == 0 || iter.ndim() != 2 || iter.shape()[0] < width ||
       iter.strides(1)[0] != 0 || iter.strides(1)[1] != sizeof(T) ||
-      iter.dtype(0) != iter.common_dtype() || iter.dtype(1) != iter.common_dtype() ||
-      !iter.can_use_32bit_indexing() || !has_dense_output(iter, sizeof(T)) ||
-      iter.numel() % width != 0) {
+      iter.dtype(0) != iter.common_dtype() ||
+      iter.dtype(1) != iter.common_dtype() || !iter.can_use_32bit_indexing() ||
+      !has_dense_output(iter, sizeof(T)) || iter.numel() % width != 0) {
     return false;
   }
   auto* out = static_cast<T*>(iter.data_ptr(0));
   const auto* in = static_cast<const T*>(iter.data_ptr(1));
   const auto begin = reinterpret_cast<uintptr_t>(in);
   if (reinterpret_cast<uintptr_t>(out) % store_bytes != 0 ||
-      overlaps_dense_output(iter, out, begin, begin + iter.shape()[1] * sizeof(T))) {
+      overlaps_dense_output(
+          iter, out, begin, begin + iter.shape()[1] * sizeof(T))) {
     return false;
   }
 
@@ -62,7 +63,8 @@ static bool try_div_expand(TensorIteratorBase& iter, F f) {
         for (int i = 0; i < width; ++i) {
           result.val[i] = i < remaining ? a : b;
         }
-        reinterpret_cast<memory::aligned_vector<T, width>*>(out)[index] = result;
+        reinterpret_cast<memory::aligned_vector<T, width>*>(out)[index] =
+            result;
       });
   return true;
 }
@@ -89,10 +91,12 @@ void div_true_kernel(TensorIteratorBase& iter) {
           using opmath_t = at::opmath_type<scalar_t>;
           auto inv_b = opmath_t(1.0) / iter.scalar_value<opmath_t>(2);
           iter.remove_operand(2);
-          auto f = BUnaryFunctor<scalar_t, scalar_t, scalar_t, MulFunctor<opmath_t>>(
-              MulFunctor<opmath_t>(), inv_b);
-          if constexpr (std::is_same_v<scalar_t, at::BFloat16> ||
-                        std::is_same_v<scalar_t, float>) {
+          auto f =
+              BUnaryFunctor<scalar_t, scalar_t, scalar_t, MulFunctor<opmath_t>>(
+                  MulFunctor<opmath_t>(), inv_b);
+          if constexpr (
+              std::is_same_v<scalar_t, at::BFloat16> ||
+              std::is_same_v<scalar_t, float>) {
             if (try_div_expand<scalar_t>(iter, f)) {
               return;
             }
