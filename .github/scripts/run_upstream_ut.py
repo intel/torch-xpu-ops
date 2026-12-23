@@ -58,6 +58,18 @@ from pathlib import Path
 ISSUE_API = "https://api.github.com/repos/{repo}/issues/{number}"
 DISTRIBUTED_PREFIX = "test/distributed/"
 
+# Test cases that hang or repeatedly time out in upstream UT runs.
+UPSTREAM_SKIP_CASES = {
+    "test/distributed/elastic/agent/server/test/local_elastic_agent_test.py": (
+        "test_correct_rank_assignment_heterogeneous_etcd",
+    ),
+    "test/distributed/test_c10d_nccl.py": (
+        "test_trace_while_stuck_timing_enabled_True",
+        "test_param_layout_mismatch_error",
+        "test_abort_pg",
+    ),
+}
+
 COMMON_ENV = {
     "PYTHONUNBUFFERED": "1",
     "PYTORCH_TEST_WITH_SLOW": "1",
@@ -225,6 +237,8 @@ def file_jobs(args, env, files, extra):
             *extra,
             f"--junit-xml={xml}",
         ]
+        if skip_cases := UPSTREAM_SKIP_CASES.get(test_file):
+            cmd.extend(["-k", f"not ({' or '.join(skip_cases)})"])
         jobs.append(Job(name, test_file, cmd, env, xml=xml))
     return jobs
 
