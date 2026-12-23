@@ -85,6 +85,23 @@ class TestNNMethod(TestCase):
             x = torch.randn(rows, 513)
             self.assertEqual(x.softmax(-1), x.to(xpu_device).softmax(-1).cpu())
 
+    def test_softmax_spatial_vectors(self):
+        # The spatial kernel caches short rows and streams rows above 256.
+        for dtype in (torch.float16, torch.bfloat16):
+            for shape in ((4, 9, 3, 16), (2, 256, 8), (2, 300, 8)):
+                with self.subTest(dtype=dtype, shape=shape):
+                    x = torch.randn(shape, dtype=dtype)
+                    expected = x.float().softmax(1).to(dtype)
+                    self.assertEqual(x.to(xpu_device).softmax(1).cpu(), expected)
+
+    def test_softmax_aligned_float_rows(self):
+        for width in (128, 256):
+            x = torch.randn(67, width)
+            actual = x.to(xpu_device).softmax(-1)
+            torch.testing.assert_close(
+                actual.cpu(), x.softmax(-1), atol=1e-7, rtol=2e-5
+            )
+
     def test_softmax_interior_and_permuted_rows(self):
         x = torch.randn(17, 2, 1, 129, dtype=torch.bfloat16)
         self.assertEqual(x.softmax(1), x.to(xpu_device).softmax(1).cpu())

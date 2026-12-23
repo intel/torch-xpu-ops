@@ -3663,45 +3663,54 @@ inline bool try_dispatch_spatial(
 }
 
 template <int WG, int Items>
-class SoftmaxStripedKernel;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_striped_kernel(
+    const float* RESTRICT in,
+    float* RESTRICT out,
+    int width) {
+  const auto it = syclext::this_work_item::get_nd_item<1>();
+  const int local_id = it.get_local_linear_id();
+  const int base = static_cast<int>(it.get_group_linear_id()) * width;
+  constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+  float v[Items];
+  float mx = neg_inf;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int col = local_id + i * WG;
+    v[i] = col < width ? in[base + col] : neg_inf;
+    mx = sycl::fmax(mx, v[i]);
+  }
+  mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    v[i] = sycl::exp(v[i] - mx);
+    sum += v[i];
+  }
+  const float inv =
+      1.0f / sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int col = local_id + i * WG;
+    if (col < width)
+      out[base + col] = v[i] * inv;
+  }
+}
 
 template <int WG, int Items>
 static void striped(const Tensor& x, const Tensor& y, int width) {
-  const float* in = x.const_data_ptr<float>();
-  float* out = y.mutable_data_ptr<float>();
-  const size_t rows = x.numel() / width;
-  auto& q = c10::xpu::getCurrentXPUStream().queue();
-  q.parallel_for<SoftmaxStripedKernel<WG, Items>>(
-      sycl::nd_range<1>(sycl::range<1>(rows * WG), sycl::range<1>(WG)),
-      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        const int lane = it.get_local_linear_id();
-        const int base = static_cast<int>(it.get_group_linear_id()) * width;
-        constexpr float neg_inf = -std::numeric_limits<float>::infinity();
-        float v[Items];
-        float mx = neg_inf;
-#pragma unroll
-        for (int i = 0; i < Items; ++i) {
-          const int col = lane + i * WG;
-          v[i] = col < width ? in[base + col] : neg_inf;
-          mx = sycl::fmax(mx, v[i]);
-        }
-        mx =
-            sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
-        float sum = 0;
-#pragma unroll
-        for (int i = 0; i < Items; ++i) {
-          v[i] = sycl::exp(v[i] - mx);
-          sum += v[i];
-        }
-        const float inv = 1.0f /
-            sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-#pragma unroll
-        for (int i = 0; i < Items; ++i) {
-          const int col = lane + i * WG;
-          if (col < width)
-            out[base + col] = v[i] * inv;
-        }
-      });
+  // One work-group reduces one row. Use four subgroups for the shortest
+  // rows and eight for wider rows to keep at most eight values per item.
+  const auto rows = x.numel() / width;
+  sycl_kernel_submit<softmax_striped_kernel<WG, Items>>(
+      rows * WG,
+      WG,
+      getCurrentXPUStream(),
+      0,
+      x.const_data_ptr<float>(),
+      y.mutable_data_ptr<float>(),
+      width);
 }
 
 // Small batches need enough independent lanes to saturate the device.
@@ -3736,24 +3745,34 @@ inline bool try_striped(
 }
 
 template <class T>
-class FiberPair;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_fiber_pair_kernel(const T* in, T* out, int inner, int count) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  XPU_KERNEL_LOOP(item, pair, count) {
+    const int i = pair + (pair / inner) * inner;
+    const float a = in[i], b = in[i + inner];
+    const float m = sycl::fmax(a, b);
+    const float p = sycl::exp(a - m), q = sycl::exp(b - m);
+    const float inv = 1.f / (p + q);
+    out[i] = T(p * inv);
+    out[i + inner] = T(q * inv);
+  }
+}
 
 template <class T>
 void fiber_pair(const Tensor& x, const Tensor& y, int inner) {
   const int count = x.numel() / 2;
-  const T* in = x.const_data_ptr<T>();
-  T* out = y.mutable_data_ptr<T>();
-  c10::xpu::getCurrentXPUStream().queue().parallel_for<FiberPair<T>>(
-      sycl::range<1>(count), [=](sycl::id<1> id) {
-        int i = id[0];
-        i += (i / inner) * inner;
-        const float a = in[i], b = in[i + inner];
-        const float m = sycl::fmax(a, b);
-        const float p = sycl::exp(a - m), q = sycl::exp(b - m);
-        const float inv = 1.f / (p + q);
-        out[i] = T(p * inv);
-        out[i + inner] = T(q * inv);
-      });
+  const auto wg = at::xpu::getDeviceMaxWorkGroupSize();
+  const auto groups = xpuKernelLoopGroupRange(count, wg);
+  sycl_kernel_submit<softmax_fiber_pair_kernel<T>>(
+      groups * wg,
+      wg,
+      getCurrentXPUStream(),
+      0,
+      x.const_data_ptr<T>(),
+      y.mutable_data_ptr<T>(),
+      inner,
+      count);
 }
 
 template <class T>
