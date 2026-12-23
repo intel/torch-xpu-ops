@@ -1172,6 +1172,10 @@ constexpr bool enable_mixed_double_broadcast = false;
 
 template <typename low_t, int float_mask, typename func_t>
 struct MixedDtypeScalarBroadcastKernel {
+  // On B70 each FP64 work-item handles two doubles. Groups of 64 distribute
+  // the same input across four times as many groups as the 256-item default,
+  // keeping the scheduling granularity at 128 elements for the FP64 path.
+  // Keep the existing group size for the separately tuned FP16/BF16 path.
   static constexpr int work_group_size =
       std::is_same_v<low_t, double> ? 64 : 256;
   using traits = function_traits<func_t>;
