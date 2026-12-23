@@ -180,8 +180,6 @@ def export(agent_space, out, root_dir):
             expected_model=os.environ.get("FIX_REVIEW_MODEL", DEFAULT_MODEL),
             fixer_model=os.environ.get("FIXER_MODEL", ""),
             limit=os.environ.get("FIX_REVIEW_MAX_ROUNDS", "3"),
-            issue_number=os.environ.get("ISSUE_NUMBER", ""),
-            ci_tracking_issue=os.environ.get("CI_TRACKING_ISSUE", ""),
         )
 
     exported = {}
