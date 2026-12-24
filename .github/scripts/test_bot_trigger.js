@@ -68,6 +68,12 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.match(parsePerms, /\n      actions: read\b/);
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
   assert.match(reviewJob, /\n    concurrency:\n      group: bot-review-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\b/);
+  assert.match(reviewJob, /bot_review_verdict\.js --prep-diff/);
+  assert.match(reviewJob, /bot_review_verdict\.js --sanitize .*review-output\/verdict\.json .*\/tmp\/stage-a-review\.md/);
+  assert.match(reviewJob, /bot_review_verdict\.js --merge-exec/);
+  const schema = JSON.parse(reviewJob.match(/--json-schema '([^']+)'/)[1]);
+  assert.ok(schema.required.includes('previous_findings'));
+  assert.deepEqual(schema.properties.findings.items.properties.severity.enum, ['blocking', 'non_blocking']);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
