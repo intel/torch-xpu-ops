@@ -57,7 +57,8 @@ def get_pr(repo, pr_number):
     return json.loads(
         run(
             f"gh pr view {pr_number} --repo {repo} "
-            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,author,labels"
+            "--json number,url,state,mergeCommit,headRefName,baseRefName,isCrossRepository,author,labels,"
+            "maintainerCanModify,headRepository,headRepositoryOwner"
         )
     )
 
