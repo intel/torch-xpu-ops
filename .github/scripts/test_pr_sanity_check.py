@@ -45,6 +45,13 @@ def test_c_code_lines():
     assert psc.c_code_lines(text) == [True, False, False, False, True, False, True, True, True, False, False, True, True]
 
 
+def test_py_code_lines():
+    text = '"""Doc.\n\nMore.\n"""\n# c\ndef f():\n    """Doc."""\n    x = """\n    data\n    """\n    return x\n'
+    assert psc.py_code_lines(text) == [False, False, False, False, False, True, False, True, True, True, True, True]
+    # A file that does not tokenize falls back to the `#` rule.
+    assert psc.py_code_lines('# c\n"""\nunclosed\n') == [False, True, True, True]
+
+
 def test_comments_are_not_counted(repo):
     base = repo({"src/k.cpp": "int a;\n"})
     head = repo(

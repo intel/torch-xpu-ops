@@ -5,7 +5,7 @@
 """Fail a PR that changes too many lines of code to review.
 
 Counts the lines added plus the lines removed since the merge base, not
-counting comment-only lines, and fails when the PR is over MAX_LOC or its part
+counting comment-only lines (Python docstrings included), and fails when the PR is over MAX_LOC or its part
 under SENSITIVE_PATHS is over MAX_SENSITIVE_LOC. In pull.yml, the
 `skip-pr-sanity-checks` label skips the check.
 
@@ -14,17 +14,19 @@ Usage:
 """
 
 import argparse
+import io
 import re
 import subprocess
 import sys
+import tokenize
 
 MAX_LOC = 1000
 MAX_SENSITIVE_LOC = 300
-SENSITIVE_PATHS = ["src", "cmake", ".github", "*CMakeLists.txt"]
+SENSITIVE_PATHS = ["src/", "cmake/", ".github/", "*CMakeLists.txt"]
 
 # In C-like files `#` starts a preprocessor directive, not a comment.
 C_LIKE_RE = re.compile(r"\.(c|cc|cpp|cxx|h|hpp|cu|cuh|js|ts)$")
-HASH_COMMENT_RE = re.compile(r"(\.(py|sh|cmake|ya?ml|toml|ps1)|CMakeLists\.txt)$")
+HASH_COMMENT_RE = re.compile(r"(\.(sh|cmake|ya?ml|toml|ps1)|CMakeLists\.txt)$")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
@@ -59,10 +61,29 @@ def c_code_lines(text):
     return counts
 
 
+def py_code_lines(text):
+    """Return, for each line of Python `text`, whether it counts: it is neither a `#` comment nor in a docstring."""
+    counts = [not line.lstrip().startswith("#") for line in text.split("\n")]
+    skip = (tokenize.COMMENT, tokenize.NL)
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type not in skip]
+    except (tokenize.TokenError, SyntaxError):
+        return counts
+    # A docstring is a string that is a whole statement on its own.
+    for prev, tok, nxt in zip([None, *tokens], tokens, tokens[1:]):
+        starts = prev is None or prev.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT)
+        if tok.type == tokenize.STRING and starts and nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            for i in range(tok.start[0] - 1, tok.end[0]):
+                counts[i] = False
+    return counts
+
+
 def code_lines(path, text):
     """Return, for each line of `text` (the contents of `path`), whether it counts towards the PR size."""
     if C_LIKE_RE.search(path):
         return c_code_lines(text)
+    if path.endswith(".py"):
+        return py_code_lines(text)
     lines = text.split("\n")
     if HASH_COMMENT_RE.search(path):
         return [not line.lstrip().startswith("#") for line in lines]
@@ -112,7 +133,7 @@ def main():
     ancestor = git("merge-base", args.base, args.head).strip()
     pr_size = loc(ancestor, args.head)
     sensitive_size = loc(ancestor, args.head, SENSITIVE_PATHS)
-    where = "src/ cmake/ .github/ CMakeLists.txt"
+    where = " ".join(SENSITIVE_PATHS)
     print(f"INFO: PR SIZE is {pr_size}, {sensitive_size} of them under {where} (comment-only lines are not counted)")
 
     errors = []
