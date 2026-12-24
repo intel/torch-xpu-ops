@@ -1875,13 +1875,16 @@ jobs:
           uv pip install --python "$VENV_ROOT/bin/python" \
             'scikit-build-core>=1.2' spin 'cmake>=3.27' ninja numpy \
             'packaging>=24.2' pyyaml requests 'typing-extensions>=4.15' \
-            expecttest pytest hypothesis psutil unittest-xml-reporting
+            expecttest pytest pytest-timeout pytest-xdist pytest-rerunfailures \
+            hypothesis psutil unittest-xml-reporting lintrunner 'optree>=0.13.0'
           cmake --version
           ninja --version
+          lintrunner --version
           python - <<'PY'
           import os, sys
           assert os.path.samefile(sys.prefix, os.environ["VENV_ROOT"]), sys.executable
-          import scikit_build_core, yaml, ninja, expecttest, pytest, hypothesis, psutil
+          import scikit_build_core, yaml, ninja, expecttest, pytest, hypothesis, psutil, optree
+          import pytest_timeout, xdist, pytest_rerunfailures
           from xmlrunner import XMLTestRunner
           from torch.testing._internal.common_utils import run_tests
           PY
