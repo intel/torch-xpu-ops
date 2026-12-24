@@ -60,7 +60,7 @@ def main():
             print(f"::error::{e}")
         print("Please split it into smaller PRs that can each be reviewed on their own, e.g. a stack submitted with ghstack (https://github.com/ezyang/ghstack).")
         print(
-            "If it cannot reasonably be split, ask a maintainer (@EikanWang, @gujinghui, @guangyey, @etaf) to add the "
+            "If it cannot reasonably be split, ask a maintainer (@EikanWang, @gujinghui, @guangyey, @etaf, @chuanqi129) to add the "
             "skip-pr-sanity-checks label, then push again to rerun the check."
         )
         sys.exit(1)
