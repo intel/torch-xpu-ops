@@ -75,6 +75,7 @@ def revert(monkeypatch, remote, prs, races=0, gh_errors=None):
     monkeypatch.setattr(br, "get_comment", lambda node_id: ("https://c", False))
     monkeypatch.setattr(br, "get_pr", lambda repo, n: prs[n])
     monkeypatch.setattr(br, "comment", lambda repo, n, body: calls.append(("comment", n, body)))
+    monkeypatch.setattr(br, "add_numbered_label", lambda repo, p, label: calls.append(("label", p["number"])))
     monkeypatch.chdir(work)
     args = argparse.Namespace(
         repo="intel/torch-xpu-ops", pr_number=7, reason="broke", actor="bob", comment_node_id="IC"
@@ -93,7 +94,7 @@ def test_revert_pushes_and_reopens(monkeypatch, remote):
     assert msg.endswith(f"Reverted {URL}/7 on behalf of https://github.com/bob due to broke ([comment](https://c))")
     assert "g.txt" not in git(origin, "ls-tree", "--name-only", "main")
     assert ("comment", 7, "@alice your PR has been successfully reverted.") in calls
-    assert ("gh", "gh api repos/intel/torch-xpu-ops/issues/7/labels -f labels[]=Reverted") in calls
+    assert ("label", 7) in calls
     assert ("gh", "gh api -X PATCH repos/intel/torch-xpu-ops/pulls/7 -f state=open") in calls
 
 
@@ -160,7 +161,7 @@ def test_revert_falls_back_to_single_and_says_so(monkeypatch, remote):
 
 def test_revert_tolerates_deleted_head_branch(monkeypatch, remote):
     calls, _ = revert(monkeypatch, remote, {7: landed_pr()}, gh_errors={"PATCH": "gh: Validation Failed (HTTP 422)"})
-    assert ("gh", "gh api repos/intel/torch-xpu-ops/issues/7/labels -f labels[]=Reverted") in calls
+    assert ("label", 7) in calls
     assert not any(kind == "comment" and "a step after it failed" in rest[-1] for kind, *rest in calls)
 
 
