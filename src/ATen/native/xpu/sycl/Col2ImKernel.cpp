@@ -502,7 +502,7 @@ inline TilePlan make_simple_tile_plan(
         0, target_slm - zero_slot_bytes - col_table_bytes - row_table_bytes);
     const int64_t unit_ch_bytes =
         static_cast<int64_t>(kernel_area) * num_blocks * elem_bytes;
-    if (unit_ch_bytes <= 0 || tile_budget <= 0) {
+    if (unit_ch_bytes <= 0) {
       return plan;
     }
     // Align contiguous channel tiles to whole 64-byte output cache lines to
@@ -512,11 +512,8 @@ inline TilePlan make_simple_tile_plan(
         std::gcd<int64_t>(
             kCacheLineBytes,
             static_cast<int64_t>(out_height) * out_width * elem_bytes));
-    const int max_ch = static_cast<int>(
-        std::min<int64_t>(channels, tile_budget / unit_ch_bytes));
-    if (max_ch < 1) {
-      return plan;
-    }
+    const int max_ch = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>(channels, tile_budget / unit_ch_bytes)));
     ch_tile =
         max_ch >= ch_quantum ? (max_ch / ch_quantum) * ch_quantum : max_ch;
   } else {
