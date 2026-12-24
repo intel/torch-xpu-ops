@@ -66,6 +66,20 @@ def test_comments_are_not_counted(repo):
     assert psc.loc(base, head, psc.SENSITIVE_PATHS) == 2 + 1
 
 
+def test_github_tests_only_count_towards_the_total(repo):
+    base = repo({"a.txt": "a\n"})
+    head = repo(
+        {
+            ".github/scripts/test_x.py": "a = 1\nb = 2\n",
+            ".github/test_y.sh": "echo y\n",
+            ".github/scripts/x.py": "a = 1\n",
+            ".github/pytest_custom_config/p.py": "a = 1\n",
+        }
+    )
+    assert psc.loc(base, head) == 5
+    assert psc.loc(base, head, psc.SENSITIVE_PATHS + psc.SENSITIVE_EXCLUDES) == 2
+
+
 def test_lines_inside_a_block_opened_on_an_unchanged_line(repo):
     base = repo({"k.cpp": "/*\nold\n*/\nint a;\n"})
     head = repo({"k.cpp": "/*\nnew\nnewer\n*/\nint b;\n"})

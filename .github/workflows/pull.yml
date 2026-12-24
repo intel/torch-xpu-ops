@@ -286,7 +286,11 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 .github/scripts/pr_sanity_check.py --base "${BASE}" --head "${HEAD}"
+        # Run the base's copy so a PR cannot raise its own limits; the PR that adds the script has no base copy.
+        run: |
+          script="${RUNNER_TEMP}/pr_sanity_check.py"
+          git show "${BASE}:.github/scripts/pr_sanity_check.py" > "${script}" 2>/dev/null || cp .github/scripts/pr_sanity_check.py "${script}"
+          python3 "${script}" --base "${BASE}" --head "${HEAD}"
 
   conditions-filter-win:
     if: ${{ github.repository_owner == 'intel' && !github.event.pull_request.draft }}

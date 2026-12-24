@@ -23,6 +23,8 @@ import tokenize
 MAX_LOC = 1000
 MAX_SENSITIVE_LOC = 300
 SENSITIVE_PATHS = ["src/", "cmake/", ".github/", "*CMakeLists.txt"]
+# Tests under .github/ only count towards MAX_LOC.
+SENSITIVE_EXCLUDES = [":(exclude,glob).github/**/test_*"]
 
 # In C-like files `#` starts a preprocessor directive, not a comment.
 C_LIKE_RE = re.compile(r"\.(c|cc|cpp|cxx|h|hpp|cu|cuh|js|ts)$")
@@ -132,8 +134,8 @@ def main():
 
     ancestor = git("merge-base", args.base, args.head).strip()
     pr_size = loc(ancestor, args.head)
-    sensitive_size = loc(ancestor, args.head, SENSITIVE_PATHS)
-    where = " ".join(SENSITIVE_PATHS)
+    sensitive_size = loc(ancestor, args.head, SENSITIVE_PATHS + SENSITIVE_EXCLUDES)
+    where = " ".join(SENSITIVE_PATHS) + " (except .github/**/test_*)"
     print(f"INFO: PR SIZE is {pr_size}, {sensitive_size} of them under {where} (comment-only lines are not counted)")
 
     errors = []

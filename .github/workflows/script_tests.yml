@@ -1,0 +1,30 @@
+name: script-tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/script_tests.yml'
+      - '.github/scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  # Unit-test the CI and bot scripts under .github/scripts/.
+  # Pure python / node, no GPU, runs in seconds so regressions are caught on the
+  # PR that introduces them.
+  script-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: ./.github/actions/setup-python
+
+      - name: Run script tests
+        run: |
+          pip install pytest
+          python -m pytest .github/scripts/test_*.py -v
+          node .github/scripts/test_fold_details.js
+          node --test .github/scripts/test_bot_*.js
