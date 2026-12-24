@@ -248,6 +248,18 @@ command = [
 ]
 
 [[linter]]
+code = 'TORCH_ASSERT_GUARD'
+include_patterns = [
+    'src/ATen/**/*.cpp',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/torch_assert_guard_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'INCLUDE'
 include_patterns = [
     'src/**/*.h',
