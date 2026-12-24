@@ -20,6 +20,7 @@ const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cu
         nodes {
           id
           isResolved
+          resolvedBy { login }
           path
           line
           comments(first: 1) {
@@ -40,6 +41,12 @@ const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cu
 
 const RESOLVE_MUTATION = `mutation($id: ID!) {
   resolveReviewThread(input: { threadId: $id }) {
+    thread { isResolved }
+  }
+}`;
+
+const UNRESOLVE_MUTATION = `mutation($id: ID!) {
+  unresolveReviewThread(input: { threadId: $id }) {
     thread { isResolved }
   }
 }`;
@@ -67,7 +74,9 @@ function isBotReview(review) {
 }
 
 function threadDigest(open) {
-  return crypto.createHash('sha256').update(JSON.stringify(open)).digest('hex');
+  return crypto.createHash('sha256')
+    .update(JSON.stringify(open.map(({ resolvedBy, ...t }) => t)))
+    .digest('hex');
 }
 
 function replySnapshot(c) {
@@ -91,7 +100,7 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }, verif
         if (!review?.body?.includes(MARKER)) continue;
         if (!node.id || typeof node.isResolved !== 'boolean' || !first.databaseId || !review.databaseId ||
             !Number.isInteger(node.comments.totalCount) || node.comments.totalCount < 1) return null;
-        threads.push({
+        const thread = {
           id: node.id,
           isResolved: node.isResolved,
           commentCount: node.comments.totalCount,
@@ -99,7 +108,9 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }, verif
           body: first.body || '',
           path: node.path, line: node.line, updatedAt: first.updatedAt,
           reviewId: Number(review.databaseId),
-        });
+        };
+        if (node.isResolved && node.resolvedBy?.login) thread.resolvedBy = node.resolvedBy.login;
+        threads.push(thread);
       }
       if (!conn.pageInfo.hasNextPage) break;
       if (!conn.pageInfo.endCursor || cursor === conn.pageInfo.endCursor) return null;
@@ -128,7 +139,7 @@ async function fetchBotThreads(github, core, { owner, repo, pull_number }, verif
 }
 
 async function withdrawBotChangeRequests(github, core, {
-  owner, repo, pull_number, sha, olderThan, reason, requireOptOut = false,
+  owner, repo, pull_number, sha, olderThan, reason, requireOptOut = false, requireGate = false,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -137,7 +148,8 @@ async function withdrawBotChangeRequests(github, core, {
   const stillRelevant = async () => {
     const live = (await pulls.get(target)).data;
     if (sha && live.head.sha !== sha) return false;
-    if (sha && !requireOptOut && !isCurrentPR(live, sha)) return false;
+    const matchesPR = requireGate ? isInGatePR : isCurrentPR;
+    if (sha && !requireOptOut && !matchesPR(live, sha)) return false;
     if (requireOptOut && !hasLabel(live, OPT_OUT)) return false;
     return true;
   };
@@ -421,14 +433,30 @@ async function postReview(github, core, {
     const verified = pending.length ? await resolveThreads(github, core, target, pending, current, ids) : { threads: live };
     stage = 'PR status';
     if (verified.stale || !await current()) return stale();
-    if (!matches(verified.threads, true)) return markIncomplete('Review discussions changed during resolution.');
+    if (!matches(verified.threads, true)) {
+      stage = 'thread resolution';
+      const byId = new Map(verified.threads.map(t => [t.id, t]));
+      const changed = [];
+      for (const t of pending) {
+        const actual = byId.get(t.id);
+        if (actual && threadDigest([actual]) === threadDigest([{ ...t, isResolved: true }])) continue;
+        changed.push(t);
+        if (!actual?.isResolved || actual.resolvedBy !== BOT_LOGIN) continue;
+        const result = await github.graphql(UNRESOLVE_MUTATION, { id: t.id });
+        if (result?.unresolveReviewThread?.thread?.isResolved !== false) {
+          throw new Error(`Could not reopen bot thread ${t.id}`);
+        }
+      }
+      const links = changed.length ? ` (${changed.map(link).join(' ')})` : '';
+      return markIncomplete(`Review discussions changed during resolution${links}.`);
+    }
     remaining = verified.threads.filter(t => !t.isResolved);
     if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return markIncomplete('A review thread disappeared.');
     if (clean) {
       if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
       stage = 'withdrawal of earlier bot change requests';
       const result = await withdrawBotChangeRequests(github, core, {
-        ...target, sha, olderThan: posted?.id,
+        ...target, sha, olderThan: posted?.id, requireGate: inGate,
         reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
       });
       stage = 'PR status';

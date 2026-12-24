@@ -117,7 +117,7 @@ async function publish(findings, {
   errors = [], head = sha, labels = inProgress, draft = false,
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
   threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish, repliesAfterPublish,
-  previous_findings = [], stickyResolve = [], run = postReview, expectedDigest, replyError, calls = [], jobUrl,
+  previous_findings = [], stickyResolve = [], stickyUnresolve = [], run = postReview, expectedDigest, replyError, calls = [], jobUrl,
   afterReply, duringResolve,
 } = {}) {
   const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
@@ -125,10 +125,23 @@ async function publish(findings, {
   let currentPr = { ...pr };
   const github = {
     graphql: async (query, vars) => {
+      if (query.includes('unresolveReviewThread')) {
+        calls.push({ op: 'unresolve', id: vars.id });
+        const thread = threads.find(t => t.id === vars.id);
+        if (!stickyUnresolve.includes(vars.id) && thread) {
+          thread.isResolved = false;
+          thread.resolvedBy = null;
+        }
+        return { unresolveReviewThread: { thread: { isResolved: Boolean(thread?.isResolved) } } };
+      }
       if (query.includes('resolveReviewThread')) {
         calls.push({ op: 'resolve', id: vars.id });
         duringResolve?.();
-        if (!stickyResolve.includes(vars.id)) threads.find(t => t.id === vars.id).isResolved = true;
+        const thread = threads.find(t => t.id === vars.id);
+        if (!stickyResolve.includes(vars.id) && !thread.isResolved) {
+          thread.isResolved = true;
+          thread.resolvedBy = { login: 'torchxpubot' };
+        }
         return { resolveReviewThread: { thread: { isResolved: true } } };
       }
       if (query.includes('minimizeComment')) {
@@ -410,14 +423,15 @@ test('edited or replaced replies invalidate decisions before and during publicat
 });
 
 test('late objections and edits prevent withdrawal even during thread resolution', async () => {
+  const oldReq = { id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody };
+  const decision = [{ thread_id: 'T1', resolution: 'accepted_explanation', reason: 'Verified.' }];
   for (const phase of ['afterReply', 'duringResolve']) {
     for (const edit of [false, true]) {
       const thread = makeThread({ commentCount: 2 });
       const restComments = [{ id: 201, in_reply_to_id: 101, user: { login: 'author' }, body: 'Checked.' }];
       const { outcome, calls, reviewList } = await publish([], {
         verdict: 'ready_for_human_review', summaryText: cleanSummary, threads: [thread], restComments,
-        previous_findings: [{ thread_id: 'T1', resolution: 'accepted_explanation', reason: 'Verified.' }],
-        reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
+        previous_findings: decision, reviews: [oldReq],
         [phase]: () => {
           if (edit) restComments[0].body = 'Correction: not checked.';
           else {
@@ -428,10 +442,58 @@ test('late objections and edits prevent withdrawal even during thread resolution
       });
       assert.equal(outcome.status, 'incomplete');
       assert.equal(calls.some(c => c.op === 'resolve'), phase === 'duringResolve');
+      assert.equal(calls.some(c => c.op === 'unresolve'), phase === 'duringResolve');
+      assert.equal(thread.isResolved, false);
       assert.equal(reviewList[0].state, 'CHANGES_REQUESTED');
       assert.match(reviewList[1].body, /incomplete/);
+      if (phase === 'duringResolve') {
+        assert.match(reviewList[1].body, /discussion_r101/);
+        // A subsequent clean review must still see the reopened thread and keep the change request active.
+        const retry = await publish([], {
+          verdict: 'ready_for_human_review', summaryText: cleanSummary, threads: [thread], restComments,
+          previous_findings: edit ? [] : decision, reviews: [reviewList[0]],
+        });
+        assert.equal(retry.outcome.status, 'incomplete');
+        assert.equal(retry.calls.some(c => c.op), false);
+        assert.equal(retry.reviewList[0].state, 'CHANGES_REQUESTED');
+        assert.match(retry.calls[0].body, edit ? /discussion_r101/ : /maintainer.*resolve.*discussion_r101/);
+      }
     }
   }
+
+  // Do not override a concurrent human resolution, and fail closed if reopening fails.
+  const humanResolved = makeThread({ commentCount: 2 });
+  const humanComments = [{ id: 201, in_reply_to_id: 101, user: { login: 'author' }, body: 'Checked.' }];
+  const concurrent = await publish([], {
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, threads: [humanResolved], restComments: humanComments,
+    previous_findings: decision, reviews: [oldReq],
+    duringResolve: () => {
+      humanResolved.isResolved = true;
+      humanResolved.resolvedBy = { login: 'maintainer' };
+      humanResolved.comments.totalCount++;
+      humanComments.push({ id: 901, in_reply_to_id: 101, user: { login: 'maintainer' }, body: 'Resolved manually.' });
+    },
+  });
+  assert.equal(concurrent.outcome.status, 'incomplete');
+  assert.equal(concurrent.calls.some(c => c.op === 'unresolve'), false);
+  assert.equal(humanResolved.isResolved, true);
+  assert.equal(concurrent.reviewList[0].state, 'CHANGES_REQUESTED');
+
+  const stuck = makeThread({ commentCount: 2 });
+  const stuckComments = [{ id: 201, in_reply_to_id: 101, user: { login: 'author' }, body: 'Checked.' }];
+  const stuckCalls = [];
+  await assert.rejects(
+    publish([], {
+      verdict: 'ready_for_human_review', summaryText: cleanSummary, threads: [stuck], restComments: stuckComments,
+      previous_findings: decision, reviews: [oldReq], stickyUnresolve: ['T1'], calls: stuckCalls,
+      duringResolve: () => {
+        stuck.comments.totalCount++;
+        stuckComments.push({ id: 902, in_reply_to_id: 101, user: { login: 'maintainer' }, body: 'Still broken.' });
+      },
+    }),
+    /Could not reopen bot thread T1/
+  );
+  assert.match(stuckCalls.at(-1).body, /incomplete.*thread resolution/);
 });
 
 test('blocking review keeps findings and warns when discussion changes during publication', async () => {
@@ -580,6 +642,30 @@ test('retract newly posted REQUEST_CHANGES when PR changes or opts out mid-publi
     assert.deepEqual(calls.filter(c => c.op === 'resolve').map(c => c.id), ['T_NEW']);
     assert.deepEqual(calls.filter(c => c.op === 'minimize').map(c => c.id), ['PRR_new']);
   }
+});
+
+test('clean in-gate review keeps earlier change request if PR becomes draft or leaves gate before withdrawal', async () => {
+  const oldBot = { id: 1, node_id: 'PRR_old', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  for (const afterChange of [
+    { draft: true },
+    { labels: [] },
+    { labels: [...inProgress, { name: 'ready for review' }] },
+  ]) {
+    for (const prefix of [[{}, {}, {}], [{}, {}, {}, {}]]) {
+      const { calls, outcome, reviewList } = await publish([], {
+        verdict: 'ready_for_human_review', summaryText: cleanSummary,
+        reviews: [oldBot], live: [...prefix, afterChange],
+      });
+      assert.equal(outcome.status, 'retracted');
+      assert.equal(calls.some(c => c.op === 'dismiss'), false);
+      assert.equal(reviewList[0].state, 'CHANGES_REQUESTED');
+    }
+  }
+  const nonGate = await publish([], {
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, draft: true, reviews: [oldBot],
+  });
+  assert.equal(nonGate.outcome.status, 'published');
+  assert.equal(nonGate.reviewList[0].state, 'DISMISSED');
 });
 
 test('retract a stale fallback comment and fail if stale request withdrawal is not verified', async () => {
