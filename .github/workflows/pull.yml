@@ -272,6 +272,22 @@ jobs:
             echo "e2e_test_type=${e2e_test_type}"
           } | tee -a "$GITHUB_OUTPUT"
 
+  pr-sanity-checks:
+    # The labels are those at the time of the push, so adding skip-pr-sanity-checks needs a re-push to take effect.
+    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip-pr-sanity-checks') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: PR size check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/pr_sanity_check.py --base "${BASE}" --head "${HEAD}"
+
   conditions-filter-win:
     if: ${{ github.repository_owner == 'intel' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
