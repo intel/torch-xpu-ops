@@ -415,6 +415,9 @@ inline int64_t compute_tile_slm_bytes(
     int64_t rows_per_tile,
     int64_t max_cover_h,
     int64_t max_cover_w) {
+  if (max_cover_h <= 0 || max_cover_w <= 0) {
+    return slm_tile_vecs * static_cast<int64_t>(sizeof(Vec16B));
+  }
   return (slm_tile_vecs + 1) * static_cast<int64_t>(sizeof(Vec16B)) +
       (out_width * max_cover_w + rows_per_tile * max_cover_h) *
       static_cast<int64_t>(sizeof(int));
@@ -480,18 +483,29 @@ inline TilePlan make_simple_tile_plan(
   const int kernel_area = kernel_h * kernel_w;
   const int num_blocks = col_height * col_width;
   const int vec_elems = kVecBytes / elem_bytes;
+  const bool has_tables = max_cover_h > 0 && max_cover_w > 0;
+  const int64_t col_table_bytes = has_tables ? static_cast<int64_t>(out_width) *
+          max_cover_w * static_cast<int64_t>(sizeof(int))
+                                             : 0;
+  const int64_t zero_slot_bytes = has_tables ? kVecBytes : 0;
   const int64_t target_slm = std::max<int64_t>(kVecBytes, dev_slm_bytes / 4);
 
   int ch_tile = 1;
   int row_tile = out_height;
   if (!is_permuted) {
+    const int64_t row_table_bytes = has_tables
+        ? static_cast<int64_t>(out_height) * max_cover_h *
+            static_cast<int64_t>(sizeof(int))
+        : 0;
+    const int64_t tile_budget = std::max<int64_t>(
+        0, target_slm - zero_slot_bytes - col_table_bytes - row_table_bytes);
     const int64_t unit_ch_bytes =
         static_cast<int64_t>(kernel_area) * num_blocks * elem_bytes;
     if (unit_ch_bytes <= 0) {
       return plan;
     }
     ch_tile = static_cast<int>(std::max<int64_t>(
-        1, std::min<int64_t>(channels, target_slm / unit_ch_bytes)));
+        1, std::min<int64_t>(channels, tile_budget / unit_ch_bytes)));
   } else {
     const int ch_quantum = static_cast<int>(
         kVecBytes /
@@ -505,7 +519,8 @@ inline TilePlan make_simple_tile_plan(
     if (unit_row_bytes <= 0) {
       return plan;
     }
-    // Grow row_tile up to target_slm while aligned to row_quantum.
+    // Grow row_tile up to target_slm (including offset tables) while aligned
+    // to row_quantum.
     while (row_tile + row_quantum <= out_height) {
       const int next_rows = row_tile + row_quantum;
       const int next_num = static_cast<int>(ceil_div(out_height, next_rows));
@@ -517,7 +532,13 @@ inline TilePlan make_simple_tile_plan(
           stride_h,
           pad_h,
           col_height);
-      if (static_cast<int64_t>(next_in) * unit_row_bytes > target_slm) {
+      const int64_t next_table_bytes = col_table_bytes +
+          (has_tables ? static_cast<int64_t>(next_rows) * max_cover_h *
+                   static_cast<int64_t>(sizeof(int))
+                      : 0);
+      if (static_cast<int64_t>(next_in) * unit_row_bytes + zero_slot_bytes +
+              next_table_bytes >
+          target_slm) {
         break;
       }
       row_tile = next_rows;
@@ -706,7 +727,159 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
   }
 }
 
+// Generic dynamic-bound SLM-tiled fallback for kernel/stride combinations
+// outside the four unrolled cover classes (e.g. 5x5/s1, (1, k) with k >= 5)
+// or wide outputs whose offset tables exceed SLM.
+template <typename T>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<col2im_detail::kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void col2im_tiled_dynamic_kernel_impl(col2im_detail::Col2ImTileParams params) {
+  constexpr int kElemBytes = sizeof(T);
+  constexpr int kVecElems = col2im_detail::kVecBytes / kElemBytes;
+  using OutVec = memory::aligned_vector<T, kVecElems>;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+  const uint32_t group_id = static_cast<uint32_t>(item.get_group(0));
+  const uint32_t wg_size = static_cast<uint32_t>(params.wg_size);
+
+  const uint32_t ch_tile_idx = group_id % params.num_channel_tiles;
+  const uint32_t rem_group = group_id / params.num_channel_tiles;
+  const uint32_t row_tile_idx = rem_group % params.num_row_tiles;
+  const uint32_t batch_idx = rem_group / params.num_row_tiles;
+
+  const uint32_t ch_start = ch_tile_idx * params.channels_per_tile;
+  const uint32_t valid_ch = std::min<uint32_t>(
+      static_cast<uint32_t>(params.channels_per_tile),
+      static_cast<uint32_t>(params.channels) - ch_start);
+  const uint32_t row_start = row_tile_idx * params.rows_per_tile;
+  const uint32_t valid_rows = std::min<uint32_t>(
+      static_cast<uint32_t>(params.rows_per_tile),
+      static_cast<uint32_t>(params.out_height) - row_start);
+  const bool is_last_row_tile =
+      row_tile_idx + 1u == static_cast<uint32_t>(params.num_row_tiles);
+  const bool is_last_ch_tile =
+      ch_tile_idx + 1u == static_cast<uint32_t>(params.num_channel_tiles);
+  const uint32_t out_vecs_per_ch = static_cast<uint32_t>(
+      is_last_row_tile ? params.tail_out_vecs : params.full_out_vecs);
+  const col2im_detail::U32Divider div_out_vecs =
+      is_last_row_tile ? params.div_tail_out_vecs : params.div_full_out_vecs;
+  const uint32_t out_w = static_cast<uint32_t>(params.out_width);
+
+  auto* slm_raw = static_cast<col2im_detail::Vec16B*>(
+      syclexp::get_work_group_scratch_memory());
+  col2im_detail::Vec16B* RESTRICT slm_tile =
+      sycl::address_space_cast<
+          sycl::access::address_space::local_space,
+          sycl::access::decorated::no>(slm_raw)
+          .get();
+
+  uint32_t slm_base_elem = 0;
+  uint32_t col_h_base = 0;
+  col2im_detail::load_tile_to_slm<T>(
+      params,
+      local_id,
+      batch_idx,
+      ch_start,
+      valid_ch,
+      row_start,
+      valid_rows,
+      is_last_ch_tile,
+      slm_tile,
+      slm_base_elem,
+      col_h_base);
+  sycl::group_barrier(item.get_group());
+
+  const T* RESTRICT slm_elems = reinterpret_cast<const T*>(slm_tile);
+  const uint32_t total_out_vecs = valid_ch * out_vecs_per_ch;
+  const uint32_t row_start_vec = (row_start * out_w) / kVecElems;
+  OutVec* RESTRICT out_vecs = reinterpret_cast<OutVec*>(params.out_ptr);
+
+  for (uint32_t vec_idx = local_id; vec_idx < total_out_vecs;
+       vec_idx += wg_size) {
+    const auto ch_divmod = div_out_vecs.divmod(vec_idx);
+    const uint32_t ch_local = ch_divmod.div;
+    const uint32_t ch_vec = ch_divmod.mod;
+    const auto pixel_divmod = params.div_out_width.divmod(ch_vec * kVecElems);
+    uint32_t row_rel = pixel_divmod.div;
+    uint32_t col_idx = pixel_divmod.mod;
+    const uint32_t ch_slm_base =
+        slm_base_elem + ch_local * static_cast<uint32_t>(params.slm_ch_stride);
+
+    OutVec out_vec;
+#pragma unroll
+    for (int j = 0; j < kVecElems; ++j) {
+      const uint32_t h_im =
+          row_start + row_rel + static_cast<uint32_t>(params.pad_h);
+      const uint32_t w_im = col_idx + static_cast<uint32_t>(params.pad_w);
+      const uint32_t h_col_start =
+          (h_im < static_cast<uint32_t>(params.kernel_h))
+          ? 0u
+          : params.div_stride_h.div(
+                h_im - static_cast<uint32_t>(params.kernel_h)) +
+              1u;
+      const uint32_t h_col_end = std::min<uint32_t>(
+          params.div_stride_h.div(h_im) + 1u,
+          static_cast<uint32_t>(params.col_height));
+      const uint32_t w_col_start =
+          (w_im < static_cast<uint32_t>(params.kernel_w))
+          ? 0u
+          : params.div_stride_w.div(
+                w_im - static_cast<uint32_t>(params.kernel_w)) +
+              1u;
+      const uint32_t w_col_end = std::min<uint32_t>(
+          params.div_stride_w.div(w_im) + 1u,
+          static_cast<uint32_t>(params.col_width));
+
+      using opmath_t = at::opmath_type<T>;
+      opmath_t acc = static_cast<opmath_t>(0);
+      for (uint32_t col_h = h_col_start; col_h < h_col_end; ++col_h) {
+        const uint32_t kh = h_im - col_h * params.stride_h;
+        const uint32_t row_off = ch_slm_base + kh * params.slm_kh_stride +
+            (col_h - col_h_base) * params.slm_oh_stride;
+        for (uint32_t col_w = w_col_start; col_w < w_col_end; ++col_w) {
+          const uint32_t kw = w_im - col_w * params.stride_w;
+          const uint32_t col_off =
+              kw * params.slm_kw_stride + col_w * params.slm_ow_stride;
+          acc += static_cast<opmath_t>(slm_elems[row_off + col_off]);
+        }
+      }
+      out_vec[j] = static_cast<T>(acc);
+      ++col_idx;
+      if (col_idx == out_w) {
+        col_idx = 0;
+        ++row_rel;
+      }
+    }
+
+    const size_t out_vec_idx =
+        static_cast<size_t>(batch_idx * params.channels + ch_start + ch_local) *
+            params.out_vecs_per_ch +
+        row_start_vec + ch_vec;
+    out_vecs[out_vec_idx] = out_vec;
+  }
+}
+
 namespace {
+
+template <typename T>
+bool launch_col2im_tiled_dynamic(
+    const col2im_detail::Col2ImTileParams& params,
+    int64_t num_tasks) {
+  constexpr auto kfn = col2im_tiled_dynamic_kernel_impl<T>;
+  const auto stream = at::xpu::getCurrentXPUStream();
+  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
+          stream.device_index())) < params.wg_size) {
+    return false;
+  }
+  const size_t slm_bytes =
+      static_cast<size_t>(col2im_detail::compute_tile_slm_bytes(
+          params.slm_tile_vecs, params.out_width, params.rows_per_tile, 0, 0));
+  sycl_kernel_submit<kfn>(
+      num_tasks * params.wg_size, params.wg_size, stream, slm_bytes, params);
+  return true;
+}
 
 template <typename T, int kMaxCoverH, int kMaxCoverW>
 bool launch_col2im_tiled(
@@ -1030,20 +1203,6 @@ bool try_col2im_fast_path(
     return false;
   }
 
-  int cover_class = 0;
-  int max_cover_h = 0;
-  int max_cover_w = 0;
-  if (!select_cover_class(
-          kernel_h,
-          stride_h,
-          kernel_w,
-          stride_w,
-          cover_class,
-          max_cover_h,
-          max_cover_w)) {
-    return false;
-  }
-
   const int64_t dev_slm_bytes =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
   const int64_t eu_per_xc = std::max<int64_t>(
@@ -1055,22 +1214,59 @@ bool try_col2im_fast_path(
        col2im_detail::kSubgroupSize) *
       col2im_detail::kSubgroupSize;
 
-  const col2im_detail::TilePlan plan = col2im_detail::make_simple_tile_plan(
-      shape.is_permuted,
-      static_cast<int>(shape.channels),
-      static_cast<int>(kernel_h),
-      static_cast<int>(kernel_w),
-      static_cast<int>(stride_h),
-      static_cast<int>(pad_h),
-      static_cast<int>(out_height),
-      static_cast<int>(out_width),
-      static_cast<int>(shape.col_height),
-      static_cast<int>(shape.col_width),
-      shape.elem_bytes,
+  int cover_class = -1;
+  int max_cover_h = 0;
+  int max_cover_w = 0;
+  const bool has_cover_class = select_cover_class(
+      kernel_h,
+      stride_h,
+      kernel_w,
+      stride_w,
+      cover_class,
       max_cover_h,
-      max_cover_w,
-      dev_slm_bytes,
-      max_wg_cand);
+      max_cover_w);
+
+  col2im_detail::TilePlan plan;
+  bool use_table_kernel = false;
+  if (has_cover_class) {
+    plan = col2im_detail::make_simple_tile_plan(
+        shape.is_permuted,
+        static_cast<int>(shape.channels),
+        static_cast<int>(kernel_h),
+        static_cast<int>(kernel_w),
+        static_cast<int>(stride_h),
+        static_cast<int>(pad_h),
+        static_cast<int>(out_height),
+        static_cast<int>(out_width),
+        static_cast<int>(shape.col_height),
+        static_cast<int>(shape.col_width),
+        shape.elem_bytes,
+        max_cover_h,
+        max_cover_w,
+        dev_slm_bytes,
+        max_wg_cand);
+    use_table_kernel = plan.valid;
+  }
+  if (!use_table_kernel) {
+    max_cover_h = 0;
+    max_cover_w = 0;
+    plan = col2im_detail::make_simple_tile_plan(
+        shape.is_permuted,
+        static_cast<int>(shape.channels),
+        static_cast<int>(kernel_h),
+        static_cast<int>(kernel_w),
+        static_cast<int>(stride_h),
+        static_cast<int>(pad_h),
+        static_cast<int>(out_height),
+        static_cast<int>(out_width),
+        static_cast<int>(shape.col_height),
+        static_cast<int>(shape.col_width),
+        shape.elem_bytes,
+        0,
+        0,
+        dev_slm_bytes,
+        max_wg_cand);
+  }
   if (!plan.valid) {
     return false;
   }
@@ -1102,6 +1298,15 @@ bool try_col2im_fast_path(
       stride_w);
 
   const auto dtype = input.scalar_type();
+  if (!use_table_kernel) {
+    if (dtype == at::kHalf) {
+      return launch_col2im_tiled_dynamic<c10::Half>(params, num_tasks);
+    }
+    if (dtype == at::kBFloat16) {
+      return launch_col2im_tiled_dynamic<c10::BFloat16>(params, num_tasks);
+    }
+    return launch_col2im_tiled_dynamic<float>(params, num_tasks);
+  }
   if (dtype == at::kHalf) {
     return dispatch_col2im_tiled_class<c10::Half>(
         cover_class, params, num_tasks);
