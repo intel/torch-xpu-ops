@@ -14,12 +14,12 @@
 #include <cutlass/fast_math.h>
 #include <cutlass/kernel_hardware_info.h>
 
-namespace cutlass::fmha::kernel {
+namespace sycltla::fmha::kernel {
 
 struct XeFMHAIndividualTileScheduler {
   struct Params {
-    dim3 grid;
-    FastDivmod divmod_num_heads;
+    cutlass::dim3 grid;
+    cutlass::FastDivmod divmod_num_heads;
   };
 
   bool valid_ = true;
@@ -31,11 +31,11 @@ struct XeFMHAIndividualTileScheduler {
   template <class ProblemShape, class TileShape>
   static Params to_underlying_arguments(
       ProblemShape const& shape,
-      KernelHardwareInfo,
+      cutlass::KernelHardwareInfo,
       TileShape const& tile_shape) {
     using namespace cute;
 
-    dim3 grid(
+    cutlass::dim3 grid(
         size(ceil_div(shape.head_size_vo, get<1>(tile_shape))), // V
         size(ceil_div(shape.seq_len_qo, get<0>(tile_shape))), // Q
         size(shape.batch * shape.num_heads_q)); // (h,b) -- split later
@@ -43,7 +43,7 @@ struct XeFMHAIndividualTileScheduler {
   }
 
   template <int Num_SGs>
-  static dim3 get_grid_shape(Params const& params) {
+  static cutlass::dim3 get_grid_shape(Params const& params) {
     return params.grid;
   }
 
@@ -68,4 +68,4 @@ struct XeFMHAIndividualTileScheduler {
   }
 };
 
-} // namespace cutlass::fmha::kernel
+} // namespace sycltla::fmha::kernel
