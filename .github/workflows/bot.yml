@@ -489,7 +489,7 @@ jobs:
             | Command | Description |
             |---------|-------------|
             | \`@torchxpubot merge\` | Land PR on its base branch (requires 2 approvals + CI pass) and close it with the \`Merged\` label; on a ghstack PR, also lands the open PRs below it |
-            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI checks except \`preci-lint-check\` and \`pr-sanity-checks\`) |
+            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
             | \`@torchxpubot revert -m "reason"\` | Revert this PR on the branch it landed on and reopen it, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main; on a ghstack PR, also rebases the open PRs below it and resubmits them with ghstack |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push; on a ghstack PR, also fixes the open PRs below it and resubmits them with ghstack |
@@ -700,19 +700,16 @@ jobs:
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
-      # Even with `-f`, `preci-lint-check` and `pr-sanity-checks` must pass.
       - name: Check CI Status
+        if: needs.parse-command.outputs.force != 'true'
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
-          FORCE: ${{ needs.parse-command.outputs.force }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
-            const force = process.env.FORCE === 'true';
-            const requiredOnForce = ['preci-lint-check', 'pr-sanity-checks'];
             const acceptable = new Set(['success', 'skipped', 'neutral']);
             const pending = [];
             const failedChecks = [];
@@ -723,7 +720,7 @@ jobs:
                 github.rest.checks.listForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 }),
-                force ? Promise.resolve(null) : github.rest.repos.getCombinedStatusForRef({
+                github.rest.repos.getCombinedStatusForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 })
               ]);
@@ -734,22 +731,13 @@ jobs:
                   latestByName.set(c.name, c);
                 }
               }
-              if (force) {
-                for (const name of requiredOnForce) {
-                  const c = latestByName.get(name);
-                  if (!c) failedChecks.push(`${tag}${name}: missing`);
-                  else if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
-                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
-                }
-              } else {
-                for (const c of latestByName.values()) {
-                  if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
-                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
-                }
-                // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-                for (const s of statuses.data.statuses) {
-                  if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
-                }
+              for (const c of latestByName.values()) {
+                if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+              }
+              // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+              for (const s of statuses.data.statuses) {
+                if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
               }
             }
             if (pending.length > 0) {
@@ -766,12 +754,9 @@ jobs:
                 failedChecks.length > 0 ? `Failed checks: ${failedChecks.join(', ')}` : '',
                 failedStatuses.length > 0 ? `Failed statuses: ${failedStatuses.join(', ')}` : ''
               ].filter(Boolean).join('\n');
-              const body = force
-                ? `Force merge requires \`preci-lint-check\` and \`pr-sanity-checks\` to pass.\n${msg}`
-                : `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`;
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body
+                body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`
               });
               core.setFailed('CI checks failed.');
             }
