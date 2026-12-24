@@ -32,7 +32,7 @@ Comment `@torchxpubot help` on a PR or issue for the full list.
 | `@torchxpubot lint` | Fixes lint errors and pushes the fixes. |
 | `@torchxpubot cherry-pick --onto release/x.xx -c <class>` | Opens a PR that cherry-picks the landed PR onto a release branch. |
 | `@torchxpubot review` | Runs the bot review on the latest commit; see [Bot review before human review](#bot-review-before-human-review). |
-| `@torchxpubot dispute <reason>` | PR author: the bot review's blocking findings stop blocking `ready for review`; reviewers judge the reason. |
+| `@torchxpubot review --skip` | Withdraws automated bot change requests, resolves bot threads, and moves the PR straight to `ready for review`. |
 | `@torchxpubot rerun` | Reruns the full CI. Add `failed` to rerun only failed jobs, or `-b <branch_or_commit>` to run against a PyTorch ref. |
 | `@torchxpubot ut-check` | Analyzes UT results: new failures, relevance, and coverage. |
 | `@torchxpubot fix` | On an issue: reproduces it on an XPU host and attempts a fix. |
@@ -45,7 +45,8 @@ Comment `@torchxpubot help` on a PR or issue for the full list.
 |---------|-----|
 | `help` | Anyone |
 | `merge -f`, `fix` | OWNER, MEMBER |
-| `dispute` | PR author, OWNER, MEMBER, COLLABORATOR |
+| `review --skip` | Users with `write`, `maintain`, or `admin` access |
+| `review` | Users with `triage` access or above, plus the PR author while the PR is `in progress` |
 | Everything else | OWNER, MEMBER, COLLABORATOR |
 
 ### Bot review before human review
@@ -56,17 +57,17 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 | --- | --- |
 | None, author has triage access or higher | Opening or reopening the PR, pushing a commit, or marking a draft ready starts bot review and adds `in progress`. |
 | None, author has less than triage access | A maintainer starts review by adding `in progress` or commenting `@torchxpubot review`. |
-| `in progress` | The bot reviews the latest commit on each push, when the PR is reopened, or when a draft is marked ready. |
+| `in progress` | The bot reviews the latest commit on each push, when the PR is reopened, or when a draft is marked ready. Blocking issues submit a `REQUEST_CHANGES` review with inline threads on anchored findings (suggestions stay in the review body). |
 | `ready for review` | Human review can begin. Pushes do not restart bot review, even if `in progress` is also present. |
-| `no automated review` | The bot skips review and moves the PR to `ready for review`. |
+| `no automated review` | When applied by a user with `write` access or higher, the bot withdraws standing automated change requests, resolves its threads, skips review, and moves the PR to `ready for review`. |
 
-**Human review.** When the bot finds no blocking issues, it replaces `in progress` with `ready for review`. Add `Reviewers: @alice @bob` to the PR description to request reviewers at that point. The bot keeps existing requests without resending them, so reviewers should check the label before starting.
+**Human review.** When the bot finds no blocking issues and verifies that its threads are resolved and earlier change requests are dismissed, it posts a `COMMENT` review (not an approval) and replaces `in progress` with `ready for review`. Add `Reviewers: @alice @bob` to the PR description to request reviewers at that point. The bot keeps existing requests without resending them, so reviewers should check the label before starting.
 
-**Re-review.** If a maintainer requests changes, the bot restores `in progress` and waits for your next push or `@torchxpubot review` comment. To restart review yourself, remove `ready for review`, then add `in progress`. If `in progress` is already present, push or use the command instead. The bot rejects duplicate commands while a review is queued or running.
+**Re-review.** If you disagree with a bot finding, reply on its inline thread explaining why and comment `@torchxpubot review` (available to collaborators and to the PR author while the PR is `in progress`) to re-evaluate against HEAD without pushing; threads with non-author replies require a maintainer to resolve them before promotion. If a maintainer requests changes, the bot restores `in progress` and waits for your next push or `@torchxpubot review` comment. To restart review on a `ready for review` PR, a maintainer can comment `@torchxpubot review`, or remove `ready for review` and add `in progress`. The bot rejects duplicate commands while a review is queued or running.
 
-**Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` to go straight to human review.
+**Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` (requires `write` access or higher) to withdraw automated bot change requests, resolve bot threads, and go straight to human review.
 
-CI failures do not prevent `ready for review`; reviewers still check CI. Bot review is not a merge requirement or a substitute for the two required maintainer approvals.
+CI failures do not prevent `ready for review`; reviewers still check CI. A clean bot review is not an approval; merging still needs two maintainer approvals.
 
 ## Developing Torch XPU Operators project on XPU
 

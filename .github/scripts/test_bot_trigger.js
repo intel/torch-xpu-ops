@@ -74,6 +74,14 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   const schema = JSON.parse(reviewJob.match(/--json-schema '([^']+)'/)[1]);
   assert.ok(schema.required.includes('previous_findings'));
   assert.deepEqual(schema.properties.findings.items.properties.severity.enum, ['blocking', 'non_blocking']);
+  const reviewPost = bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0];
+  assert.match(reviewPost, /review-output\/verdict\.json/);
+  assert.match(reviewPost, /group: bot-review-publish-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}/);
+  assert.match(reviewPost, /if: success\(\) && steps\.post\.outputs\.status_id != ''/);
+  assert.match(reviewPost, /--status-id \$\{\{ steps\.post\.outputs\.status_id \}\}/);
+  assert.doesNotMatch(reviewPost, /parseGate/);
+  const skill = fs.readFileSync(`${__dirname}/../../.claude/skills/pr-review/SKILL.md`, 'utf8');
+  assert.doesNotMatch(skill, /<!-- bot:findings -->/);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
@@ -329,6 +337,33 @@ test('demotion ignores torchxpubot, retries transient errors, notifies on failed
   };
   await assert.rejects(demote(context, github, { warning: msg => warnings.push(msg) }, run), { status: 500 });
   assert.equal(warnings.length, 1);
+});
+
+test('only a verified successful publication outputs the status id for promotion', async () => {
+  const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
+    .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');
+  for (const state of ['published', 'incomplete', 'retracted', 'model_error', 'missing']) {
+    const github = client({ ...pr, head: { sha: 'abc' }, labels: [progress] });
+    github.rest.actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [] } });
+    const statuses = [], outputs = [], failures = [];
+    github.rest.repos.createCommitStatus = async s => { statuses.push(s.state); return { data: { id: 123 } }; };
+    const files = {
+      existsSync: () => state !== 'missing',
+      readFileSync: name => JSON.stringify(name.endsWith('execution.json') ? [{ subtype: 'success', total_cost_usd: 1 }] : {
+        status: state === 'model_error' ? state : 'succeeded', verdict: 'ready_for_human_review', previous_findings: [],
+      }),
+    };
+    await post(context, github, {
+      setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
+    }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
+      assert.deepEqual(args.previous_findings, []);
+      assert.equal(args.expectedDigest, 'digest');
+      return { status: state };
+    });
+    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
+    assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
+    assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
+  }
 });
 
 test('manual review rejects when a review for the PR is already queued or running', async () => {
