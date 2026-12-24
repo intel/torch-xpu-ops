@@ -27,9 +27,10 @@ import sys
 
 from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
 
-LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
+# Without --configs=, lintrunner also merges .lintrunner.private.toml.
+LINTRUNNER = ". lint/bin/activate && lintrunner --configs=.lintrunner.toml --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
 # What lintrunner runs comes from these paths, so a fork PR changing them would run its code with the bot's token.
-LINT_TOOLCHAIN = ".lintrunner.toml tools/linter .lintbin lint uv.toml pyproject.toml"
+LINT_TOOLCHAIN = ".lintrunner.toml .lintrunner.private.toml tools/linter .lintbin lint uv.toml pyproject.toml .python-version"
 
 
 def fix_lint(scope):

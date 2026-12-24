@@ -12,6 +12,7 @@ lintrunner is replaced by a sed that collapses repeated spaces; only
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -170,13 +171,15 @@ def test_lint_branch_reports_unfixable_issues(lint_branch):
     assert git(origin, "log", "--format=%s", "feature") == "PR 7"
 
 
-def test_lint_branch_refuses_fork_changing_the_toolchain(tmp_path, lint_branch, monkeypatch):
+@pytest.mark.parametrize("path", [".lintrunner.toml", ".lintrunner.private.toml", ".python-version", "tools/linter/adapters/ruff_linter.py"])
+def test_lint_branch_refuses_fork_changing_the_toolchain(tmp_path, lint_branch, monkeypatch, path):
     origin, _ = lint_branch
     repo = tmp_path / "repo"
     git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))
-    commit(repo, "PR 7", ".lintrunner.toml", "evil  =  1\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    commit(repo, "PR 7", path, "evil  =  1\n")
     git(repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
     monkeypatch.setattr(bl, "head_remote", lambda pr: "origin")
-    with pytest.raises(RuntimeError, match=r"changes the lint toolchain \(\.lintrunner\.toml\)"):
+    with pytest.raises(RuntimeError, match=rf"changes the lint toolchain \({re.escape(path)}\)"):
         bl.lint_branch(pr(7) | {"isCrossRepository": True})
     assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
