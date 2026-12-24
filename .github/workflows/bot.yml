@@ -452,6 +452,7 @@ jobs:
                 }
                 pvcFallbackAllowed = String(allowPvcFallback);
               }
+            }
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
             const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
