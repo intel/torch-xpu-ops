@@ -78,6 +78,7 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
+    "test_flash_attention_xpu.py": None,
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
     "test_matmul_cuda_xpu.py": None,

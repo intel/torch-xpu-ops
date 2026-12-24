@@ -17,11 +17,10 @@
 #include <ATen/ops/constant_pad_nd.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
-#include <ATen/ops/reshape.h>
 #include <ATen/ops/sum.h>
 #endif
 
-namespace cute {
+namespace sycltla::detail {
 
 // Declared but not defined here -- explicit specializations are provided by
 // the per-headdim compilation units (mha_bwd_hdim*.cpp).
@@ -38,9 +37,40 @@ void run_mha_bwd(sycl::queue& queue, FLASH_BWD_params& params) {
   });
 }
 
-} // namespace cute
+} // namespace sycltla::detail
 
 namespace sycltla {
+
+using namespace detail;
+
+namespace {
+
+void set_bwd_philox_params(
+    FLASH_BWD_params& params,
+    const float p_dropout,
+    const at::Tensor& philox_seed,
+    const at::Tensor& philox_offset) {
+  if (p_dropout > 0.0f) {
+    TORCH_CHECK(
+        philox_seed.defined() && philox_offset.defined(),
+        "FlashAttentionXPU backward: philox_seed and philox_offset must be defined when p_dropout > 0");
+    CHECK_DEVICE(philox_seed);
+    CHECK_DEVICE(philox_offset);
+    TORCH_CHECK(
+        philox_seed.numel() >= 1 && philox_offset.numel() >= 1,
+        "FlashAttentionXPU backward: philox_seed and philox_offset must be non-empty when p_dropout > 0");
+    auto is_64bit_int = [](const at::Tensor& t) {
+      return t.scalar_type() == at::kLong || t.scalar_type() == at::kUInt64;
+    };
+    TORCH_CHECK(
+        is_64bit_int(philox_seed) && is_64bit_int(philox_offset),
+        "FlashAttentionXPU backward: philox_seed and philox_offset must have int64 or uint64 dtype");
+    params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
+    params.rng_offset = reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+  }
+}
+
+} // namespace
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
     const at::Tensor& dout, // batch_size x seqlen_q x num_heads, x head_size_og
@@ -59,7 +89,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
         alibi_slopes_, // num_heads or batch_size x num_heads
     const float p_dropout, // probability to drop
     const float softmax_scale,
-    const bool is_causal,
+    bool is_causal,
     int window_size_left,
     int window_size_right,
     const float softcap,
@@ -69,32 +99,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
   TORCH_CHECK(
       !alibi_slopes_.has_value(),
       "mha_bwd on xpu does not support alibi slopes yet");
+  // Causal can arrive as is_causal or as window (-1, 0), as in FA2.
+  if (is_causal) {
+    window_size_right = 0;
+  }
   TORCH_CHECK(
-      window_size_left == -1 && window_size_right == -1,
-      "mha_bwd on xpu does not support windowed attention yet");
+      window_size_left == -1 &&
+          (window_size_right == -1 || window_size_right == 0),
+      "mha_bwd on xpu only supports window_size (-1, -1), or (-1, 0) for causal");
+  is_causal = window_size_right == 0;
   TORCH_CHECK(softcap == 0.0, "mha_bwd on xpu does not support softcap yet");
   TORCH_CHECK(
       !deterministic, "mha_bwd on xpu does not support deterministic mode yet");
 
   auto sycl_queue = at::xpu::getCurrentXPUStream().queue();
-  auto device_architecture =
-      sycl_queue.get_device()
-          .get_info<
-              sycl::ext::oneapi::experimental::info::device::architecture>();
-  constexpr auto supported_architectures =
-      std::array<sycl::ext::oneapi::experimental::architecture, 4>{
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31};
-  if (std::find(
-          supported_architectures.begin(),
-          supported_architectures.end(),
-          device_architecture) == supported_architectures.end()) {
-    TORCH_CHECK(
-        false,
-        "XPU device architecture does not support flash attention backward. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
-  }
+  check_device_architecture(sycl_queue);
 
   TORCH_CHECK(
       !q.is_nested() && !k.is_nested() && !v.is_nested() && !out.is_nested() &&
@@ -191,6 +210,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
   CHECK_SHAPE(dout, batch_size, seqlen_qo, numhead_qo, headsize_vo);
   CHECK_SHAPE(softmax_lse, batch_size, numhead_qo, seqlen_qo);
 
+  if (seqlen_qo == 1) {
+    is_causal = false;
+  }
+
   at::Tensor dq, dk, dv;
   if (dq_.has_value()) {
     dq = dq_.value();
@@ -220,8 +243,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
     dv = at::empty_like(v);
   }
 
-  auto softmax_d = at::empty({0}, q.options().dtype(at::kFloat));
-
   const int headsize_padded = round_up_headdim(headsize_qk);
   const bool needs_headsize_pad = headsize_padded > headsize_qk;
 
@@ -240,47 +261,34 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
   }
 
   auto opts = q.options();
-  // Allocate padded buffers for the kernel when headsize padding is needed.
-  auto dq_padded = needs_headsize_pad
+  // The kernel writes dK/dV per query head (GQA reduces over the group below)
+  // and expects headsize_padded, so allocate work buffers whenever GQA or
+  // headsize padding is needed.
+  const bool is_gqa = (numhead_kv != numhead_qo);
+  at::Tensor dq_work = needs_headsize_pad
       ? at::empty({batch_size, seqlen_qo, numhead_qo, headsize_padded}, opts)
       : dq;
-  auto dk_padded = needs_headsize_pad
-      ? at::empty({batch_size, seqlen_kv, numhead_kv, headsize_padded}, opts)
+  at::Tensor dk_work = (is_gqa || needs_headsize_pad)
+      ? at::empty({batch_size, seqlen_kv, numhead_qo, headsize_padded}, opts)
       : dk;
-  auto dv_padded = needs_headsize_pad
-      ? at::empty({batch_size, seqlen_kv, numhead_kv, headsize_padded}, opts)
+  at::Tensor dv_work = (is_gqa || needs_headsize_pad)
+      ? at::empty({batch_size, seqlen_kv, numhead_qo, headsize_padded}, opts)
       : dv;
 
-  const bool is_gqa = (numhead_kv != numhead_qo);
-  at::Tensor dk_expanded, dv_expanded;
-  if (is_gqa) {
-    dk_expanded =
-        at::empty({batch_size, seqlen_kv, numhead_qo, headsize_padded}, opts);
-    dv_expanded =
-        at::empty({batch_size, seqlen_kv, numhead_qo, headsize_padded}, opts);
-  } else {
-    dk_expanded = dk_padded;
-    dv_expanded = dv_padded;
-  }
+  q_padded = ensure_alignment_for_sdpa(q_padded, /*is_varlen=*/false);
+  k_padded = ensure_alignment_for_sdpa(k_padded, /*is_varlen=*/false);
+  v_padded = ensure_alignment_for_sdpa(v_padded, /*is_varlen=*/false);
+  out_padded = ensure_alignment_for_sdpa(out_padded, /*is_varlen=*/false);
+  dout_padded = ensure_alignment_for_sdpa(dout_padded, /*is_varlen=*/false);
+  dq_work = ensure_output_alignment_for_sdpa(dq_work, /*is_varlen=*/false);
+  dk_work = ensure_output_alignment_for_sdpa(dk_work, /*is_varlen=*/false);
+  dv_work = ensure_output_alignment_for_sdpa(dv_work, /*is_varlen=*/false);
 
-  q_padded = ensure_alignment_for_sdpa(q_padded);
-  k_padded = ensure_alignment_for_sdpa(k_padded);
-  v_padded = ensure_alignment_for_sdpa(v_padded);
-  out_padded = ensure_alignment_for_sdpa(out_padded);
-  dout_padded = ensure_alignment_for_sdpa(dout_padded);
-  dq_padded = ensure_alignment_for_sdpa(dq_padded);
-  dk_expanded = ensure_alignment_for_sdpa(dk_expanded);
-  dv_expanded = ensure_alignment_for_sdpa(dv_expanded);
-
-  int seqlen_qo_pad = (seqlen_qo + kBwdMPad - 1) / kBwdMPad * kBwdMPad;
-  int seqlen_kv_pad = (seqlen_kv + kBwdNPad - 1) / kBwdNPad * kBwdNPad;
-  auto tensor_odo =
+  auto softmax_d =
       at::empty({batch_size, numhead_qo, seqlen_qo}, opts.dtype(at::kFloat));
   auto tensor_dqaccum = at::empty(
-      {batch_size, numhead_qo, seqlen_qo_pad, headsize_padded},
+      {batch_size, numhead_qo, seqlen_qo, headsize_padded},
       opts.dtype(at::kFloat));
-  auto tensor_pbuff =
-      at::empty({batch_size, numhead_qo, seqlen_kv_pad, 2 * kBwdMPad}, opts);
 
   FLASH_BWD_params params;
   set_params_dgrad(
@@ -292,103 +300,59 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
       seqlen_kv,
       headsize_padded,
       headsize_padded,
-      seqlen_qo_pad,
-      seqlen_kv_pad,
       q_padded,
       k_padded,
       v_padded,
       out_padded,
       dout_padded,
       softmax_lse,
-      dq_padded,
-      dk_expanded,
-      dv_expanded,
-      tensor_odo,
+      dq_work,
+      dk_work,
+      dv_work,
+      softmax_d,
       tensor_dqaccum,
-      tensor_pbuff,
       softmax_scale,
       p_dropout,
       is_causal);
 
-  params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
-  params.rng_offset = reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+  set_bwd_philox_params(params, p_dropout, philox_seed, philox_offset);
 
-  if (seqlen_qo > 0) {
-    cute::run_mha_bwd(sycl_queue, params);
+  if (seqlen_qo > 0 && seqlen_kv > 0) {
+    detail::run_mha_bwd(sycl_queue, params);
   } else {
-    dk_expanded.zero_();
-    dv_expanded.zero_();
+    // Skip launching a zero-sized grid when either sequence is empty.
+    // No queries: dK/dV = 0. No keys: forward O = 0, so dQ = 0.
+    dq_work.zero_();
+    dk_work.zero_();
+    dv_work.zero_();
+    softmax_d.zero_();
+  }
+
+  if (!dq_work.is_same(dq)) {
+    dq.copy_(dq_work.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_qk));
   }
 
   if (is_gqa) {
-    if (needs_headsize_pad) {
-      auto dk_reduced =
-          at::empty({batch_size, seqlen_kv, numhead_kv, headsize_padded}, opts);
-      auto dv_reduced =
-          at::empty({batch_size, seqlen_kv, numhead_kv, headsize_padded}, opts);
-      at::sum_out(
-          dk_reduced,
-          at::reshape(
-              dk_expanded,
-              {batch_size,
-               seqlen_kv,
-               numhead_kv,
-               numhead_qo / numhead_kv,
-               headsize_padded}),
-          {3});
-      at::sum_out(
-          dv_reduced,
-          at::reshape(
-              dv_expanded,
-              {batch_size,
-               seqlen_kv,
-               numhead_kv,
-               numhead_qo / numhead_kv,
-               headsize_padded}),
-          {3});
-      dk_padded = dk_reduced;
-      dv_padded = dv_reduced;
-    } else {
-      at::sum_out(
-          dk,
-          at::reshape(
-              dk_expanded,
-              {batch_size,
-               seqlen_kv,
-               numhead_kv,
-               numhead_qo / numhead_kv,
-               headsize_padded}),
-          {3});
-      at::sum_out(
-          dv,
-          at::reshape(
-              dv_expanded,
-              {batch_size,
-               seqlen_kv,
-               numhead_kv,
-               numhead_qo / numhead_kv,
-               headsize_padded}),
-          {3});
+    const int group = numhead_qo / numhead_kv;
+    at::sum_out(
+        dk,
+        dk_work
+            .view({batch_size, seqlen_kv, numhead_kv, group, headsize_padded})
+            .slice(/*dim=*/4, /*start=*/0, /*end=*/headsize_qk),
+        {3});
+    at::sum_out(
+        dv,
+        dv_work
+            .view({batch_size, seqlen_kv, numhead_kv, group, headsize_padded})
+            .slice(/*dim=*/4, /*start=*/0, /*end=*/headsize_vo),
+        {3});
+  } else {
+    if (!dk_work.is_same(dk)) {
+      dk.copy_(dk_work.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_qk));
     }
-  }
-
-  // For non-GQA, dk_expanded/dv_expanded are the tensors written by the kernel;
-  // sync dk_padded/dv_padded if alignment created new buffers for them.
-  if (!is_gqa && !dk_expanded.is_same(dk_padded)) {
-    dk_padded = dk_expanded;
-  }
-  if (!is_gqa && !dv_expanded.is_same(dv_padded)) {
-    dv_padded = dv_expanded;
-  }
-
-  if (!dq_padded.is_same(dq)) {
-    dq.copy_(dq_padded.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_qk));
-  }
-  if (!dk_padded.is_same(dk)) {
-    dk.copy_(dk_padded.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_qk));
-  }
-  if (!dv_padded.is_same(dv)) {
-    dv.copy_(dv_padded.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_vo));
+    if (!dv_work.is_same(dv)) {
+      dv.copy_(dv_work.slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_vo));
+    }
   }
 
   return std::make_tuple(
@@ -542,8 +506,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
     dv = at::empty_like(v);
   }
 
-  auto softmax_d = at::empty({0}, q.options().dtype(at::kFloat));
-
   const int headsize_padded = round_up_headdim(headsize_qk);
   const bool needs_headsize_pad = headsize_padded > headsize_qk;
 
@@ -562,51 +524,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
   }
 
   auto opts = q.options();
-  auto dq_padded = needs_headsize_pad
+  // The kernel writes dK/dV per query head (GQA reduces over the group below)
+  // and expects headsize_padded, so allocate work buffers whenever GQA or
+  // headsize padding is needed.
+  const bool is_gqa = (numhead_kv != numhead_qo);
+  at::Tensor dq_work = needs_headsize_pad
       ? at::empty({total_q, numhead_qo, headsize_padded}, opts)
       : dq;
-  auto dk_padded = needs_headsize_pad
-      ? at::empty({total_k, numhead_kv, headsize_padded}, opts)
+  at::Tensor dk_work = (is_gqa || needs_headsize_pad)
+      ? at::empty({total_k, numhead_qo, headsize_padded}, opts)
       : dk;
-  auto dv_padded = needs_headsize_pad
-      ? at::empty({total_k, numhead_kv, headsize_padded}, opts)
+  at::Tensor dv_work = (is_gqa || needs_headsize_pad)
+      ? at::empty({total_k, numhead_qo, headsize_padded}, opts)
       : dv;
 
-  // The kernel writes dk/dv per query head; GQA sums them over the group.
-  const bool is_gqa = (numhead_kv != numhead_qo);
-  at::Tensor dk_expanded, dv_expanded;
-  if (is_gqa) {
-    dk_expanded = at::empty({total_k, numhead_qo, headsize_padded}, opts);
-    dv_expanded = at::empty({total_k, numhead_qo, headsize_padded}, opts);
-  } else {
-    dk_expanded = dk_padded;
-    dv_expanded = dv_padded;
-  }
+  q_padded = ensure_alignment_for_sdpa(q_padded, /*is_varlen=*/true);
+  k_padded = ensure_alignment_for_sdpa(k_padded, /*is_varlen=*/true);
+  v_padded = ensure_alignment_for_sdpa(v_padded, /*is_varlen=*/true);
+  out_padded = ensure_alignment_for_sdpa(out_padded, /*is_varlen=*/true);
+  dout_padded = ensure_alignment_for_sdpa(dout_padded, /*is_varlen=*/true);
+  dq_work = ensure_output_alignment_for_sdpa(dq_work, /*is_varlen=*/true);
+  dk_work = ensure_output_alignment_for_sdpa(dk_work, /*is_varlen=*/true);
+  dv_work = ensure_output_alignment_for_sdpa(dv_work, /*is_varlen=*/true);
 
-  q_padded = ensure_alignment_for_sdpa(q_padded);
-  k_padded = ensure_alignment_for_sdpa(k_padded);
-  v_padded = ensure_alignment_for_sdpa(v_padded);
-  out_padded = ensure_alignment_for_sdpa(out_padded);
-  dout_padded = ensure_alignment_for_sdpa(dout_padded);
-  dq_padded = ensure_alignment_for_sdpa(dq_padded);
-  dk_expanded = ensure_alignment_for_sdpa(dk_expanded);
-  dv_expanded = ensure_alignment_for_sdpa(dv_expanded);
-
-  // Scratch buffers get kBwdMPad / kBwdNPad spare rows per sequence because
-  // the kernel writes them in whole tiles (see Boffset::dqaccum_offset).
-  auto tensor_odo = at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
-  auto tensor_dqaccum = at::empty(
-      {numhead_qo, total_q + batch_size * kBwdMPad, headsize_padded},
-      opts.dtype(at::kFloat));
-  auto tensor_pbuff = at::empty(
-      {numhead_qo, total_k + batch_size * kBwdNPad, 2 * kBwdMPad}, opts);
+  auto softmax_d = at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
+  auto tensor_dqaccum =
+      at::empty({numhead_qo, total_q, headsize_padded}, opts.dtype(at::kFloat));
 
   // [1, total, heads, dim] views give set_params_dgrad the row stride in
   // dim 1 and the head stride in dim 2, as for dense; the batch stride is
   // unused because each sequence is located through cu_seqlens.
-  at::Tensor dq_4d = dq_padded.unsqueeze(0);
-  at::Tensor dk_4d = dk_expanded.unsqueeze(0);
-  at::Tensor dv_4d = dv_expanded.unsqueeze(0);
+  at::Tensor dq_4d = dq_work.unsqueeze(0);
+  at::Tensor dk_4d = dk_work.unsqueeze(0);
+  at::Tensor dv_4d = dv_work.unsqueeze(0);
   FLASH_BWD_params params;
   set_params_dgrad(
       params,
@@ -617,8 +567,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
       max_seqlen_k,
       headsize_padded,
       headsize_padded,
-      0, // unused seqlen_qo_pad
-      0, // unused seqlen_kv_pad
       q_padded.unsqueeze(0),
       k_padded.unsqueeze(0),
       v_padded.unsqueeze(0),
@@ -628,114 +576,56 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
       dq_4d,
       dk_4d,
       dv_4d,
-      tensor_odo,
+      softmax_d,
       tensor_dqaccum,
-      tensor_pbuff,
       softmax_scale,
       p_dropout,
       is_causal);
   params.cu_seqlens_q = static_cast<int*>(cu_seqlens_q.data_ptr());
   params.cu_seqlens_k = static_cast<int*>(cu_seqlens_k.data_ptr());
   params.total_q = total_q;
-  params.total_k = total_k;
   params.is_varlen = true;
 
-  params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
-  params.rng_offset = reinterpret_cast<uint64_t*>(philox_offset.data_ptr());
+  set_bwd_philox_params(params, p_dropout, philox_seed, philox_offset);
 
   if (max_seqlen_q > 0 && max_seqlen_k > 0) {
-    cute::run_mha_bwd(sycl_queue, params);
+    detail::run_mha_bwd(sycl_queue, params);
   } else {
     // No queries: no gradient reaches K/V. No keys: the forward output was
     // zero, so dQ is zero too.
-    dq_padded.zero_();
-    dk_expanded.zero_();
-    dv_expanded.zero_();
+    dq_work.zero_();
+    dk_work.zero_();
+    dv_work.zero_();
+    softmax_d.zero_();
+  }
+
+  if (!dq_work.is_same(dq)) {
+    dq.copy_(dq_work.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_qk));
   }
 
   if (is_gqa) {
     const int group = numhead_qo / numhead_kv;
-    at::Tensor dk_reduced = needs_headsize_pad ? dk_padded : dk;
-    at::Tensor dv_reduced = needs_headsize_pad ? dv_padded : dv;
     at::sum_out(
-        dk_reduced,
-        at::reshape(dk_expanded, {total_k, numhead_kv, group, headsize_padded}),
+        dk,
+        dk_work.view({total_k, numhead_kv, group, headsize_padded})
+            .slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_qk),
         {2});
     at::sum_out(
-        dv_reduced,
-        at::reshape(dv_expanded, {total_k, numhead_kv, group, headsize_padded}),
+        dv,
+        dv_work.view({total_k, numhead_kv, group, headsize_padded})
+            .slice(/*dim=*/3, /*start=*/0, /*end=*/headsize_vo),
         {2});
   } else {
-    // dk_expanded/dv_expanded are the tensors written by the kernel; sync
-    // dk_padded/dv_padded if alignment created new buffers for them.
-    dk_padded = dk_expanded;
-    dv_padded = dv_expanded;
-  }
-
-  if (!dq_padded.is_same(dq)) {
-    dq.copy_(dq_padded.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_qk));
-  }
-  if (!dk_padded.is_same(dk)) {
-    dk.copy_(dk_padded.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_qk));
-  }
-  if (!dv_padded.is_same(dv)) {
-    dv.copy_(dv_padded.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_vo));
+    if (!dk_work.is_same(dk)) {
+      dk.copy_(dk_work.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_qk));
+    }
+    if (!dv_work.is_same(dv)) {
+      dv.copy_(dv_work.slice(/*dim=*/2, /*start=*/0, /*end=*/headsize_vo));
+    }
   }
 
   return std::make_tuple(
       std::move(dq), std::move(dk), std::move(dv), std::move(softmax_d));
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attention_backward_sycltla(
-    const at::Tensor& grad_out,
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const at::Tensor& out,
-    const at::Tensor& logsumexp,
-    const at::Tensor& cumulative_sequence_length_q,
-    const at::Tensor& cumulative_sequence_length_k,
-    const int64_t max_seqlen_batch_q,
-    const int64_t max_seqlen_batch_k,
-    const double dropout,
-    const bool is_causal,
-    const at::Tensor& philox_seed,
-    const at::Tensor& philox_offset,
-    const float scale) {
-  at::Tensor q_t = query.transpose(1, 2);
-  at::Tensor k_t = key.transpose(1, 2);
-  at::Tensor v_t = value.transpose(1, 2);
-
-  at::Tensor grad_out_t = grad_out.transpose(1, 2);
-  at::Tensor out_t = out.transpose(1, 2);
-
-  std::optional<at::Tensor> dq = std::nullopt, dk = std::nullopt,
-                            dv = std::nullopt, alibi_slopes = std::nullopt;
-  auto [grad_q, grad_k, grad_v, softmax_d] = mha_bwd(
-      grad_out_t,
-      q_t,
-      k_t,
-      v_t,
-      out_t,
-      logsumexp,
-      dq,
-      dk,
-      dv,
-      alibi_slopes,
-      dropout,
-      scale,
-      is_causal,
-      -1,
-      -1,
-      0.0,
-      false,
-      philox_seed,
-      philox_offset);
-
-  grad_q = grad_q.transpose(1, 2);
-  grad_k = grad_k.transpose(1, 2);
-  grad_v = grad_v.transpose(1, 2);
-
-  return std::make_tuple(grad_q, grad_k, grad_v);
-}
 } // namespace sycltla
