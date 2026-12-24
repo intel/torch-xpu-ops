@@ -2,11 +2,14 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Rebase a ghstack PR and the open PRs below it onto main, then resubmit them with ghstack.
+"""Rebase a PR onto main and push it, like `tryrebase.py` in pytorch/pytorch.
 
-Like `@torchxpubot merge`, the scope is the PR and the open PRs below it, taken
-from `gh/<user>/<N>/orig`. Merged PRs below are dropped, like `tryrebase.py` in
-pytorch/pytorch.
+A regular PR has its head branch rebased and force-pushed.
+
+Pushing to a ghstack head breaks its sync with orig, so on a ghstack PR, like
+`@torchxpubot merge`, the scope is the PR and the open PRs below it, taken from
+`gh/<user>/<N>/orig`. They are rebased onto main, dropping the merged PRs below,
+and resubmitted with ghstack.
 
 Usage:
     python bot_rebase.py --pr-number 123 --repo intel/torch-xpu-ops
@@ -19,7 +22,25 @@ import os
 import shlex
 import sys
 
-from bot_merge import DEFAULT_BRANCH, GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, run
+from bot_merge import DEFAULT_BRANCH, GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
+
+
+def rebase_branch(pr):
+    remote = head_remote(pr)
+    ref = pr["headRefName"]
+    run(f"git fetch {remote} {shlex.quote(ref)}")
+    run("git checkout -B bot-rebase FETCH_HEAD")
+    head = run("git rev-parse HEAD").strip()
+    try:
+        run(f"git rebase origin/{DEFAULT_BRANCH}")
+    except RuntimeError:
+        run("git rebase --abort || true")
+        raise
+    if run("git rev-parse HEAD").strip() == head:
+        return []
+    lease = shlex.quote(f"--force-with-lease=refs/heads/{ref}:{head}")
+    run(f"git push {lease} {remote} {shlex.quote(f'HEAD:refs/heads/{ref}')}")
+    return [pr["number"]]
 
 
 def rebase_stack(repo, pr):
@@ -53,20 +74,49 @@ def rebase_stack(repo, pr):
     return updated
 
 
-# The comments follow rebase_ghstack_onto in pytorch's tryrebase.py.
+# The comments follow pytorch's tryrebase.py.
 def rebase(repo, pr):
     number = pr["number"]
-    orig_ref = GHSTACK_HEAD_RE.sub(r"gh/\1/\2/orig", pr["headRefName"])
     onto = f"refs/remotes/origin/{DEFAULT_BRANCH}"
+    run_url = os.environ["GH_RUN_URL"]
+    sha = run(f"git rev-parse {onto}").strip()
+    comment(
+        repo,
+        number,
+        f"@torchxpubot started a rebase job onto [{onto}](https://github.com/{repo}/commit/{sha}). "
+        f"Check the current status [here]({run_url})",
+    )
+    if pr["state"] != "OPEN":
+        comment(repo, number, f"PR #{number} is closed, won't rebase")
+        sys.exit(1)
+    if pr["isCrossRepository"] and not pr["maintainerCanModify"]:
+        comment(
+            repo,
+            number,
+            'Cannot rebase: this PR is from a fork and "Allow edits from maintainers" is not enabled. '
+            "Please enable it in your PR settings and try again.",
+        )
+        sys.exit(1)
+    ghstack = is_ghstack(pr)
     try:
-        updated = rebase_stack(repo, pr)
+        updated = rebase_stack(repo, pr) if ghstack else rebase_branch(pr)
     except RuntimeError as e:
         print(f"::error::{e}", file=sys.stderr)
-        comment(repo, number, f"Rebase failed due to\n```\n{e}\n```\nRaised by {os.environ['GH_RUN_URL']}")
+        comment(repo, number, f"Rebase failed due to\n```\n{e}\n```\nRaised by {run_url}")
         sys.exit(1)
     if not updated:
         comment(repo, number, f"Tried to rebase and push PR #{number}, but it was already up to date.")
         return
+    if not ghstack:
+        ref = pr["headRefName"]
+        comment(
+            repo,
+            number,
+            f"Successfully rebased `{ref}` onto `{onto}`, please pull locally before adding more changes "
+            f"(for example, via `git checkout {ref} && git pull --rebase`)",
+        )
+        return
+    orig_ref = GHSTACK_HEAD_RE.sub(r"gh/\1/\2/orig", pr["headRefName"])
     for n in updated:
         done = "Successfully rebased" if n == number else "Rebased"
         why = "" if n == number else f" because #{number} was rebased"
@@ -79,7 +129,7 @@ def rebase(repo, pr):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Rebase a ghstack stack onto main")
+    parser = argparse.ArgumentParser(description="Rebase a PR onto main")
     parser.add_argument("--pr-number", type=int, required=True)
     parser.add_argument("--repo", type=str, required=True)
     args = parser.parse_args()
