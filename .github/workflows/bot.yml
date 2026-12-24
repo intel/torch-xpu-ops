@@ -903,7 +903,7 @@ jobs:
           GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           pipx install ghstack
-          python3 .github/scripts/bot_ghstack.py rebase \
+          python3 .github/scripts/bot_rebase.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }}
 
@@ -965,116 +965,27 @@ jobs:
       needs.parse-command.outputs.command == 'lint'
       && needs.parse-command.outputs.authorized == 'true'
     steps:
-      - name: Check fork status
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber
-            });
-            const isFork = pr.data.head.repo.full_name !== pr.data.base.repo.full_name;
-            if (isFork && !pr.data.maintainer_can_modify) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot fix lint: this PR is from a fork and "Allow edits from maintainers" is not enabled. Please enable it in your PR settings and try again.'
-              });
-              core.setFailed('Fork PR without maintainer_can_modify');
-              return;
-            }
-            const headRef = pr.data.head.ref;
-            if (!/^[a-zA-Z0-9._\/-]+$/.test(headRef)) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot fix lint: branch name contains invalid characters.'
-              });
-              core.setFailed('Invalid branch name');
-              return;
-            }
-            core.exportVariable('PR_HEAD_REF', headRef);
-            core.exportVariable('PR_HEAD_REPO', pr.data.head.repo.clone_url);
-            core.exportVariable('PR_IS_FORK', String(isFork));
-            core.exportVariable('PR_GHSTACK', String(!isFork && /^gh\/[^/]+\/\d+\/head$/.test(headRef)));
-
-      - name: Checkout PR branch
+      # The script checks out the PR itself, so the scripts here come from the default branch.
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
           token: ${{ secrets.MERGE_TOKEN }}
           fetch-depth: 0
-          ref: ${{ needs.parse-command.outputs.pr_number && format('refs/pull/{0}/head', needs.parse-command.outputs.pr_number) || '' }}
 
-      # Pushing to a ghstack head breaks its sync with orig, so the stack is resubmitted with ghstack.
-      - name: Fix lint in the ghstack stack
-        if: env.PR_GHSTACK == 'true'
+      - name: Fix lint
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
           git config --global user.name "torchxpubot"
           git config --global user.email "torchxpubot@users.noreply.github.com"
-          # Only sets up the `lint` venv; the script applies the fixes commit by commit.
-          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE --all-files" bash .github/scripts/lintrunner.sh || true
-          pipx install ghstack
-          python3 .github/scripts/bot_ghstack.py lint \
-            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
-            --repo ${{ github.repository }}
-
-      - name: Checkout correct branch for push
-        if: env.PR_GHSTACK != 'true'
-        run: |
-          git config user.name "torchxpubot"
-          git config user.email "torchxpubot@users.noreply.github.com"
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git remote add fork "$PR_HEAD_REPO"
-            git fetch fork "$PR_HEAD_REF"
-            git checkout -b "$PR_HEAD_REF" FETCH_HEAD
-          else
-            git fetch origin "$PR_HEAD_REF"
-            git checkout "$PR_HEAD_REF"
-          fi
-
-      - name: Run lintrunner
-        if: env.PR_GHSTACK != 'true'
-        run: |
+          # Only sets up the `lint` venv; the script applies the fixes.
           # CLANGFORMAT excluded: requires PyTorch headers checkout.
           # PR CI handles clang formatting; bot only fixes Python linters.
-          export ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE -a --all-files"
-          bash .github/scripts/lintrunner.sh || true
-
-      - name: Commit and push lint fixes
-        if: env.PR_GHSTACK != 'true'
-        id: push
-        run: |
-          if git diff --quiet && git diff --cached --quiet; then
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
-          else
-            git add -A
-            git commit -m "[torchxpubot] Fix lint"
-            if [ "$PR_IS_FORK" = "true" ]; then
-              git push fork "$PR_HEAD_REF"
-            else
-              git push origin "$PR_HEAD_REF"
-            fi
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Post result
-        if: env.PR_GHSTACK != 'true'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const hasChanges = '${{ steps.push.outputs.has_changes }}' === 'true';
-            const msg = hasChanges
-              ? 'Lint fixes have been applied and pushed.'
-              : 'No lint issues found. Code is clean.';
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: msg
-            });
+          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE --all-files" bash .github/scripts/lintrunner.sh || true
+          pipx install ghstack
+          python3 .github/scripts/bot_lint.py \
+            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
+            --repo ${{ github.repository }}
 
   rerun:
     needs: parse-command
