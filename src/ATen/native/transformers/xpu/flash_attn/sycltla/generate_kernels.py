@@ -48,22 +48,22 @@ FWD_TEMPLATE = """\
 {prelude}
 #include <sycltla/mha_fwd_launch.h>
 
-namespace cute {{
+namespace sycltla::detail {{
 
 {specializations}
 
-}} // namespace cute
+}} // namespace sycltla::detail
 """
 
 BWD_TEMPLATE = """\
 {prelude}
 #include <sycltla/mha_bwd_launch.h>
 
-namespace cute {{
+namespace sycltla::detail {{
 
 {specializations}
 
-}} // namespace cute
+}} // namespace sycltla::detail
 """
 
 FWD_SPECIALIZATION = """\

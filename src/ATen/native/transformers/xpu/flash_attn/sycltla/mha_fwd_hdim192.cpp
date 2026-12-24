@@ -13,7 +13,7 @@
 
 #include <sycltla/mha_fwd_launch.h>
 
-namespace cute {
+namespace sycltla::detail {
 
 template <>
 void run_mha_fwd_<cute::half_t, 192, false, false>(
@@ -43,4 +43,4 @@ void run_mha_fwd_<cute::bfloat16_t, 192, true, false>(
   run_mha_fwd_hdim192<cute::bfloat16_t, true, false>(queue, params);
 }
 
-} // namespace cute
+} // namespace sycltla::detail
