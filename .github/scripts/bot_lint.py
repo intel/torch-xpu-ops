@@ -28,6 +28,8 @@ import sys
 from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
 
 LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
+# What lintrunner runs comes from these paths, so a fork PR changing them would run its code with the bot's token.
+LINT_TOOLCHAIN = ".lintrunner.toml tools/linter .lintbin lint uv.toml pyproject.toml"
 
 
 def fix_lint(scope):
@@ -47,6 +49,13 @@ def lint_branch(pr):
     remote = head_remote(pr)
     ref = pr["headRefName"]
     run(f"git fetch {remote} {shlex.quote(ref)}")
+    if pr["isCrossRepository"]:
+        base = shlex.quote(f"origin/{pr['baseRefName']}")
+        if changed := run(f"git diff --name-only {base}...FETCH_HEAD -- {LINT_TOOLCHAIN}").split():
+            raise RuntimeError(
+                f"This PR is from a fork and changes the lint toolchain ({', '.join(changed)}), "
+                "so the bot will not run lint on it. Please run `lintrunner -a` locally."
+            )
     run("git checkout -B bot-lint FETCH_HEAD")
     fix_lint("--all-files")
     remaining = check_lint("--all-files")

@@ -168,3 +168,15 @@ def test_lint_branch_reports_unfixable_issues(lint_branch):
     origin, lint = lint_branch
     assert lint("BAD\n") == ([], "a.txt:1:BAD")
     assert git(origin, "log", "--format=%s", "feature") == "PR 7"
+
+
+def test_lint_branch_refuses_fork_changing_the_toolchain(tmp_path, lint_branch, monkeypatch):
+    origin, _ = lint_branch
+    repo = tmp_path / "repo"
+    git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))
+    commit(repo, "PR 7", ".lintrunner.toml", "evil  =  1\n")
+    git(repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
+    monkeypatch.setattr(bl, "head_remote", lambda pr: "origin")
+    with pytest.raises(RuntimeError, match=r"changes the lint toolchain \(\.lintrunner\.toml\)"):
+        bl.lint_branch(pr(7) | {"isCrossRepository": True})
+    assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
