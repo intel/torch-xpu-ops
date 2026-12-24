@@ -5,9 +5,9 @@
 """Fail a PR that changes too many lines of code to review.
 
 Counts the lines added plus the lines removed since the merge base, not
-counting comment-only lines (Python docstrings included), and fails when the PR is over MAX_LOC or its part
-under SENSITIVE_PATHS is over MAX_SENSITIVE_LOC. In pull.yml, the
-`skip-pr-sanity-checks` label skips the check.
+counting comment-only lines (Python docstrings included), and fails when the
+PR is over MAX_LOC or its part under SENSITIVE_PATHS is over MAX_SENSITIVE_LOC.
+In pull.yml, the `skip-pr-sanity-checks` label skips the check.
 
 Usage:
     python .github/scripts/pr_sanity_check.py --base <sha> --head <sha>
