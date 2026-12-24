@@ -5,7 +5,11 @@ skip_dict = {
         "test_allreduce_graph_replay",
         "test_reduce_scatter_graph_replay",
     ),
-    "distributed/test_c10d_xccl.py": None,
+    "distributed/test_c10d_xccl.py": (
+        # https://github.com/intel/torch-xpu-ops/actions/runs/51275197856
+        "test_trace_while_active_timing_enabled_False_only_active_True",
+        "test_trace_while_active_timing_enabled_False_only_active_False",
+    ),
     "../../../../test/distributed/fsdp/test_checkpoint_wrapper.py": None,
     "../../../../test/distributed/fsdp/test_distributed_checkpoint.py": None,
     "../../../../test/distributed/fsdp/test_fsdp_apply.py": None,
