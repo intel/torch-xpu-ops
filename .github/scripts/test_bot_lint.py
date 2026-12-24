@@ -7,8 +7,8 @@
 Usage:
     python -m pytest .github/scripts/test_bot_lint.py
 
-lintrunner is replaced by a sed that collapses repeated spaces; only `gh` and
-`ghstack` are stubbed.
+lintrunner is replaced by a sed that collapses repeated spaces; only
+`ghstack submit` is stubbed.
 """
 
 import os
@@ -46,19 +46,9 @@ def lint(tmp_path, monkeypatch):
     init_repo(repo)
     git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))
     calls = []
-    real_run = bl.run
-
-    def run(cmd):
-        if cmd.startswith(("gh ", "ghstack ")):
-            calls.append(cmd)
-            return "torchxpubot\n" if cmd.startswith("gh api user") else ""
-        return real_run(cmd)
-
-    monkeypatch.setattr(bl, "run", run)
+    monkeypatch.setattr(bl, "ghstack_submit", lambda: calls.append("ghstack submit"))
     monkeypatch.setattr(bl, "fix_lint", fake_fix_lint)
     monkeypatch.setattr(bl, "check_lint", fake_check_lint)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("GH_TOKEN", "t")
     monkeypatch.chdir(repo)
 
     def lint_stack(files):
