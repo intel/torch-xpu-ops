@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <numeric>
 #include <vector>
 
@@ -165,6 +166,7 @@ constexpr int64_t kMinPermutedChannelBytes = 256;
 constexpr int kMaxRowTiles = 4096;
 constexpr int kMaxCandidateLinearSteps = 64;
 constexpr int kLinearPrefixSteps = 32;
+constexpr size_t kPlanCacheLimit = 1024;
 constexpr double kCostTolerance = 1.03;
 
 // Parameters for col2im_tiled_kernel_impl: each work-group handles one
@@ -1093,14 +1095,25 @@ void col2im_tiled_dynamic_kernel_impl(col2im_detail::Col2ImTileParams params) {
 
 namespace {
 
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
 template <typename T>
 bool launch_col2im_tiled_dynamic(
     const col2im_detail::Col2ImTileParams& params,
     int64_t num_tasks) {
   constexpr auto kfn = col2im_tiled_dynamic_kernel_impl<T>;
   const auto stream = at::xpu::getCurrentXPUStream();
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
-          stream.device_index())) < params.wg_size) {
+  if (cached_kernel_max_wg_size<kfn>(stream.device_index()) < params.wg_size) {
     return false;
   }
   const size_t slm_bytes =
@@ -1117,8 +1130,7 @@ bool launch_col2im_tiled(
     int64_t num_tasks) {
   constexpr auto kfn = col2im_tiled_kernel_impl<T, kMaxCoverH, kMaxCoverW>;
   const auto stream = at::xpu::getCurrentXPUStream();
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
-          stream.device_index())) < params.wg_size) {
+  if (cached_kernel_max_wg_size<kfn>(stream.device_index()) < params.wg_size) {
     return false;
   }
   const size_t slm_bytes =
@@ -1139,24 +1151,20 @@ int64_t get_col2im_tiled_max_wg_size_for_dtype(
     at::DeviceIndex dev_id) {
   switch (cover_class) {
     case 0:
-      return static_cast<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<col2im_tiled_kernel_impl<T, 1, 1>>(
-              dev_id));
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 1, 1>>(
+          dev_id);
     case 1:
-      return static_cast<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<col2im_tiled_kernel_impl<T, 2, 2>>(
-              dev_id));
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 2, 2>>(
+          dev_id);
     case 2:
-      return static_cast<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<col2im_tiled_kernel_impl<T, 9, 1>>(
-              dev_id));
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 9, 1>>(
+          dev_id);
     case 3:
-      return static_cast<int64_t>(
-          at::xpu::getKernelMaxWorkGroupSize<col2im_tiled_kernel_impl<T, 4, 4>>(
-              dev_id));
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 4, 4>>(
+          dev_id);
     default:
-      return static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<
-                                  col2im_tiled_dynamic_kernel_impl<T>>(dev_id));
+      return cached_kernel_max_wg_size<col2im_tiled_dynamic_kernel_impl<T>>(
+          dev_id);
   }
 }
 
@@ -1338,6 +1346,73 @@ bool select_cover_class(
   return true;
 }
 
+const col2im_detail::TilePlan& get_or_create_tile_plan(
+    const ValidatedCol2ImShape& shape,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t stride_h,
+    int64_t pad_h,
+    int64_t out_height,
+    int64_t out_width,
+    int max_cover_h,
+    int max_cover_w,
+    int64_t dev_slm_bytes,
+    int64_t num_xe_cores,
+    int64_t slots_per_core,
+    int max_wg_cand) {
+  using PlanKey = std::array<int64_t, 18>;
+  static thread_local std::map<PlanKey, col2im_detail::TilePlan> plan_cache;
+  const PlanKey key{
+      shape.is_permuted ? 1 : 0,
+      shape.batch_size,
+      shape.channels,
+      kernel_h,
+      kernel_w,
+      stride_h,
+      pad_h,
+      out_height,
+      out_width,
+      shape.col_height,
+      shape.col_width,
+      shape.elem_bytes,
+      max_cover_h,
+      max_cover_w,
+      dev_slm_bytes,
+      num_xe_cores,
+      slots_per_core,
+      max_wg_cand};
+  auto it = plan_cache.find(key);
+  if (it == plan_cache.end()) {
+    if (plan_cache.size() >= col2im_detail::kPlanCacheLimit) {
+      plan_cache.clear();
+    }
+    it = plan_cache
+             .emplace(
+                 key,
+                 col2im_detail::make_tile_plan(
+                     shape.is_permuted,
+                     static_cast<int>(shape.batch_size),
+                     static_cast<int>(shape.channels),
+                     static_cast<int>(kernel_h),
+                     static_cast<int>(kernel_w),
+                     static_cast<int>(stride_h),
+                     static_cast<int>(pad_h),
+                     static_cast<int>(out_height),
+                     static_cast<int>(out_width),
+                     static_cast<int>(shape.col_height),
+                     static_cast<int>(shape.col_width),
+                     shape.elem_bytes,
+                     max_cover_h,
+                     max_cover_w,
+                     dev_slm_bytes,
+                     num_xe_cores,
+                     slots_per_core,
+                     max_wg_cand))
+             .first;
+  }
+  return it->second;
+}
+
 col2im_detail::Col2ImTileParams build_tile_params(
     const Tensor& input,
     const Tensor& output,
@@ -1512,19 +1587,14 @@ bool try_col2im_fast_path(
              std::min(xve_wg_cap, std::min(dev_max_wg, kernel_max_wg))) /
          col2im_detail::kSubgroupSize) *
         col2im_detail::kSubgroupSize;
-    plan = col2im_detail::make_tile_plan(
-        shape.is_permuted,
-        static_cast<int>(shape.batch_size),
-        static_cast<int>(shape.channels),
-        static_cast<int>(kernel_h),
-        static_cast<int>(kernel_w),
-        static_cast<int>(stride_h),
-        static_cast<int>(pad_h),
-        static_cast<int>(out_height),
-        static_cast<int>(out_width),
-        static_cast<int>(shape.col_height),
-        static_cast<int>(shape.col_width),
-        shape.elem_bytes,
+    plan = get_or_create_tile_plan(
+        shape,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        pad_h,
+        out_height,
+        out_width,
         max_cover_h,
         max_cover_w,
         dev_slm_bytes,
@@ -1543,19 +1613,14 @@ bool try_col2im_fast_path(
              std::min(xve_wg_cap, std::min(dev_max_wg, kernel_max_wg))) /
          col2im_detail::kSubgroupSize) *
         col2im_detail::kSubgroupSize;
-    plan = col2im_detail::make_tile_plan(
-        shape.is_permuted,
-        static_cast<int>(shape.batch_size),
-        static_cast<int>(shape.channels),
-        static_cast<int>(kernel_h),
-        static_cast<int>(kernel_w),
-        static_cast<int>(stride_h),
-        static_cast<int>(pad_h),
-        static_cast<int>(out_height),
-        static_cast<int>(out_width),
-        static_cast<int>(shape.col_height),
-        static_cast<int>(shape.col_width),
-        shape.elem_bytes,
+    plan = get_or_create_tile_plan(
+        shape,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        pad_h,
+        out_height,
+        out_width,
         0,
         0,
         dev_slm_bytes,
