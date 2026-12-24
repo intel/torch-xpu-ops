@@ -1872,10 +1872,19 @@ jobs:
       - name: Install PyTorch build and test dependencies
         run: |
           # The agent checks out PyTorch later, so requirements-build.txt is not available yet.
-          uv pip install 'scikit-build-core>=1.2' spin 'cmake>=3.27' ninja numpy \
+          uv pip install --python "$VENV_ROOT/bin/python" \
+            'scikit-build-core>=1.2' spin 'cmake>=3.27' ninja numpy \
             'packaging>=24.2' pyyaml requests 'typing-extensions>=4.15' \
-            expecttest pytest hypothesis psutil
-          python -c "import yaml, ninja, expecttest, pytest, torch.testing._internal.common_utils"
+            expecttest pytest hypothesis psutil unittest-xml-reporting
+          cmake --version
+          ninja --version
+          python - <<'PY'
+          import os, sys
+          assert os.path.samefile(sys.prefix, os.environ["VENV_ROOT"]), sys.executable
+          import scikit_build_core, yaml, ninja, expecttest, pytest, hypothesis, psutil
+          from xmlrunner import XMLTestRunner
+          from torch.testing._internal.common_utils import run_tests
+          PY
 
       - name: Run AI fix
         id: ai-fix
@@ -1902,7 +1911,7 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
-            Reuse the active .venv for builds and tests; the workflow already installed their dependencies.
+            Use the prepared $VENV_ROOT for reproduction, builds and tests. Do not create a second venv.
 
             Independent fix review: ${{ needs.parse-command.outputs.fix_review }}.
             When true, follow Stage 5 independent review before reporting any
