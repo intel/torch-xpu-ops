@@ -87,6 +87,13 @@ def is_ghstack(pr):
     return bool(GHSTACK_HEAD_RE.match(pr["headRefName"])) and not pr["isCrossRepository"]
 
 
+def head_remote(pr):
+    """The shell-quoted remote that holds the PR head branch."""
+    if not pr["isCrossRepository"]:
+        return "origin"
+    return shlex.quote(f"https://github.com/{pr['headRepositoryOwner']['login']}/{pr['headRepository']['name']}.git")
+
+
 def landing_branch(pr):
     """A ghstack PR lands on main, not on its `gh/<user>/<N>/base` branch."""
     return DEFAULT_BRANCH if is_ghstack(pr) else pr["baseRefName"]
