@@ -95,7 +95,7 @@ class ISHMEMPeerAllocInfo : public c10::intrusive_ptr_target {
     signal_pad_raw_ptr_ = ishmem_malloc(get_signal_pad_size());
     TORCH_CHECK(signal_pad_raw_ptr_ != nullptr, "ishmem_malloc failed");
 
-    auto& queue = at::xpu::getCurrentSYCLQueue();
+    auto& queue = at::xpu::getCurrentXPUStream().queue();
     queue.memset(signal_pad_raw_ptr_, 0, get_signal_pad_size()).wait();
 
     for (int r = 0; r < world_size_; ++r) {
