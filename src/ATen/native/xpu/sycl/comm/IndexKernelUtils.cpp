@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_NO_OPERATORS
+
 #include <ATen/native/xpu/sycl/comm/IndexKernelUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>

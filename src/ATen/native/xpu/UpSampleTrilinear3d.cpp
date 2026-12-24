@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/UpSampleTrilinear3dKernels.h>

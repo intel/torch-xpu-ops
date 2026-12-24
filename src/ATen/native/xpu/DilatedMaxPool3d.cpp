@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/DilatedMaxPool3d.h>
