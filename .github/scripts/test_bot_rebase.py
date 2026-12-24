@@ -62,3 +62,47 @@ def test_rebase_up_to_date_stack_is_not_resubmitted(rebase):
     updated, calls = rebase_stack([("a.txt", "a = 1\n"), ("b.txt", "b = 1\n")])
     assert updated == []
     assert calls == []
+
+
+@pytest.fixture
+def rebase_branch(tmp_path, monkeypatch):
+    """Push a `feature` branch with one file to origin and rebase it as PR #7."""
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    git(repo, "remote", "add", "origin", str(origin))
+    base = commit(repo, "base", "a.txt", "a = 1\n")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    monkeypatch.chdir(repo)
+
+    def rebase(main_content=None):
+        commit(repo, "PR 7", "b.txt", "b = 1\n")
+        git(repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
+        if main_content:
+            git(repo, "checkout", "-q", "--detach", base)
+            git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "main", *main_content))
+        git(repo, "checkout", "-q", "--detach")
+        return br.rebase_branch(pr(7))
+
+    return origin, rebase
+
+
+def test_rebase_branch_pushes_onto_main(rebase_branch):
+    origin, rebase = rebase_branch
+    assert rebase(("m.txt", "m = 1\n")) == [7]
+    assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "main", "base"]
+
+
+def test_rebase_branch_up_to_date_is_not_pushed(rebase_branch):
+    origin, rebase = rebase_branch
+    assert rebase() == []
+    assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
+
+
+def test_rebase_branch_conflict_is_aborted(rebase_branch):
+    origin, rebase = rebase_branch
+    with pytest.raises(RuntimeError, match="CONFLICT"):
+        rebase(("b.txt", "b = 2\n"))
+    assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
+    assert git(origin.parent / "repo", "status", "--porcelain") == ""

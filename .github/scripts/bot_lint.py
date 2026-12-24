@@ -25,7 +25,7 @@ import shlex
 import subprocess
 import sys
 
-from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, is_ghstack, run
+from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
 
 LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE"
 
@@ -44,11 +44,7 @@ def check_lint(scope):
 
 
 def lint_branch(pr):
-    if pr["isCrossRepository"]:
-        remote = f"https://github.com/{pr['headRepositoryOwner']['login']}/{pr['headRepository']['name']}.git"
-    else:
-        remote = "origin"
-    remote = shlex.quote(remote)
+    remote = head_remote(pr)
     ref = pr["headRefName"]
     run(f"git fetch {remote} {shlex.quote(ref)}")
     run("git checkout -B bot-lint FETCH_HEAD")

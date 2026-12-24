@@ -843,120 +843,24 @@ jobs:
       needs.parse-command.outputs.command == 'rebase'
       && needs.parse-command.outputs.authorized == 'true'
     steps:
-      - name: Check fork status and rebase
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const { owner, repo } = context.repo;
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            // Like pytorchbot, announce the job, then refuse closed PRs.
-            const onto = (await github.rest.repos.getBranch({ owner, repo, branch: 'main' })).data.commit.sha;
-            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            await github.rest.issues.createComment({
-              owner, repo, issue_number: prNumber,
-              body: `@torchxpubot started a rebase job onto [refs/remotes/origin/main](https://github.com/${owner}/${repo}/commit/${onto}). Check the current status [here](${runUrl})`
-            });
-            const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-            if (pr.data.state !== 'open') {
-              await github.rest.issues.createComment({
-                owner, repo, issue_number: prNumber, body: `PR #${prNumber} is closed, won't rebase`
-              });
-              core.setFailed('PR is closed');
-              return;
-            }
-            const isFork = pr.data.head.repo.full_name !== pr.data.base.repo.full_name;
-            if (isFork && !pr.data.maintainer_can_modify) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot rebase: this PR is from a fork and "Allow edits from maintainers" is not enabled. Please enable it in your PR settings and try again.'
-              });
-              core.setFailed('Fork PR without maintainer_can_modify');
-              return;
-            }
-            // Validate branch name to prevent shell injection
-            const headRef = pr.data.head.ref;
-            if (!/^[a-zA-Z0-9._\/-]+$/.test(headRef)) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot rebase: branch name contains invalid characters.'
-              });
-              core.setFailed('Invalid branch name');
-              return;
-            }
-            core.exportVariable('PR_HEAD_REF', headRef);
-            core.exportVariable('PR_HEAD_REPO', pr.data.head.repo.clone_url);
-            core.exportVariable('PR_IS_FORK', String(isFork));
-            core.exportVariable('PR_GHSTACK', String(!isFork && /^gh\/[^/]+\/\d+\/head$/.test(headRef)));
-
+      # The script checks out the PR itself, so the scripts here come from the default branch.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           token: ${{ secrets.MERGE_TOKEN }}
           fetch-depth: 0
 
-      # Pushing to a ghstack head breaks its sync with orig, so the stack is resubmitted with ghstack.
-      - name: Rebase the ghstack stack
-        if: env.PR_GHSTACK == 'true'
+      - name: Rebase and push
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
           GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          git config --global user.name "torchxpubot"
+          git config --global user.email "torchxpubot@users.noreply.github.com"
           pipx install ghstack
           python3 .github/scripts/bot_rebase.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }}
-
-      - name: Rebase and push
-        id: rebase
-        if: env.PR_GHSTACK != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: |
-          git config user.name "torchxpubot"
-          git config user.email "torchxpubot@users.noreply.github.com"
-
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git remote add fork "$PR_HEAD_REPO"
-            git fetch fork "$PR_HEAD_REF"
-            git checkout -b "$PR_HEAD_REF" "fork/$PR_HEAD_REF"
-          else
-            git fetch origin "$PR_HEAD_REF"
-            git checkout "$PR_HEAD_REF"
-          fi
-
-          git fetch origin main
-          git rebase origin/main
-
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git push --force-with-lease fork "$PR_HEAD_REF"
-          else
-            git push --force-with-lease origin "$PR_HEAD_REF"
-          fi
-
-      - name: Post success
-        if: success() && env.PR_GHSTACK != 'true'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: 'Successfully rebased onto latest `main`.'
-            });
-
-      - name: Post failure
-        if: failure() && steps.rebase.outcome == 'failure'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: 'Rebase failed. There may be conflicts that need manual resolution.'
-            });
 
   lint:
     needs: parse-command
