@@ -17,6 +17,7 @@
  */
 
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>
@@ -65,7 +66,8 @@ void col2im_ff_kernel(
     return;
   }
 
-  T val = static_cast<T>(0);
+  using opmath_t = at::opmath_type<T>;
+  opmath_t val = static_cast<opmath_t>(0);
   const int64_t w_im = id % width + pad_w;
   const int64_t h_im = (id / width) % height + pad_h;
   const int64_t c_im = id / (width * height);
@@ -91,7 +93,7 @@ void col2im_ff_kernel(
              h_col) *
                 output_width +
             w_col;
-        val += in_ptr[data_col_index];
+        val += static_cast<opmath_t>(in_ptr[data_col_index]);
       }
     }
   }
@@ -915,7 +917,8 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
         col_offs[cover_w] =
             static_cast<uint32_t>(slm_table[col_idx * kMaxCoverW + cover_w]);
       }
-      T acc = static_cast<T>(0);
+      using opmath_t = at::opmath_type<T>;
+      opmath_t acc = static_cast<opmath_t>(0);
 #pragma unroll
       for (int cover_h = kMaxCoverH - 1; cover_h >= 0; --cover_h) {
 #pragma unroll
@@ -926,10 +929,10 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
           // the zero-filled sentinel vector without branching.
           const uint32_t idx =
               std::min(row_offs[cover_h] + col_offs[cover_w], zero_slot_elem);
-          acc += slm_elems[idx];
+          acc += static_cast<opmath_t>(slm_elems[idx]);
         }
       }
-      out_vec[j] = acc;
+      out_vec[j] = static_cast<T>(acc);
       ++col_idx;
       if (col_idx == out_w) {
         col_idx = 0;
