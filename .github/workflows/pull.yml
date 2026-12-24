@@ -273,7 +273,8 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   pr-sanity-checks:
-    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' }}
+    # The labels are those at the time of the push, so adding skip-pr-sanity-checks needs a re-push to take effect.
+    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip-pr-sanity-checks') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -283,15 +284,13 @@ jobs:
           fetch-depth: 0
       - name: PR size check
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         # Run the base's copy so a PR cannot raise its own limits; the PR that adds the script has no base copy.
         run: |
-          script="${RUNNER_TEMP}/check_pr_sanity.py"
-          git show "${BASE}:.github/scripts/check_pr_sanity.py" > "${script}" 2>/dev/null || cp .github/scripts/check_pr_sanity.py "${script}"
-          python3 "${script}" --base "${BASE}" --head "${HEAD}" --repo "${GITHUB_REPOSITORY}" --pr-number "${PR_NUMBER}"
+          script="${RUNNER_TEMP}/pr_sanity_check.py"
+          git show "${BASE}:.github/scripts/pr_sanity_check.py" > "${script}" 2>/dev/null || cp .github/scripts/pr_sanity_check.py "${script}"
+          python3 "${script}" --base "${BASE}" --head "${HEAD}"
 
   # Unit-test the CI and bot scripts under .github/scripts/: pure python / node, no GPU.
   script-tests:
