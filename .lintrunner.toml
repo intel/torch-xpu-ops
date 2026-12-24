@@ -248,6 +248,40 @@ command = [
 ]
 
 [[linter]]
+code = 'SYCL_FREE_FUNCTION'
+include_patterns = [
+    'src/**/*.cpp',
+    'src/**/*.h',
+]
+exclude_patterns = [
+    # Legacy functor kernels pending migration; do not add new entries.
+    'src/ATen/native/xpu/sycl/GroupNormKernels.cpp',
+    'src/ATen/native/xpu/sycl/Indexing.cpp',
+    'src/ATen/native/xpu/sycl/Indexing.h',
+    'src/ATen/native/xpu/sycl/Loops.h',
+    'src/ATen/native/xpu/sycl/SoftMaxKernels.cpp',
+    'src/ATen/native/xpu/sycl/TensorShapeKernels.cpp',
+    'src/ATen/native/xpu/sycl/UpSampleBilinear2dKernels.cpp',
+    'src/ATen/native/xpu/sycl/pstl/PSTLFunctions.h',
+    'src/comm/SYCLHelpers.h',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=__SYCL_KER_CONFIG_CONVENTION__|operator\(\)\s*\(\s*(const\s+)?sycl::(nd_)?item',
+    '--linter-name=SYCL_FREE_FUNCTION',
+    '--error-name=functor-style SYCL kernel',
+    """--error-description=\
+        New SYCL kernels must be free functions annotated with \
+        SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<N>)), \
+        launched with sycl_kernel_submit<&kernel>(...). \
+        See src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'INCLUDE'
 include_patterns = [
     'src/**/*.h',
