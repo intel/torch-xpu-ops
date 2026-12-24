@@ -168,3 +168,14 @@ def test_lint_branch_reports_unfixable_issues(lint_branch):
     origin, lint = lint_branch
     assert lint("BAD\n") == ([], "a.txt:1:BAD")
     assert git(origin, "log", "--format=%s", "feature") == "PR 7"
+
+
+def test_main_refuses_fork_pr(monkeypatch):
+    comments = []
+    monkeypatch.setattr(bl, "get_pr", lambda repo, n: pr(n) | {"isCrossRepository": True})
+    monkeypatch.setattr(bl, "comment", lambda repo, n, body: comments.append(body))
+    monkeypatch.setattr(bl, "lint_branch", lambda pr: pytest.fail("linted a fork PR"))
+    monkeypatch.setattr(sys, "argv", ["bot_lint.py", "--pr-number", "7", "--repo", "intel/torch-xpu-ops"])
+    with pytest.raises(SystemExit):
+        bl.main()
+    assert comments == ["Cannot fix lint on a PR from a fork. Please run `lintrunner -a` locally."]

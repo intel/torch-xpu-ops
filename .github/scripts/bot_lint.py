@@ -99,13 +99,9 @@ def main():
     if pr["state"] != "OPEN":
         comment(args.repo, args.pr_number, f"PR #{args.pr_number} is closed, won't fix lint")
         sys.exit(1)
-    if pr["isCrossRepository"] and not pr["maintainerCanModify"]:
-        comment(
-            args.repo,
-            args.pr_number,
-            'Cannot fix lint: this PR is from a fork and "Allow edits from maintainers" is not enabled. '
-            "Please enable it in your PR settings and try again.",
-        )
+    # lintrunner runs the linters defined in the PR's own tree, and this job holds the bot's token.
+    if pr["isCrossRepository"]:
+        comment(args.repo, args.pr_number, "Cannot fix lint on a PR from a fork. Please run `lintrunner -a` locally.")
         sys.exit(1)
     try:
         updated, remaining = lint_stack(args.repo, pr) if is_ghstack(pr) else lint_branch(pr)
