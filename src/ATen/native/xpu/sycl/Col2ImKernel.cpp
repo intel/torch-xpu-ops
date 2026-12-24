@@ -26,8 +26,11 @@
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
+#include <array>
+#include <numeric>
 
 namespace at::native::xpu {
 
@@ -140,133 +143,519 @@ static void col2im_per_image_launch(
 }
 
 // ---------------------------------------------------------------------------
-// Fast path: single-launch batched gather with 32-bit IntDivider index math
-// supporting contiguous [N, CK, L] and direct permuted [N, L, CK] inputs
+// Fast path: single-launch Shared Local Memory (SLM)-staged tiles with
+// 16-byte aligned output stores
 // ---------------------------------------------------------------------------
 
+namespace col2im_detail {
+
+using Vec16B = memory::aligned_vector<uint32_t, 4>;
 using U32Divider = at::detail::IntDivider<uint32_t>;
 
+constexpr int kSubgroupSize = 32;
+constexpr int kVecBytes = 16;
+constexpr int kVecShift = 4;
+constexpr uint32_t kVecAlignMask = kVecBytes - 1;
+constexpr int kLoadUnroll = 4;
+
+// Parameters for col2im_tiled_kernel_impl: each work-group handles one
+// (batch, channel_tile, row_tile) task staged in SLM.
+struct Col2ImTileParams {
+  const char* in_ptr;
+  char* out_ptr;
+  int batch_size;
+  int channels;
+  int out_height;
+  int out_width;
+  int col_height;
+  int col_width;
+  int kernel_h;
+  int kernel_w;
+  int stride_h;
+  int stride_w;
+  int pad_h;
+  int pad_w;
+  int num_blocks; // col_height * col_width
+  int kernel_area; // kernel_h * kernel_w
+  int col_channels; // channels * kernel_area
+  int is_permuted; // 0 = contiguous [N, CK, L], 1 = permuted [N, L, CK]
+  int channels_per_tile;
+  int rows_per_tile;
+  int num_channel_tiles;
+  int num_row_tiles;
+  int wg_size;
+  int slm_tile_vecs; // Number of 16-byte data vectors in SLM tile
+  int slm_row_vecs; // Permuted SLM row stride in 16-byte vectors
+  int global_row_vecs; // Permuted global row stride in 16-byte vectors
+  // 16-byte vectors per row for full / tail channel tiles
+  int full_ch_vecs;
+  int tail_ch_vecs;
+  // Output 16-byte vectors per channel for full / tail row tiles
+  int full_out_vecs;
+  int tail_out_vecs;
+  // SLM element strides along (kh, kw, col_h, col_w, channel)
+  int slm_kh_stride;
+  int slm_kw_stride;
+  int slm_oh_stride;
+  int slm_ow_stride;
+  int slm_ch_stride;
+  int out_vecs_per_ch; // (out_height * out_width) / vec_elems
+  U32Divider div_out_width;
+  U32Divider div_stride_h;
+  U32Divider div_stride_w;
+  U32Divider div_full_out_vecs;
+  U32Divider div_tail_out_vecs;
+  U32Divider div_full_ch_vecs;
+  U32Divider div_tail_ch_vecs;
+};
+
 template <typename T>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
-void col2im_batched_kernel(
-    const T* in_data,
-    const uint32_t total_out,
-    const uint32_t channels,
-    const uint32_t col_height,
-    const uint32_t col_width,
-    const uint32_t kernel_h,
-    const uint32_t kernel_w,
-    const uint32_t pad_h,
-    const uint32_t pad_w,
-    const uint32_t stride_h,
-    const uint32_t stride_w,
-    const U32Divider div_image_size,
-    const U32Divider div_plane_size,
-    const U32Divider div_width,
-    const U32Divider div_stride_h,
-    const U32Divider div_stride_w,
-    const bool is_permuted,
-    T* out_data) {
-  auto item = syclext::this_work_item::get_nd_item<1>();
-  const uint32_t id = static_cast<uint32_t>(item.get_global_id(0));
-  if (id >= total_out) {
-    return;
-  }
+inline void load_tile_to_slm(
+    const Col2ImTileParams& params,
+    uint32_t local_id,
+    uint32_t batch_idx,
+    uint32_t ch_start,
+    uint32_t valid_ch,
+    uint32_t row_start,
+    uint32_t valid_rows,
+    bool is_last_ch_tile,
+    Vec16B* RESTRICT slm_tile,
+    uint32_t& slm_base_elem,
+    uint32_t& col_h_base) {
+  constexpr int kElemBytes = sizeof(T);
+  const uint32_t wg_size = static_cast<uint32_t>(params.wg_size);
+  slm_base_elem = 0;
+  col_h_base = 0;
 
-  const auto b_dm = div_image_size.divmod(id);
-  const uint32_t batch_idx = b_dm.div;
-  const auto c_dm = div_plane_size.divmod(b_dm.mod);
-  const uint32_t c_im = c_dm.div;
-  const auto hw_dm = div_width.divmod(c_dm.mod);
-  const uint32_t h_im = hw_dm.div + pad_h;
-  const uint32_t w_im = hw_dm.mod + pad_w;
+  if (!params.is_permuted) {
+    const size_t byte_offset =
+        (static_cast<size_t>(batch_idx) * params.col_channels +
+         static_cast<size_t>(ch_start) * params.kernel_area) *
+        static_cast<size_t>(params.num_blocks) * kElemBytes;
+    const uint32_t misalign =
+        (reinterpret_cast<uintptr_t>(params.in_ptr) + byte_offset) &
+        kVecAlignMask;
+    const Vec16B* RESTRICT src_vecs = reinterpret_cast<const Vec16B*>(
+        params.in_ptr + (byte_offset - misalign));
+    slm_base_elem = misalign / kElemBytes;
+    const uint32_t total_vecs =
+        (misalign +
+         valid_ch * params.kernel_area * params.num_blocks * kElemBytes +
+         kVecAlignMask) >>
+        kVecShift;
+    for (uint32_t base = local_id; base < total_vecs;
+         base += wg_size * kLoadUnroll) {
+      std::array<Vec16B, kLoadUnroll> loaded{};
+#pragma unroll
+      for (int u = 0; u < kLoadUnroll; ++u) {
+        const uint32_t idx = base + u * wg_size;
+        if (idx < total_vecs) {
+          loaded[u] = src_vecs[idx];
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kLoadUnroll; ++u) {
+        const uint32_t idx = base + u * wg_size;
+        if (idx < total_vecs) {
+          slm_tile[idx] = loaded[u];
+        }
+      }
+    }
+  } else {
+    const int min_num =
+        static_cast<int>(row_start) + params.pad_h - (params.kernel_h - 1);
+    const uint32_t col_h_lo = min_num > 0
+        ? params.div_stride_h.div(
+              static_cast<uint32_t>(min_num + params.stride_h - 1))
+        : 0u;
+    const uint32_t col_h_hi = std::min<uint32_t>(
+        static_cast<uint32_t>(params.col_height - 1),
+        params.div_stride_h.div(row_start + valid_rows - 1 + params.pad_h));
+    const uint32_t num_rows = col_h_hi >= col_h_lo
+        ? (col_h_hi - col_h_lo + 1u) * static_cast<uint32_t>(params.col_width)
+        : 0u;
+    col_h_base = col_h_lo;
+    const uint32_t first_block =
+        col_h_lo * static_cast<uint32_t>(params.col_width);
+    const uint32_t ch_vecs = static_cast<uint32_t>(
+        is_last_ch_tile ? params.tail_ch_vecs : params.full_ch_vecs);
+    const U32Divider div_ch_vecs =
+        is_last_ch_tile ? params.div_tail_ch_vecs : params.div_full_ch_vecs;
+    const uint32_t total_vecs = num_rows * ch_vecs;
+    const Vec16B* RESTRICT src_vecs =
+        reinterpret_cast<const Vec16B*>(params.in_ptr);
+    const size_t ch_vec_start =
+        (static_cast<size_t>(ch_start) * params.kernel_area * kElemBytes) >>
+        kVecShift;
 
-  const uint32_t w_col_start =
-      (w_im < kernel_w) ? 0u : div_stride_w.div(w_im - kernel_w) + 1u;
-  const uint32_t w_col_end = std::min(div_stride_w.div(w_im) + 1u, col_width);
-  const uint32_t h_col_start =
-      (h_im < kernel_h) ? 0u : div_stride_h.div(h_im - kernel_h) + 1u;
-  const uint32_t h_col_end = std::min(div_stride_h.div(h_im) + 1u, col_height);
-
-  const uint32_t num_blocks = col_height * col_width;
-  const uint32_t col_channels = channels * kernel_h * kernel_w;
-  const T* batch_in = in_data +
-      static_cast<size_t>(batch_idx) * static_cast<size_t>(col_channels) *
-          static_cast<size_t>(num_blocks);
-
-  using opmath_t = at::opmath_type<T>;
-  opmath_t val = static_cast<opmath_t>(0);
-  for (uint32_t h_col = h_col_start; h_col < h_col_end; ++h_col) {
-    const uint32_t h_k = h_im - h_col * stride_h;
-    for (uint32_t w_col = w_col_start; w_col < w_col_end; ++w_col) {
-      const uint32_t w_k = w_im - w_col * stride_w;
-      const uint32_t ck_idx = (c_im * kernel_h + h_k) * kernel_w + w_k;
-      const uint32_t block_idx = h_col * col_width + w_col;
-      const size_t in_idx = is_permuted
-          ? (static_cast<size_t>(block_idx) * col_channels + ck_idx)
-          : (static_cast<size_t>(ck_idx) * num_blocks + block_idx);
-      val += static_cast<opmath_t>(batch_in[in_idx]);
+    for (uint32_t base = local_id; base < total_vecs;
+         base += wg_size * kLoadUnroll) {
+      std::array<Vec16B, kLoadUnroll> loaded{};
+#pragma unroll
+      for (int u = 0; u < kLoadUnroll; ++u) {
+        const uint32_t idx = base + u * wg_size;
+        if (idx < total_vecs) {
+          const auto divmod = div_ch_vecs.divmod(idx);
+          const size_t global_row =
+              static_cast<size_t>(batch_idx) * params.num_blocks + first_block +
+              divmod.div;
+          loaded[u] = src_vecs
+              [global_row * params.global_row_vecs + ch_vec_start + divmod.mod];
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kLoadUnroll; ++u) {
+        const uint32_t idx = base + u * wg_size;
+        if (idx < total_vecs) {
+          const auto divmod = div_ch_vecs.divmod(idx);
+          slm_tile[divmod.div * params.slm_row_vecs + divmod.mod] = loaded[u];
+        }
+      }
     }
   }
-  out_data[id] = static_cast<T>(val);
+}
+
+struct TilePlan {
+  bool valid = false;
+  int channels_per_tile = 0;
+  int rows_per_tile = 0;
+  int wg_size = 0;
+  int num_channel_tiles = 0;
+  int num_row_tiles = 0;
+  int slm_tile_vecs = 0;
+};
+
+inline int64_t ceil_div(int64_t a, int64_t b) {
+  return (a + b - 1) / b;
+}
+
+inline int compute_slm_tile_vecs(
+    bool is_permuted,
+    int64_t ch_tile,
+    int64_t max_in_rows,
+    int64_t col_width,
+    int64_t kernel_area,
+    int64_t num_blocks,
+    int64_t elem_bytes) {
+  int64_t vecs = 0;
+  if (is_permuted) {
+    vecs = max_in_rows * col_width *
+        (ch_tile * kernel_area * elem_bytes / kVecBytes);
+  } else {
+    vecs =
+        (ch_tile * kernel_area * num_blocks * elem_bytes + 2 * kVecBytes - 2) /
+            kVecBytes +
+        1;
+  }
+  return static_cast<int>(std::max<int64_t>(1, vecs));
+}
+
+inline int input_rows_for_slice(
+    int row_lo,
+    int row_hi,
+    int kernel_h,
+    int stride_h,
+    int pad_h,
+    int col_height) {
+  const int min_num = row_lo + pad_h - (kernel_h - 1);
+  const int lo =
+      min_num <= 0 ? 0 : static_cast<int>(ceil_div(min_num, stride_h));
+  const int hi = std::min(col_height - 1, (row_hi - 1 + pad_h) / stride_h);
+  return std::max(0, hi - lo + 1);
+}
+
+inline int compute_max_input_rows(
+    int out_height,
+    int row_tile,
+    int num_row_tiles,
+    int kernel_h,
+    int stride_h,
+    int pad_h,
+    int col_height) {
+  int max_in_rows = 0;
+  for (int i = 0; i < num_row_tiles; ++i) {
+    const int slice_rows = input_rows_for_slice(
+        i * row_tile,
+        std::min(out_height, (i + 1) * row_tile),
+        kernel_h,
+        stride_h,
+        pad_h,
+        col_height);
+    max_in_rows = std::max(max_in_rows, slice_rows);
+  }
+  return max_in_rows;
+}
+
+// Simple SLM-fit tile sizing (replaced by adaptive occupancy planner in PR 5).
+inline TilePlan make_simple_tile_plan(
+    bool is_permuted,
+    int channels,
+    int kernel_h,
+    int kernel_w,
+    int stride_h,
+    int pad_h,
+    int out_height,
+    int out_width,
+    int col_height,
+    int col_width,
+    int elem_bytes,
+    int64_t dev_slm_bytes,
+    int max_wg_cand) {
+  TilePlan plan;
+  if (dev_slm_bytes <= kVecBytes || max_wg_cand < kSubgroupSize) {
+    return plan;
+  }
+  const int kernel_area = kernel_h * kernel_w;
+  const int num_blocks = col_height * col_width;
+  const int vec_elems = kVecBytes / elem_bytes;
+  const int64_t target_slm = std::max<int64_t>(kVecBytes, dev_slm_bytes / 4);
+
+  int ch_tile = 1;
+  int row_tile = out_height;
+  if (!is_permuted) {
+    const int64_t unit_ch_bytes =
+        static_cast<int64_t>(kernel_area) * num_blocks * elem_bytes;
+    if (unit_ch_bytes <= 0) {
+      return plan;
+    }
+    ch_tile = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>(channels, target_slm / unit_ch_bytes)));
+  } else {
+    const int ch_quantum = static_cast<int>(
+        kVecBytes /
+        std::gcd<int64_t>(
+            kVecBytes, static_cast<int64_t>(kernel_area) * elem_bytes));
+    const int row_quantum = vec_elems / std::gcd(vec_elems, out_width);
+    ch_tile = std::min(channels, ch_quantum);
+    row_tile = std::min(out_height, row_quantum);
+    const int64_t unit_row_bytes =
+        static_cast<int64_t>(col_width) * ch_tile * kernel_area * elem_bytes;
+    if (unit_row_bytes <= 0) {
+      return plan;
+    }
+    // Grow row_tile up to target_slm while aligned to row_quantum.
+    while (row_tile + row_quantum <= out_height) {
+      const int next_rows = row_tile + row_quantum;
+      const int next_num = static_cast<int>(ceil_div(out_height, next_rows));
+      const int next_in = compute_max_input_rows(
+          out_height,
+          next_rows,
+          next_num,
+          kernel_h,
+          stride_h,
+          pad_h,
+          col_height);
+      if (static_cast<int64_t>(next_in) * unit_row_bytes > target_slm) {
+        break;
+      }
+      row_tile = next_rows;
+    }
+  }
+
+  const int num_row_tiles = static_cast<int>(ceil_div(out_height, row_tile));
+  const int max_in_rows = is_permuted ? compute_max_input_rows(
+                                            out_height,
+                                            row_tile,
+                                            num_row_tiles,
+                                            kernel_h,
+                                            stride_h,
+                                            pad_h,
+                                            col_height)
+                                      : 1;
+  const int slm_tile_vecs = compute_slm_tile_vecs(
+      is_permuted,
+      ch_tile,
+      max_in_rows,
+      col_width,
+      kernel_area,
+      num_blocks,
+      elem_bytes);
+  if (static_cast<int64_t>(slm_tile_vecs) *
+          static_cast<int64_t>(sizeof(Vec16B)) >
+      dev_slm_bytes) {
+    return plan;
+  }
+
+  plan.valid = true;
+  plan.channels_per_tile = ch_tile;
+  plan.rows_per_tile = row_tile;
+  plan.wg_size = max_wg_cand;
+  plan.num_channel_tiles = static_cast<int>(ceil_div(channels, ch_tile));
+  plan.num_row_tiles = num_row_tiles;
+  plan.slm_tile_vecs = slm_tile_vecs;
+  return plan;
+}
+
+} // namespace col2im_detail
+
+// Subgroup size 32 keeps 16-byte vector stores aligned across the 32
+// work-items of a subgroup for tiled 2-D fold.
+template <typename T>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<col2im_detail::kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
+  constexpr int kElemBytes = sizeof(T);
+  constexpr int kVecElems = col2im_detail::kVecBytes / kElemBytes;
+  using OutVec = memory::aligned_vector<T, kVecElems>;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+  const uint32_t group_id = static_cast<uint32_t>(item.get_group(0));
+  const uint32_t wg_size = static_cast<uint32_t>(params.wg_size);
+
+  const uint32_t ch_tile_idx = group_id % params.num_channel_tiles;
+  const uint32_t rem_group = group_id / params.num_channel_tiles;
+  const uint32_t row_tile_idx = rem_group % params.num_row_tiles;
+  const uint32_t batch_idx = rem_group / params.num_row_tiles;
+
+  const uint32_t ch_start = ch_tile_idx * params.channels_per_tile;
+  const uint32_t valid_ch = std::min<uint32_t>(
+      static_cast<uint32_t>(params.channels_per_tile),
+      static_cast<uint32_t>(params.channels) - ch_start);
+  const uint32_t row_start = row_tile_idx * params.rows_per_tile;
+  const uint32_t valid_rows = std::min<uint32_t>(
+      static_cast<uint32_t>(params.rows_per_tile),
+      static_cast<uint32_t>(params.out_height) - row_start);
+  const bool is_last_row_tile =
+      row_tile_idx + 1u == static_cast<uint32_t>(params.num_row_tiles);
+  const bool is_last_ch_tile =
+      ch_tile_idx + 1u == static_cast<uint32_t>(params.num_channel_tiles);
+  const uint32_t out_vecs_per_ch = static_cast<uint32_t>(
+      is_last_row_tile ? params.tail_out_vecs : params.full_out_vecs);
+  const col2im_detail::U32Divider div_out_vecs =
+      is_last_row_tile ? params.div_tail_out_vecs : params.div_full_out_vecs;
+  const uint32_t out_w = static_cast<uint32_t>(params.out_width);
+
+  auto* slm_raw = static_cast<col2im_detail::Vec16B*>(
+      syclexp::get_work_group_scratch_memory());
+  col2im_detail::Vec16B* RESTRICT slm_tile =
+      sycl::address_space_cast<
+          sycl::access::address_space::local_space,
+          sycl::access::decorated::no>(slm_raw)
+          .get();
+
+  // Phase 1: Stage input tile in SLM.
+  uint32_t slm_base_elem = 0;
+  uint32_t col_h_base = 0;
+  col2im_detail::load_tile_to_slm<T>(
+      params,
+      local_id,
+      batch_idx,
+      ch_start,
+      valid_ch,
+      row_start,
+      valid_rows,
+      is_last_ch_tile,
+      slm_tile,
+      slm_base_elem,
+      col_h_base);
+  sycl::group_barrier(item.get_group());
+
+  // Phase 2: Gather covering windows from SLM in ascending (col_h, col_w)
+  // order and write aligned 16-byte vectors.
+  const T* RESTRICT slm_elems = reinterpret_cast<const T*>(slm_tile);
+  const uint32_t total_out_vecs = valid_ch * out_vecs_per_ch;
+  const uint32_t row_start_vec = (row_start * out_w) / kVecElems;
+  OutVec* RESTRICT out_vecs = reinterpret_cast<OutVec*>(params.out_ptr);
+
+  for (uint32_t vec_idx = local_id; vec_idx < total_out_vecs;
+       vec_idx += wg_size) {
+    const auto ch_divmod = div_out_vecs.divmod(vec_idx);
+    const uint32_t ch_local = ch_divmod.div;
+    const uint32_t ch_vec = ch_divmod.mod;
+    const auto pixel_divmod = params.div_out_width.divmod(ch_vec * kVecElems);
+    uint32_t row_rel = pixel_divmod.div;
+    uint32_t col_idx = pixel_divmod.mod;
+    const uint32_t ch_slm_base =
+        slm_base_elem + ch_local * static_cast<uint32_t>(params.slm_ch_stride);
+
+    OutVec out_vec;
+#pragma unroll
+    for (int j = 0; j < kVecElems; ++j) {
+      const uint32_t h_im =
+          row_start + row_rel + static_cast<uint32_t>(params.pad_h);
+      const uint32_t w_im = col_idx + static_cast<uint32_t>(params.pad_w);
+      const uint32_t h_col_start =
+          (h_im < static_cast<uint32_t>(params.kernel_h))
+          ? 0u
+          : params.div_stride_h.div(
+                h_im - static_cast<uint32_t>(params.kernel_h)) +
+              1u;
+      const uint32_t h_col_end = std::min<uint32_t>(
+          params.div_stride_h.div(h_im) + 1u,
+          static_cast<uint32_t>(params.col_height));
+      const uint32_t w_col_start =
+          (w_im < static_cast<uint32_t>(params.kernel_w))
+          ? 0u
+          : params.div_stride_w.div(
+                w_im - static_cast<uint32_t>(params.kernel_w)) +
+              1u;
+      const uint32_t w_col_end = std::min<uint32_t>(
+          params.div_stride_w.div(w_im) + 1u,
+          static_cast<uint32_t>(params.col_width));
+
+      using opmath_t = at::opmath_type<T>;
+      opmath_t acc = static_cast<opmath_t>(0);
+      for (uint32_t col_h = h_col_start; col_h < h_col_end; ++col_h) {
+        const uint32_t kh = h_im - col_h * params.stride_h;
+        const uint32_t row_off = ch_slm_base + kh * params.slm_kh_stride +
+            (col_h - col_h_base) * params.slm_oh_stride;
+        for (uint32_t col_w = w_col_start; col_w < w_col_end; ++col_w) {
+          const uint32_t kw = w_im - col_w * params.stride_w;
+          const uint32_t col_off =
+              kw * params.slm_kw_stride + col_w * params.slm_ow_stride;
+          acc += static_cast<opmath_t>(slm_elems[row_off + col_off]);
+        }
+      }
+      out_vec[j] = static_cast<T>(acc);
+      ++col_idx;
+      if (col_idx == out_w) {
+        col_idx = 0;
+        ++row_rel;
+      }
+    }
+
+    const size_t out_vec_idx =
+        static_cast<size_t>(batch_idx * params.channels + ch_start + ch_local) *
+            params.out_vecs_per_ch +
+        row_start_vec + ch_vec;
+    out_vecs[out_vec_idx] = out_vec;
+  }
 }
 
 namespace {
 
 template <typename T>
-void launch_col2im_batched(
-    const T* data_col,
-    int64_t batch_size,
-    int64_t channels,
-    int64_t height,
-    int64_t width,
-    int64_t col_height,
-    int64_t col_width,
-    int64_t kernel_h,
-    int64_t kernel_w,
-    int64_t pad_h,
-    int64_t pad_w,
-    int64_t stride_h,
-    int64_t stride_w,
-    bool is_permuted,
-    T* data_im) {
-  const int64_t total_threads = batch_size * channels * height * width;
-  const int64_t local_range =
-      at::xpu::getKernelMaxWorkGroupSize<col2im_batched_kernel<T>>();
-  const int64_t global_range =
-      ((total_threads + local_range - 1) / local_range) * local_range;
-  const U32Divider div_image_size(
-      static_cast<uint32_t>(channels * height * width));
-  const U32Divider div_plane_size(static_cast<uint32_t>(height * width));
-  const U32Divider div_width(static_cast<uint32_t>(width));
-  const U32Divider div_stride_h(static_cast<uint32_t>(stride_h));
-  const U32Divider div_stride_w(static_cast<uint32_t>(stride_w));
-  sycl_kernel_submit<col2im_batched_kernel<T>>(
-      ::sycl::range<1>(global_range),
-      ::sycl::range<1>(local_range),
-      at::xpu::getCurrentXPUStream(),
-      0,
-      data_col,
-      static_cast<uint32_t>(total_threads),
-      static_cast<uint32_t>(channels),
-      static_cast<uint32_t>(col_height),
-      static_cast<uint32_t>(col_width),
-      static_cast<uint32_t>(kernel_h),
-      static_cast<uint32_t>(kernel_w),
-      static_cast<uint32_t>(pad_h),
-      static_cast<uint32_t>(pad_w),
-      static_cast<uint32_t>(stride_h),
-      static_cast<uint32_t>(stride_w),
-      div_image_size,
-      div_plane_size,
-      div_width,
-      div_stride_h,
-      div_stride_w,
-      is_permuted,
-      data_im);
+bool launch_col2im_tiled(
+    const col2im_detail::Col2ImTileParams& params,
+    int64_t num_tasks) {
+  constexpr auto kfn = col2im_tiled_kernel_impl<T>;
+  const auto stream = at::xpu::getCurrentXPUStream();
+  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
+          stream.device_index())) < params.wg_size) {
+    return false;
+  }
+  const size_t slm_bytes =
+      static_cast<size_t>(params.slm_tile_vecs) * sizeof(col2im_detail::Vec16B);
+  sycl_kernel_submit<kfn>(
+      num_tasks * params.wg_size, params.wg_size, stream, slm_bytes, params);
+  return true;
 }
 
-bool try_col2im_fast_path(
+struct ValidatedCol2ImShape {
+  int64_t batch_size = 0;
+  int64_t col_channels = 0;
+  int64_t num_blocks = 0;
+  int64_t kernel_area = 0;
+  int64_t channels = 0;
+  int64_t col_height = 0;
+  int64_t col_width = 0;
+  int elem_bytes = 0;
+  bool is_permuted = false;
+};
+
+bool validate_fast_path_inputs(
     const Tensor& input,
     const Tensor& output,
     int64_t out_height,
@@ -278,7 +667,8 @@ bool try_col2im_fast_path(
     int64_t pad_h,
     int64_t pad_w,
     int64_t stride_h,
-    int64_t stride_w) {
+    int64_t stride_w,
+    ValidatedCol2ImShape& shape) {
   TORCH_INTERNAL_ASSERT(!output.is_alias_of(input));
   if (dilation_h != 1 || dilation_w != 1 || input.dim() != 3) {
     return false;
@@ -308,94 +698,259 @@ bool try_col2im_fast_path(
     return false;
   }
 
-  bool is_permuted = false;
-  if (input.is_contiguous()) {
-    is_permuted = false;
-  } else if (input.transpose(1, 2).is_contiguous()) {
-    is_permuted = true;
-  } else {
+  shape.batch_size = input.size(0);
+  shape.col_channels = input.size(1);
+  shape.num_blocks = input.size(2);
+  shape.kernel_area = kernel_h * kernel_w;
+  if (shape.batch_size <= 0 || shape.col_channels <= 0 ||
+      shape.num_blocks <= 0 || shape.kernel_area <= 0 ||
+      shape.batch_size > kMaxInt || shape.col_channels > kMaxInt ||
+      shape.num_blocks > kMaxInt ||
+      shape.col_channels % shape.kernel_area != 0) {
     return false;
   }
-
-  const int64_t batch_size = input.size(0);
-  const int64_t col_channels = input.size(1);
-  const int64_t num_blocks = input.size(2);
-  const int64_t kernel_area = kernel_h * kernel_w;
-  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 ||
-      kernel_area <= 0 || batch_size > kMaxInt || col_channels > kMaxInt ||
-      num_blocks > kMaxInt || col_channels % kernel_area != 0) {
-    return false;
-  }
-  const int64_t channels = col_channels / kernel_area;
-  const int64_t col_height =
+  shape.channels = shape.col_channels / shape.kernel_area;
+  shape.col_height =
       (out_height + 2 * pad_h - (kernel_h - 1) - 1) / stride_h + 1;
-  const int64_t col_width =
-      (out_width + 2 * pad_w - (kernel_w - 1) - 1) / stride_w + 1;
-  if (col_height <= 0 || col_width <= 0 || col_height > kMaxInt ||
-      col_width > kMaxInt || col_height * col_width != num_blocks) {
+  shape.col_width = (out_width + 2 * pad_w - (kernel_w - 1) - 1) / stride_w + 1;
+  if (shape.col_height <= 0 || shape.col_width <= 0 ||
+      shape.col_height > kMaxInt || shape.col_width > kMaxInt ||
+      shape.col_height * shape.col_width != shape.num_blocks) {
     return false;
   }
-  if (output.numel() != batch_size * channels * out_height * out_width ||
+  if (output.numel() !=
+          shape.batch_size * shape.channels * out_height * out_width ||
       input.numel() >= (int64_t(1) << 31) ||
       output.numel() >= (int64_t(1) << 31)) {
     return false;
   }
 
-  if (dtype == at::kHalf) {
-    launch_col2im_batched<c10::Half>(
-        input.const_data_ptr<c10::Half>(),
-        batch_size,
-        channels,
-        out_height,
-        out_width,
-        col_height,
-        col_width,
-        kernel_h,
-        kernel_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        is_permuted,
-        output.data_ptr<c10::Half>());
+  shape.elem_bytes = static_cast<int>(input.element_size());
+  const int vec_elems = col2im_detail::kVecBytes / shape.elem_bytes;
+  if ((out_height * out_width) % vec_elems != 0 ||
+      reinterpret_cast<uintptr_t>(output.data_ptr()) %
+              col2im_detail::kVecBytes !=
+          0) {
+    return false;
+  }
+  if (input.is_contiguous()) {
+    if (reinterpret_cast<uintptr_t>(input.const_data_ptr()) %
+                col2im_detail::kVecBytes !=
+            0 ||
+        input.numel() % vec_elems != 0) {
+      return false;
+    }
+    shape.is_permuted = false;
     return true;
   }
-  if (dtype == at::kBFloat16) {
-    launch_col2im_batched<c10::BFloat16>(
-        input.const_data_ptr<c10::BFloat16>(),
-        batch_size,
-        channels,
-        out_height,
-        out_width,
-        col_height,
-        col_width,
-        kernel_h,
-        kernel_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        is_permuted,
-        output.data_ptr<c10::BFloat16>());
+  if (input.transpose(1, 2).is_contiguous()) {
+    if ((shape.col_channels * shape.elem_bytes) % col2im_detail::kVecBytes !=
+            0 ||
+        reinterpret_cast<uintptr_t>(input.const_data_ptr()) %
+                col2im_detail::kVecBytes !=
+            0) {
+      return false;
+    }
+    shape.is_permuted = true;
     return true;
   }
-  launch_col2im_batched<float>(
-      input.const_data_ptr<float>(),
-      batch_size,
-      channels,
+  return false;
+}
+
+col2im_detail::Col2ImTileParams build_tile_params(
+    const Tensor& input,
+    const Tensor& output,
+    const ValidatedCol2ImShape& shape,
+    const col2im_detail::TilePlan& plan,
+    int64_t out_height,
+    int64_t out_width,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t stride_h,
+    int64_t stride_w) {
+  using col2im_detail::ceil_div;
+  using col2im_detail::kVecBytes;
+  using col2im_detail::U32Divider;
+  const int vec_elems = kVecBytes / shape.elem_bytes;
+
+  col2im_detail::Col2ImTileParams params{};
+  params.in_ptr = static_cast<const char*>(input.const_data_ptr());
+  params.out_ptr = static_cast<char*>(output.data_ptr());
+  params.batch_size = static_cast<int>(shape.batch_size);
+  params.channels = static_cast<int>(shape.channels);
+  params.out_height = static_cast<int>(out_height);
+  params.out_width = static_cast<int>(out_width);
+  params.col_height = static_cast<int>(shape.col_height);
+  params.col_width = static_cast<int>(shape.col_width);
+  params.kernel_h = static_cast<int>(kernel_h);
+  params.kernel_w = static_cast<int>(kernel_w);
+  params.stride_h = static_cast<int>(stride_h);
+  params.stride_w = static_cast<int>(stride_w);
+  params.pad_h = static_cast<int>(pad_h);
+  params.pad_w = static_cast<int>(pad_w);
+  params.num_blocks = static_cast<int>(shape.num_blocks);
+  params.kernel_area = static_cast<int>(shape.kernel_area);
+  params.col_channels = static_cast<int>(shape.col_channels);
+  params.is_permuted = shape.is_permuted ? 1 : 0;
+  params.channels_per_tile = plan.channels_per_tile;
+  params.rows_per_tile = plan.rows_per_tile;
+  params.num_channel_tiles = plan.num_channel_tiles;
+  params.num_row_tiles = plan.num_row_tiles;
+  params.wg_size = plan.wg_size;
+  params.slm_tile_vecs = plan.slm_tile_vecs;
+
+  if (shape.is_permuted) {
+    params.slm_row_vecs = static_cast<int>(
+        static_cast<int64_t>(plan.channels_per_tile) * shape.kernel_area *
+        shape.elem_bytes / kVecBytes);
+    params.global_row_vecs =
+        static_cast<int>(shape.col_channels * shape.elem_bytes / kVecBytes);
+    const int slm_row_elems = params.slm_row_vecs * vec_elems;
+    params.slm_kh_stride = static_cast<int>(kernel_w);
+    params.slm_kw_stride = 1;
+    params.slm_oh_stride = static_cast<int>(shape.col_width) * slm_row_elems;
+    params.slm_ow_stride = slm_row_elems;
+    params.slm_ch_stride = static_cast<int>(shape.kernel_area);
+  } else {
+    params.slm_row_vecs = 1;
+    params.global_row_vecs = 1;
+    params.slm_kh_stride = static_cast<int>(kernel_w * shape.num_blocks);
+    params.slm_kw_stride = static_cast<int>(shape.num_blocks);
+    params.slm_oh_stride = static_cast<int>(shape.col_width);
+    params.slm_ow_stride = 1;
+    params.slm_ch_stride =
+        static_cast<int>(shape.kernel_area * shape.num_blocks);
+  }
+
+  const int tail_ch = static_cast<int>(shape.channels) -
+      (plan.num_channel_tiles - 1) * plan.channels_per_tile;
+  const int tail_rows = static_cast<int>(out_height) -
+      (plan.num_row_tiles - 1) * plan.rows_per_tile;
+  params.full_ch_vecs = static_cast<int>(ceil_div(
+      static_cast<int64_t>(plan.channels_per_tile) * shape.kernel_area *
+          shape.elem_bytes,
+      kVecBytes));
+  params.tail_ch_vecs = static_cast<int>(ceil_div(
+      static_cast<int64_t>(tail_ch) * shape.kernel_area * shape.elem_bytes,
+      kVecBytes));
+  params.full_out_vecs = static_cast<int>(
+      static_cast<int64_t>(plan.rows_per_tile) * out_width / vec_elems);
+  params.tail_out_vecs =
+      static_cast<int>(static_cast<int64_t>(tail_rows) * out_width / vec_elems);
+  params.out_vecs_per_ch = static_cast<int>(out_height * out_width / vec_elems);
+
+  params.div_out_width = U32Divider(static_cast<uint32_t>(out_width));
+  params.div_stride_h = U32Divider(static_cast<uint32_t>(stride_h));
+  params.div_stride_w = U32Divider(static_cast<uint32_t>(stride_w));
+  params.div_full_out_vecs =
+      U32Divider(static_cast<uint32_t>(params.full_out_vecs));
+  params.div_tail_out_vecs =
+      U32Divider(static_cast<uint32_t>(params.tail_out_vecs));
+  params.div_full_ch_vecs =
+      U32Divider(static_cast<uint32_t>(params.full_ch_vecs));
+  params.div_tail_ch_vecs =
+      U32Divider(static_cast<uint32_t>(params.tail_ch_vecs));
+  return params;
+}
+
+bool try_col2im_fast_path(
+    const Tensor& input,
+    const Tensor& output,
+    int64_t out_height,
+    int64_t out_width,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t dilation_h,
+    int64_t dilation_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t stride_h,
+    int64_t stride_w) {
+  ValidatedCol2ImShape shape;
+  if (!validate_fast_path_inputs(
+          input,
+          output,
+          out_height,
+          out_width,
+          kernel_h,
+          kernel_w,
+          dilation_h,
+          dilation_w,
+          pad_h,
+          pad_w,
+          stride_h,
+          stride_w,
+          shape)) {
+    return false;
+  }
+
+  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  if (std::find(
+          sg_sizes.begin(), sg_sizes.end(), col2im_detail::kSubgroupSize) ==
+      sg_sizes.end()) {
+    return false;
+  }
+
+  const int64_t dev_slm_bytes =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  const int64_t eu_per_xc = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()));
+  const int max_wg_cand =
+      (std::min<int>(
+           static_cast<int>(eu_per_xc) * col2im_detail::kSubgroupSize,
+           static_cast<int>(at::xpu::getDeviceMaxWorkGroupSize())) /
+       col2im_detail::kSubgroupSize) *
+      col2im_detail::kSubgroupSize;
+
+  const col2im_detail::TilePlan plan = col2im_detail::make_simple_tile_plan(
+      shape.is_permuted,
+      static_cast<int>(shape.channels),
+      static_cast<int>(kernel_h),
+      static_cast<int>(kernel_w),
+      static_cast<int>(stride_h),
+      static_cast<int>(pad_h),
+      static_cast<int>(out_height),
+      static_cast<int>(out_width),
+      static_cast<int>(shape.col_height),
+      static_cast<int>(shape.col_width),
+      shape.elem_bytes,
+      dev_slm_bytes,
+      max_wg_cand);
+  if (!plan.valid) {
+    return false;
+  }
+
+  const int64_t num_tasks =
+      shape.batch_size * plan.num_channel_tiles * plan.num_row_tiles;
+  if (num_tasks >= (int64_t(1) << 31)) {
+    return false;
+  }
+
+  const col2im_detail::Col2ImTileParams params = build_tile_params(
+      input,
+      output,
+      shape,
+      plan,
       out_height,
       out_width,
-      col_height,
-      col_width,
       kernel_h,
       kernel_w,
       pad_h,
       pad_w,
       stride_h,
-      stride_w,
-      is_permuted,
-      output.data_ptr<float>());
-  return true;
+      stride_w);
+
+  const auto dtype = input.scalar_type();
+  if (dtype == at::kHalf) {
+    return launch_col2im_tiled<c10::Half>(params, num_tasks);
+  }
+  if (dtype == at::kBFloat16) {
+    return launch_col2im_tiled<c10::BFloat16>(params, num_tasks);
+  }
+  return launch_col2im_tiled<float>(params, num_tasks);
 }
 
 } // namespace
