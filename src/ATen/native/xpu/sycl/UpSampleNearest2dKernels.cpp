@@ -571,14 +571,14 @@ void upsample_nearest2d_frame(
       index_op);
 }
 
-template <typename scalar_t, int scale>
+template <typename scalar_t, int scale, bool wide_load>
 struct UpsampleNearest2dChannelsLastPackedKernelFunctor {
   void operator()(sycl::nd_item<1> item) const {
     const int stride = item.get_global_range(0) * kPackedPairs;
     for (int pair_index = item.get_global_linear_id() * kPackedPairs;
          pair_index < output_pairs_;
          pair_index += stride) {
-      memory::aligned_vector<scalar_t, kPackedValues> values;
+      using Vector = memory::aligned_vector<scalar_t, kPackedValues>;
       const uint32_t pixel = channels_divider_.div(pair_index);
       const uint32_t channel = pair_index - pixel * channels_divider_.divisor;
       const uint32_t batch_height = width_divider_.div(pixel);
@@ -589,6 +589,12 @@ struct UpsampleNearest2dChannelsLastPackedKernelFunctor {
           ((batch * height1_ + height2 / scale) * width1_ + width2 / scale) *
               channels_divider_.divisor +
           channel;
+      auto* destination = reinterpret_cast<Vector*>(odata_ + pair_index * 2);
+      if constexpr (wide_load) {
+        *destination = *reinterpret_cast<const Vector*>(idata_ + input_index * 2);
+        continue;
+      }
+      Vector values;
       // An eight-element store can cross one channel boundary. If that output
       // pixel repeats the same input column (or row), rewind by one input
       // pixel (or row); otherwise consecutive input elements are already
@@ -612,8 +618,7 @@ struct UpsampleNearest2dChannelsLastPackedKernelFunctor {
         values[lane * 2] = pair[0];
         values[lane * 2 + 1] = pair[1];
       }
-      *reinterpret_cast<memory::aligned_vector<scalar_t, kPackedValues>*>(
-          odata_ + pair_index * 2) = values;
+      *destination = values;
     }
   }
 
@@ -666,19 +671,30 @@ void upsample_nearest2d_channels_last_packed_frame(
   constexpr int packed_values_per_item = 8;
   const int items = (out_numel - 1) / packed_values_per_item + 1;
   const int groups = xpuKernelLoopGroupRange(items, work_group_size);
-  auto launch = [&](auto caller) {
+  using Vector = memory::aligned_vector<scalar_t, packed_values_per_item>;
+  const bool wide_load = channels % packed_values_per_item == 0 &&
+      reinterpret_cast<uintptr_t>(idata) % alignof(Vector) == 0;
+  auto launch = [&](auto factor, auto wide) {
+    using Kernel = UpsampleNearest2dChannelsLastPackedKernelFunctor<
+        scalar_t, decltype(factor)::value, decltype(wide)::value>;
+    Kernel caller(
+        idata, odata, channels, height1, width1, height2, width2, out_numel);
     sycl_kernel_submit(
         groups * work_group_size, work_group_size, queue, caller);
   };
+  auto dispatch = [&](auto factor) {
+    if (wide_load) {
+      launch(factor, std::true_type{});
+    } else {
+      launch(factor, std::false_type{});
+    }
+  };
   if (scale == 2) {
-    launch(UpsampleNearest2dChannelsLastPackedKernelFunctor<scalar_t, 2>(
-        idata, odata, channels, height1, width1, height2, width2, out_numel));
+    dispatch(std::integral_constant<int, 2>{});
   } else if (scale == 4) {
-    launch(UpsampleNearest2dChannelsLastPackedKernelFunctor<scalar_t, 4>(
-        idata, odata, channels, height1, width1, height2, width2, out_numel));
+    dispatch(std::integral_constant<int, 4>{});
   } else {
-    launch(UpsampleNearest2dChannelsLastPackedKernelFunctor<scalar_t, 8>(
-        idata, odata, channels, height1, width1, height2, width2, out_numel));
+    dispatch(std::integral_constant<int, 8>{});
   }
 }
 
