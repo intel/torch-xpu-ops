@@ -107,6 +107,13 @@ class TestCol2Im(TestCase):
             self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
 
     def test_col2im_safety_guards_and_fallbacks(self, device):
+        # 64-bit stride parameter must fall back to 64-bit per-image kernel
+        # (no uint32 truncation/div0)
+        x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
+        self._assert_col2im_matches_cpu(
+            x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32), device=device
+        )
+
         # Dilation > 1, 2-D input, and float64 fallbacks
         dil_len = _num_blocks((9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
         x_dil = torch.randn((2, 45, dil_len), dtype=torch.float32)
