@@ -27,7 +27,7 @@ import sys
 
 from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
 
-LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE"
+LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
 
 
 def fix_lint(scope):
