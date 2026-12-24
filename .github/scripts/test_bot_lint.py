@@ -12,7 +12,6 @@ lintrunner is replaced by a sed that collapses repeated spaces; only
 """
 
 import os
-import re
 import subprocess
 import sys
 
@@ -171,15 +170,12 @@ def test_lint_branch_reports_unfixable_issues(lint_branch):
     assert git(origin, "log", "--format=%s", "feature") == "PR 7"
 
 
-@pytest.mark.parametrize("path", [".lintrunner.toml", ".lintrunner.private.toml", ".python-version", "tools/linter/adapters/ruff_linter.py"])
-def test_lint_branch_refuses_fork_changing_the_toolchain(tmp_path, lint_branch, monkeypatch, path):
-    origin, _ = lint_branch
-    repo = tmp_path / "repo"
-    git(repo, "update-ref", "refs/remotes/origin/main", commit(repo, "base"))
-    (repo / path).parent.mkdir(parents=True, exist_ok=True)
-    commit(repo, "PR 7", path, "evil  =  1\n")
-    git(repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
-    monkeypatch.setattr(bl, "head_remote", lambda pr: "origin")
-    with pytest.raises(RuntimeError, match=rf"changes the lint toolchain \({re.escape(path)}\)"):
-        bl.lint_branch(pr(7) | {"isCrossRepository": True})
-    assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
+def test_main_refuses_fork_pr(monkeypatch):
+    comments = []
+    monkeypatch.setattr(bl, "get_pr", lambda repo, n: pr(n) | {"isCrossRepository": True})
+    monkeypatch.setattr(bl, "comment", lambda repo, n, body: comments.append(body))
+    monkeypatch.setattr(bl, "lint_branch", lambda pr: pytest.fail("linted a fork PR"))
+    monkeypatch.setattr(sys, "argv", ["bot_lint.py", "--pr-number", "7", "--repo", "intel/torch-xpu-ops"])
+    with pytest.raises(SystemExit):
+        bl.main()
+    assert comments == ["Cannot fix lint on a PR from a fork. Please run `lintrunner -a` locally."]

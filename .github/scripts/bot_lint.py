@@ -27,10 +27,7 @@ import sys
 
 from bot_merge import GHSTACK_HEAD_RE, REPO_RE, comment, get_ghstack_prs, get_pr, ghstack_submit, head_remote, is_ghstack, run
 
-# Without --configs=, lintrunner also merges .lintrunner.private.toml.
-LINTRUNNER = ". lint/bin/activate && lintrunner --configs=.lintrunner.toml --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
-# What lintrunner runs comes from these paths, so a fork PR changing them would run its code with the bot's token.
-LINT_TOOLCHAIN = ".lintrunner.toml .lintrunner.private.toml tools/linter .lintbin lint uv.toml pyproject.toml .python-version"
+LINTRUNNER = ". lint/bin/activate && lintrunner --take RUFF,PYFMT,NEWLINE,CLANGFORMAT"
 
 
 def fix_lint(scope):
@@ -50,13 +47,6 @@ def lint_branch(pr):
     remote = head_remote(pr)
     ref = pr["headRefName"]
     run(f"git fetch {remote} {shlex.quote(ref)}")
-    if pr["isCrossRepository"]:
-        base = shlex.quote(f"origin/{pr['baseRefName']}")
-        if changed := run(f"git diff --name-only {base}...FETCH_HEAD -- {LINT_TOOLCHAIN}").split():
-            raise RuntimeError(
-                f"This PR is from a fork and changes the lint toolchain ({', '.join(changed)}), "
-                "so the bot will not run lint on it. Please run `lintrunner -a` locally."
-            )
     run("git checkout -B bot-lint FETCH_HEAD")
     fix_lint("--all-files")
     remaining = check_lint("--all-files")
@@ -109,13 +99,9 @@ def main():
     if pr["state"] != "OPEN":
         comment(args.repo, args.pr_number, f"PR #{args.pr_number} is closed, won't fix lint")
         sys.exit(1)
-    if pr["isCrossRepository"] and not pr["maintainerCanModify"]:
-        comment(
-            args.repo,
-            args.pr_number,
-            'Cannot fix lint: this PR is from a fork and "Allow edits from maintainers" is not enabled. '
-            "Please enable it in your PR settings and try again.",
-        )
+    # lintrunner runs the linters defined in the PR's own tree, and this job holds the bot's token.
+    if pr["isCrossRepository"]:
+        comment(args.repo, args.pr_number, "Cannot fix lint on a PR from a fork. Please run `lintrunner -a` locally.")
         sys.exit(1)
     try:
         updated, remaining = lint_stack(args.repo, pr) if is_ghstack(pr) else lint_branch(pr)
