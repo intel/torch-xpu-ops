@@ -591,7 +591,8 @@ struct UpsampleNearest2dChannelsLastPackedKernelFunctor {
           channel;
       auto* destination = reinterpret_cast<Vector*>(odata_ + pair_index * 2);
       if constexpr (wide_load) {
-        *destination = *reinterpret_cast<const Vector*>(idata_ + input_index * 2);
+        *destination =
+            *reinterpret_cast<const Vector*>(idata_ + input_index * 2);
         continue;
       }
       Vector values;
@@ -676,7 +677,9 @@ void upsample_nearest2d_channels_last_packed_frame(
       reinterpret_cast<uintptr_t>(idata) % alignof(Vector) == 0;
   auto launch = [&](auto factor, auto wide) {
     using Kernel = UpsampleNearest2dChannelsLastPackedKernelFunctor<
-        scalar_t, decltype(factor)::value, decltype(wide)::value>;
+        scalar_t,
+        decltype(factor)::value,
+        decltype(wide)::value>;
     Kernel caller(
         idata, odata, channels, height1, width1, height2, width2, out_numel);
     sycl_kernel_submit(
