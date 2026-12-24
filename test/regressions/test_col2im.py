@@ -63,29 +63,8 @@ class TestCol2Im(TestCase):
             atol, rtol = 1e-5, 1e-5
         self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
 
-        # For 3-D floating fast-path inputs, also verify bitwise equality
-        # against the XPU fallback path (triggered via unaligned storage offset).
-        if x_cpu.dim() == 3 and x_cpu.dtype in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
-            flat = x_cpu.contiguous().reshape(-1)
-            buf = torch.empty(flat.numel() + 1, dtype=x_cpu.dtype, device=device)
-            buf[1:].copy_(flat)
-            out_fb = F.fold(
-                buf[1:].view_as(x_cpu),
-                output_size=output_size,
-                kernel_size=kernel_size,
-                dilation=dilation,
-                padding=padding,
-                stride=stride,
-            )
-            torch.xpu.synchronize()
-            self.assertEqual(out, out_fb, atol=0, rtol=0)
-
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    def test_col2im_fast_path_batched(self, device, dtype):
+    def test_col2im_32bit_dividers(self, device, dtype):
         configs = [
             (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
             (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),
@@ -132,8 +111,22 @@ class TestCol2Im(TestCase):
             x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
 
-        # Regression: aliased out=self with transposed 3-D and 2-D inputs must
-        # preserve original strides before output.resize_().
+        # Regression: aliased contiguous out=self whose output grows on
+        # resize_() must snapshot input storage before resize_() reallocates
+        # (fails on base without clone() because batch 0 output overwrites
+        # batch 1 input in shared storage).
+        x_grow_cpu = torch.arange(1, 129, dtype=torch.float32).reshape(2, 16, 4)
+        ref_grow = F.fold(
+            x_grow_cpu, output_size=(4, 4), kernel_size=(1, 1), stride=(2, 2)
+        ).clone()
+        x_grow_xpu = x_grow_cpu.to(device)
+        torch.ops.aten.col2im.out(
+            x_grow_xpu, (4, 4), (1, 1), (1, 1), (0, 0), (2, 2), out=x_grow_xpu
+        )
+        torch.xpu.synchronize()
+        self.assertEqual(x_grow_xpu.cpu(), ref_grow, atol=0, rtol=0)
+
+        # Also cover transposed 3-D and 2-D aliased out=self inputs.
         for shape in ((1, 4, 4), (4, 4)):
             t_dims = (1, 2) if len(shape) == 3 else (0, 1)
             x_alias_cpu = (

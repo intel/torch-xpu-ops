@@ -367,8 +367,8 @@ void col2im_kernel(
       stride_width);
 
   bool batched_input = true;
-  // Snapshot aliased input (e.g. out=self with transposed strides) before
-  // unsqueeze()/output.resize_() can overwrite its strides or storage.
+  // Snapshot aliased input (e.g. contiguous out=self whose output grows on
+  // resize_()) before unsqueeze()/output.resize_() can overwrite its storage.
   Tensor input = output.is_alias_of(input_)
       ? input_.clone(at::MemoryFormat::Contiguous)
       : input_.contiguous();
