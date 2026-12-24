@@ -191,6 +191,17 @@ class TestCol2Im(TestCase):
             x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
 
+        # Regression: bounded_candidates must cap at top_mult (aligned to ch_quantum),
+        # never an unaligned limit (3412 channels -> 1706 unaligned vs 1704 aligned).
+        x_unaligned_lim = (
+            torch.arange(1 * 3 * 3412, dtype=torch.float32)
+            .reshape(1, 3, 3412)
+            .transpose(1, 2)
+        )
+        self._assert_col2im_matches_cpu(
+            x_unaligned_lim, (4, 3), (1, 1), (1, 1), (0, 0), (4, 1), device=device
+        )
+
         # Regression: aliased contiguous out=self whose output grows on
         # resize_() must snapshot input storage before resize_() reallocates
         # (fails on base without clone() because batch 0 output overwrites
@@ -249,6 +260,13 @@ class TestCol2Im(TestCase):
         self.assertEqual(out_ovf[0, 0, 24576, 0].item(), 4.0)
         self.assertEqual(out_ovf.sum().item(), 10.0)
         del out_ovf
+
+    def test_col2im_bounded_planner(self, device):
+        # Large C x OH permuted shape that previously triggered 4M+ planner checks
+        x_plan = torch.randn((1, 256, 8192), dtype=torch.float32).transpose(1, 2)
+        out = F.fold(x_plan.to(device), output_size=(256, 1), kernel_size=(1, 1))
+        torch.xpu.synchronize()
+        self.assertEqual(out.cpu(), x_plan.view(1, 8192, 256, 1))
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
