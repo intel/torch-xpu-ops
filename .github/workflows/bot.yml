@@ -452,15 +452,6 @@ jobs:
                 }
                 pvcFallbackAllowed = String(allowPvcFallback);
               }
-            } else if (command === 'rebase' || command === 'lint') {
-              // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
-              const { owner, repo } = context.repo;
-              const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
-              if (/^gh\/[^/]+\/\d+\/head$/.test(pr.data.head.ref)) {
-                reject(`\`${command}\` cannot push to a ghstack PR. Run it locally and resubmit the stack with \`ghstack\`.`);
-                return;
-              }
-            }
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
             const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
