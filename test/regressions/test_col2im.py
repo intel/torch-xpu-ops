@@ -108,6 +108,26 @@ class TestCol2Im(TestCase):
             (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),  # (4, 4)
             (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
             (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
+            (
+                2,
+                8,
+                "contig",
+                (16, 16),
+                (5, 5),
+                (1, 1),
+                (2, 2),
+                (1, 1),
+            ),  # dynamic fallback
+            (
+                2,
+                8,
+                "permuted",
+                (16, 16),
+                (1, 5),
+                (1, 1),
+                (0, 2),
+                (1, 1),
+            ),  # dynamic fallback
         ]
         for n, c, layout, osz, k, d, p, s in tile_configs:
             length = _num_blocks(osz, k, d, p, s)
