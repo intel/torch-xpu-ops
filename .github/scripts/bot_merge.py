@@ -19,10 +19,12 @@ branch, and GH_TOKEN.
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 DEFAULT_BRANCH = "main"
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -53,6 +55,18 @@ def comment(repo, number, body):
     run(f"gh pr comment {number} --repo {repo} --body {shlex.quote(body)}")
 
 
+def ghstack_submit():
+    bot = run("gh api user --jq .login").strip()
+    Path.home().joinpath(".ghstackrc").write_text(
+        "[ghstack]\n"
+        "github_url = github.com\n"
+        f"github_username = {bot}\n"
+        f"github_oauth = {os.environ['GH_TOKEN']}\n"
+        "remote_name = origin\n"
+    )
+    print(run("ghstack submit"))
+
+
 def get_pr(repo, pr_number):
     return json.loads(
         run(
@@ -71,6 +85,13 @@ def get_pr_details(repo, number):
 
 def is_ghstack(pr):
     return bool(GHSTACK_HEAD_RE.match(pr["headRefName"])) and not pr["isCrossRepository"]
+
+
+def head_remote(pr):
+    """The shell-quoted remote that holds the PR head branch."""
+    if not pr["isCrossRepository"]:
+        return "origin"
+    return shlex.quote(f"https://github.com/{pr['headRepositoryOwner']['login']}/{pr['headRepository']['name']}.git")
 
 
 def landing_branch(pr):
