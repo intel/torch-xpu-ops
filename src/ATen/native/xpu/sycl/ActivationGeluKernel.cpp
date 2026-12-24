@@ -14,7 +14,6 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 #include <numbers>
 
 #include <ATen/native/xpu/sycl/ActivationGeluKernel.h>

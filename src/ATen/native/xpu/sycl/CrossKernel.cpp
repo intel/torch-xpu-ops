@@ -8,8 +8,9 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/WrapDimMinimal.h>
@@ -84,7 +85,7 @@ void launch_cross_kernel(
         sycl_kernel_submit<cross_ff_kernel<scalar_t>>(
             work_group_num * work_group_size,
             work_group_size,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             ostride,
             x1_stride,

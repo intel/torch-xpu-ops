@@ -4,9 +4,6 @@
 #include <c10/util/Exception.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 
-// Requires Intel oneAPI DPC++/C++ Compiler >= 2026.0 for
-// <sycl/ext/oneapi/experimental/ipc_memory.hpp>.
-
 #include <xccl/ProcessGroupXCCL.hpp>
 
 #include <ATen/ceil_div.h>
@@ -223,6 +220,10 @@ void XPUSymmetricMemory::wait_signal(
 
 int XPUSymmetricMemory::get_rank() {
   return rank_;
+}
+
+std::string XPUSymmetricMemory::get_group_name() {
+  return pai_->group_name_;
 }
 
 int XPUSymmetricMemory::get_world_size() {

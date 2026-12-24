@@ -19,6 +19,8 @@
 #include <xccl/NanCheck_XPU.hpp>
 #include <xccl/ProcessGroupXCCL.hpp>
 
+#include <deque>
+
 namespace c10d {
 
 using FlightRecorderXCCL = FlightRecorder<at::xpu::XPUEvent>;
@@ -33,27 +35,6 @@ bool checkSameSize(const std::vector<at::Tensor>& input_tensors) {
   }
   return true;
 }
-
-struct OnecclGroupGuard {
-  OnecclGroupGuard() {
-    xccl::oneccl_group_start();
-  }
-
-  ~OnecclGroupGuard() noexcept {
-    // Ensure the group is always closed, even if a prior call threw.
-    // Suppress any exception here so that none can escape this noexcept
-    // destructor and trigger std::terminate during stack unwinding.
-    try {
-      xccl::oneccl_group_end();
-    } catch (...) {
-    }
-  }
-
-  OnecclGroupGuard(const OnecclGroupGuard&) = delete;
-  OnecclGroupGuard& operator=(const OnecclGroupGuard&) = delete;
-  OnecclGroupGuard(OnecclGroupGuard&&) = delete;
-  OnecclGroupGuard& operator=(OnecclGroupGuard&&) = delete;
-};
 
 void checkSingleTensor(
     const at::Tensor& tensor,
@@ -84,16 +65,30 @@ void checkSingleTensor(
 
 ReduceOp applyPreMulSumIfNeeded(
     const at::Tensor& input,
-    const ReduceOp& reduceOp) {
+    const ReduceOp& reduceOp,
+    at::xpu::XPUStream& stream) {
   // Although premul_sum is supported in oneCCL, it is only for scale-up,
   // not scale-out, and there is no foolproof way to detect scale-out scenario,
   // so we always apply premul sum here to be safe.
   bool applyScaleoutPreMulSum = reduceOp == ReduceOp::PREMUL_SUM;
   auto newOp = applyScaleoutPreMulSum ? ReduceOp(ReduceOp::SUM) : reduceOp;
   if (applyScaleoutPreMulSum) {
+    // Run the multiply on the collective (XCCL) stream so it is ordered
+    // against any preceding pre-collective copy and the collective call
+    // itself. Without this guard, the multiply runs on the caller's current
+    // stream, which is not synchronized with the XCCL stream and races with
+    // the surrounding copy/collective, silently dropping the factor.
+    c10::StreamGuard guard(stream);
     const auto* preMulSupplement =
         reinterpret_cast<NCCLPreMulSumSupplement*>(reduceOp.supplement_.get());
     if (preMulSupplement->tensor_factor.defined()) {
+      // The factor tensor may have been allocated/used on another stream;
+      // record the XCCL stream with the caching allocator so its memory
+      // isn't reused by the allocator while this multiply is still running.
+      if (preMulSupplement->tensor_factor.is_xpu()) {
+        c10::xpu::XPUCachingAllocator::recordStream(
+            preMulSupplement->tensor_factor.storage().data_ptr(), stream);
+      }
       input.mul_(preMulSupplement->tensor_factor);
     } else {
       input.mul_(preMulSupplement->double_factor);
@@ -137,6 +132,48 @@ void syncStream(
     at::xpu::XPUStream& xcclStream) {
   xcclEvent.record(at::xpu::getCurrentXPUStream(device.index()));
   xcclEvent.block(xcclStream);
+}
+
+// Note [XCCL async collective recordStream]
+// ProcessGroupXCCL has no watchdog thread and PendingWorks holds only
+// XPUEvent objects, not the WorkXCCL or its stashed_for_allocator_safety_
+// TensorShelf (see Note [XCCL flight recorder retirement]). If a caller runs an
+// async collective on the internal XCCL stream and drops the returned Work
+// handle without calling wait(), the WorkXCCL and its stashed tensors are
+// destroyed immediately while the collective is still executing on the XCCL
+// stream. Without XPUCachingAllocator::recordStream(), the caching allocator
+// is unaware of the XCCL stream's use and may reuse those storage blocks for
+// subsequent allocations on the caller's stream, causing data corruption.
+//
+// Performance & efficiency: Calling recordStream() on every async
+// collective tensor adds allocator event-tracking overhead and can delay block
+// reuse (increasing peak memory pressure) compared to TensorShelf-only
+// lifetime tracking when callers properly call wait(). We intentionally keep
+// this simple fix for now and will only consider a more sophisticated solution
+// here if we encounter performance or memory issues before migrating to xccl2.
+//
+// Long-term solution (enqueueWork) & when to remove: The better long-term
+// design is an enqueueWork-based pending queue + watchdog (mirroring
+// ProcessGroupNCCL::workEnqueue()) that keeps in-flight tensor references alive
+// until the end XPUEvent completes and releases them on the user thread.
+// PyTorch's xccl2 backend already implements this via
+// WorkXCCLQueue::enqueueWork() and its watchdog thread, so no further rework is
+// needed here and this workaround can be removed once we migrate to xccl2.
+void recordStreamOnTensor(
+    const at::Tensor& tensor,
+    const at::xpu::XPUStream& stream) {
+  if (tensor.defined() && tensor.has_storage()) {
+    c10::xpu::XPUCachingAllocator::recordStream(
+        tensor.storage().data_ptr(), stream);
+  }
+}
+
+void recordStreamOnTensors(
+    const std::vector<at::Tensor>& tensors,
+    const at::xpu::XPUStream& stream) {
+  for (const auto& tensor : tensors) {
+    recordStreamOnTensor(tensor, stream);
+  }
 }
 
 inline void errorIfCapturingNonCapturableXCCL(c10::xpu::CaptureStatus status) {
@@ -244,6 +281,186 @@ static void cacheAllocatorRegisterHook(
   }
 }
 
+// Note [XCCL flight recorder retirement]
+// XCCL has no watchdog, so a traced work's completion is discovered by a sweep
+// (on the next traced enqueue, a dump, or waitForPendingWorks) that queries
+// its end event and then retires its flight recorder entry with
+// retire_completed(). FR itself is given no events to query: XPUEvent::record()
+// replaces the event that a concurrent dump would be reading, and querying an
+// event recorded ahead of a oneCCL collective that waits for its peer blocks
+// until the collective completes. In-flight works therefore show as scheduled,
+// never as started. The events are held here, not the Work, so the outputs and
+// stashed tensors are released as soon as the caller drops the Work; allocator
+// safety for in-flight async collectives therefore relies on
+// XPUCachingAllocator::recordStream() (see Note [XCCL async collective
+// recordStream]). A timed work's duration is read once its end event has
+// completed: the start event is on the same in-order stream, so it has
+// completed too.
+struct PendingWorks {
+  struct FrEntry {
+    uint64_t order;
+    size_t traceId;
+    size_t resetEpoch;
+    int64_t seq;
+    std::string opName;
+    size_t numelIn;
+    size_t numelOut;
+    std::shared_ptr<at::xpu::XPUEvent> end;
+    // Null unless timing was enabled for the work.
+    std::shared_ptr<at::xpu::XPUEvent> timingStart;
+  };
+
+  void sweep() {
+    std::lock_guard<std::mutex> lock(mutex);
+    sweepLocked(/*inDump*/ false);
+  }
+
+  // Streams are in order, so retiring the completed prefix of every stream
+  // retires all completed entries, and a stuck stream holds back only its own.
+  void sweepLocked(bool inDump);
+
+  std::mutex mutex;
+  // End event of the last work on each stream, traced or not.
+  std::unordered_map<c10::Stream, std::shared_ptr<at::xpu::XPUEvent>> lastEnd;
+  std::unordered_map<c10::Stream, std::deque<FrEntry>> frEntries;
+  uint64_t nextOrder = 0;
+  // Status only moves forward in enqueue order, which also orders works whose
+  // seq comes from different counters (collective vs p2p).
+  uint64_t lastStartedOrder = 0;
+  uint64_t lastCompletedOrder = 0;
+  // Status is written to latest under mutex and copied to published, which
+  // FR reads unlocked during a dump; see DumpState.
+  ProcessGroupStatus latest;
+  std::shared_ptr<ProcessGroupStatus> published;
+  // Set once the PG is gone and its last status still awaits publishing.
+  bool destroyed = false;
+};
+
+namespace {
+
+// published is copied only while no dump is reading it. The mutex is never
+// held across FR's dump itself, which takes the GIL to symbolize tracebacks.
+struct DumpState {
+  std::mutex mutex;
+  std::atomic<int> readers{0};
+};
+
+DumpState& dumpState() {
+  static auto* state = new DumpState();
+  return *state;
+}
+
+// dump_xccl_trace*() are free functions, so they reach the pending works of
+// every PG through this registry. Leaked, so that exit-time destruction never
+// frees XPU events after the SYCL runtime is gone.
+struct PendingWorksRegistry {
+  std::mutex mutex;
+  std::unordered_map<size_t, std::shared_ptr<PendingWorks>> byPgId;
+};
+
+PendingWorksRegistry& pendingWorksRegistry() {
+  static auto* registry = new PendingWorksRegistry();
+  return *registry;
+}
+
+// Counts the caller as a reader of published status until destroyed; the
+// first of overlapping readers sweeps and publishes every PG.
+class DumpReader {
+ public:
+  DumpReader() {
+    auto& state = dumpState();
+    std::lock_guard<std::mutex> stateLock(state.mutex);
+    // Counted before sweeping, so that sweeps outside a dump back off until
+    // the last reader is done; see PendingWorks::sweepLocked().
+    if (state.readers++ == 0) {
+      // As at enqueue, no events are queried while the current stream captures.
+      const bool capturing = c10::xpu::currentStreamCaptureStatusMayInitCtx() !=
+          c10::xpu::CaptureStatus::Executing;
+      auto& registry = pendingWorksRegistry();
+      std::vector<std::pair<size_t, std::shared_ptr<PendingWorks>>> all;
+      {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        all.assign(registry.byPgId.begin(), registry.byPgId.end());
+      }
+      std::vector<size_t> published;
+      for (const auto& [pgId, pending] : all) {
+        std::lock_guard<std::mutex> lock(pending->mutex);
+        if (!capturing) {
+          pending->sweepLocked(/*inDump*/ true);
+        }
+        *pending->published = pending->latest;
+        if (pending->destroyed) {
+          published.push_back(pgId);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        for (const auto pgId : published) {
+          registry.byPgId.erase(pgId);
+        }
+      }
+    }
+  }
+
+  ~DumpReader() {
+    auto& state = dumpState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    --state.readers;
+  }
+
+  DumpReader(const DumpReader&) = delete;
+  DumpReader& operator=(const DumpReader&) = delete;
+};
+
+} // namespace
+
+void PendingWorks::sweepLocked(bool inDump) {
+  // Retiring while a dump reads would show entries that the status it already
+  // published doesn't reflect; the next sweep retires them instead.
+  if (!inDump && dumpState().readers.load() > 0) {
+    return;
+  }
+  for (auto& [stream, entries] : frEntries) {
+    while (!entries.empty()) {
+      const auto& entry = entries.front();
+      try {
+        if (!entry.end->query()) {
+          break;
+        }
+        std::optional<float> duration;
+        if (entry.timingStart) {
+          duration =
+              static_cast<float>(entry.timingStart->elapsed_time(*entry.end));
+        }
+        FlightRecorderXCCL::get()->retire_completed(
+            entry.traceId, entry.resetEpoch, duration);
+      } catch (const std::exception& e) {
+        // Sweeps run inside unrelated collectives, so a failing entry is
+        // dropped instead of propagating; FR keeps showing it as scheduled.
+        LOG(ERROR) << "Dropping flight recorder entry " << entry.traceId << ": "
+                   << e.what();
+        entries.pop_front();
+        continue;
+      }
+      if (entry.timingStart && lastStartedOrder < entry.order) {
+        lastStartedOrder = entry.order;
+        latest.lastStartedSeq = entry.seq;
+        latest.lastStartedWorkName = entry.opName;
+        latest.lastStartedNumelIn = entry.numelIn;
+        latest.lastStartedNumelOut = entry.numelOut;
+      }
+      if (lastCompletedOrder < entry.order) {
+        lastCompletedOrder = entry.order;
+        latest.lastCompletedSeq = entry.seq;
+        latest.lastCompletedWorkName = entry.opName;
+        latest.lastCompletedNumelIn = entry.numelIn;
+        latest.lastCompletedNumelOut = entry.numelOut;
+      }
+      entries.pop_front();
+    }
+  }
+}
+
 static void cacheAllocatorDeregisterHook(
     const c10::CachingDeviceAllocator::TraceEntry& te) {
   if (te.action_ !=
@@ -279,6 +496,7 @@ std::string dump_xccl_trace(
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive) {
+  DumpReader reader;
   auto xcclDumpMap = std::unordered_map<
       std::string,
       std::unordered_map<std::string, std::string>>();
@@ -287,6 +505,7 @@ std::string dump_xccl_trace(
 }
 
 std::string dump_xccl_trace_json(bool includeCollectives, bool onlyActive) {
+  DumpReader reader;
   auto xcclDumpMap = std::unordered_map<
       std::string,
       std::unordered_map<std::string, std::string>>();
@@ -492,6 +711,13 @@ ProcessGroupXCCL::ProcessGroupXCCL(
   xpuEventCacheEnabled_.store(getCvarBool(TORCH_XCCL_XPU_EVENT_CACHE, true));
   traceBufferSize_ = getCvarInt({"TORCH_FR_BUFFER_SIZE"}, 0);
   FlightRecorderXCCL::get()->enabled_ = traceBufferSize_ > 0;
+  pendingWorks_ = std::make_shared<PendingWorks>();
+  pendingWorks_->published = pgStatus_;
+  {
+    auto& registry = pendingWorksRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.byPgId.emplace(local_id_, pendingWorks_);
+  }
   enableTiming_.store(getCvarBool(TORCH_XCCL_ENABLE_TIMING, false));
 
   // In PGNCCL, the pg ranks are recorded on comm setup in each op, but we just
@@ -534,16 +760,37 @@ ProcessGroupXCCL::~ProcessGroupXCCL() {
   heartbeatMonitor_->stop();
   // Wait for all threads to finish before returning
   heartbeatMonitor_->join();
-
-  std::lock_guard<std::mutex> lock(xcclCommMemPoolMapMutex);
-  for (const auto& [key, comm] : devXCCLCommMap_) {
-    (void)key;
-    // The windows themselves are owned by the communicator, which this PG does
-    // not destroy; only drop the bookkeeping so the hooks stop looking at it.
-    xcclRegisteredSegments.erase(*comm);
-    xcclCommMemPoolMap.erase(*comm);
-    xcclCommDeviceMap.erase(*comm);
+  {
+    std::lock_guard<std::mutex> lock(xcclCommMemPoolMapMutex);
+    for (const auto& [key, comm] : devXCCLCommMap_) {
+      (void)key;
+      // The windows themselves are owned by the communicator, which this PG
+      // does not destroy; only drop the bookkeeping so the hooks stop looking
+      // at it.
+      xcclRegisteredSegments.erase(*comm);
+      xcclCommMemPoolMap.erase(*comm);
+      xcclCommDeviceMap.erase(*comm);
+    }
   }
+  // No events are queried here, as this can run after the SYCL runtime is
+  // gone at exit. FR borrows none of them, so pending works are dropped and
+  // stay scheduled. The final status is published now, or by the next dump if
+  // one is reading.
+  auto& state = dumpState();
+  std::lock_guard<std::mutex> stateLock(state.mutex);
+  {
+    std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+    pendingWorks_->frEntries.clear();
+    pendingWorks_->lastEnd.clear();
+    if (state.readers > 0) {
+      pendingWorks_->destroyed = true;
+      return;
+    }
+    *pendingWorks_->published = pendingWorks_->latest;
+  }
+  auto& registry = pendingWorksRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.byPgId.erase(local_id_);
 }
 
 bool ProcessGroupXCCL::dumpDebuggingInfo(bool includeStackTrace /*=true*/) {
@@ -582,32 +829,55 @@ bool ProcessGroupXCCL::isInitialized() {
 
 void ProcessGroupXCCL::setEnqueuedPgStatus(
     c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL> work) {
-  pgStatus_->lastEnqueuedSeq = static_cast<int64_t>(work->getSequencenumber());
-  pgStatus_->lastEnqueuedWorkName = opTypeToString(work->opType_);
-  pgStatus_->lastEnqueuedNumelIn = work->numelIn_;
-  pgStatus_->lastEnqueuedNumelOut = work->numelOut_;
+  std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+  auto& status = pendingWorks_->latest;
+  status.lastEnqueuedSeq = static_cast<int64_t>(work->getSequencenumber());
+  status.lastEnqueuedWorkName = opTypeToString(work->opType_);
+  status.lastEnqueuedNumelIn = work->numelIn_;
+  status.lastEnqueuedNumelOut = work->numelOut_;
 }
 
-void ProcessGroupXCCL::attachRetireAndStatusCallback(
-    c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work,
-    std::shared_ptr<ProcessGroupStatus> pgStatus) {
-  auto id = work->trace_id_;
-  auto reset_epoch = work->trace_reset_epoch_;
-  int64_t seq = static_cast<int64_t>(work->getSequencenumber());
-  std::string workName = opTypeToString(work->opType_);
-  size_t numelIn = work->numelIn_;
-  size_t numelOut = work->numelOut_;
-  work->future_->addCallback(
-      [id, reset_epoch, pgStatus, seq, workName, numelIn, numelOut](
-          at::ivalue::Future&) {
-        FlightRecorderXCCL::get()->retire_id(
-            id, reset_epoch, /*compute_duration*/ true);
-        pgStatus->lastCompletedSeq = seq;
-        pgStatus->lastCompletedWorkName = workName;
-        pgStatus->lastCompletedNumelIn = numelIn;
-        pgStatus->lastCompletedNumelOut = numelOut;
-      },
-      /*use_future*/ false);
+void ProcessGroupXCCL::enqueuePendingWork(
+    const c10::intrusive_ptr<WorkXCCL>& work,
+    const at::xpu::XPUStream& stream) {
+  std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+  pendingWorks_->lastEnd[stream.unwrap()] = work->xcclEndEvent_;
+  // Untraced works (FR is off) have no flight recorder entry to retire.
+  if (!work->trace_id_ || !work->trace_reset_epoch_) {
+    return;
+  }
+  pendingWorks_->frEntries[stream.unwrap()].push_back(
+      {++pendingWorks_->nextOrder,
+       *work->trace_id_,
+       *work->trace_reset_epoch_,
+       static_cast<int64_t>(work->getSequencenumber()),
+       opTypeToString(work->opType_),
+       work->numelIn_,
+       work->numelOut_,
+       work->xcclEndEvent_,
+       work->xcclStartEvent_});
+  pendingWorks_->sweepLocked(/*inDump*/ false);
+}
+
+void ProcessGroupXCCL::waitForPendingWorks() {
+  TORCH_CHECK(
+      coalescing_state_ == 0,
+      "waitForPendingWorks() cannot be called inside a coalescing block");
+  TORCH_CHECK(
+      c10::xpu::currentStreamCaptureStatusMayInitCtx() ==
+          c10::xpu::CaptureStatus::Executing,
+      "waitForPendingWorks() cannot be called while capturing an XPU graph");
+  std::vector<std::shared_ptr<at::xpu::XPUEvent>> lastEnds;
+  {
+    std::lock_guard<std::mutex> lock(pendingWorks_->mutex);
+    for (const auto& [stream, end] : pendingWorks_->lastEnd) {
+      lastEnds.push_back(end);
+    }
+  }
+  for (const auto& end : lastEnds) {
+    end->synchronize();
+  }
+  pendingWorks_->sweep();
 }
 
 void ProcessGroupXCCL::attachRecordFunctionEndCallback(
@@ -735,8 +1005,9 @@ c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL> ProcessGroupXCCL::initWork(
         profilingTitle ? profilingTitle : "",
         inputs,
         outputs,
-        r->xcclStartEvent_.get(),
-        r->xcclEndEvent_.get(),
+        // See Note [XCCL flight recorder retirement].
+        nullptr,
+        nullptr,
         options_->timeout,
         pgStatus_,
         isP2P);
@@ -877,6 +1148,77 @@ std::shared_ptr<onecclComm_t> ProcessGroupXCCL::initXCCLComm(
   return XCCLComm;
 }
 
+void ProcessGroupXCCL::eagerConnectSingleDevice(at::Device device) {
+  const auto key = std::to_string(device.index());
+  // This is reachable from init_process_group/new_group, split() and the
+  // public eager_connect_single_device binding, and a collective may already
+  // have created the comm. initXCCLComm would run another collective init and
+  // emplace() would keep the old entry, leaking the new comm.
+  if (getXCCLComm(key) != nullptr) {
+    return;
+  }
+  LOG(INFO) << logPrefix() << "Eagerly connecting xccl backend with device "
+            << device;
+  initXCCLComm(key, device, OpType::ALLREDUCE);
+}
+
+// Nothing to do: split() below builds the child communicator from a
+// members-only Store rendezvous, not from `onecclCommSplit`, so there is no
+// collective on the parent for a non-member rank to join. The method exists
+// because c10d calls it on non-members of a new_group() whenever the parent
+// backend reports supportsSplitting().
+void ProcessGroupXCCL::performNocolorSplit(at::Device device) {}
+
+c10::intrusive_ptr<Backend> ProcessGroupXCCL::split(
+    const c10::intrusive_ptr<Store>& store,
+    const std::vector<int>& ranks,
+    const c10::intrusive_ptr<Backend::Options>& opts) {
+  auto it = std::find(ranks.begin(), ranks.end(), rank_);
+  if (it == ranks.end()) {
+    return nullptr;
+  }
+  auto groupRank = static_cast<int>(std::distance(ranks.begin(), it));
+
+  auto xcclOpts = c10::dynamic_intrusive_pointer_cast<Options>(opts);
+  TORCH_CHECK(xcclOpts != nullptr, "opts not a ProcessGroupXCCL::Options.");
+
+  // groupRanks() is empty for a default group that is not the first XCCL
+  // process group built in this process; its group ranks are the global ones.
+  const auto& parentRanks = groupRanks();
+  std::vector<uint64_t> globalRanksInGroup;
+  globalRanksInGroup.reserve(ranks.size());
+  for (auto rank : ranks) {
+    globalRanksInGroup.emplace_back(
+        parentRanks.empty() ? static_cast<uint64_t>(rank) : parentRanks[rank]);
+  }
+  xcclOpts->global_ranks_in_group = std::move(globalRanksInGroup);
+
+  // `ranks` is ordered: position in it is the rank in the child group, which
+  // `onecclCommSplit` cannot express -- it ignores its `key` argument and
+  // orders the child by parent rank, so any other order would leave c10d and
+  // oneCCL disagreeing about who is who. The child is therefore built like
+  // new_group() does, by rendezvous on the Store the caller prefixed for it.
+  auto pg = c10::make_intrusive<ProcessGroupXCCL>(
+      store, groupRank, static_cast<int>(ranks.size()), xcclOpts);
+  pg->setGroupDesc(xcclOpts->group_desc);
+  // A child of an initialized parent connects eagerly on the parent's device,
+  // as in ProcessGroupNCCL/nccl2. ProcessGroup::splitGroup() requires the
+  // parent to be initialized, so a lazy child could not be split before its
+  // first op. All members are inside this split() call, so the members-only
+  // rendezvous cannot deadlock.
+  if (isInitialized()) {
+    auto device = at::Device(at::DeviceType::XPU, guessDeviceId());
+    pg->setBoundDeviceId(device);
+    pg->eagerConnectSingleDevice(device);
+  }
+  ++xcclCommSplitCounter_;
+  return c10::static_intrusive_pointer_cast<Backend>(pg);
+}
+
+uint64_t ProcessGroupXCCL::getCommSplitCounter() const {
+  return xcclCommSplitCounter_;
+}
+
 void ProcessGroupXCCL::groupStart() {
   xccl::oneccl_group_start();
   ++xcclActiveGroupCounter_;
@@ -937,7 +1279,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::endCoalescing(OpType optype) {
       opProfilerTitle.c_str(),
       {},
       {},
-      coalescing_state_);
+      coalescing_state_ &&
+          capture_status == c10::xpu::CaptureStatus::Executing);
 
   work->blockingWait_ = blockingWait_;
 
@@ -964,8 +1307,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::endCoalescing(OpType optype) {
 
   // Skip PG status update during graph capture
   if (capture_status == c10::xpu::CaptureStatus::Executing) {
-    attachRetireAndStatusCallback(work, pgStatus_);
     setEnqueuedPgStatus(work);
+    enqueuePendingWork(work, stream);
   }
 
   coalescing_state_ = 0;
@@ -1070,6 +1413,9 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
   work->outputs_ = std::make_shared<std::vector<at::Tensor>>(outputs);
 
   if (asyncOp) {
+    // See Note [XCCL async collective recordStream].
+    recordStreamOnTensors(inputs, stream);
+    recordStreamOnTensors(outputs, stream);
     if (coalescing_state_) {
       coalescedTensors_.stash(inputs);
       coalescedTensors_.stash(outputs);
@@ -1130,7 +1476,10 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::collective(
   */
   if (capture_status == c10::xpu::CaptureStatus::Executing) {
     setEnqueuedPgStatus(work);
-    attachRetireAndStatusCallback(work, pgStatus_);
+    // Coalesced children record no end event; endCoalescing() enqueues.
+    if (!coalescing_state_) {
+      enqueuePendingWork(work, stream);
+    }
   }
 
   return asyncOp ? work : nullptr;
@@ -1220,23 +1569,27 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
     work->outputs_ = std::make_shared<std::vector<at::Tensor>>();
     work->outputs_->push_back(tensor);
 
-    auto traceId = FlightRecorderXCCL::get()->recordWithResetEnabled(
-        local_id_,
-        std::make_tuple(pg_uid_, pg_desc_), // PG name tuple
-        seqCollective_,
-        seqP2P_,
-        op_id_,
-        profilingTitle,
-        {tensor},
-        {tensor},
-        work->xcclStartEvent_.get(),
-        work->xcclEndEvent_.get(),
-        options_->timeout,
-        pgStatus_,
-        true);
+    // The retire path skips captured works, so FR must not see their events.
+    if (capture_status == c10::xpu::CaptureStatus::Executing) {
+      auto traceId = FlightRecorderXCCL::get()->recordWithResetEnabled(
+          local_id_,
+          std::make_tuple(pg_uid_, pg_desc_), // PG name tuple
+          seqCollective_,
+          seqP2P_,
+          op_id_,
+          profilingTitle,
+          {tensor},
+          {tensor},
+          // See Note [XCCL flight recorder retirement].
+          nullptr,
+          nullptr,
+          options_->timeout,
+          pgStatus_,
+          true);
 
-    work->trace_id_ = traceId.id;
-    work->trace_reset_epoch_ = traceId.reset_epoch;
+      work->trace_id_ = traceId.id;
+      work->trace_reset_epoch_ = traceId.reset_epoch;
+    }
   }
 
   if (enableNanCheck_ && opType == OpType::SEND) {
@@ -1255,8 +1608,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
       tensor.storage().data_ptr(), stream);
 
   if (!batchP2P) {
-    OnecclGroupGuard group_guard;
-    fn(tensor, *comm, stream, p2pTargetRank);
+    xccl::oneccl_group([&] { fn(tensor, *comm, stream, p2pTargetRank); });
   } else {
     fn(tensor, *comm, stream, p2pTargetRank);
   }
@@ -1281,7 +1633,7 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::pointToPoint(
     // Skip PG status update during graph capture
     if (capture_status == c10::xpu::CaptureStatus::Executing) {
       setEnqueuedPgStatus(work);
-      attachRetireAndStatusCallback(work, pgStatus_);
+      enqueuePendingWork(work, stream);
     }
   }
 
@@ -1526,12 +1878,6 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::scatter(
           at::Tensor& /* unused */,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        if (getRank() == root) {
-          for (const auto& input : inputs) {
-            c10::xpu::XPUCachingAllocator::recordStream(
-                input.storage().data_ptr(), stream);
-          }
-        }
         xccl::onecclScatter(inputs, outputTensor, comm, root, stream);
       },
       OpType::SCATTER,
@@ -1551,7 +1897,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allreduce_impl(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclAllReduce(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -1628,7 +1975,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allreduce_coalesced(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclAllReduce(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -1839,6 +2187,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::allgather(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            // See Note [XCCL async collective recordStream].
+            recordStreamOnTensors(outputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(outputTensors_);
           }
           // Copy the flattened output tensors to the outputs.
@@ -1994,7 +2344,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter(
             at::Tensor& output,
             onecclComm_t& comm,
             at::xpu::XPUStream& stream) {
-          auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+          auto actualReduceOp =
+              applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
           xccl::onecclReduceScatter(
               input, output, comm, actualReduceOp, stream);
           return;
@@ -2002,6 +2353,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter(
         [&](at::xpu::XPUStream& Stream,
             c10::intrusive_ptr<ProcessGroupXCCL::WorkXCCL>& work) {
           if (opts.asyncOp) {
+            // See Note [XCCL async collective recordStream].
+            recordStreamOnTensors(inputTensors_, Stream);
             work->stashed_for_allocator_safety_->stash(inputTensors_);
           }
           // Copy the input tensors to the flattened inputs.
@@ -2071,7 +2424,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter_single(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclReduceScatter(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -2112,7 +2466,8 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce_scatter_single_coalesced(
           at::Tensor& output,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        auto actualReduceOp = applyPreMulSumIfNeeded(input, opts.reduceOp);
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(input, opts.reduceOp, stream);
         xccl::onecclReduceScatter(input, output, comm, actualReduceOp, stream);
         return;
       },
@@ -2247,8 +2602,6 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::all_to_all_single(
             inputSplitSizes, input, &send_lengths, &send_offsets);
         c10d::computeLengthsAndOffsets(
             outputSplitSizes, output, &recv_lengths, &recv_offsets);
-        c10::xpu::XPUCachingAllocator::recordStream(
-            output.storage().data_ptr(), stream);
         xccl::onecclAllToAll(
             input.data_ptr(),
             send_lengths.data(),
@@ -2316,20 +2669,24 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::alltoall(
           at::Tensor& /* unused */,
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
-        xccl::oneccl_group_start();
-        for (const int r :
-             c10::irange(static_cast<int>(outputTensors.size()))) {
-          at::Tensor& input = inputTensors[r];
-          at::Tensor& output = outputTensors[r];
-          if (input.numel() != 0) {
-            xccl::onecclSend(input, comm, r, stream);
+        xccl::oneccl_group([&] {
+          for (const int r :
+               c10::irange(static_cast<int>(outputTensors.size()))) {
+            at::Tensor& input = inputTensors[r];
+            at::Tensor& output = outputTensors[r];
+            if (opts.asyncOp) {
+              // See Note [XCCL async collective recordStream].
+              recordStreamOnTensor(input, stream);
+              recordStreamOnTensor(output, stream);
+            }
+            if (input.numel() != 0) {
+              xccl::onecclSend(input, comm, r, stream);
+            }
+            if (output.numel() != 0) {
+              xccl::onecclRecv(output, comm, r, stream);
+            }
           }
-          if (output.numel() != 0) {
-            xccl::onecclRecv(output, comm, r, stream);
-          }
-        }
-        xccl::oneccl_group_end();
-        return;
+        });
       },
       OpType::ALLTOALL,
       opts.asyncOp,

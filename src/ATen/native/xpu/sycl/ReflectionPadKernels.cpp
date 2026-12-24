@@ -19,9 +19,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/Padding.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/ReflectionPadKernels.h>
 
@@ -116,14 +114,13 @@ void reflection_pad1d_template(
     int64_t nbatch,
     int64_t nplane,
     int64_t output_w) {
-  auto queue = getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t work_group_num = at::ceil_div(output_w, work_group_size);
   sycl_kernel_submit<reflection_pad1d_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -161,14 +158,13 @@ void reflection_pad1d_backward_template(
     int64_t nbatch,
     int64_t nplane,
     int64_t output_w) {
-  auto queue = getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t work_group_num = at::ceil_div(output_w, work_group_size);
   sycl_kernel_submit<reflection_pad1d_backward_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       grad_input,
       grad_output,
@@ -219,7 +215,6 @@ void reflection_pad2d_template(
   int64_t output_dim_x = input_dim_x + pad_l + pad_r;
   int64_t output_dim_y = input_dim_y + pad_t + pad_b;
 
-  auto queue = getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t work_group_num =
@@ -227,7 +222,7 @@ void reflection_pad2d_template(
   sycl_kernel_submit<reflection_pad2d_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -280,7 +275,6 @@ void reflection_pad2d_backward_template(
     int64_t pad_r,
     int64_t nbatch,
     int64_t nplane) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_dim_x = input_dim_x + pad_l + pad_r;
   int64_t output_dim_y = input_dim_y + pad_t + pad_b;
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
@@ -290,7 +284,7 @@ void reflection_pad2d_backward_template(
   sycl_kernel_submit<reflection_pad2d_backward_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       grad_input,
       grad_output,
@@ -412,7 +406,6 @@ void reflection_pad2d_backward_det_template(
     int64_t pad_r,
     int64_t nbatch,
     int64_t nplane) {
-  auto queue = getCurrentSYCLQueue();
   const int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
 
@@ -422,7 +415,7 @@ void reflection_pad2d_backward_det_template(
   sycl_kernel_submit<reflection_pad2d_backward_det_kernel<scalar_t>>(
       work_group_size * work_group_num,
       work_group_size,
-      queue,
+      getCurrentXPUStream(),
       0,
       grad_input,
       grad_output,
@@ -485,7 +478,6 @@ void reflection_pad3d_template(
     int64_t pad_left,
     int64_t pad_top,
     int64_t pad_front) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_plane_size = output.size(2) * output.size(3) * output.size(4);
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
@@ -495,7 +487,7 @@ void reflection_pad3d_template(
   sycl_kernel_submit<parallel_reflection_pad3d_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -556,7 +548,6 @@ void reflection_pad3d_backward_template(
     int64_t pad_left,
     int64_t pad_top,
     int64_t pad_front) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_plane_size =
       grad_output.size(2) * grad_output.size(3) * grad_output.size(4);
   int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
@@ -567,7 +558,7 @@ void reflection_pad3d_backward_template(
   sycl_kernel_submit<reflection_pad3d_backward_kernel<scalar_t>, 3>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       grad_input,
       grad_output,

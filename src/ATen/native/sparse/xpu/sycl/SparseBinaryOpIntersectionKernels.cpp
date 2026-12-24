@@ -43,7 +43,7 @@ void launch_kernel(int64_t n, loop_t loop) {
   size_t local_range = nt;
   size_t global_range = (n + nt * vt - 1) / (nt * vt) * local_range;
   sycl_kernel_submit<apply_kernel<nt, vt, loop_t>>(
-      global_range, local_range, getCurrentSYCLQueue(), 0, n, loop);
+      global_range, local_range, getCurrentXPUStream(), 0, n, loop);
 }
 
 template <

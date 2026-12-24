@@ -55,7 +55,7 @@ skip_dict = {
         "test_copy_from_dlpack_xpu_uint8",
     ),
     # SYCL compiler issue where host and device results differ for math ops with complex dtypes
-    "test_unary_ufuncs_xpu.py": (
+    f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": (
         "test_reference_numerics_extremal__refs_atanh_xpu_complex128",
         "test_reference_numerics_extremal__refs_atanh_xpu_complex64",
         "test_reference_numerics_extremal__refs_nn_functional_tanhshrink_xpu_complex128",

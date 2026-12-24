@@ -132,7 +132,7 @@ void _calculate_moving_average(
         sycl_kernel_submit<calculate_moving_average_kernel_impl<scalar_t>>(
             num_groups * group_size,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             observer_on_data,
             x_min_data,
@@ -280,7 +280,7 @@ void _calc_moving_avg_qparams_helper(
             calc_moving_avg_qparams_helper_kernel_impl<scalar_t>>(
             num_groups * group_size,
             local_range,
-            getCurrentSYCLQueue(),
+            getCurrentXPUStream(),
             0,
             fake_quant_on_data,
             running_min_data,

@@ -19,16 +19,22 @@
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/native/xpu/sycl/ResizeKernel.h>
 #include <ATen/native/xpu/sycl/WelfordNorm.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/from_blob.h>
+#include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
+#include <comm/SYCLHelpers.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/BatchNormKernels.h>
+
+#include <cstdint>
+#include <type_traits>
 
 namespace at {
 namespace native {
@@ -152,18 +158,18 @@ struct Var {
   }
 };
 
-template <class KernelClass>
+template <auto* kfn>
 int get_max_group_size(int simd = SIMD32) {
   // The max work group size required by batch_norm needs to ensure that the two
   // subgroup reduces can obtain correct results.
-  int max_size = at::xpu::getKernelMaxWorkGroupSize<KernelClass>();
+  int max_size = at::xpu::getKernelMaxWorkGroupSize<kfn>();
   int shfl2_restricted_size = simd * simd;
   return max_size > shfl2_restricted_size ? shfl2_restricted_size : max_size;
 }
 
-template <class KernelClass>
+template <auto* kfn>
 int get_num_threads(int nelem, int restricted_simd = SIMD32) {
-  int max_size = get_max_group_size<KernelClass>(restricted_simd);
+  int max_size = get_max_group_size<kfn>(restricted_simd);
   int thread_sizes[5] = {32, 64, 128, 256, max_size};
   for (int i = 0; i < 5; ++i) {
     if (nelem <= thread_sizes[i]) {
@@ -199,31 +205,46 @@ int get_prefer_simd(int numPlane, int nHw) {
 
   auto dev_id = at::xpu::current_device();
   auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
-  auto sub_group_size = dev_prop->sub_group_sizes;
-  int simd = sub_group_size[1];
-  if (simd <= SIMD16)
-    return simd;
+  const auto& sub_group_sizes = dev_prop->sub_group_sizes;
+  const bool supports_simd16 =
+      std::find(sub_group_sizes.begin(), sub_group_sizes.end(), SIMD16) !=
+      sub_group_sizes.end();
+  const bool supports_simd32 =
+      std::find(sub_group_sizes.begin(), sub_group_sizes.end(), SIMD32) !=
+      sub_group_sizes.end();
+  TORCH_CHECK(
+      supports_simd16 || supports_simd32,
+      "BatchNorm requires a 16- or 32-lane subgroup");
+  if (!supports_simd32)
+    return SIMD16;
+  if (!supports_simd16)
+    return SIMD32;
 
-  // if max supported simd >16
+  // Devices that also report SIMD8 (for example Arc A-series) have always been
+  // launched with SIMD16 by the kernels that call this function.
+  constexpr int SIMD8 = 8;
+  if (std::find(sub_group_sizes.begin(), sub_group_sizes.end(), SIMD8) !=
+      sub_group_sizes.end())
+    return SIMD16;
+
+  // Both subgroup sizes are available: choose based on the workload.
   if (nHw <= SIMD16)
     return SIMD16;
-  if (simd >= SIMD32 && nHw <= SIMD32)
+  if (nHw <= SIMD32)
     return SIMD32;
 
   int64_t target_tile_size = at::xpu::getDeviceMaxWorkItems(dev_id);
   // for work group barrier perf
   int64_t wg_size = at::xpu::getDeviceMaxSubGroupSize(dev_id) *
       dev_prop->gpu_hw_threads_per_eu;
-  if (simd == SIMD32) {
-    // when setting wg_size 256 can achieve high occupancy, use SIMD16
-    if (wg_size * numPlane >= target_tile_size)
-      return SIMD16;
-    // for latency case
-    if (nHw <= 1024 && numPlane > 128 && SIMD16 * SIMD16 >= wg_size) {
-      return SIMD16;
-    }
+  // When setting wg_size 256 can achieve high occupancy, use SIMD16.
+  if (wg_size * numPlane >= target_tile_size)
+    return SIMD16;
+  // For latency cases.
+  if (nHw <= 1024 && numPlane > 128 && SIMD16 * SIMD16 >= wg_size) {
+    return SIMD16;
   }
-  return simd;
+  return SIMD32;
 }
 
 template <typename scalar_t, typename accscalar_t>
@@ -373,6 +394,16 @@ constexpr int ELEMENTS_PER_ITER =
     4; // enables concurrency within each thread to hide latency
 constexpr int ELEMENTS_PER_WORK_ITEM = 4;
 
+// Upper bound on the channel count for which the channels-last SLM staging
+// path is used by both the forward and backward elementwise kernels. Each
+// work-group stages 4 * C * sizeof(accscalar_t) bytes of per-channel data in
+// local memory; beyond this many channels the per-channel staging traffic
+// outweighs the SLM reuse and the extra local-memory pressure can limit
+// occupancy, so larger channel counts take the direct (non-SLM) vectorized
+// path. The per-work-group footprint must also fit in local memory; see the
+// dispatch helpers for that check.
+constexpr int MAX_SLM_STRIDE = 1024;
+
 std::tuple<sycl::range<2>, sycl::range<2>> get_adaptive_launch_config(
     int max_wg_size,
     const int reduction,
@@ -427,157 +458,132 @@ inline void welford_merge_element(
 
 template <
     int SIMD,
-    typename VarTransform,
+    typename VarTransformFunctor,
     typename input_scalar_t,
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t>
-struct BatchNormCollectStatisticsKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  SYCL_REQD_SUB_GROUP_SIZE(SIMD) void operator()(sycl::nd_item<2> item) const {
-    int plane = item.get_group(1);
-    int tid = item.get_local_linear_id();
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_collect_statistics_kernel(
+    VarTransformFunctor functor,
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        RestrictPtrTraits,
+        index_t> input,
+    const stat_accscalar_t epsilon,
+    const stat_accscalar_t momentum,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, RestrictPtrTraits, index_t>
+        save_mean,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, RestrictPtrTraits, index_t>
+        save_transformed_var) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
 
-    auto sg = item.get_sub_group();
-    auto sg_lid = sg.get_local_linear_id();
-    auto sg_id = sg.get_group_linear_id();
+  int plane = item.get_group(1);
+  int tid = item.get_local_linear_id();
 
-    // Compute the mean and variance across (batch, x/y/z)
-    // this uses the Welford (in the for loop)/parallel algorithm (to sum
-    // across the group)
-    // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_Online_algorithm
-    // and the parallel algorithm on the same page.
-    // We use two shuffles to reduce across the entire group.
+  auto sg = item.get_sub_group();
+  auto sg_lid = sg.get_local_linear_id();
+  auto sg_id = sg.get_group_linear_id();
 
-    // first the reductions each thread does separately
-    stat_accscalar_t avg = 0;
-    stat_accscalar_t var_n = 0;
-    int n = 0;
-    for (int batch = item.get_local_id(0); batch < input_.size(0);
-         batch += item.get_local_range(0)) {
-      for (int x = item.get_local_id(1); x < input_.size(2);
-           x += item.get_local_range(1)) {
-        stat_accscalar_t v = input_[batch][plane][x];
-        stat_accscalar_t d1 = v - avg;
-        n++;
-        avg += d1 / n;
-        var_n += d1 * (v - avg);
-      }
-    }
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto shared_n_ = reinterpret_cast<int*>(slm);
+  auto shared_avg_var_ =
+      reinterpret_cast<stat_accscalar_t*>(slm + (size_t)(SIMD) * sizeof(int));
 
-    // first subgroupSum to get one value per thread to
-    // one value per subgroup
-#pragma unroll
-    for (int i = 1; i < SIMD; i <<= 1) {
-      stat_accscalar_t o_avg = sycl::permute_group_by_xor(sg, avg, i);
-      int o_n = sycl::permute_group_by_xor(sg, n, i);
-      stat_accscalar_t factor = static_cast<stat_accscalar_t>(1.0) /
-          static_cast<stat_accscalar_t>(std::max(1, n + o_n));
-      var_n += sycl::permute_group_by_xor(sg, var_n, i) +
-          (avg - o_avg) * (avg - o_avg) * n * o_n * factor;
-      avg = (n * avg + o_n * o_avg) * factor;
-      n += o_n;
-    }
+  // Compute the mean and variance across (batch, x/y/z)
+  // this uses the Welford (in the for loop)/parallel algorithm (to sum
+  // across the group)
+  //
+  // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_Online_algorithm
+  // and the parallel algorithm on the same page.
+  // We use two shuffles to reduce across the entire group.
 
-    // this writes each subgroups item into shared memory
-    if (sg_lid == 0) {
-      shared_n_[sg_id] = n;
-      shared_avg_var_[sg_id * 2] = avg;
-      shared_avg_var_[sg_id * 2 + 1] = var_n;
-    }
-    sycl::group_barrier(item.get_group());
-    // now have a second subgroupSum to reduce the intermediate values
-    // from shared memory to a single number. The very first
-    // thread writes it to shared memory.
-    int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
-    if (tid < num_sg) {
-      n = shared_n_[tid];
-      avg = shared_avg_var_[2 * tid];
-      var_n = shared_avg_var_[2 * tid + 1];
-    } else {
-      n = 0;
-      avg = stat_accscalar_t(0);
-      var_n = stat_accscalar_t(0);
-    }
-#pragma unroll
-    for (int i = 1; i < SIMD; i <<= 1) {
-      stat_accscalar_t o_avg = sycl::permute_group_by_xor(sg, avg, i);
-      int o_n = sycl::permute_group_by_xor(sg, n, i);
-      stat_accscalar_t factor = static_cast<stat_accscalar_t>(1.0) /
-          static_cast<stat_accscalar_t>(std::max(1, n + o_n));
-      var_n += sycl::permute_group_by_xor(sg, var_n, i) +
-          (avg - o_avg) * (avg - o_avg) * n * o_n * factor;
-      avg = (n * avg + o_n * o_avg) * factor;
-      n += o_n;
-    }
-
-    // Save the mean, variance, and moving averages
-    auto save_mean = save_mean_;
-    auto save_transformed_var = save_transformed_var_;
-    if (tid == 0) {
-      if (save_mean_.data() != NULL) {
-        save_mean[plane] = avg;
-      }
-      if (save_transformed_var_.data() != NULL) {
-        save_transformed_var[plane] =
-            VarTransform{}(var_n / (input_.size(0) * input_.size(2)), epsilon_);
-      }
+  // first the reductions each thread does separately
+  stat_accscalar_t avg = 0;
+  stat_accscalar_t var_n = 0;
+  int n = 0;
+  for (int batch = item.get_local_id(0); batch < input.size(0);
+       batch += item.get_local_range(0)) {
+    for (int x = item.get_local_id(1); x < input.size(2);
+         x += item.get_local_range(1)) {
+      stat_accscalar_t v = input[batch][plane][x];
+      stat_accscalar_t d1 = v - avg;
+      n++;
+      avg += d1 / n;
+      var_n += d1 * (v - avg);
     }
   }
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    shared_n_ = sycl_local_acc_t<int, 1>(sycl::range<1>{(size_t)SIMD}, cgh);
-    shared_avg_var_ = sycl_local_acc_t<stat_accscalar_t, 1>(
-        sycl::range<1>{(size_t)SIMD * 2 * 2}, cgh);
+  // first subgroupSum to get one value per thread to
+  // one value per subgroup
+#pragma unroll
+  for (int i = 1; i < SIMD; i <<= 1) {
+    stat_accscalar_t o_avg = sycl::permute_group_by_xor(sg, avg, i);
+    int o_n = sycl::permute_group_by_xor(sg, n, i);
+    stat_accscalar_t factor = static_cast<stat_accscalar_t>(1.0) /
+        static_cast<stat_accscalar_t>(std::max(1, n + o_n));
+    var_n += sycl::permute_group_by_xor(sg, var_n, i) +
+        (avg - o_avg) * (avg - o_avg) * n * o_n * factor;
+    avg = (n * avg + o_n * o_avg) * factor;
+    n += o_n;
   }
 
-  BatchNormCollectStatisticsKernelFunctor(
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          RestrictPtrTraits,
-          index_t> input,
-      const stat_accscalar_t epsilon,
-      const stat_accscalar_t momentum,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> save_mean,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> save_transformed_var)
-      : input_(input),
-        epsilon_(epsilon),
-        momentum_(momentum),
-        save_mean_(save_mean),
-        save_transformed_var_(save_transformed_var) {}
+  // this writes each subgroups item into shared memory
+  if (sg_lid == 0) {
+    shared_n_[sg_id] = n;
+    shared_avg_var_[sg_id * 2] = avg;
+    shared_avg_var_[sg_id * 2 + 1] = var_n;
+  }
+  sycl::group_barrier(item.get_group());
+  // now have a second subgroupSum to reduce the intermediate values
+  // from shared memory to a single number. The very first
+  // thread writes it to shared memory.
+  int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+  if (tid < num_sg) {
+    n = shared_n_[tid];
+    avg = shared_avg_var_[2 * tid];
+    var_n = shared_avg_var_[2 * tid + 1];
+  } else {
+    n = 0;
+    avg = stat_accscalar_t(0);
+    var_n = stat_accscalar_t(0);
+  }
 
- private:
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      RestrictPtrTraits,
-      index_t>
-      input_;
-  const stat_accscalar_t epsilon_;
-  const stat_accscalar_t momentum_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, RestrictPtrTraits, index_t>
-      save_mean_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, RestrictPtrTraits, index_t>
-      save_transformed_var_;
-  sycl_local_acc_t<int, 1> shared_n_;
-  sycl_local_acc_t<stat_accscalar_t, 1> shared_avg_var_;
-};
+#pragma unroll
+  for (int i = 1; i < SIMD; i <<= 1) {
+    stat_accscalar_t o_avg = sycl::permute_group_by_xor(sg, avg, i);
+    int o_n = sycl::permute_group_by_xor(sg, n, i);
+    stat_accscalar_t factor = static_cast<stat_accscalar_t>(1.0) /
+        static_cast<stat_accscalar_t>(std::max(1, n + o_n));
+    var_n += sycl::permute_group_by_xor(sg, var_n, i) +
+        (avg - o_avg) * (avg - o_avg) * n * o_n * factor;
+    avg = (n * avg + o_n * o_avg) * factor;
+    n += o_n;
+  }
 
-template <typename scalar_t, typename index_t, typename VarTransform>
+  auto save_mean_ = save_mean;
+  auto save_transformed_var_ = save_transformed_var;
+  // Save the mean, variance, and moving averages
+  if (tid == 0) {
+    if (save_mean.data() != NULL) {
+      save_mean_[plane] = avg;
+    }
+    if (save_transformed_var.data() != NULL) {
+      save_transformed_var_[plane] =
+          functor(var_n / (input.size(0) * input.size(2)), epsilon);
+    }
+  }
+}
+
+template <typename scalar_t, typename index_t, typename VarTransformFunctor>
 void batch_norm_stats_template(
     const Tensor& out_mean,
     const Tensor& out_invstd,
     const Tensor& input_,
-    double epsilon) {
+    double epsilon,
+    VarTransformFunctor functor) {
   using accscalar_t = at::acc_type_device<scalar_t, kXPU>;
   int64_t n_input = input_.size(1);
   auto input_reshaped = input_.reshape(
@@ -605,55 +611,62 @@ void batch_norm_stats_template(
       packed_accessor_or_dummy<accscalar_t, 1, RestrictPtrTraits, index_t>(
           out_invstd, "out_invstd");
 
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(input.size(1), input.size(0) * input.size(2));
 
   if (simd == SIMD32) {
-    using KernelClass = BatchNormCollectStatisticsKernelFunctor<
+    constexpr auto kernelFunc = batch_norm_collect_statistics_kernel<
         SIMD32,
-        VarTransform,
+        VarTransformFunctor,
         scalar_t,
         scalar_t,
         accscalar_t,
         index_t>;
 
-    auto kfn = KernelClass(input, epsilon, 0.0, mean, invstd);
-
-    int max_group_size = get_max_group_size<KernelClass>(simd);
-    int tf = get_num_threads<KernelClass>(input.size(2), simd);
+    int max_group_size = get_max_group_size<kernelFunc>(simd);
+    int tf = get_num_threads<kernelFunc>(input.size(2), simd);
     int64_t work_group_size_x = tf;
     int64_t work_group_size_y = std::max(1, max_group_size / tf);
     int64_t global_size_x = input.size(1) * work_group_size_x;
     int64_t global_size_y = 1 * work_group_size_y;
 
-    sycl_kernel_submit(
+    sycl_kernel_submit<kernelFunc>(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
-        kfn);
+        getCurrentXPUStream(),
+        SIMD32 * sizeof(int) + SIMD32 * 4 * sizeof(accscalar_t),
+        functor,
+        input,
+        accscalar_t(epsilon),
+        accscalar_t(0.0),
+        mean,
+        invstd);
   } else {
-    using KernelClass = BatchNormCollectStatisticsKernelFunctor<
+    constexpr auto kernelFunc = batch_norm_collect_statistics_kernel<
         SIMD16,
-        VarTransform,
+        VarTransformFunctor,
         scalar_t,
         scalar_t,
         accscalar_t,
         index_t>;
 
-    auto kfn = KernelClass(input, epsilon, 0.0, mean, invstd);
-
-    int max_group_size = get_max_group_size<KernelClass>(simd);
-    int tf = get_num_threads<KernelClass>(input.size(2), simd);
+    int max_group_size = get_max_group_size<kernelFunc>(simd);
+    int tf = get_num_threads<kernelFunc>(input.size(2), simd);
     int64_t work_group_size_x = tf;
     int64_t work_group_size_y = std::max(1, max_group_size / tf);
     int64_t global_size_x = input.size(1) * work_group_size_x;
     int64_t global_size_y = 1 * work_group_size_y;
 
-    sycl_kernel_submit(
+    sycl_kernel_submit<kernelFunc>(
         sycl::range<2>(global_size_y, global_size_x),
         sycl::range<2>(work_group_size_y, work_group_size_x),
-        queue,
-        kfn);
+        getCurrentXPUStream(),
+        SIMD16 * sizeof(int) + SIMD16 * 4 * sizeof(accscalar_t),
+        functor,
+        input,
+        accscalar_t(epsilon),
+        accscalar_t(0.0),
+        mean,
+        invstd);
   }
 }
 
@@ -691,204 +704,179 @@ inline void welford_merge_group_vertical(
 }
 
 template <
-    typename VarTransform,
     typename scalar_t,
+    typename VarTransformFunctor,
     typename accscalar_t,
     int PARALLEL_LOADS>
-struct BatchNormCollectStatisticsChannelsLastKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  void operator()(sycl::nd_item<2> item) const {
-    accscalar_t x_mean[PARALLEL_LOADS];
-    accscalar_t m_2_n[PARALLEL_LOADS];
-    int count[PARALLEL_LOADS];
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_collect_statistics_channels_last_kernel(
+    VarTransformFunctor functor,
+    const scalar_t* RESTRICT input,
+    accscalar_t* RESTRICT out_mean,
+    accscalar_t* RESTRICT out_invstd,
+    volatile accscalar_t* staging_data,
+    int* semaphores,
+    const int reduction_size,
+    const int stride,
+    accscalar_t epsilon,
+    int wg_size) {
+  accscalar_t x_mean[PARALLEL_LOADS];
+  accscalar_t m_2_n[PARALLEL_LOADS];
+  int count[PARALLEL_LOADS];
 
 #pragma unroll
-    for (int i = 0; i < PARALLEL_LOADS; i++) {
-      x_mean[i] = accscalar_t(0);
-      m_2_n[i] = accscalar_t(0);
-      count[i] = accscalar_t(0);
+  for (int i = 0; i < PARALLEL_LOADS; i++) {
+    x_mean[i] = accscalar_t(0);
+    m_2_n[i] = accscalar_t(0);
+    count[i] = accscalar_t(0);
+  }
+
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  // loop along m dimension
+  int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
+
+  // offset along m dimension
+  int m_offset = item.get_global_id(0);
+  int c_offset = item.get_global_id(1);
+
+  int loop_count =
+      1 + (reduction_size - 1) / (inner_loop_stride * PARALLEL_LOADS);
+  int address_base = m_offset * stride + c_offset;
+  int address_increment = inner_loop_stride * stride;
+
+  for (int i = 0; i < loop_count; i++) {
+    accscalar_t x_math[PARALLEL_LOADS];
+    accscalar_t x_count_inv[PARALLEL_LOADS];
+    accscalar_t is_valid[PARALLEL_LOADS];
+
+    // load multiple data in
+#pragma unroll
+    for (int j = 0; j < PARALLEL_LOADS; j++) {
+      if (c_offset < stride && m_offset < reduction_size) {
+        x_math[j] = input[address_base];
+        count[j]++;
+        x_count_inv[j] = accscalar_t(1) / count[j];
+        is_valid[j] = accscalar_t(1);
+      } else {
+        x_math[j] = accscalar_t(0);
+        x_count_inv[j] = accscalar_t(0);
+        is_valid[j] = accscalar_t(0);
+      }
+      m_offset += inner_loop_stride;
+      address_base += address_increment;
     }
 
-    // loop along m dimension
-    int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
-
-    // offset along m dimension
-    int m_offset = item.get_global_id(0);
-    int c_offset = item.get_global_id(1);
-
-    int loop_count =
-        1 + (reduction_size_ - 1) / (inner_loop_stride * PARALLEL_LOADS);
-    int address_base = m_offset * stride_ + c_offset;
-    int address_increment = inner_loop_stride * stride_;
-
-    for (int i = 0; i < loop_count; i++) {
-      accscalar_t x_math[PARALLEL_LOADS];
-      accscalar_t x_count_inv[PARALLEL_LOADS];
-      accscalar_t is_valid[PARALLEL_LOADS];
-
-      // load multiple data in
+    // calculate mean/m2n with welford
 #pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        if (c_offset < stride_ && m_offset < reduction_size_) {
-          x_math[j] = input_[address_base];
-          count[j]++;
-          x_count_inv[j] = accscalar_t(1) / count[j];
-          is_valid[j] = accscalar_t(1);
-        } else {
-          x_math[j] = accscalar_t(0);
-          x_count_inv[j] = accscalar_t(0);
-          is_valid[j] = accscalar_t(0);
-        }
-        m_offset += inner_loop_stride;
-        address_base += address_increment;
-      }
-
-      // calculate mean/m2n with welford
-#pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        accscalar_t delta0 = x_math[j] - x_mean[j];
-        x_mean[j] += delta0 * x_count_inv[j];
-        accscalar_t delta1 = x_math[j] - x_mean[j];
-        m_2_n[j] += delta0 * delta1 * is_valid[j];
-      }
-    }
-
-    // thread reduction to accumulate mean/m_2_n/count between PARALLEL_LOADS
-#pragma unroll
-    for (int j = 1; j < PARALLEL_LOADS; j++) {
-      welford_merge_element(
-          count[0], x_mean[0], m_2_n[0], count[j], x_mean[j], m_2_n[j]);
-    }
-
-    // release x_mean / m_2_n
-    auto mean_th = x_mean[0];
-    auto m2_th = m_2_n[0];
-    auto count_th = count[0];
-
-    welford_merge_group_vertical(
-        item, count_th, mean_th, m2_th, shmem_count_, shmem_mean_, shmem_m2n_);
-
-    if (item.get_group_range(0) > 1) {
-      volatile accscalar_t* staging_mean = staging_data_;
-      volatile accscalar_t* staging_m2n =
-          &staging_data_[stride_ * item.get_group_range(0)];
-      volatile int* staging_count = reinterpret_cast<volatile int*>(
-          &staging_m2n[stride_ * item.get_group_range(0)]);
-
-      address_base = c_offset + item.get_group(0) * stride_;
-      // write data to staging_data;
-      if (item.get_local_id(0) == 0 && c_offset < stride_) {
-        staging_mean[address_base] = mean_th;
-        staging_m2n[address_base] = m2_th;
-        staging_count[address_base] = count_th;
-      }
-
-      sycl::group_barrier(item.get_group());
-
-      // mark group done
-      if (item.get_local_linear_id() == 0) {
-        sycl_atomic_ref_rlx_dev_global_t<int> count(
-            semaphores_[item.get_group(1)]);
-        int old = count.fetch_add(
-            1, sycl_mem_odr_acq_rel
-            /* , default memory scope is device */);
-        is_last_group_done_[0] = (old == (item.get_group_range(0) - 1));
-      }
-
-      sycl::group_barrier(item.get_group());
-
-      // check that all data is now available in global memory
-      if (is_last_group_done_[0]) {
-        count_th = 0;
-        mean_th = accscalar_t(0.0);
-        m2_th = accscalar_t(0.0);
-
-        for (int y = item.get_local_id(0); y < item.get_group_range(0);
-             y += item.get_local_range(0)) {
-          address_base = c_offset + y * stride_;
-          int count_new = c_offset < stride_ ? staging_count[address_base] : 0;
-          accscalar_t mean_new = c_offset < stride_ ? staging_mean[address_base]
-                                                    : accscalar_t(0.0);
-          accscalar_t m2n_new =
-              c_offset < stride_ ? staging_m2n[address_base] : accscalar_t(0.0);
-
-          welford_merge_element(
-              count_th, mean_th, m2_th, count_new, mean_new, m2n_new);
-        }
-
-        welford_merge_group_vertical(
-            item,
-            count_th,
-            mean_th,
-            m2_th,
-            shmem_count_,
-            shmem_mean_,
-            shmem_m2n_);
-        if (item.get_local_id(0) == 0 && c_offset < stride_) {
-          out_mean_[c_offset] = static_cast<accscalar_t>(mean_th);
-          out_invstd_[c_offset] = VarTransform{}(m2_th / count_th, epsilon_);
-        }
-      }
-    } else {
-      if (item.get_group(0) == 0 && item.get_local_id(0) == 0 &&
-          c_offset < stride_) {
-        out_mean_[c_offset] = static_cast<accscalar_t>(mean_th);
-        out_invstd_[c_offset] = VarTransform{}(m2_th / count_th, epsilon_);
-      }
+    for (int j = 0; j < PARALLEL_LOADS; j++) {
+      accscalar_t delta0 = x_math[j] - x_mean[j];
+      x_mean[j] += delta0 * x_count_inv[j];
+      accscalar_t delta1 = x_math[j] - x_mean[j];
+      m_2_n[j] += delta0 * delta1 * is_valid[j];
     }
   }
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    shmem_mean_ =
-        sycl_local_acc_t<accscalar_t>(sycl::range<1>{(size_t)wg_size_}, cgh);
-    shmem_m2n_ =
-        sycl_local_acc_t<accscalar_t>(sycl::range<1>{(size_t)wg_size_}, cgh);
-    shmem_count_ = sycl_local_acc_t<int>(sycl::range<1>{(size_t)wg_size_}, cgh);
-    is_last_group_done_ = sycl_local_acc_t<bool>(sycl::range<1>{1}, cgh);
+  // thread reduction to accumulate mean/m_2_n/count between PARALLEL_LOADS
+#pragma unroll
+  for (int j = 1; j < PARALLEL_LOADS; j++) {
+    welford_merge_element(
+        count[0], x_mean[0], m_2_n[0], count[j], x_mean[j], m_2_n[j]);
   }
 
-  BatchNormCollectStatisticsChannelsLastKernelFunctor(
-      const scalar_t* RESTRICT input,
-      accscalar_t* RESTRICT out_mean,
-      accscalar_t* RESTRICT out_invstd,
-      volatile accscalar_t* staging_data,
-      int* semaphores,
-      const int reduction_size,
-      const int stride,
-      accscalar_t epsilon,
-      int wg_size)
-      : input_(input),
-        out_mean_(out_mean),
-        out_invstd_(out_invstd),
-        staging_data_(staging_data),
-        semaphores_(semaphores),
-        reduction_size_(reduction_size),
-        stride_(stride),
-        epsilon_(epsilon),
-        wg_size_(wg_size) {}
+  // release x_mean / m_2_n
+  auto mean_th = x_mean[0];
+  auto m2_th = m_2_n[0];
+  auto count_th = count[0];
 
- private:
-  const scalar_t* RESTRICT input_;
-  accscalar_t* RESTRICT out_mean_;
-  accscalar_t* RESTRICT out_invstd_;
-  volatile accscalar_t* staging_data_;
-  int* semaphores_;
-  const int reduction_size_;
-  const int stride_;
-  accscalar_t epsilon_;
-  int wg_size_;
-  sycl_local_acc_t<accscalar_t> shmem_mean_;
-  sycl_local_acc_t<accscalar_t> shmem_m2n_;
-  sycl_local_acc_t<int> shmem_count_;
-  sycl_local_acc_t<bool> is_last_group_done_;
-};
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto shmem_mean_ = reinterpret_cast<accscalar_t*>(slm);
+  auto shmem_m2n_ =
+      reinterpret_cast<accscalar_t*>(slm + sizeof(accscalar_t) * wg_size);
+  auto shmem_count_ =
+      reinterpret_cast<int*>((char*)shmem_m2n_ + sizeof(accscalar_t) * wg_size);
+  auto is_last_group_done_ =
+      reinterpret_cast<bool*>((char*)shmem_count_ + sizeof(int) * wg_size);
 
-template <typename scalar_t, typename VarTransform>
+  welford_merge_group_vertical(
+      item, count_th, mean_th, m2_th, shmem_count_, shmem_mean_, shmem_m2n_);
+
+  if (item.get_group_range(0) > 1) {
+    volatile accscalar_t* staging_mean = staging_data;
+    volatile accscalar_t* staging_m2n =
+        &staging_data[stride * item.get_group_range(0)];
+    volatile int* staging_count = reinterpret_cast<volatile int*>(
+        &staging_m2n[stride * item.get_group_range(0)]);
+
+    address_base = c_offset + item.get_group(0) * stride;
+    // write data to staging_data;
+    if (item.get_local_id(0) == 0 && c_offset < stride) {
+      staging_mean[address_base] = mean_th;
+      staging_m2n[address_base] = m2_th;
+      staging_count[address_base] = count_th;
+    }
+
+    sycl::group_barrier(item.get_group());
+
+    // mark group done
+    if (item.get_local_linear_id() == 0) {
+      sycl_atomic_ref_rlx_dev_global_t<int> count(
+          semaphores[item.get_group(1)]);
+      int old = count.fetch_add(
+          1, sycl_mem_odr_acq_rel
+          /* , default memory scope is device */);
+      is_last_group_done_[0] = (old == (item.get_group_range(0) - 1));
+    }
+
+    sycl::group_barrier(item.get_group());
+
+    // check that all data is now available in global memory
+    if (is_last_group_done_[0]) {
+      count_th = 0;
+      mean_th = accscalar_t(0.0);
+      m2_th = accscalar_t(0.0);
+
+      for (int y = item.get_local_id(0); y < item.get_group_range(0);
+           y += item.get_local_range(0)) {
+        address_base = c_offset + y * stride;
+        int count_new = c_offset < stride ? staging_count[address_base] : 0;
+        accscalar_t mean_new =
+            c_offset < stride ? staging_mean[address_base] : accscalar_t(0.0);
+        accscalar_t m2n_new =
+            c_offset < stride ? staging_m2n[address_base] : accscalar_t(0.0);
+
+        welford_merge_element(
+            count_th, mean_th, m2_th, count_new, mean_new, m2n_new);
+      }
+
+      welford_merge_group_vertical(
+          item,
+          count_th,
+          mean_th,
+          m2_th,
+          shmem_count_,
+          shmem_mean_,
+          shmem_m2n_);
+      if (item.get_local_id(0) == 0 && c_offset < stride) {
+        out_mean[c_offset] = static_cast<accscalar_t>(mean_th);
+        out_invstd[c_offset] = functor(m2_th / count_th, epsilon);
+      }
+    }
+  } else {
+    if (item.get_group(0) == 0 && item.get_local_id(0) == 0 &&
+        c_offset < stride) {
+      out_mean[c_offset] = static_cast<accscalar_t>(mean_th);
+      out_invstd[c_offset] = functor(m2_th / count_th, epsilon);
+    }
+  }
+}
+
+template <typename scalar_t, typename VarTransformFunctor>
 void batch_norm_stats_channels_last_template(
     Tensor& out_mean,
     Tensor& out_invstd,
     const Tensor& input,
-    double epsilon) {
+    double epsilon,
+    VarTransformFunctor functor) {
   using accscalar_t = acc_type_device<scalar_t, kXPU>;
 
   const auto stride = input.sizes()[1];
@@ -906,7 +894,7 @@ void batch_norm_stats_channels_last_template(
   at::Tensor semaphores;
 
   using VecConfig = WelfordBatchNormStatChannelsLastVecKernelConfig<
-      VarTransform,
+      VarTransformFunctor,
       scalar_t,
       accscalar_t,
       PREFERRED_VEC_SIZE>;
@@ -915,42 +903,50 @@ void batch_norm_stats_channels_last_template(
   auto out_invstd_ptr = out_invstd.mutable_data_ptr<accscalar_t>();
 
   // Try row-outer kernel first (n_chunks == 2 only)
-  using RowOuterKernel =
-      WelfordBatchNormStatChannelsLastVecRowOuterKernelFunctor<
-          VarTransform,
+  using RowOuterConfig =
+      WelfordBatchNormStatChannelsLastVecRowOuterKernelConfig<
+          VarTransformFunctor,
           scalar_t,
           accscalar_t,
           PREFERRED_VEC_SIZE>;
 
-  if (RowOuterKernel::valid(
+  if (RowOuterConfig::valid(
           reduction_size, stride, input_ptr, out_mean_ptr, out_invstd_ptr)) {
-    auto kfn = RowOuterKernel(
-        input_ptr,
-        out_mean_ptr,
-        out_invstd_ptr,
-        reduction_size,
-        stride,
-        nullptr,
-        nullptr,
-        epsilon);
-    kfn.init();
+    auto cfg = RowOuterConfig(reduction_size, stride);
+    cfg.init();
 
-    staging_data = at::empty({(long)(kfn.staging_size())}, out_mean.options());
+    staging_data = at::empty({(long)(cfg.staging_size())}, out_mean.options());
     semaphores = at::zeros(
-        {(long)(kfn.semaphores_size())}, input.options().dtype(at::kInt));
-    accscalar_t* staging_data_ptr = kfn.num_cooperative_groups() > 1
+        {(long)(cfg.semaphores_size())}, input.options().dtype(at::kInt));
+    accscalar_t* staging_data_ptr = cfg.num_cooperative_groups() > 1
         ? staging_data.mutable_data_ptr<accscalar_t>()
         : nullptr;
-    int* semaphores_ptr = kfn.num_cooperative_groups() > 1
+    int* semaphores_ptr = cfg.num_cooperative_groups() > 1
         ? semaphores.mutable_data_ptr<int>()
         : nullptr;
 
-    bool use_row_outer = kfn.set_staging_data_check(staging_data_ptr);
+    bool use_row_outer = cfg.check_staging_data(staging_data_ptr);
 
     if (use_row_outer) {
-      kfn.set_semaphores(semaphores_ptr);
-      sycl_kernel_submit(
-          kfn.global_range(), kfn.local_range(), getCurrentSYCLQueue(), kfn);
+      constexpr auto kptr =
+          welford_batch_norm_stat_channels_last_vec_row_outer_kernel<
+              VarTransformFunctor,
+              scalar_t,
+              accscalar_t,
+              PREFERRED_VEC_SIZE>;
+      sycl_kernel_submit<kptr, 2>(
+          cfg.global_range(),
+          cfg.local_range(),
+          getCurrentXPUStream(),
+          cfg.scratch_size(),
+          input_ptr,
+          out_mean_ptr,
+          out_invstd_ptr,
+          reduction_size,
+          stride,
+          staging_data_ptr,
+          semaphores_ptr,
+          epsilon);
       return;
     }
   }
@@ -976,14 +972,14 @@ void batch_norm_stats_channels_last_template(
 
     if (use_vec_kernel) {
       constexpr auto kptr = welford_batch_norm_stat_channels_last_vec_kernel<
-          VarTransform,
+          VarTransformFunctor,
           scalar_t,
           accscalar_t,
           PREFERRED_VEC_SIZE>;
       sycl_kernel_submit<kptr, 2>(
           cfg.global_range(),
           cfg.local_range(),
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           cfg.scratch_size(),
           input_ptr,
           out_mean_ptr,
@@ -998,14 +994,14 @@ void batch_norm_stats_channels_last_template(
   }
 
   if (!use_vec_kernel) {
-    using KernelT = BatchNormCollectStatisticsChannelsLastKernelFunctor<
-        VarTransform,
+    constexpr auto kfn = batch_norm_collect_statistics_channels_last_kernel<
         scalar_t,
+        VarTransformFunctor,
         accscalar_t,
         ELEMENTS_PER_ITER>;
 
     auto config = get_adaptive_launch_config(
-        at::xpu::getKernelMaxWorkGroupSize<KernelT>(),
+        at::xpu::getKernelMaxWorkGroupSize<kfn>(),
         reduction_size,
         stride,
         true,
@@ -1027,7 +1023,13 @@ void batch_norm_stats_channels_last_template(
     int* semaphores_ptr =
         nwg_y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr;
 
-    auto kfn = KernelT(
+    auto wg_size = wg_size_y * wg_size_x;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        (sizeof(accscalar_t) * 2 + sizeof(int)) * wg_size + sizeof(bool),
+        functor,
         input_ptr,
         out_mean_ptr,
         out_invstd_ptr,
@@ -1035,10 +1037,8 @@ void batch_norm_stats_channels_last_template(
         semaphores_ptr,
         reduction_size,
         stride,
-        epsilon,
-        wg_size_y * wg_size_x);
-
-    sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), kfn);
+        accscalar_t(epsilon),
+        wg_size);
   }
 }
 
@@ -1058,17 +1058,18 @@ std::tuple<Tensor, Tensor> batch_norm_stats_kernel(
       self.scalar_type(),
       "batch_norm_stats_xpu",
       [&] {
+        auto invStdFunctor = InvStd();
         if (canUse32BitIndexMath(self)) {
           if (use_channels_last_kernel) {
             batch_norm_stats_channels_last_template<scalar_t, InvStd>(
-                save_mean, save_invstd, self, epsilon);
+                save_mean, save_invstd, self, epsilon, invStdFunctor);
           } else {
             batch_norm_stats_template<scalar_t, int32_t, InvStd>(
-                save_mean, save_invstd, self, epsilon);
+                save_mean, save_invstd, self, epsilon, invStdFunctor);
           }
         } else {
           batch_norm_stats_template<scalar_t, int64_t, InvStd>(
-              save_mean, save_invstd, self, epsilon);
+              save_mean, save_invstd, self, epsilon, invStdFunctor);
         }
       });
   return std::tuple<Tensor, Tensor>(save_mean, save_invstd);
@@ -1081,117 +1082,72 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     bool train,
+    typename cond_t,
     typename index_t>
-struct BatchNormTransformInputKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    index_t plane = item.get_group(1);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_transform_input_kernel(
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        RestrictPtrTraits,
+        index_t> input,
+    GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
+        output,
+    const GenericPackedTensorAccessor<cond_t, 1, RestrictPtrTraits, index_t>
+        mean,
+    const GenericPackedTensorAccessor<cond_t, 1, RestrictPtrTraits, index_t>
+        var_or_invstd,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        RestrictPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        RestrictPtrTraits,
+        index_t> bias,
+    stat_accscalar_t epsilon) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  index_t plane = item.get_group(1);
 
-    if (plane >= input_.size(1)) {
-      return;
-    }
-
-    stat_accscalar_t gamma = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
-        : static_cast<stat_accscalar_t>(1);
-    stat_accscalar_t beta = bias_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(bias_[plane])
-        : static_cast<stat_accscalar_t>(0);
-    stat_accscalar_t mean = static_cast<stat_accscalar_t>(mean_[plane]);
-    stat_accscalar_t invstd;
-    if constexpr (train) {
-      invstd = var_or_invstd_[plane];
-    } else {
-      invstd = sycl::rsqrt(
-          static_cast<stat_accscalar_t>(var_or_invstd_[plane]) + epsilon_);
-    }
-
-    index_t bs = input_.size(0);
-    index_t fs = input_.size(2);
-
-    index_t bstep = item.get_local_range(0) * item.get_group_range(0);
-    for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
-      auto o = output_[batch][plane];
-      auto i = input_[batch][plane];
-      for (index_t feature = item.get_local_id(1); feature < fs;
-           feature += item.get_local_range(1)) {
-        o[feature] = static_cast<input_scalar_t>(
-            gamma * (i[feature] - mean) * invstd + beta);
-      }
-    }
+  if (plane >= input.size(1)) {
+    return;
   }
 
-  BatchNormTransformInputKernelFunctor(
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          RestrictPtrTraits,
-          index_t> input,
-      GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
-          output,
-      const GenericPackedTensorAccessor<
-          std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-          1,
-          RestrictPtrTraits,
-          index_t> mean,
-      const GenericPackedTensorAccessor<
-          std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-          1,
-          RestrictPtrTraits,
-          index_t> var_or_invstd,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> bias,
-      stat_accscalar_t epsilon)
-      : input_(input),
-        output_(output),
-        mean_(mean),
-        var_or_invstd_(var_or_invstd),
-        weight_(weight),
-        bias_(bias),
-        epsilon_(epsilon) {}
+  stat_accscalar_t gamma = weight.size(0) > 0
+      ? static_cast<stat_accscalar_t>(weight[plane])
+      : static_cast<stat_accscalar_t>(1);
+  stat_accscalar_t beta = bias.size(0) > 0
+      ? static_cast<stat_accscalar_t>(bias[plane])
+      : static_cast<stat_accscalar_t>(0);
+  stat_accscalar_t mean_ = static_cast<stat_accscalar_t>(mean[plane]);
+  stat_accscalar_t invstd;
 
- private:
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      RestrictPtrTraits,
-      index_t>
-      input_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
-      output_;
-  const GenericPackedTensorAccessor<
-      std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      mean_;
-  const GenericPackedTensorAccessor<
-      std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      var_or_invstd_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      bias_;
-  stat_accscalar_t epsilon_;
-};
+  // WR: avoid bool train and typename std::conditional<train, stat_accscalar_t,
+  // stat_scalar_t>::type as parameter of GenericPackedTensorAccessor due to
+  // compiler issuue.
+  if constexpr (train) {
+    invstd = var_or_invstd[plane];
+  } else {
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
+  }
+
+  index_t bs = input.size(0);
+  index_t fs = input.size(2);
+
+  index_t bstep = item.get_local_range(0) * item.get_group_range(0);
+  for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
+    auto o = output[batch][plane];
+    auto i = input[batch][plane];
+    for (index_t feature = item.get_local_id(1); feature < fs;
+         feature += item.get_local_range(1)) {
+      o[feature] = static_cast<input_scalar_t>(
+          gamma * (i[feature] - mean_) * invstd + beta);
+    }
+  }
+}
 
 template <
     int VEC_SIZE,
@@ -1199,128 +1155,82 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     bool train,
+    typename cond_t,
     typename index_t>
-struct BatchNormTransformInputVectorizedKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    index_t plane = item.get_group(1);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_transform_input_vectorized_kernel(
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        RestrictPtrTraits,
+        index_t> input,
+    GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
+        output,
+    const GenericPackedTensorAccessor<cond_t, 1, RestrictPtrTraits, index_t>
+        mean,
+    const GenericPackedTensorAccessor<cond_t, 1, RestrictPtrTraits, index_t>
+        var_or_invstd,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        RestrictPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        RestrictPtrTraits,
+        index_t> bias,
+    stat_accscalar_t epsilon) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  index_t plane = item.get_group(1);
 
-    if (plane >= input_.size(1)) {
-      return;
-    }
-
-    stat_accscalar_t gamma = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
-        : static_cast<stat_accscalar_t>(1);
-    stat_accscalar_t beta = bias_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(bias_[plane])
-        : static_cast<stat_accscalar_t>(0);
-    stat_accscalar_t mean = static_cast<stat_accscalar_t>(mean_[plane]);
-    stat_accscalar_t invstd;
-    if constexpr (train) {
-      invstd = var_or_invstd_[plane];
-    } else {
-      invstd = sycl::rsqrt(
-          static_cast<stat_accscalar_t>(var_or_invstd_[plane]) + epsilon_);
-    }
-
-    index_t bs = input_.size(0);
-    index_t fs = input_.size(2);
-
-    index_t bstep = item.get_local_range(0) * item.get_group_range(0);
-    for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
-      auto o = output_[batch][plane];
-      auto i = input_[batch][plane];
-
-      for (index_t feature_vec_begin = item.get_local_id(1) * VEC_SIZE;
-           feature_vec_begin < fs;
-           feature_vec_begin += VEC_SIZE * item.get_local_range(1)) {
-        using vec_t = memory::aligned_vector<input_scalar_t, VEC_SIZE>;
-        auto i_vec = *reinterpret_cast<vec_t*>(
-            const_cast<input_scalar_t*>(&i[feature_vec_begin]));
-        vec_t o_vec;
-#pragma unroll
-        for (int vt = 0; vt < VEC_SIZE; ++vt) {
-          o_vec[vt] = static_cast<input_scalar_t>(
-              gamma * (i_vec[vt] - mean) * invstd + beta);
-        }
-        input_scalar_t* write_ptr = &o[feature_vec_begin];
-        *(reinterpret_cast<vec_t*>(write_ptr)) = o_vec;
-      }
-    }
+  if (plane >= input.size(1)) {
+    return;
   }
 
-  BatchNormTransformInputVectorizedKernelFunctor(
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          RestrictPtrTraits,
-          index_t> input,
-      GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
-          output,
-      const GenericPackedTensorAccessor<
-          std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-          1,
-          RestrictPtrTraits,
-          index_t> mean,
-      const GenericPackedTensorAccessor<
-          std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-          1,
-          RestrictPtrTraits,
-          index_t> var_or_invstd,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          RestrictPtrTraits,
-          index_t> bias,
-      stat_accscalar_t epsilon)
-      : input_(input),
-        output_(output),
-        mean_(mean),
-        var_or_invstd_(var_or_invstd),
-        weight_(weight),
-        bias_(bias),
-        epsilon_(epsilon) {}
+  stat_accscalar_t gamma = weight.size(0) > 0
+      ? static_cast<stat_accscalar_t>(weight[plane])
+      : static_cast<stat_accscalar_t>(1);
+  stat_accscalar_t beta = bias.size(0) > 0
+      ? static_cast<stat_accscalar_t>(bias[plane])
+      : static_cast<stat_accscalar_t>(0);
+  stat_accscalar_t mean_ = static_cast<stat_accscalar_t>(mean[plane]);
+  stat_accscalar_t invstd;
+  // WR: avoid bool train and typename std::conditional<train, stat_accscalar_t,
+  // stat_scalar_t>::type as parameter of GenericPackedTensorAccessor due to
+  // compiler issue.
+  if constexpr (train) {
+    invstd = var_or_invstd[plane];
+  } else {
+    invstd = sycl::rsqrt(
+        static_cast<stat_accscalar_t>(var_or_invstd[plane]) + epsilon);
+  }
 
- private:
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      RestrictPtrTraits,
-      index_t>
-      input_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, RestrictPtrTraits, index_t>
-      output_;
-  const GenericPackedTensorAccessor<
-      std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      mean_;
-  const GenericPackedTensorAccessor<
-      std::conditional_t<train, stat_accscalar_t, stat_scalar_t>,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      var_or_invstd_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      RestrictPtrTraits,
-      index_t>
-      bias_;
-  stat_accscalar_t epsilon_;
-};
+  index_t bs = input.size(0);
+  index_t fs = input.size(2);
+
+  index_t bstep = item.get_local_range(0) * item.get_group_range(0);
+  for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
+    auto o = output[batch][plane];
+    auto i = input[batch][plane];
+
+    for (index_t feature_vec_begin = item.get_local_id(1) * VEC_SIZE;
+         feature_vec_begin < fs;
+         feature_vec_begin += VEC_SIZE * item.get_local_range(1)) {
+      using vec_t = memory::aligned_vector<input_scalar_t, VEC_SIZE>;
+      auto i_vec = *reinterpret_cast<vec_t*>(
+          const_cast<input_scalar_t*>(&i[feature_vec_begin]));
+      vec_t o_vec;
+#pragma unroll
+      for (int vt = 0; vt < VEC_SIZE; ++vt) {
+        o_vec[vt] = static_cast<input_scalar_t>(
+            gamma * (i_vec[vt] - mean_) * invstd + beta);
+      }
+      input_scalar_t* write_ptr = &o[feature_vec_begin];
+      *(reinterpret_cast<vec_t*>(write_ptr)) = o_vec;
+    }
+  }
+}
 
 template <typename input_scalar_t, typename stat_scalar_t, typename index_t>
 void batch_norm_elemt_template(
@@ -1359,7 +1269,6 @@ void batch_norm_elemt_template(
   auto invstd =
       packed_accessor_or_dummy<stat_accscalar_t, 1, RestrictPtrTraits, index_t>(
           invstd_, "invstd");
-  auto& queue = getCurrentSYCLQueue();
 
   // NOTE: We use transform_input_kernel in training mode, which ignores
   // epsilon
@@ -1386,22 +1295,50 @@ void batch_norm_elemt_template(
       memory::can_vectorize_up_to<input_scalar_t>(output_ptr) >=
           PREFERRED_VEC_SIZE &&
       input.size(2) % PREFERRED_VEC_SIZE == 0 && sizeof(input_scalar_t) <= 2) {
-    auto kfn = BatchNormTransformInputVectorizedKernelFunctor<
+    using cond_t =
+        typename std::conditional<true, stat_accscalar_t, stat_scalar_t>::type;
+    constexpr auto kfn = batch_norm_transform_input_vectorized_kernel<
         PREFERRED_VEC_SIZE,
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         true,
-        index_t>(input, output, mean, invstd, weight, bias, dummy_epsilon);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        cond_t,
+        index_t>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
+        input,
+        output,
+        mean,
+        invstd,
+        weight,
+        bias,
+        stat_accscalar_t(dummy_epsilon));
   } else {
-    auto kfn = BatchNormTransformInputKernelFunctor<
+    using cond_t =
+        typename std::conditional<true, stat_accscalar_t, stat_scalar_t>::type;
+    constexpr auto kfn = batch_norm_transform_input_kernel<
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         true,
-        index_t>(input, output, mean, invstd, weight, bias, dummy_epsilon);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        cond_t,
+        index_t>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
+        input,
+        output,
+        mean,
+        invstd,
+        weight,
+        bias,
+        stat_accscalar_t(dummy_epsilon));
   }
 }
 
@@ -1413,6 +1350,24 @@ void batch_norm_elemt_template(
 //   straddle a row boundary (odd C) wrap channel_1 back to 0.
 // USE_SLM: the four per-channel parameter arrays are staged in SLM once per
 //   work-group, turning the irregular per-element gather into SLM reads.
+template <typename scalar_t, typename accscalar_t>
+static inline scalar_t batch_norm_transform_channels_last_1d_elem(
+    scalar_t x,
+    scalar_t zv,
+    bool has_z,
+    accscalar_t m_c,
+    accscalar_t inv_std_c,
+    accscalar_t w_c,
+    accscalar_t s_c,
+    bool fuse_relu) {
+  accscalar_t tmp = w_c * (static_cast<accscalar_t>(x) - m_c) * inv_std_c + s_c;
+  if (has_z) {
+    tmp += static_cast<accscalar_t>(zv);
+  }
+  return (fuse_relu && tmp <= accscalar_t(0.0)) ? scalar_t(0.0)
+                                                : static_cast<scalar_t>(tmp);
+}
+
 template <
     typename scalar_t,
     typename accscalar_t,
@@ -1420,148 +1375,108 @@ template <
     int VEC_SIZE,
     bool USE_SLM,
     typename index_t>
-struct BatchNormTransformInputChannelsLast1DKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  using local_acc_t = sycl_local_acc_t<accscalar_t, 1>;
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_transform_input_channels_last_1d_kernel(
+    const scalar_t* RESTRICT input,
+    const scalar_t* RESTRICT z,
+    const accscalar_t* RESTRICT mean,
+    const accscalar_t* RESTRICT inv_std,
+    const layerscalar_t* RESTRICT weight,
+    const layerscalar_t* RESTRICT shift,
+    scalar_t* RESTRICT out,
+    const int reduction_size,
+    const int stride,
+    const bool fuse_relu,
+    const at::detail::IntDivider<unsigned int> divider) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const index_t global_stride = item.get_global_range(0);
 
-  void operator()(sycl::nd_item<1> item) const {
-    const index_t global_stride = item.get_global_range(0);
-
-    if constexpr (USE_SLM) {
-      const int lid = item.get_local_id(0);
-      const int lsize = item.get_local_range(0);
-      for (int c = lid; c < stride_; c += lsize) {
-        slm_mean_[c] = mean_[c];
-        slm_inv_std_[c] = inv_std_[c];
-        slm_weight_[c] = weight_ == nullptr
-            ? accscalar_t(1.0)
-            : static_cast<accscalar_t>(weight_[c]);
-        slm_shift_[c] = shift_ == nullptr ? accscalar_t(0.0)
-                                          : static_cast<accscalar_t>(shift_[c]);
-      }
-      sycl::group_barrier(item.get_group());
+  // SLM layout: [mean | inv_std | weight | shift], each `stride` elements.
+  accscalar_t* slm_mean = nullptr;
+  accscalar_t* slm_inv_std = nullptr;
+  accscalar_t* slm_weight = nullptr;
+  accscalar_t* slm_shift = nullptr;
+  if constexpr (USE_SLM) {
+    slm_mean =
+        static_cast<accscalar_t*>(syclexp::get_work_group_scratch_memory());
+    slm_inv_std = slm_mean + stride;
+    slm_weight = slm_inv_std + stride;
+    slm_shift = slm_weight + stride;
+    const int lid = item.get_local_id(0);
+    const int lsize = item.get_local_range(0);
+    for (int c = lid; c < stride; c += lsize) {
+      slm_mean[c] = mean[c];
+      slm_inv_std[c] = inv_std[c];
+      slm_weight[c] = weight == nullptr ? accscalar_t(1.0)
+                                        : static_cast<accscalar_t>(weight[c]);
+      slm_shift[c] = shift == nullptr ? accscalar_t(0.0)
+                                      : static_cast<accscalar_t>(shift[c]);
     }
-
-    const index_t total_elems = static_cast<index_t>(reduction_size_) * stride_;
-
-    if constexpr (VEC_SIZE == 1) {
-      for (index_t idx = item.get_global_id(0); idx < total_elems;
-           idx += global_stride) {
-        const int c = static_cast<int>(
-            divider_.divmod(static_cast<unsigned int>(idx)).mod);
-        out_[idx] =
-            transform(c, input_[idx], z_ == nullptr ? scalar_t(0) : z_[idx]);
-      }
-    } else {
-      using vec2_t = memory::aligned_vector<scalar_t, 2>;
-      const index_t total_vecs = total_elems / 2;
-      for (index_t id = item.get_global_id(0); id < total_vecs;
-           id += global_stride) {
-        const index_t flat_pos = id * 2;
-        const int c0 = static_cast<int>(
-            divider_.divmod(static_cast<unsigned int>(flat_pos)).mod);
-        const int c1 = (c0 + 1 < stride_) ? c0 + 1 : 0;
-
-        const vec2_t in_vec =
-            *reinterpret_cast<const vec2_t*>(&input_[flat_pos]);
-        vec2_t z_vec;
-        if (z_ != nullptr) {
-          z_vec = *reinterpret_cast<const vec2_t*>(&z_[flat_pos]);
-        } else {
-          z_vec[0] = scalar_t(0);
-          z_vec[1] = scalar_t(0);
-        }
-
-        vec2_t out_vec;
-        out_vec[0] = transform(c0, in_vec[0], z_vec[0]);
-        out_vec[1] = transform(c1, in_vec[1], z_vec[1]);
-        *reinterpret_cast<vec2_t*>(&out_[flat_pos]) = out_vec;
-      }
-
-      // Scalar tail when the total element count is odd.
-      if ((total_elems & 1) && item.get_global_id(0) == 0) {
-        const index_t fp = total_elems - 1;
-        const int c = static_cast<int>(
-            divider_.divmod(static_cast<unsigned int>(fp)).mod);
-        out_[fp] =
-            transform(c, input_[fp], z_ == nullptr ? scalar_t(0) : z_[fp]);
-      }
-    }
+    sycl::group_barrier(item.get_group());
   }
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    if constexpr (USE_SLM) {
-      slm_mean_ = local_acc_t(sycl::range<1>(stride_), cgh);
-      slm_inv_std_ = local_acc_t(sycl::range<1>(stride_), cgh);
-      slm_weight_ = local_acc_t(sycl::range<1>(stride_), cgh);
-      slm_shift_ = local_acc_t(sycl::range<1>(stride_), cgh);
-    }
-  }
-
-  BatchNormTransformInputChannelsLast1DKernelFunctor(
-      const scalar_t* RESTRICT input,
-      const scalar_t* RESTRICT z,
-      const accscalar_t* RESTRICT mean,
-      const accscalar_t* RESTRICT inv_std,
-      const layerscalar_t* RESTRICT weight,
-      const layerscalar_t* RESTRICT shift,
-      scalar_t* RESTRICT out,
-      const int reduction_size,
-      const int stride,
-      const bool fuse_relu)
-      : input_(input),
-        z_(z),
-        mean_(mean),
-        inv_std_(inv_std),
-        weight_(weight),
-        shift_(shift),
-        out_(out),
-        reduction_size_(reduction_size),
-        stride_(stride),
-        fuse_relu_(fuse_relu),
-        divider_(static_cast<unsigned int>(stride)) {}
-
- private:
-  inline scalar_t transform(int c, scalar_t x, scalar_t zv) const {
+  auto transform = [&](int c, scalar_t x, scalar_t zv) {
     accscalar_t m_c, inv_std_c, w_c, s_c;
     if constexpr (USE_SLM) {
-      m_c = slm_mean_[c];
-      inv_std_c = slm_inv_std_[c];
-      w_c = slm_weight_[c];
-      s_c = slm_shift_[c];
+      m_c = slm_mean[c];
+      inv_std_c = slm_inv_std[c];
+      w_c = slm_weight[c];
+      s_c = slm_shift[c];
     } else {
-      m_c = mean_[c];
-      inv_std_c = inv_std_[c];
-      w_c = weight_ == nullptr ? accscalar_t(1.0)
-                               : static_cast<accscalar_t>(weight_[c]);
-      s_c = shift_ == nullptr ? accscalar_t(0.0)
-                              : static_cast<accscalar_t>(shift_[c]);
+      m_c = mean[c];
+      inv_std_c = inv_std[c];
+      w_c = weight == nullptr ? accscalar_t(1.0)
+                              : static_cast<accscalar_t>(weight[c]);
+      s_c = shift == nullptr ? accscalar_t(0.0)
+                             : static_cast<accscalar_t>(shift[c]);
     }
-    accscalar_t tmp =
-        w_c * (static_cast<accscalar_t>(x) - m_c) * inv_std_c + s_c;
-    if (z_ != nullptr) {
-      tmp += static_cast<accscalar_t>(zv);
-    }
-    return (fuse_relu_ && tmp <= accscalar_t(0.0)) ? scalar_t(0.0)
-                                                   : static_cast<scalar_t>(tmp);
-  }
+    return batch_norm_transform_channels_last_1d_elem<scalar_t, accscalar_t>(
+        x, zv, z != nullptr, m_c, inv_std_c, w_c, s_c, fuse_relu);
+  };
 
-  const scalar_t* RESTRICT input_;
-  const scalar_t* RESTRICT z_;
-  const accscalar_t* RESTRICT mean_;
-  const accscalar_t* RESTRICT inv_std_;
-  const layerscalar_t* RESTRICT weight_;
-  const layerscalar_t* RESTRICT shift_;
-  scalar_t* RESTRICT out_;
-  const int reduction_size_;
-  const int stride_;
-  const bool fuse_relu_;
-  const at::detail::IntDivider<unsigned int> divider_;
-  local_acc_t slm_mean_;
-  local_acc_t slm_inv_std_;
-  local_acc_t slm_weight_;
-  local_acc_t slm_shift_;
-};
+  const index_t total_elems = static_cast<index_t>(reduction_size) * stride;
+
+  if constexpr (VEC_SIZE == 1) {
+    for (index_t idx = item.get_global_id(0); idx < total_elems;
+         idx += global_stride) {
+      const int c =
+          static_cast<int>(divider.divmod(static_cast<unsigned int>(idx)).mod);
+      out[idx] = transform(c, input[idx], z == nullptr ? scalar_t(0) : z[idx]);
+    }
+  } else {
+    using vec2_t = memory::aligned_vector<scalar_t, 2>;
+    const index_t total_vecs = total_elems / 2;
+    for (index_t id = item.get_global_id(0); id < total_vecs;
+         id += global_stride) {
+      const index_t flat_pos = id * 2;
+      const int c0 = static_cast<int>(
+          divider.divmod(static_cast<unsigned int>(flat_pos)).mod);
+      const int c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
+
+      const vec2_t in_vec = *reinterpret_cast<const vec2_t*>(&input[flat_pos]);
+      vec2_t z_vec;
+      if (z != nullptr) {
+        z_vec = *reinterpret_cast<const vec2_t*>(&z[flat_pos]);
+      } else {
+        z_vec[0] = scalar_t(0);
+        z_vec[1] = scalar_t(0);
+      }
+
+      vec2_t out_vec;
+      out_vec[0] = transform(c0, in_vec[0], z_vec[0]);
+      out_vec[1] = transform(c1, in_vec[1], z_vec[1]);
+      *reinterpret_cast<vec2_t*>(&out[flat_pos]) = out_vec;
+    }
+
+    // Scalar tail when the total element count is odd.
+    if ((total_elems & 1) && item.get_global_id(0) == 0) {
+      const index_t fp = total_elems - 1;
+      const int c =
+          static_cast<int>(divider.divmod(static_cast<unsigned int>(fp)).mod);
+      out[fp] = transform(c, input[fp], z == nullptr ? scalar_t(0) : z[fp]);
+    }
+  }
+}
 
 template <
     typename scalar_t,
@@ -1581,14 +1496,29 @@ static void launch_batch_norm_transform_channels_last_1d(
     int64_t reduction_size,
     int64_t stride,
     bool fuse_relu) {
-  auto& queue = getCurrentSYCLQueue();
-  auto kfn = BatchNormTransformInputChannelsLast1DKernelFunctor<
+  constexpr auto kfn = batch_norm_transform_input_channels_last_1d_kernel<
       scalar_t,
       accscalar_t,
       layerscalar_t,
       VEC_SIZE,
       USE_SLM,
-      index_t>(
+      index_t>;
+
+  const int64_t wg_size =
+      std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize<kfn>());
+  const int64_t work_items = reduction_size * stride / VEC_SIZE;
+  const int64_t num_wg = std::max<int64_t>(
+      1,
+      std::min<int64_t>(
+          at::ceil_div(work_items, wg_size),
+          static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems()) / wg_size));
+  const int slm_sz =
+      USE_SLM ? static_cast<int>(4 * stride * sizeof(accscalar_t)) : 0;
+  sycl_kernel_submit<kfn>(
+      num_wg * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      slm_sz,
       input,
       z,
       mean,
@@ -1598,24 +1528,15 @@ static void launch_batch_norm_transform_channels_last_1d(
       output,
       static_cast<int>(reduction_size),
       static_cast<int>(stride),
-      fuse_relu);
-
-  const int64_t wg_size =
-      std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize(kfn));
-  const int64_t work_items = reduction_size * stride / VEC_SIZE;
-  const int64_t num_wg = std::max<int64_t>(
-      1,
-      std::min<int64_t>(
-          at::ceil_div(work_items, wg_size),
-          static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems()) / wg_size));
-  sycl_kernel_submit(num_wg * wg_size, wg_size, queue, kfn);
+      fuse_relu,
+      at::detail::IntDivider<unsigned int>(static_cast<unsigned int>(stride)));
 }
 
 // Selects vector width and SLM usage for the channels-last forward transform.
 //   - vec2 is used only for 2-byte types when input/output/z are 2-element
 //     aligned (e.g. an odd storage_offset view falls back to scalar).
-//   - SLM path (vec2 only): C < 1024 and 4 * C * sizeof(accscalar_t) fits in
-//     the device local memory. Handles odd C via channel wrap-around.
+//   - SLM path (vec2 only): C < MAX_SLM_STRIDE and 4 * C * sizeof(accscalar_t)
+//     fits in the device local memory. Handles odd C via channel wrap-around.
 //   - Non-SLM vec2 path additionally requires even C to keep the parameter
 //     gather monotone; otherwise scalar.
 template <
@@ -1674,7 +1595,7 @@ static void batch_norm_transform_channels_last_1d(
         memory::can_vectorize_up_to<scalar_t>((char*)output_ptr) >= 2 &&
         (z_ptr == nullptr ||
          memory::can_vectorize_up_to<scalar_t>((char*)z_ptr) >= 2);
-    const bool use_slm = stride < 1024 &&
+    const bool use_slm = stride < MAX_SLM_STRIDE &&
         4 * stride * static_cast<int64_t>(sizeof(accscalar_t)) <=
             static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
     if (can_vec && use_slm) {
@@ -1884,126 +1805,64 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t>
-struct BatchNormBackwardReduceKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  SYCL_REQD_SUB_GROUP_SIZE(SIMD) void operator()(sycl::nd_item<2> item) const {
-    index_t plane = item.get_group(1);
-
-    stat_accscalar_t r_mean = mean_[plane];
-    stat_accscalar_t factor = invstd_[plane];
-
-    GradOp<
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_reduce_sub_kernel(
+    const GenericPackedTensorAccessor<
         input_scalar_t,
-        stat_accscalar_t,
-        GenericPackedTensorAccessor<
-            input_scalar_t,
-            3,
-            DefaultPtrTraits,
-            index_t>>
-        g(r_mean, input_, grad_output_);
-    int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
-    auto res = plane_reduce<SIMD, Float2<input_scalar_t, stat_accscalar_t>>(
-        item, g, grad_output_, plane, num_sg, local_sum_);
+        3,
+        DefaultPtrTraits,
+        index_t> input,
+    const GenericPackedTensorAccessor<
+        input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> grad_output,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
+        mean,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
+        invstd,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
+        sum_dy,
+    GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
+        sum_dy_xmu,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_weight,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_bias) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  index_t plane = item.get_group(1);
 
-    if (item.get_local_id(1) == 0) {
-      if (grad_weight_.size(0) > 0) {
-        auto grad_weight = grad_weight_;
-        grad_weight[plane] = static_cast<stat_scalar_t>(res.v2 * factor);
-      }
-      if (grad_bias_.size(0) > 0) {
-        auto grad_bias = grad_bias_;
-        grad_bias[plane] = static_cast<stat_scalar_t>(res.v1);
-      }
-      if (sum_dy_.size(0) > 0) {
-        auto sum_dy = sum_dy_;
-        sum_dy[plane] = static_cast<stat_accscalar_t>(res.v1);
-      }
-      if (sum_dy_xmu_.size(0) > 0) {
-        auto sum_dy_xmu = sum_dy_xmu_;
-        sum_dy_xmu[plane] = static_cast<stat_accscalar_t>(res.v2);
-      }
+  stat_accscalar_t r_mean = mean[plane];
+  stat_accscalar_t factor = invstd[plane];
+
+  GradOp<
+      input_scalar_t,
+      stat_accscalar_t,
+      GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>>
+      g(r_mean, input, grad_output);
+  int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto local_sum_ =
+      reinterpret_cast<Float2<input_scalar_t, stat_accscalar_t>*>(slm);
+  auto res = plane_reduce<SIMD, Float2<input_scalar_t, stat_accscalar_t>>(
+      item, g, grad_output, plane, num_sg, local_sum_);
+
+  if (item.get_local_id(1) == 0) {
+    if (grad_weight.size(0) > 0) {
+      grad_weight[plane] = static_cast<stat_scalar_t>(res.v2 * factor);
+    }
+    if (grad_bias.size(0) > 0) {
+      grad_bias[plane] = static_cast<stat_scalar_t>(res.v1);
+    }
+    if (sum_dy.size(0) > 0) {
+      sum_dy[plane] = static_cast<stat_accscalar_t>(res.v1);
+    }
+    if (sum_dy_xmu.size(0) > 0) {
+      sum_dy_xmu[plane] = static_cast<stat_accscalar_t>(res.v2);
     }
   }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    local_sum_ = sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>>(
-        sycl::range<1>{(size_t)wg_size_ / SIMD}, cgh);
-  }
-
-  BatchNormBackwardReduceKernelFunctor(
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> input,
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> grad_output,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> mean,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> invstd,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy,
-      GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy_xmu,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_weight,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_bias,
-      int wg_size)
-      : input_(input),
-        grad_output_(grad_output),
-        mean_(mean),
-        invstd_(invstd),
-        sum_dy_(sum_dy),
-        sum_dy_xmu_(sum_dy_xmu),
-        grad_weight_(grad_weight),
-        grad_bias_(grad_bias),
-        wg_size_(wg_size) {}
-
- private:
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      input_;
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      grad_output_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
-      mean_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
-      invstd_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
-      sum_dy_;
-  GenericPackedTensorAccessor<stat_accscalar_t, 1, DefaultPtrTraits, index_t>
-      sum_dy_xmu_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_weight_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_bias_;
-  int wg_size_;
-  sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>> local_sum_;
-};
+}
 
 // supports CF and CL
 template <typename input_scalar_t, typename stat_scalar_t, typename index_t>
@@ -2067,27 +1926,31 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
 
   auto batch_size = input_reshaped.size(0);
   auto feature_size = input_reshaped.size(2);
-  auto& queue = getCurrentSYCLQueue();
   int simd = get_prefer_simd(
       input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
 
   if (simd == SIMD32) {
-    using KernelClass = BatchNormBackwardReduceKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_reduce_sub_kernel<
         SIMD32,
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         index_t>;
 
-    int max_wg_size = get_max_group_size<KernelClass>(simd);
+    int max_wg_size = get_max_group_size<kfn>(simd);
     int wg_size_y = std::min<int>(last_pow2(batch_size), max_wg_size / simd);
     int wg_size_x = std::min<int>(
-        std::max<int>(get_num_threads<KernelClass>(feature_size, simd), simd),
+        std::max<int>(get_num_threads<kfn>(feature_size, simd), simd),
         max_wg_size / wg_size_y);
     sycl::range<2> local_range(wg_size_y, wg_size_x);
     sycl::range<2> global_range(1 * wg_size_y, n_input * wg_size_x);
 
-    auto kfn = KernelClass(
+    auto wg_size = wg_size_y * wg_size_x;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        sizeof(Float2<input_scalar_t, stat_accscalar_t>) * (wg_size / simd),
         input,
         grad_output,
         mean,
@@ -2095,27 +1958,29 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
         sum_dy,
         sum_dy_xmu,
         grad_weight,
-        grad_bias,
-        wg_size_y * wg_size_x);
-
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        grad_bias);
   } else {
-    using KernelClass = BatchNormBackwardReduceKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_reduce_sub_kernel<
         SIMD16,
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         index_t>;
 
-    int max_wg_size = get_max_group_size<KernelClass>(simd);
+    int max_wg_size = get_max_group_size<kfn>(simd);
     int wg_size_y = std::min<int>(last_pow2(batch_size), max_wg_size / simd);
     int wg_size_x = std::min<int>(
-        std::max<int>(get_num_threads<KernelClass>(feature_size, simd), simd),
+        std::max<int>(get_num_threads<kfn>(feature_size, simd), simd),
         max_wg_size / wg_size_y);
     sycl::range<2> local_range(wg_size_y, wg_size_x);
     sycl::range<2> global_range(1 * wg_size_y, n_input * wg_size_x);
 
-    auto kfn = KernelClass(
+    auto wg_size = wg_size_y * wg_size_x;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        sizeof(Float2<input_scalar_t, stat_accscalar_t>) * (wg_size / simd),
         input,
         grad_output,
         mean,
@@ -2123,10 +1988,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_template(
         sum_dy,
         sum_dy_xmu,
         grad_weight,
-        grad_bias,
-        wg_size_y * wg_size_x);
-
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        grad_bias);
   }
   return std::make_tuple(sum_dy_, sum_dy_xmu_, grad_weight_, grad_bias_);
 }
@@ -2137,7 +1999,8 @@ inline void merge_group_vertical_backward(
     T& sum_dy,
     T& sum_dy_xmu,
     TACC shmem_sum_dy,
-    TACC shmem_sum_dy_xmu) {
+    TACC shmem_sum_dy_xmu,
+    const int channel_offset = 0) {
   // write to shared memory
   auto address_base = item.get_local_linear_id();
   int local_id_y = item.get_local_id(0);
@@ -2145,12 +2008,13 @@ inline void merge_group_vertical_backward(
 #pragma unroll
   for (int offset = item.get_local_range(0) / 2; offset > 0; offset >>= 1) {
     if (local_id_y < offset * 2) {
-      shmem_sum_dy[address_base] = sum_dy;
-      shmem_sum_dy_xmu[address_base] = sum_dy_xmu;
+      shmem_sum_dy[address_base + channel_offset] = sum_dy;
+      shmem_sum_dy_xmu[address_base + channel_offset] = sum_dy_xmu;
     }
     sycl::group_barrier(item.get_group());
     if (local_id_y < offset && local_id_y + offset < item.get_local_range(0)) {
-      auto address = address_base + offset * item.get_local_range(1);
+      auto address =
+          address_base + offset * item.get_local_range(1) + channel_offset;
 
       sum_dy += shmem_sum_dy[address];
       sum_dy_xmu += shmem_sum_dy_xmu[address];
@@ -2160,204 +2024,228 @@ inline void merge_group_vertical_backward(
 
 template <
     int PARALLEL_LOADS,
+    int VEC_SIZE,
     typename scalar_t,
     typename accscalar_t,
     typename layerscalar_t>
-struct BatchNormBackwardReduceChannelsLastKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  void operator()(sycl::nd_item<2> item) const {
-    // hide latency with concurrency
-    accscalar_t sum_dy[PARALLEL_LOADS];
-    accscalar_t sum_dy_xmu[PARALLEL_LOADS];
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_reduce_channels_last_kernel(
+    const scalar_t* RESTRICT input,
+    const scalar_t* RESTRICT grad_output,
+    const accscalar_t* RESTRICT mean,
+    const accscalar_t* RESTRICT inv_std,
+    accscalar_t* RESTRICT sum_dy_o,
+    accscalar_t* RESTRICT sum_dy_xmu_o,
+    layerscalar_t* RESTRICT grad_weight,
+    layerscalar_t* RESTRICT grad_bias,
+    volatile accscalar_t* staging_data,
+    int* semaphores,
+    const int reduction_size,
+    const int stride,
+    const int wg_size) {
+  // hide latency with concurrency
+  accscalar_t sum_dy[PARALLEL_LOADS][VEC_SIZE];
+  accscalar_t sum_dy_xmu[PARALLEL_LOADS][VEC_SIZE];
 
 #pragma unroll
-    for (int i = 0; i < PARALLEL_LOADS; i++) {
-      sum_dy[i] = accscalar_t(0);
-      sum_dy_xmu[i] = accscalar_t(0);
+  for (int i = 0; i < PARALLEL_LOADS; i++) {
+    for (int v = 0; v < VEC_SIZE; v++) {
+      sum_dy[i][v] = accscalar_t(0);
+      sum_dy_xmu[i][v] = accscalar_t(0);
     }
-    // tensor dimension (m,c)
+  }
+  // tensor dimension (m,c)
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  // loop along m dimension
+  int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
 
-    // loop along m dimension
-    int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
+  // offset along m dimension
+  int m_offset = item.get_global_id(0);
+  int c_offset = item.get_global_id(1) * VEC_SIZE;
 
-    // offset along m dimension
-    int m_offset = item.get_global_id(0);
-    int c_offset = item.get_global_id(1);
+  int loop_count =
+      1 + (reduction_size - 1) / (inner_loop_stride * PARALLEL_LOADS);
+  int address_base = m_offset * stride + c_offset;
+  int address_increment = inner_loop_stride * stride;
 
-    int loop_count =
-        1 + (reduction_size_ - 1) / (inner_loop_stride * PARALLEL_LOADS);
-    int address_base = m_offset * stride_ + c_offset;
-    int address_increment = inner_loop_stride * stride_;
+  accscalar_t r_mean[VEC_SIZE];
+  accscalar_t factor[VEC_SIZE];
+  for (int v = 0; v < VEC_SIZE; v++) {
+    r_mean[v] = c_offset + v < stride ? mean[c_offset + v] : accscalar_t(0);
+    factor[v] = c_offset + v < stride ? inv_std[c_offset + v] : accscalar_t(0);
+  }
 
-    auto r_mean = c_offset < stride_ ? mean_[c_offset] : accscalar_t(0);
-    auto factor = c_offset < stride_ ? inv_std_[c_offset] : accscalar_t(0);
+  for (int i = 0; i < loop_count; i++) {
+    accscalar_t x_input[PARALLEL_LOADS][VEC_SIZE];
+    accscalar_t x_grad_output[PARALLEL_LOADS][VEC_SIZE];
 
-    for (int i = 0; i < loop_count; i++) {
-      accscalar_t x_input[PARALLEL_LOADS];
-      accscalar_t x_grad_output[PARALLEL_LOADS];
-
-      // load multiple data in
+    // load multiple data in
 #pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        if (c_offset < stride_ && m_offset < reduction_size_) {
-          x_input[j] = input_[address_base];
-          x_grad_output[j] = grad_output_[address_base];
+    for (int j = 0; j < PARALLEL_LOADS; j++) {
+      if (c_offset < stride && m_offset < reduction_size) {
+        if constexpr (VEC_SIZE == 2) {
+          using vec2_t = memory::aligned_vector<scalar_t, 2>;
+          const vec2_t input_vec =
+              *reinterpret_cast<const vec2_t*>(&input[address_base]);
+          const vec2_t grad_output_vec =
+              *reinterpret_cast<const vec2_t*>(&grad_output[address_base]);
+#pragma unroll
+          for (int v = 0; v < VEC_SIZE; v++) {
+            x_input[j][v] = static_cast<accscalar_t>(input_vec[v]);
+            x_grad_output[j][v] = static_cast<accscalar_t>(grad_output_vec[v]);
+          }
         } else {
-          x_input[j] = accscalar_t(0);
-          x_grad_output[j] = accscalar_t(0);
+          x_input[j][0] = input[address_base];
+          x_grad_output[j][0] = grad_output[address_base];
         }
-        m_offset += inner_loop_stride;
-        address_base += address_increment;
-      }
-
-      // calculate sum_dy / sum_dy_xmu
+      } else {
 #pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        sum_dy[j] += x_grad_output[j];
-        sum_dy_xmu[j] += x_grad_output[j] * (x_input[j] - r_mean);
+        for (int v = 0; v < VEC_SIZE; v++) {
+          x_input[j][v] = accscalar_t(0);
+          x_grad_output[j][v] = accscalar_t(0);
+        }
       }
+      m_offset += inner_loop_stride;
+      address_base += address_increment;
     }
 
+    // calculate sum_dy / sum_dy_xmu
 #pragma unroll
-    for (int j = 1; j < PARALLEL_LOADS; j++) {
-      sum_dy[0] += sum_dy[j];
-      sum_dy_xmu[0] += sum_dy_xmu[j];
+    for (int j = 0; j < PARALLEL_LOADS; j++) {
+      for (int v = 0; v < VEC_SIZE; v++) {
+        sum_dy[j][v] += x_grad_output[j][v];
+        sum_dy_xmu[j][v] += x_grad_output[j][v] * (x_input[j][v] - r_mean[v]);
+      }
     }
+  }
 
-    // release array of registers
-    auto sum_dy_th = sum_dy[0];
-    auto sum_dy_xmu_th = sum_dy_xmu[0];
+#pragma unroll
+  for (int j = 1; j < PARALLEL_LOADS; j++) {
+    for (int v = 0; v < VEC_SIZE; v++) {
+      sum_dy[0][v] += sum_dy[j][v];
+      sum_dy_xmu[0][v] += sum_dy_xmu[j][v];
+    }
+  }
 
+  // release array of registers
+  accscalar_t sum_dy_th[VEC_SIZE];
+  accscalar_t sum_dy_xmu_th[VEC_SIZE];
+  for (int v = 0; v < VEC_SIZE; v++) {
+    sum_dy_th[v] = sum_dy[0][v];
+    sum_dy_xmu_th[v] = sum_dy_xmu[0][v];
+  }
+
+  // SLM layout: shmem_sum_dy[wg_size * VEC_SIZE],
+  // shmem_sum_dy_xmu[wg_size * VEC_SIZE], is_last_group_done[1].
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto shmem_sum_dy_ = reinterpret_cast<accscalar_t*>(slm);
+  auto shmem_sum_dy_xmu_ = shmem_sum_dy_ + wg_size * VEC_SIZE;
+  auto is_last_group_done_ =
+      reinterpret_cast<bool*>(shmem_sum_dy_xmu_ + wg_size * VEC_SIZE);
+
+  for (int v = 0; v < VEC_SIZE; v++) {
     merge_group_vertical_backward(
-        item, sum_dy_th, sum_dy_xmu_th, shmem_sum_dy_, shmem_sum_dy_xmu_);
+        item,
+        sum_dy_th[v],
+        sum_dy_xmu_th[v],
+        shmem_sum_dy_,
+        shmem_sum_dy_xmu_,
+        v * wg_size);
+  }
 
-    auto nwg_y = item.get_group_range(0);
-    int tid_y = item.get_local_id(0);
+  auto nwg_y = item.get_group_range(0);
+  int tid_y = item.get_local_id(0);
 
-    if (nwg_y > 1) {
-      volatile accscalar_t* staging_sum_dy = staging_data_;
-      volatile accscalar_t* staging_sum_dy_xmu =
-          &staging_data_[stride_ * nwg_y];
+  if (nwg_y > 1) {
+    volatile accscalar_t* staging_sum_dy = staging_data;
+    volatile accscalar_t* staging_sum_dy_xmu = &staging_data[stride * nwg_y];
 
-      address_base = c_offset + item.get_group(0) * stride_;
-      // write data to staging_data;
-      if (tid_y == 0 && c_offset < stride_) {
-        staging_sum_dy[address_base] = sum_dy_th;
-        staging_sum_dy_xmu[address_base] = sum_dy_xmu_th;
-      }
-
-      sycl::group_barrier(item.get_group());
-
-      // mark group done
-      if (item.get_local_linear_id() == 0) {
-        sycl_atomic_ref_rlx_dev_global_t<int> count(
-            semaphores_[item.get_group(1)]);
-        int old = count.fetch_add(
-            1, sycl_mem_odr_acq_rel
-            /* , default memory scope is device */);
-        is_last_group_done_[0] = (old == (nwg_y - 1));
-      }
-
-      sycl::group_barrier(item.get_group());
-
-      // check that all data is now available in global memory
-      if (is_last_group_done_[0]) {
-        sum_dy_th = accscalar_t(0.0);
-        sum_dy_xmu_th = accscalar_t(0.0);
-
-        for (int y = tid_y; y < nwg_y; y += item.get_local_range(0)) {
-          address_base = c_offset + y * stride_;
-          sum_dy_th +=
-              (c_offset < stride_ ? staging_sum_dy[address_base]
-                                  : accscalar_t(0.0));
-          sum_dy_xmu_th +=
-              (c_offset < stride_ ? staging_sum_dy_xmu[address_base]
-                                  : accscalar_t(0.0));
+    address_base = c_offset + item.get_group(0) * stride;
+    // write data to staging_data;
+    if (tid_y == 0 && c_offset < stride) {
+      for (int v = 0; v < VEC_SIZE; v++) {
+        if (c_offset + v < stride) {
+          staging_sum_dy[address_base + v] = sum_dy_th[v];
+          staging_sum_dy_xmu[address_base + v] = sum_dy_xmu_th[v];
         }
+      }
+    }
 
+    sycl::group_barrier(item.get_group());
+
+    // mark group done
+    if (item.get_local_linear_id() == 0) {
+      sycl_atomic_ref_rlx_dev_global_t<int> count(
+          semaphores[item.get_group(1)]);
+      int old = count.fetch_add(
+          1, sycl_mem_odr_acq_rel
+          /* , default memory scope is device */);
+      is_last_group_done_[0] = (old == (nwg_y - 1));
+    }
+
+    sycl::group_barrier(item.get_group());
+
+    // check that all data is now available in global memory
+    if (is_last_group_done_[0]) {
+      for (int v = 0; v < VEC_SIZE; v++) {
+        sum_dy_th[v] = accscalar_t(0.0);
+        sum_dy_xmu_th[v] = accscalar_t(0.0);
+      }
+
+      for (int y = tid_y; y < nwg_y; y += item.get_local_range(0)) {
+        address_base = c_offset + y * stride;
+        for (int v = 0; v < VEC_SIZE; v++) {
+          if (c_offset + v < stride) {
+            sum_dy_th[v] += staging_sum_dy[address_base + v];
+            sum_dy_xmu_th[v] += staging_sum_dy_xmu[address_base + v];
+          }
+        }
+      }
+
+      for (int v = 0; v < VEC_SIZE; v++) {
         merge_group_vertical_backward(
-            item, sum_dy_th, sum_dy_xmu_th, shmem_sum_dy_, shmem_sum_dy_xmu_);
-        if (tid_y == 0 && c_offset < stride_) {
-          if (grad_bias_ != nullptr) {
-            grad_bias_[c_offset] = static_cast<layerscalar_t>(sum_dy_th);
+            item,
+            sum_dy_th[v],
+            sum_dy_xmu_th[v],
+            shmem_sum_dy_,
+            shmem_sum_dy_xmu_,
+            v * wg_size);
+      }
+      if (tid_y == 0) {
+        for (int v = 0; v < VEC_SIZE; v++) {
+          if (c_offset + v < stride) {
+            if (grad_bias != nullptr) {
+              grad_bias[c_offset + v] =
+                  static_cast<layerscalar_t>(sum_dy_th[v]);
+            }
+            if (grad_weight != nullptr) {
+              grad_weight[c_offset + v] =
+                  static_cast<layerscalar_t>(sum_dy_xmu_th[v] * factor[v]);
+            }
+            sum_dy_o[c_offset + v] = sum_dy_th[v];
+            sum_dy_xmu_o[c_offset + v] = sum_dy_xmu_th[v];
           }
-          if (grad_weight_ != nullptr) {
-            grad_weight_[c_offset] =
-                static_cast<layerscalar_t>(sum_dy_xmu_th * factor);
-          }
-          sum_dy_o_[c_offset] = sum_dy_th;
-          sum_dy_xmu_o_[c_offset] = sum_dy_xmu_th;
         }
       }
-    } else {
-      if (item.get_group(0) == 0 && tid_y == 0 && c_offset < stride_) {
-        if (grad_bias_ != nullptr) {
-          grad_bias_[c_offset] = static_cast<layerscalar_t>(sum_dy_th);
+    }
+  } else {
+    if (item.get_group(0) == 0 && tid_y == 0) {
+      for (int v = 0; v < VEC_SIZE; v++) {
+        if (c_offset + v < stride) {
+          if (grad_bias != nullptr) {
+            grad_bias[c_offset + v] = static_cast<layerscalar_t>(sum_dy_th[v]);
+          }
+          if (grad_weight != nullptr) {
+            grad_weight[c_offset + v] =
+                static_cast<layerscalar_t>(sum_dy_xmu_th[v] * factor[v]);
+          }
+          sum_dy_o[c_offset + v] = sum_dy_th[v];
+          sum_dy_xmu_o[c_offset + v] = sum_dy_xmu_th[v];
         }
-        if (grad_weight_ != nullptr) {
-          grad_weight_[c_offset] =
-              static_cast<layerscalar_t>(sum_dy_xmu_th * factor);
-        }
-        sum_dy_o_[c_offset] = sum_dy_th;
-        sum_dy_xmu_o_[c_offset] = sum_dy_xmu_th;
       }
     }
   }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    shmem_sum_dy_ =
-        sycl_local_acc_t<accscalar_t>(sycl::range<1>{(size_t)wg_size_}, cgh);
-    shmem_sum_dy_xmu_ =
-        sycl_local_acc_t<accscalar_t>(sycl::range<1>{(size_t)wg_size_}, cgh);
-    is_last_group_done_ = sycl_local_acc_t<bool>(sycl::range<1>{1}, cgh);
-  }
-
-  BatchNormBackwardReduceChannelsLastKernelFunctor(
-      const scalar_t* RESTRICT input,
-      const scalar_t* RESTRICT grad_output,
-      const accscalar_t* RESTRICT mean,
-      const accscalar_t* RESTRICT inv_std,
-      accscalar_t* RESTRICT sum_dy_o,
-      accscalar_t* RESTRICT sum_dy_xmu_o,
-      layerscalar_t* RESTRICT grad_weight,
-      layerscalar_t* RESTRICT grad_bias,
-      volatile accscalar_t* staging_data,
-      int* semaphores,
-      const int reduction_size,
-      const int stride,
-      const int wg_size)
-      : input_(input),
-        grad_output_(grad_output),
-        mean_(mean),
-        inv_std_(inv_std),
-        sum_dy_o_(sum_dy_o),
-        sum_dy_xmu_o_(sum_dy_xmu_o),
-        grad_weight_(grad_weight),
-        grad_bias_(grad_bias),
-        staging_data_(staging_data),
-        semaphores_(semaphores),
-        reduction_size_(reduction_size),
-        stride_(stride),
-        wg_size_(wg_size) {}
-
- private:
-  const scalar_t* RESTRICT input_;
-  const scalar_t* RESTRICT grad_output_;
-  const accscalar_t* RESTRICT mean_;
-  const accscalar_t* RESTRICT inv_std_;
-  accscalar_t* RESTRICT sum_dy_o_;
-  accscalar_t* RESTRICT sum_dy_xmu_o_;
-  layerscalar_t* RESTRICT grad_weight_;
-  layerscalar_t* RESTRICT grad_bias_;
-  volatile accscalar_t* staging_data_;
-  int* semaphores_;
-  const int reduction_size_;
-  const int stride_;
-  const int wg_size_;
-  sycl_local_acc_t<accscalar_t> shmem_sum_dy_;
-  sycl_local_acc_t<accscalar_t> shmem_sum_dy_xmu_;
-  sycl_local_acc_t<bool> is_last_group_done_;
-};
+}
 
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 batch_norm_backward_reduce_channels_last_template(
@@ -2371,6 +2259,26 @@ batch_norm_backward_reduce_channels_last_template(
     const bool bias_g) {
   const auto stride = input.sizes()[1];
   const auto reduction_size = input.numel() / stride;
+  constexpr int VEC_SIZE = PREFERRED_VEC_SIZE;
+  constexpr int VEC_LOADS = ELEMENTS_PER_ITER / VEC_SIZE;
+  static_assert(ELEMENTS_PER_ITER % VEC_SIZE == 0);
+  constexpr int VEC_ALIGNMENT = sizeof(at::Half) * VEC_SIZE;
+  const int64_t max_wg_size = at::xpu::getDeviceMaxSubGroupSize() *
+      at::xpu::getDeviceEUCountPerXeCore() * 2;
+  // Conservatively reject vec2 if two work-groups' SLM arrays exceed the
+  // device's local-memory capacity; this is not a full occupancy estimate.
+  const bool slm_fits =
+      4 * max_wg_size * VEC_SIZE * static_cast<int64_t>(sizeof(float)) <=
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  const bool use_vec2 = (input.scalar_type() == at::kHalf ||
+                         input.scalar_type() == at::kBFloat16) &&
+      stride % 2 == 0 &&
+      (reinterpret_cast<uintptr_t>(input.const_data_ptr()) % VEC_ALIGNMENT ==
+       0) &&
+      (reinterpret_cast<uintptr_t>(grad_output.const_data_ptr()) %
+           VEC_ALIGNMENT ==
+       0) &&
+      slm_fits;
 
   at::Tensor sumn_dy = at::empty({stride}, mean.options());
   at::Tensor sum_dy_xmu = at::empty({stride}, mean.options());
@@ -2384,10 +2292,9 @@ batch_norm_backward_reduce_channels_last_template(
   at::Tensor grad_bias = at::empty({grad_size}, grad_opts);
 
   auto config = get_adaptive_launch_config(
-      at::xpu::getDeviceMaxSubGroupSize() *
-          at::xpu::getDeviceEUCountPerXeCore() * 2,
+      max_wg_size,
       reduction_size,
-      stride,
+      use_vec2 ? (stride / 2) : stride,
       false,
       ELEMENTS_PER_WORK_ITEM);
   auto global_range = std::get<0>(config);
@@ -2403,7 +2310,6 @@ batch_norm_backward_reduce_channels_last_template(
     staging_data = at::empty({(long)(2 * stride * nwg_y)}, mean.options());
     semaphores = at::zeros({(long)nwg_x}, input.options().dtype(at::kInt));
   }
-  auto& queue = getCurrentSYCLQueue();
 
   if (weight.defined() && input.scalar_type() != weight.scalar_type()) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -2418,11 +2324,49 @@ batch_norm_backward_reduce_channels_last_template(
               : nullptr;
           int* semaphores_ptr =
               nwg_y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr;
-          auto kfn = BatchNormBackwardReduceChannelsLastKernelFunctor<
+          if constexpr (sizeof(scalar_t) == 2) {
+            if (use_vec2) {
+              constexpr auto kfn =
+                  batch_norm_backward_reduce_channels_last_kernel<
+                      VEC_LOADS,
+                      VEC_SIZE,
+                      scalar_t,
+                      accscalar_t,
+                      accscalar_t>;
+              auto wg_size = wg_size_y * wg_size_x;
+              sycl_kernel_submit<kfn>(
+                  global_range,
+                  local_range,
+                  getCurrentXPUStream(),
+                  sizeof(accscalar_t) * 2 * wg_size * VEC_SIZE + sizeof(bool),
+                  input.const_data_ptr<scalar_t>(),
+                  grad_output.const_data_ptr<scalar_t>(),
+                  mean.const_data_ptr<accscalar_t>(),
+                  inv_std.const_data_ptr<accscalar_t>(),
+                  sumn_dy.mutable_data_ptr<accscalar_t>(),
+                  sum_dy_xmu.mutable_data_ptr<accscalar_t>(),
+                  grad_weight.mutable_data_ptr<accscalar_t>(),
+                  grad_bias.mutable_data_ptr<accscalar_t>(),
+                  staging_data_ptr,
+                  semaphores_ptr,
+                  reduction_size,
+                  stride,
+                  wg_size);
+              return;
+            }
+          }
+          constexpr auto kfn = batch_norm_backward_reduce_channels_last_kernel<
               ELEMENTS_PER_ITER,
+              1,
               scalar_t,
               accscalar_t,
-              accscalar_t>(
+              accscalar_t>;
+          auto wg_size = wg_size_y * wg_size_x;
+          sycl_kernel_submit<kfn>(
+              global_range,
+              local_range,
+              getCurrentXPUStream(),
+              sizeof(accscalar_t) * 2 * wg_size + sizeof(bool),
               input.const_data_ptr<scalar_t>(),
               grad_output.const_data_ptr<scalar_t>(),
               mean.const_data_ptr<accscalar_t>(),
@@ -2435,8 +2379,7 @@ batch_norm_backward_reduce_channels_last_template(
               semaphores_ptr,
               reduction_size,
               stride,
-              wg_size_y * wg_size_x);
-          sycl_kernel_submit(global_range, local_range, queue, kfn);
+              wg_size);
         });
   } else {
     if (weight.defined()) {
@@ -2459,12 +2402,51 @@ batch_norm_backward_reduce_channels_last_template(
               : nullptr;
           int* semaphores_ptr =
               nwg_y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr;
-
-          auto kfn = BatchNormBackwardReduceChannelsLastKernelFunctor<
+          if constexpr (sizeof(scalar_t) == 2) {
+            if (use_vec2) {
+              constexpr auto kfn =
+                  batch_norm_backward_reduce_channels_last_kernel<
+                      VEC_LOADS,
+                      VEC_SIZE,
+                      scalar_t,
+                      accscalar_t,
+                      scalar_t>;
+              auto wg_size = wg_size_y * wg_size_x;
+              sycl_kernel_submit<kfn>(
+                  global_range,
+                  local_range,
+                  getCurrentXPUStream(),
+                  sizeof(accscalar_t) * 2 * wg_size * VEC_SIZE + sizeof(bool),
+                  input.const_data_ptr<scalar_t>(),
+                  grad_output.const_data_ptr<scalar_t>(),
+                  mean.const_data_ptr<accscalar_t>(),
+                  inv_std.const_data_ptr<accscalar_t>(),
+                  sumn_dy.mutable_data_ptr<accscalar_t>(),
+                  sum_dy_xmu.mutable_data_ptr<accscalar_t>(),
+                  weight.defined() ? grad_weight.mutable_data_ptr<scalar_t>()
+                                   : nullptr,
+                  weight.defined() ? grad_bias.mutable_data_ptr<scalar_t>()
+                                   : nullptr,
+                  staging_data_ptr,
+                  semaphores_ptr,
+                  reduction_size,
+                  stride,
+                  wg_size);
+              return;
+            }
+          }
+          constexpr auto kfn = batch_norm_backward_reduce_channels_last_kernel<
               ELEMENTS_PER_ITER,
+              1,
               scalar_t,
               accscalar_t,
-              scalar_t>(
+              scalar_t>;
+          auto wg_size = wg_size_y * wg_size_x;
+          sycl_kernel_submit<kfn>(
+              global_range,
+              local_range,
+              getCurrentXPUStream(),
+              sizeof(accscalar_t) * 2 * wg_size + sizeof(bool),
               input.const_data_ptr<scalar_t>(),
               grad_output.const_data_ptr<scalar_t>(),
               mean.const_data_ptr<accscalar_t>(),
@@ -2479,9 +2461,7 @@ batch_norm_backward_reduce_channels_last_template(
               semaphores_ptr,
               reduction_size,
               stride,
-              wg_size_y * wg_size_x);
-
-          sycl_kernel_submit(global_range, local_range, queue, kfn);
+              wg_size);
         });
   }
 
@@ -2585,156 +2565,98 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_kernel(
 }
 
 // ====================== batch_norm_backward_elemt ======================
-
 template <
     typename input_scalar_t,
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t,
-    bool USE_COUNTS = false>
-struct BatchNormBackwardElemtKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    stat_accscalar_t norm_fct;
-    if constexpr (USE_COUNTS) {
-      int64_t total_numel = 0;
-      for (int i = 0; i < world_size_; i++) {
-        total_numel += numel_[i];
-      }
-      norm_fct = static_cast<stat_accscalar_t>(1) /
-          static_cast<stat_accscalar_t>(total_numel);
-    } else {
-      norm_fct = norm_fct_;
+    bool USE_COUNTS>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_elemt_sub_kernel(
+    const GenericPackedTensorAccessor<
+        input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> input,
+    const GenericPackedTensorAccessor<
+        input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> grad_output,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> mean,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> invstd,
+    const GenericPackedTensorAccessor<
+        stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> sum_dy,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> sum_dy_xmu,
+    GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
+        grad_input,
+    const stat_accscalar_t norm_fct,
+    const int* RESTRICT numel,
+    const int world_size) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  stat_accscalar_t norm_fct_;
+  if constexpr (USE_COUNTS) {
+    int64_t total_numel = 0;
+    for (int i = 0; i < world_size; i++) {
+      total_numel += numel[i];
     }
+    norm_fct_ = static_cast<stat_accscalar_t>(1) /
+        static_cast<stat_accscalar_t>(total_numel);
+  } else {
+    norm_fct_ = norm_fct;
+  }
 
-    index_t plane = item.get_group(1);
+  index_t plane = item.get_group(1);
 
-    if (plane >= input_.size(1)) {
-      return;
-    }
+  if (plane >= input.size(1)) {
+    return;
+  }
 
-    stat_accscalar_t m_c = mean_[plane];
-    stat_accscalar_t m_dy_c = sum_dy_[plane] * norm_fct;
-    stat_accscalar_t factor_1_c = invstd_[plane];
-    stat_accscalar_t factor_2_c = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
-        : stat_accscalar_t(1);
-    factor_2_c *= factor_1_c;
-    factor_1_c = factor_1_c * factor_1_c * sum_dy_xmu_[plane] * norm_fct;
+  stat_accscalar_t m_c = mean[plane];
+  stat_accscalar_t m_dy_c = sum_dy[plane] * norm_fct_;
+  stat_accscalar_t factor_1_c = invstd[plane];
+  stat_accscalar_t factor_2_c = weight.size(0) > 0
+      ? static_cast<stat_accscalar_t>(weight[plane])
+      : stat_accscalar_t(1);
+  factor_2_c *= factor_1_c;
+  factor_1_c = factor_1_c * factor_1_c * sum_dy_xmu[plane] * norm_fct_;
 
-    index_t bs = input_.size(0);
-    index_t fs = input_.size(2);
+  index_t bs = input.size(0);
+  index_t fs = input.size(2);
 
-    index_t bstep = item.get_local_range(0) * item.get_group_range(0);
-    for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
-      auto g_i = grad_input_[batch][plane];
-      auto g_o = grad_output_[batch][plane];
-      auto i = input_[batch][plane];
-      for (index_t feature = item.get_local_id(1); feature < fs;
-           feature += item.get_local_range(1)) {
-        g_i[feature] = static_cast<input_scalar_t>(
-            (g_o[feature] - m_dy_c - (i[feature] - m_c) * factor_1_c) *
-            factor_2_c);
-      }
+  index_t bstep = item.get_local_range(0) * item.get_group_range(0);
+  for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
+    auto g_i = grad_input[batch][plane];
+    auto g_o = grad_output[batch][plane];
+    auto i = input[batch][plane];
+    for (index_t feature = item.get_local_id(1); feature < fs;
+         feature += item.get_local_range(1)) {
+      g_i[feature] = static_cast<input_scalar_t>(
+          (g_o[feature] - m_dy_c - (i[feature] - m_c) * factor_1_c) *
+          factor_2_c);
     }
   }
-  BatchNormBackwardElemtKernelFunctor(
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> input,
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> grad_output,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> mean,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> invstd,
-      const GenericPackedTensorAccessor<
-          stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy_xmu,
-      GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-          grad_input,
-      const stat_accscalar_t norm_fct,
-      const int* RESTRICT numel = nullptr,
-      const int world_size = 0)
-      : input_(input),
-        grad_output_(grad_output),
-        mean_(mean),
-        invstd_(invstd),
-        weight_(weight),
-        sum_dy_(sum_dy),
-        sum_dy_xmu_(sum_dy_xmu),
-        grad_input_(grad_input),
-        norm_fct_(norm_fct),
-        numel_(numel),
-        world_size_(world_size) {}
-
- private:
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      input_;
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      grad_output_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      mean_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      invstd_;
-  const GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      sum_dy_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      sum_dy_xmu_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-      grad_input_;
-  const stat_accscalar_t norm_fct_;
-  const int* RESTRICT numel_;
-  const int world_size_;
-};
+}
 
 template <
     int VEC_SIZE,
@@ -2742,161 +2664,104 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t,
-    bool USE_COUNTS = false>
-struct BatchNormBackwardElemtVectorizedKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    stat_accscalar_t norm_fct;
-    if constexpr (USE_COUNTS) {
-      int64_t total_numel = 0;
-      for (int i = 0; i < world_size_; i++) {
-        total_numel += numel_[i];
-      }
-      norm_fct = static_cast<stat_accscalar_t>(1) /
-          static_cast<stat_accscalar_t>(total_numel);
-    } else {
-      norm_fct = norm_fct_;
+    bool USE_COUNTS>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_elemt_vectorized_kernel(
+    const GenericPackedTensorAccessor<
+        input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> input,
+    const GenericPackedTensorAccessor<
+        input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> grad_output,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> mean,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> invstd,
+    const GenericPackedTensorAccessor<
+        stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> sum_dy,
+    const GenericPackedTensorAccessor<
+        stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> sum_dy_xmu,
+    GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
+        grad_input,
+    const stat_accscalar_t norm_fct,
+    const int* RESTRICT numel,
+    const int world_size) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  stat_accscalar_t norm_fct_;
+  if constexpr (USE_COUNTS) {
+    int64_t total_numel = 0;
+    for (int i = 0; i < world_size; i++) {
+      total_numel += numel[i];
     }
+    norm_fct_ = static_cast<stat_accscalar_t>(1) /
+        static_cast<stat_accscalar_t>(total_numel);
+  } else {
+    norm_fct_ = norm_fct;
+  }
 
-    index_t plane = item.get_group(1);
+  index_t plane = item.get_group(1);
 
-    if (plane >= input_.size(1)) {
-      return;
-    }
+  if (plane >= input.size(1)) {
+    return;
+  }
 
-    stat_accscalar_t m_c = mean_[plane];
-    stat_accscalar_t m_dy_c = sum_dy_[plane] * norm_fct;
-    stat_accscalar_t factor_1_c = invstd_[plane];
-    stat_accscalar_t factor_2_c = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
-        : stat_accscalar_t(1);
-    factor_2_c *= factor_1_c;
-    factor_1_c = factor_1_c * factor_1_c * sum_dy_xmu_[plane] * norm_fct;
+  stat_accscalar_t m_c = mean[plane];
+  stat_accscalar_t m_dy_c = sum_dy[plane] * norm_fct_;
+  stat_accscalar_t factor_1_c = invstd[plane];
+  stat_accscalar_t factor_2_c = weight.size(0) > 0
+      ? static_cast<stat_accscalar_t>(weight[plane])
+      : stat_accscalar_t(1);
+  factor_2_c *= factor_1_c;
+  factor_1_c = factor_1_c * factor_1_c * sum_dy_xmu[plane] * norm_fct_;
 
-    index_t bs = input_.size(0);
-    index_t fs = input_.size(2);
+  index_t bs = input.size(0);
+  index_t fs = input.size(2);
 
-    index_t bstep = item.get_local_range(0) * item.get_group_range(0);
-    for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
-      auto g_i = grad_input_[batch][plane];
-      auto g_o = grad_output_[batch][plane];
-      auto i = input_[batch][plane];
+  index_t bstep = item.get_local_range(0) * item.get_group_range(0);
+  for (index_t batch = item.get_global_id(0); batch < bs; batch += bstep) {
+    auto g_i = grad_input[batch][plane];
+    auto g_o = grad_output[batch][plane];
+    auto i = input[batch][plane];
 
-      for (index_t feature_vec_begin = item.get_local_id(1) * VEC_SIZE;
-           feature_vec_begin < fs;
-           feature_vec_begin += VEC_SIZE * item.get_local_range(1)) {
-        using vec_t = memory::aligned_vector<input_scalar_t, VEC_SIZE>;
-        auto g_o_vec = *reinterpret_cast<vec_t*>(&g_o[feature_vec_begin]);
-        auto i_vec = *reinterpret_cast<vec_t*>(&i[feature_vec_begin]);
-        vec_t g_i_vec;
+    for (index_t feature_vec_begin = item.get_local_id(1) * VEC_SIZE;
+         feature_vec_begin < fs;
+         feature_vec_begin += VEC_SIZE * item.get_local_range(1)) {
+      using vec_t = memory::aligned_vector<input_scalar_t, VEC_SIZE>;
+      auto g_o_vec = *reinterpret_cast<vec_t*>(&g_o[feature_vec_begin]);
+      auto i_vec = *reinterpret_cast<vec_t*>(&i[feature_vec_begin]);
+      vec_t g_i_vec;
 #pragma unroll
-        for (int vt = 0; vt < VEC_SIZE; ++vt) {
-          g_i_vec[vt] = static_cast<input_scalar_t>(
-              (g_o_vec[vt] - m_dy_c - (i_vec[vt] - m_c) * factor_1_c) *
-              factor_2_c);
-        }
-        input_scalar_t* write_ptr = &g_i[feature_vec_begin];
-        *(reinterpret_cast<vec_t*>(write_ptr)) = g_i_vec;
+      for (int vt = 0; vt < VEC_SIZE; ++vt) {
+        g_i_vec[vt] = static_cast<input_scalar_t>(
+            (g_o_vec[vt] - m_dy_c - (i_vec[vt] - m_c) * factor_1_c) *
+            factor_2_c);
       }
+      input_scalar_t* write_ptr = &g_i[feature_vec_begin];
+      *(reinterpret_cast<vec_t*>(write_ptr)) = g_i_vec;
     }
   }
-  BatchNormBackwardElemtVectorizedKernelFunctor(
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> input,
-      const GenericPackedTensorAccessor<
-          input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> grad_output,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> mean,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> invstd,
-      const GenericPackedTensorAccessor<
-          stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy,
-      const GenericPackedTensorAccessor<
-          stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> sum_dy_xmu,
-      GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-          grad_input,
-      const stat_accscalar_t norm_fct,
-      const int* RESTRICT numel = nullptr,
-      const int world_size = 0)
-      : input_(input),
-        grad_output_(grad_output),
-        mean_(mean),
-        invstd_(invstd),
-        weight_(weight),
-        sum_dy_(sum_dy),
-        sum_dy_xmu_(sum_dy_xmu),
-        grad_input_(grad_input),
-        norm_fct_(norm_fct),
-        numel_(numel),
-        world_size_(world_size) {}
-
- private:
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      input_;
-  const GenericPackedTensorAccessor<
-      input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      grad_output_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      mean_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      invstd_;
-  const GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      sum_dy_;
-  const GenericPackedTensorAccessor<
-      stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      sum_dy_xmu_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-      grad_input_;
-  const stat_accscalar_t norm_fct_;
-  const int* RESTRICT numel_;
-  const int world_size_;
-};
+}
 
 template <typename input_scalar_t, typename stat_scalar_t, typename index_t>
 Tensor batch_norm_backward_elemt_template(
@@ -2942,7 +2807,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -2971,12 +2835,18 @@ Tensor batch_norm_backward_elemt_template(
       memory::can_vectorize_up_to<input_scalar_t>(grad_output_ptr) >=
           PREFERRED_VEC_SIZE &&
       input.size(2) % PREFERRED_VEC_SIZE == 0 && sizeof(input_scalar_t) <= 2) {
-    auto kfn = BatchNormBackwardElemtVectorizedKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_elemt_vectorized_kernel<
         PREFERRED_VEC_SIZE,
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
-        index_t>(
+        index_t,
+        false>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
         input,
         grad_output,
         mean,
@@ -2985,14 +2855,21 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy,
         sum_dy_xmu,
         grad_input,
-        norm_fct);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        norm_fct,
+        static_cast<const int*>(nullptr),
+        0);
   } else {
-    auto kfn = BatchNormBackwardElemtKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_elemt_sub_kernel<
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
-        index_t>(
+        index_t,
+        false>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
         input,
         grad_output,
         mean,
@@ -3001,8 +2878,9 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy,
         sum_dy_xmu,
         grad_input,
-        norm_fct);
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
+        norm_fct,
+        static_cast<const int*>(nullptr),
+        0);
   }
   return grad_input_reshaped.view(input_.sizes());
 }
@@ -3051,8 +2929,6 @@ Tensor batch_norm_backward_elemt_template(
       packed_accessor_or_dummy<stat_accscalar_t, 1, DefaultPtrTraits, index_t>(
           sum_dy_xmu_, "sum_dy_xmu");
 
-  auto& queue = getCurrentSYCLQueue();
-
   int tf = std::max<int>(
       get_num_threads_by_dev_max_group_size(input.size(2) / 4),
       std::min<int>(get_num_threads_by_dev_max_group_size(input.size(2)), 64));
@@ -3079,13 +2955,18 @@ Tensor batch_norm_backward_elemt_template(
       memory::can_vectorize_up_to<input_scalar_t>(grad_output_ptr) >=
           PREFERRED_VEC_SIZE &&
       input.size(2) % PREFERRED_VEC_SIZE == 0 && sizeof(input_scalar_t) <= 2) {
-    auto kfn = BatchNormBackwardElemtVectorizedKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_elemt_vectorized_kernel<
         PREFERRED_VEC_SIZE,
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         index_t,
-        true>(
+        true>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
         input,
         grad_output,
         mean,
@@ -3094,17 +2975,21 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy,
         sum_dy_xmu,
         grad_input,
-        0,
+        stat_accscalar_t(0),
         count.const_data_ptr<int>(),
         count.numel());
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
   } else {
-    auto kfn = BatchNormBackwardElemtKernelFunctor<
+    constexpr auto kfn = batch_norm_backward_elemt_sub_kernel<
         input_scalar_t,
         stat_scalar_t,
         stat_accscalar_t,
         index_t,
-        true>(
+        true>;
+    sycl_kernel_submit<kfn>(
+        global_range,
+        local_range,
+        getCurrentXPUStream(),
+        0,
         input,
         grad_output,
         mean,
@@ -3113,257 +2998,380 @@ Tensor batch_norm_backward_elemt_template(
         sum_dy,
         sum_dy_xmu,
         grad_input,
-        0,
+        stat_accscalar_t(0),
         count.const_data_ptr<int>(),
         count.numel());
-    sycl_kernel_submit(global_range, local_range, queue, kfn);
   }
 
   return grad_input_reshaped.view(input_.sizes());
 }
 
+// Channels-last backward elementwise using a 1D linearized grid-stride loop.
+// Like the forward channels-last elementwise kernel, the per-channel derived
+// factors are optionally cached in SLM so each element only does flat vector
+// loads/stores. Implemented as a SYCL free function kernel; see the launch
+// config below for how VEC_SIZE and USE_SLM are chosen.
+//
+// Use the fast 32-bit divider only on the int32 index path; the int64 path must
+// divide in 64 bits so linear indices > UINT32_MAX are not truncated.
+template <typename index_t>
+using bn_bwd_elemt_cl_div_t = std::
+    conditional_t<sizeof(index_t) <= sizeof(uint32_t), unsigned int, uint64_t>;
+
 template <
-    int PARALLEL_LOADS,
     typename scalar_t,
     typename accscalar_t,
     typename layerscalar_t,
-    bool USE_COUNTS = false>
-struct BatchNormBackwardElemtChannelsLastKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    accscalar_t norm_fct;
-    if constexpr (USE_COUNTS) {
-      int64_t total_numel = 0;
-      for (int i = 0; i < world_size_; i++) {
-        total_numel += numel_[i];
-      }
-      norm_fct =
-          static_cast<accscalar_t>(1) / static_cast<accscalar_t>(total_numel);
-    } else {
-      norm_fct = norm_fct_;
-    }
-
-    // tensor dimension (m,c)
-    // loop along m dimension
-    int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
-
-    // offset along m dimension
-    int m_offset = item.get_global_id(0);
-    int c_offset = item.get_global_id(1);
-
-    if (c_offset >= stride_ || m_offset >= reduction_size_) {
-      return;
-    }
-
-    auto m_c = mean_[c_offset];
-    auto m_dy_c = sum_dy_[c_offset] * norm_fct;
-    auto factor_1_c = inv_std_[c_offset];
-    auto factor_2_c =
-        (weight_ == nullptr ? accscalar_t(1.0)
-                            : static_cast<accscalar_t>(weight_[c_offset])) *
-        factor_1_c;
-    factor_1_c = factor_1_c * factor_1_c * sum_dy_xmu_[c_offset] * norm_fct;
-
-    int loop_count =
-        1 + (reduction_size_ - 1) / (inner_loop_stride * PARALLEL_LOADS);
-    int address_base = m_offset * stride_ + c_offset;
-    int address_increment = inner_loop_stride * stride_;
-
-    for (int i = 0; i < loop_count; i++) {
-#pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        if (c_offset < stride_ && m_offset < reduction_size_) {
-          grad_input_[address_base] = static_cast<scalar_t>(
-              (static_cast<accscalar_t>(grad_output_[address_base]) - m_dy_c -
-               (static_cast<accscalar_t>(input_[address_base]) - m_c) *
-                   factor_1_c) *
-              factor_2_c);
-        }
-        m_offset += inner_loop_stride;
-        address_base += address_increment;
-      }
-    }
+    bool USE_SLM>
+static inline scalar_t compute_bn_bwd_elemt_channels_last(
+    int64_t c,
+    scalar_t go,
+    scalar_t x,
+    accscalar_t norm_fct,
+    const accscalar_t* RESTRICT mean,
+    const accscalar_t* RESTRICT inv_std,
+    const layerscalar_t* RESTRICT weight,
+    const accscalar_t* RESTRICT sum_dy,
+    const accscalar_t* RESTRICT sum_dy_xmu,
+    const accscalar_t* RESTRICT slm_mean,
+    const accscalar_t* RESTRICT slm_m_dy,
+    const accscalar_t* RESTRICT slm_factor1,
+    const accscalar_t* RESTRICT slm_factor2) {
+  accscalar_t m_c, m_dy_c, factor_1_c, factor_2_c;
+  if constexpr (USE_SLM) {
+    m_c = slm_mean[c];
+    m_dy_c = slm_m_dy[c];
+    factor_1_c = slm_factor1[c];
+    factor_2_c = slm_factor2[c];
+  } else {
+    const accscalar_t inv_std_c = inv_std[c];
+    m_c = mean[c];
+    m_dy_c = sum_dy[c] * norm_fct;
+    factor_1_c = inv_std_c * inv_std_c * sum_dy_xmu[c] * norm_fct;
+    factor_2_c = (weight == nullptr ? accscalar_t(1.0)
+                                    : static_cast<accscalar_t>(weight[c])) *
+        inv_std_c;
   }
-
-  BatchNormBackwardElemtChannelsLastKernelFunctor(
-      const scalar_t* RESTRICT grad_output,
-      const scalar_t* RESTRICT input,
-      const accscalar_t* RESTRICT mean,
-      const accscalar_t* RESTRICT inv_std,
-      const layerscalar_t* RESTRICT weight,
-      const accscalar_t* RESTRICT sum_dy,
-      const accscalar_t* RESTRICT sum_dy_xmu,
-      scalar_t* RESTRICT grad_input,
-      const accscalar_t norm_fct,
-      const int reduction_size,
-      const int stride,
-      const int* RESTRICT numel = nullptr,
-      const int64_t world_size = 0)
-      : grad_output_(grad_output),
-        input_(input),
-        mean_(mean),
-        inv_std_(inv_std),
-        weight_(weight),
-        sum_dy_(sum_dy),
-        sum_dy_xmu_(sum_dy_xmu),
-        grad_input_(grad_input),
-        norm_fct_(norm_fct),
-        reduction_size_(reduction_size),
-        stride_(stride),
-        numel_(numel),
-        world_size_(world_size) {}
-
- private:
-  const scalar_t* RESTRICT grad_output_;
-  const scalar_t* RESTRICT input_;
-  const accscalar_t* RESTRICT mean_;
-  const accscalar_t* RESTRICT inv_std_;
-  const layerscalar_t* RESTRICT weight_;
-  const accscalar_t* RESTRICT sum_dy_;
-  const accscalar_t* RESTRICT sum_dy_xmu_;
-  scalar_t* RESTRICT grad_input_;
-  const accscalar_t norm_fct_;
-  const int reduction_size_;
-  const int stride_;
-  const int* RESTRICT numel_;
-  const int64_t world_size_;
-};
+  return static_cast<scalar_t>(
+      (static_cast<accscalar_t>(go) - m_dy_c -
+       (static_cast<accscalar_t>(x) - m_c) * factor_1_c) *
+      factor_2_c);
+}
 
 template <
-    int PARALLEL_LOADS,
+    typename scalar_t,
+    typename accscalar_t,
+    typename layerscalar_t,
     int VEC_SIZE,
-    typename scalar_t,
-    typename accscalar_t,
-    typename layerscalar_t,
-    bool USE_COUNTS = false>
-struct BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor {
-  void operator()(sycl::nd_item<2> item) const {
-    accscalar_t norm_fct;
-    if constexpr (USE_COUNTS) {
-      int64_t total_numel = 0;
-      for (int i = 0; i < world_size_; i++) {
-        total_numel += numel_[i];
-      }
-      norm_fct =
-          static_cast<accscalar_t>(1) / static_cast<accscalar_t>(total_numel);
-    } else {
-      norm_fct = norm_fct_;
+    bool USE_SLM,
+    bool USE_COUNTS,
+    bool HAS_TAIL,
+    typename index_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
+void batch_norm_backward_elemt_channels_last_1d_kernel(
+    const scalar_t* RESTRICT grad_output,
+    const scalar_t* RESTRICT input,
+    const accscalar_t* RESTRICT mean,
+    const accscalar_t* RESTRICT inv_std,
+    const layerscalar_t* RESTRICT weight,
+    const accscalar_t* RESTRICT sum_dy,
+    const accscalar_t* RESTRICT sum_dy_xmu,
+    scalar_t* RESTRICT grad_input,
+    accscalar_t norm_fct,
+    int64_t reduction_size,
+    int64_t stride,
+    const int* RESTRICT numel,
+    int64_t world_size,
+    at::detail::IntDivider<bn_bwd_elemt_cl_div_t<index_t>> divider) {
+  using div_t = bn_bwd_elemt_cl_div_t<index_t>;
+
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+
+  // SLM layout (only present when USE_SLM): four accscalar_t arrays of `stride`
+  // elements each, carved out of the work-group scratch memory.
+  accscalar_t* slm_mean = nullptr;
+  accscalar_t* slm_m_dy = nullptr;
+  accscalar_t* slm_factor1 = nullptr;
+  accscalar_t* slm_factor2 = nullptr;
+  if constexpr (USE_SLM) {
+    char* scratch =
+        static_cast<char*>(syclexp::get_work_group_scratch_memory());
+    accscalar_t* slm = reinterpret_cast<accscalar_t*>(scratch);
+    slm_mean = slm;
+    slm_m_dy = slm_mean + stride;
+    slm_factor1 = slm_m_dy + stride;
+    slm_factor2 = slm_factor1 + stride;
+  }
+
+  accscalar_t eff_norm_fct;
+  if constexpr (USE_COUNTS) {
+    int64_t total_numel = 0;
+    for (int i = 0; i < world_size; i++) {
+      total_numel += numel[i];
+    }
+    eff_norm_fct =
+        static_cast<accscalar_t>(1) / static_cast<accscalar_t>(total_numel);
+  } else {
+    eff_norm_fct = norm_fct;
+  }
+
+  const index_t global_stride = item.get_global_range(0);
+
+  auto compute = [&](index_t c, scalar_t go, scalar_t x) {
+    return compute_bn_bwd_elemt_channels_last<
+        scalar_t,
+        accscalar_t,
+        layerscalar_t,
+        USE_SLM>(
+        static_cast<int64_t>(c),
+        go,
+        x,
+        eff_norm_fct,
+        mean,
+        inv_std,
+        weight,
+        sum_dy,
+        sum_dy_xmu,
+        slm_mean,
+        slm_m_dy,
+        slm_factor1,
+        slm_factor2);
+  };
+
+  if constexpr (USE_SLM) {
+    const index_t lid = item.get_local_id(0);
+    const index_t lsize = item.get_local_range(0);
+    for (index_t c = lid; c < stride; c += lsize) {
+      const accscalar_t inv_std_c = inv_std[c];
+      slm_mean[c] = mean[c];
+      slm_m_dy[c] = sum_dy[c] * eff_norm_fct;
+      slm_factor1[c] = inv_std_c * inv_std_c * sum_dy_xmu[c] * eff_norm_fct;
+      slm_factor2[c] =
+          (weight == nullptr ? accscalar_t(1.0)
+                             : static_cast<accscalar_t>(weight[c])) *
+          inv_std_c;
+    }
+    sycl::group_barrier(item.get_group());
+  }
+
+  // The host checks that the product fits before selecting the int32 path.
+  const index_t total_elems = static_cast<index_t>(reduction_size * stride);
+
+  if constexpr (VEC_SIZE == 1) {
+    for (index_t idx = item.get_global_id(0); idx < total_elems;
+         idx += global_stride) {
+      const index_t c =
+          static_cast<index_t>(divider.divmod(static_cast<div_t>(idx)).mod);
+      grad_input[idx] = compute(c, grad_output[idx], input[idx]);
+    }
+  } else {
+    using vec2_t = memory::aligned_vector<scalar_t, 2>;
+    const index_t total_vecs = total_elems / 2;
+    for (index_t id = item.get_global_id(0); id < total_vecs;
+         id += global_stride) {
+      const index_t flat_pos = id * 2;
+      const index_t c0 = static_cast<index_t>(
+          divider.divmod(static_cast<div_t>(flat_pos)).mod);
+      const index_t c1 = (c0 + 1 < stride) ? c0 + 1 : 0;
+
+      const vec2_t go_vec =
+          *reinterpret_cast<const vec2_t*>(&grad_output[flat_pos]);
+      const vec2_t in_vec = *reinterpret_cast<const vec2_t*>(&input[flat_pos]);
+      vec2_t gi_vec;
+      gi_vec[0] = compute(c0, go_vec[0], in_vec[0]);
+      gi_vec[1] = compute(c1, go_vec[1], in_vec[1]);
+      *reinterpret_cast<vec2_t*>(&grad_input[flat_pos]) = gi_vec;
     }
 
-    // tensor dimension (m,c)
-    // loop along m dimension
-    int inner_loop_stride = item.get_local_range(0) * item.get_group_range(0);
-
-    // offset along m dimension
-    int m_offset = item.get_global_id(0);
-    int c_vec_offset = item.get_global_id(1) * VEC_SIZE;
-
-    if (c_vec_offset >= stride_ || m_offset >= reduction_size_) {
-      return;
-    }
-
-    int loop_count =
-        1 + (reduction_size_ - 1) / (inner_loop_stride * PARALLEL_LOADS);
-    int address_base = m_offset * stride_ + c_vec_offset;
-    int address_increment = inner_loop_stride * stride_;
-
-    for (int i = 0; i < loop_count; i++) {
-#pragma unroll
-      for (int j = 0; j < PARALLEL_LOADS; j++) {
-        if (m_offset < reduction_size_) {
-          using vec_t = memory::aligned_vector<scalar_t, VEC_SIZE>;
-          auto grad_output_vec = *reinterpret_cast<vec_t*>(
-              const_cast<scalar_t*>(&grad_output_[address_base]));
-          auto input_vec = *reinterpret_cast<vec_t*>(
-              const_cast<scalar_t*>(&input_[address_base]));
-          vec_t grad_input_vec;
-
-#pragma unroll
-          for (int v = 0; v < VEC_SIZE; ++v) {
-            int c_offset = c_vec_offset + v;
-
-            auto m_c = mean_[c_offset];
-            auto m_dy_c = sum_dy_[c_offset] * norm_fct;
-            auto factor_1_c = inv_std_[c_offset];
-            auto factor_2_c =
-                (weight_ == nullptr
-                     ? accscalar_t(1.0)
-                     : static_cast<accscalar_t>(weight_[c_offset])) *
-                factor_1_c;
-            factor_1_c =
-                factor_1_c * factor_1_c * sum_dy_xmu_[c_offset] * norm_fct;
-
-            grad_input_vec[v] = static_cast<scalar_t>(
-                (static_cast<accscalar_t>(grad_output_vec[v]) - m_dy_c -
-                 (static_cast<accscalar_t>(input_vec[v]) - m_c) * factor_1_c) *
-                factor_2_c);
-          }
-
-          *reinterpret_cast<vec_t*>(&grad_input_[address_base]) =
-              grad_input_vec;
-        }
-        m_offset += inner_loop_stride;
-        address_base += address_increment;
+    // Scalar tail when the total element count is odd (decided on host).
+    if constexpr (HAS_TAIL) {
+      if (item.get_global_id(0) == 0) {
+        const index_t fp = total_elems - 1;
+        const index_t c =
+            static_cast<index_t>(divider.divmod(static_cast<div_t>(fp)).mod);
+        grad_input[fp] = compute(c, grad_output[fp], input[fp]);
       }
     }
   }
+}
 
-  BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor(
-      const scalar_t* RESTRICT grad_output,
-      const scalar_t* RESTRICT input,
-      const accscalar_t* RESTRICT mean,
-      const accscalar_t* RESTRICT inv_std,
-      const layerscalar_t* RESTRICT weight,
-      const accscalar_t* RESTRICT sum_dy,
-      const accscalar_t* RESTRICT sum_dy_xmu,
-      scalar_t* RESTRICT grad_input,
-      const accscalar_t norm_fct,
-      const int reduction_size,
-      const int stride,
-      const int* RESTRICT numel = nullptr,
-      const int64_t world_size = 0)
-      : grad_output_(grad_output),
-        input_(input),
-        mean_(mean),
-        inv_std_(inv_std),
-        weight_(weight),
-        sum_dy_(sum_dy),
-        sum_dy_xmu_(sum_dy_xmu),
-        grad_input_(grad_input),
-        norm_fct_(norm_fct),
-        reduction_size_(reduction_size),
-        stride_(stride),
-        numel_(numel),
-        world_size_(world_size) {}
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    typename layerscalar_t,
+    int VEC_SIZE,
+    bool USE_SLM,
+    bool USE_COUNTS,
+    bool HAS_TAIL,
+    typename index_t>
+static void launch_batch_norm_backward_elemt_channels_last_1d(
+    const scalar_t* grad_output,
+    const scalar_t* input,
+    const accscalar_t* mean,
+    const accscalar_t* inv_std,
+    const layerscalar_t* weight,
+    const accscalar_t* sum_dy,
+    const accscalar_t* sum_dy_xmu,
+    scalar_t* grad_input,
+    accscalar_t norm_fct,
+    int64_t reduction_size,
+    int64_t stride,
+    const int* numel = nullptr,
+    int64_t world_size = 0) {
+  constexpr auto kptr = batch_norm_backward_elemt_channels_last_1d_kernel<
+      scalar_t,
+      accscalar_t,
+      layerscalar_t,
+      VEC_SIZE,
+      USE_SLM,
+      USE_COUNTS,
+      HAS_TAIL,
+      index_t>;
 
- private:
-  const scalar_t* RESTRICT grad_output_;
-  const scalar_t* RESTRICT input_;
-  const accscalar_t* RESTRICT mean_;
-  const accscalar_t* RESTRICT inv_std_;
-  const layerscalar_t* RESTRICT weight_;
-  const accscalar_t* RESTRICT sum_dy_;
-  const accscalar_t* RESTRICT sum_dy_xmu_;
-  scalar_t* RESTRICT grad_input_;
-  const accscalar_t norm_fct_;
-  const int reduction_size_;
-  const int stride_;
-  const int* RESTRICT numel_;
-  const int64_t world_size_;
-};
+  const int64_t wg_size =
+      std::min<int64_t>(1024, at::xpu::getKernelMaxWorkGroupSize<kptr>());
+  const int64_t work_items = reduction_size * stride / VEC_SIZE;
+  const int64_t num_wg = std::max<int64_t>(
+      1,
+      std::min<int64_t>(
+          at::ceil_div(work_items, wg_size),
+          at::xpu::getDeviceMaxWorkItems() / wg_size));
+  const size_t slm_sz =
+      USE_SLM ? static_cast<size_t>(4 * stride * sizeof(accscalar_t)) : 0;
+  sycl_kernel_submit<kptr, 1>(
+      num_wg * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      slm_sz,
+      grad_output,
+      input,
+      mean,
+      inv_std,
+      weight,
+      sum_dy,
+      sum_dy_xmu,
+      grad_input,
+      norm_fct,
+      reduction_size,
+      stride,
+      numel,
+      world_size,
+      at::detail::IntDivider<bn_bwd_elemt_cl_div_t<index_t>>(
+          static_cast<bn_bwd_elemt_cl_div_t<index_t>>(stride)));
+}
 
-template <typename scalar_t, int VEC_SIZE>
-bool can_use_batch_norm_bwd_cnl_vec_kernel(
+// Selects vector width and SLM usage for the channels-last backward elementwise
+// pass, mirroring batch_norm_transform_channels_last_1d:
+//   - vec2 is used only for 2-byte types when grad_output/input/grad_input are
+//     2-element aligned (an odd storage_offset view falls back to scalar).
+//   - SLM path (vec2 only): C < MAX_SLM_STRIDE and one work-group's SLM
+//     footprint 4 * C * sizeof(accscalar_t) fits in local memory. Handles odd
+//     C via channel wrap-around; the odd-total scalar tail is selected on host
+//     via HAS_TAIL.
+//   - Non-SLM vec2 path additionally requires even C to keep the parameter
+//     gather monotone; otherwise scalar.
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    typename layerscalar_t,
+    bool USE_COUNTS,
+    typename index_t>
+static void batch_norm_backward_elemt_channels_last_1d(
     const scalar_t* grad_output_ptr,
     const scalar_t* input_ptr,
+    const accscalar_t* mean_ptr,
+    const accscalar_t* inv_std_ptr,
+    const layerscalar_t* weight_ptr,
+    const accscalar_t* sum_dy_ptr,
+    const accscalar_t* sum_dy_xmu_ptr,
     scalar_t* grad_input_ptr,
-    int stride) {
-  return (
-      memory::can_vectorize_up_to<scalar_t>((char*)grad_output_ptr) >=
-          VEC_SIZE &&
-      memory::can_vectorize_up_to<scalar_t>((char*)input_ptr) >= VEC_SIZE &&
-      memory::can_vectorize_up_to<scalar_t>((char*)grad_input_ptr) >=
-          VEC_SIZE &&
-      stride % VEC_SIZE == 0 && sizeof(scalar_t) <= 2);
+    accscalar_t norm_fct,
+    int64_t reduction_size,
+    int64_t stride,
+    const int* numel = nullptr,
+    int64_t world_size = 0) {
+  constexpr int VEC_SIZE = sizeof(scalar_t) <= 2 ? 2 : 1;
+
+#define LAUNCH_BN_BWD_CL_1D(VEC, SLM, TAIL)          \
+  launch_batch_norm_backward_elemt_channels_last_1d< \
+      scalar_t,                                      \
+      accscalar_t,                                   \
+      layerscalar_t,                                 \
+      VEC,                                           \
+      SLM,                                           \
+      USE_COUNTS,                                    \
+      TAIL,                                          \
+      index_t>(                                      \
+      grad_output_ptr,                               \
+      input_ptr,                                     \
+      mean_ptr,                                      \
+      inv_std_ptr,                                   \
+      weight_ptr,                                    \
+      sum_dy_ptr,                                    \
+      sum_dy_xmu_ptr,                                \
+      grad_input_ptr,                                \
+      norm_fct,                                      \
+      reduction_size,                                \
+      stride,                                        \
+      numel,                                         \
+      world_size)
+
+  if constexpr (VEC_SIZE == 2) {
+    // Only grad_output/input/grad_input use vector loads/stores; the
+    // per-channel parameter arrays are always read element-wise.
+    const bool can_vec =
+        memory::can_vectorize_up_to<scalar_t>((char*)grad_output_ptr) >= 2 &&
+        memory::can_vectorize_up_to<scalar_t>((char*)input_ptr) >= 2 &&
+        memory::can_vectorize_up_to<scalar_t>((char*)grad_input_ptr) >= 2;
+    // SLM is only worthwhile if it does not limit occupancy: require that the
+    // SLM footprint of all work-groups that can be resident on one Xe-core
+    // (bounded by XVE threads) fits in the Xe-core local memory.
+    const int64_t slm_bytes_per_wg =
+        4 * stride * static_cast<int64_t>(sizeof(accscalar_t));
+    const bool has_tail = (reduction_size * stride) % 2 != 0;
+    bool use_slm = false;
+    if (stride < MAX_SLM_STRIDE &&
+        slm_bytes_per_wg <=
+            static_cast<int64_t>(at::xpu::getDeviceLocalMemSize())) {
+      auto slm_wg_size = [&](auto tail_tag) {
+        constexpr auto kptr = batch_norm_backward_elemt_channels_last_1d_kernel<
+            scalar_t,
+            accscalar_t,
+            layerscalar_t,
+            2,
+            true,
+            USE_COUNTS,
+            decltype(tail_tag)::value,
+            index_t>;
+        return std::min<int64_t>(
+            1024, at::xpu::getKernelMaxWorkGroupSize<kptr>());
+      };
+      const int64_t wg_size = has_tail ? slm_wg_size(std::true_type{})
+                                       : slm_wg_size(std::false_type{});
+      const int64_t max_items_per_xecore =
+          at::xpu::getDeviceMaxWorkItemsPerXeCore();
+      const int64_t active_wgs_per_xecore =
+          std::max<int64_t>(1, max_items_per_xecore / wg_size);
+      use_slm = slm_bytes_per_wg * active_wgs_per_xecore <=
+          static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+    }
+    if (can_vec && use_slm) {
+      if (has_tail) {
+        LAUNCH_BN_BWD_CL_1D(2, true, true);
+      } else {
+        LAUNCH_BN_BWD_CL_1D(2, true, false);
+      }
+      return;
+    }
+    // Even C implies an even total element count, so no tail here.
+    if (can_vec && stride % 2 == 0) {
+      LAUNCH_BN_BWD_CL_1D(2, false, false);
+      return;
+    }
+  }
+  LAUNCH_BN_BWD_CL_1D(1, false, false);
+#undef LAUNCH_BN_BWD_CL_1D
 }
 
 at::Tensor batch_norm_backward_elemt_channels_last_template(
@@ -3380,7 +3388,13 @@ at::Tensor batch_norm_backward_elemt_channels_last_template(
 
   // Input is guarunteed to be channels-last compatible
   at::Tensor grad_input = at::empty_like(input);
-  auto& queue = getCurrentSYCLQueue();
+
+  // See batch_norm_elemt_channels_last_template for why the grid-stride loop's
+  // terminating increment forces this headroom check before the int32 path.
+  const int64_t index32_limit =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) -
+      at::xpu::getDeviceMaxWorkItems();
+  const bool can_use_32bit_index = canUse32BitIndexMath(input, index32_limit);
 
   AT_DISPATCH_FLOATING_TYPES_AND2(
       kHalf,
@@ -3389,124 +3403,92 @@ at::Tensor batch_norm_backward_elemt_channels_last_template(
       "batchnorm_backward_element_xpu",
       [&] {
         using accscalar_t = at::acc_type_device<scalar_t, kXPU>;
-        constexpr int VEC_SIZE = PREFERRED_VEC_SIZE;
         auto grad_output_ptr = grad_output.const_data_ptr<scalar_t>();
         auto input_ptr = input.const_data_ptr<scalar_t>();
         auto grad_input_ptr = grad_input.mutable_data_ptr<scalar_t>();
+        auto mean_ptr = mean.const_data_ptr<accscalar_t>();
+        auto inv_std_ptr = inv_std.const_data_ptr<accscalar_t>();
+        auto sum_dy_ptr = sum_dy.const_data_ptr<accscalar_t>();
+        auto sum_dy_xmu_ptr = sum_dy_xmu.const_data_ptr<accscalar_t>();
 
-        if (can_use_batch_norm_bwd_cnl_vec_kernel<scalar_t, VEC_SIZE>(
-                grad_output_ptr, input_ptr, grad_input_ptr, stride)) {
-          if (weight.defined() && weight.scalar_type() != input.scalar_type()) {
-            auto kfn =
-                BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor<
-                    ELEMENTS_PER_ITER / VEC_SIZE,
-                    VEC_SIZE,
-                    scalar_t,
-                    accscalar_t,
-                    accscalar_t>(
-                    grad_output_ptr,
-                    input_ptr,
-                    mean.const_data_ptr<accscalar_t>(),
-                    inv_std.const_data_ptr<accscalar_t>(),
-                    weight.const_data_ptr<accscalar_t>(),
-                    sum_dy.const_data_ptr<accscalar_t>(),
-                    sum_dy_xmu.const_data_ptr<accscalar_t>(),
-                    grad_input_ptr,
-                    static_cast<accscalar_t>(norm_fct),
-                    reduction_size,
-                    stride);
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
+        if (weight.defined() && weight.scalar_type() != input.scalar_type()) {
+          auto weight_ptr = weight.const_data_ptr<accscalar_t>();
+          if (can_use_32bit_index) {
+            batch_norm_backward_elemt_channels_last_1d<
+                scalar_t,
+                accscalar_t,
+                accscalar_t,
+                false,
+                int32_t>(
+                grad_output_ptr,
+                input_ptr,
+                mean_ptr,
+                inv_std_ptr,
+                weight_ptr,
+                sum_dy_ptr,
+                sum_dy_xmu_ptr,
+                grad_input_ptr,
+                static_cast<accscalar_t>(norm_fct),
                 reduction_size,
-                stride / VEC_SIZE,
-                true,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
+                stride);
           } else {
-            auto kfn =
-                BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor<
-                    ELEMENTS_PER_ITER / VEC_SIZE,
-                    VEC_SIZE,
-                    scalar_t,
-                    accscalar_t,
-                    scalar_t>(
-                    grad_output_ptr,
-                    input_ptr,
-                    mean.const_data_ptr<accscalar_t>(),
-                    inv_std.const_data_ptr<accscalar_t>(),
-                    weight.defined() ? weight.const_data_ptr<scalar_t>()
-                                     : nullptr,
-                    sum_dy.const_data_ptr<accscalar_t>(),
-                    sum_dy_xmu.const_data_ptr<accscalar_t>(),
-                    grad_input_ptr,
-                    static_cast<accscalar_t>(norm_fct),
-                    reduction_size,
-                    stride);
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
+            batch_norm_backward_elemt_channels_last_1d<
+                scalar_t,
+                accscalar_t,
+                accscalar_t,
+                false,
+                int64_t>(
+                grad_output_ptr,
+                input_ptr,
+                mean_ptr,
+                inv_std_ptr,
+                weight_ptr,
+                sum_dy_ptr,
+                sum_dy_xmu_ptr,
+                grad_input_ptr,
+                static_cast<accscalar_t>(norm_fct),
                 reduction_size,
-                stride / VEC_SIZE,
-                true,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
+                stride);
           }
         } else {
-          if (weight.defined() && weight.scalar_type() != input.scalar_type()) {
-            auto kfn = BatchNormBackwardElemtChannelsLastKernelFunctor<
-                ELEMENTS_PER_ITER,
+          auto weight_ptr =
+              weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr;
+          if (can_use_32bit_index) {
+            batch_norm_backward_elemt_channels_last_1d<
                 scalar_t,
                 accscalar_t,
-                accscalar_t>(
+                scalar_t,
+                false,
+                int32_t>(
                 grad_output_ptr,
                 input_ptr,
-                mean.const_data_ptr<accscalar_t>(),
-                inv_std.const_data_ptr<accscalar_t>(),
-                weight.const_data_ptr<accscalar_t>(),
-                sum_dy.const_data_ptr<accscalar_t>(),
-                sum_dy_xmu.const_data_ptr<accscalar_t>(),
+                mean_ptr,
+                inv_std_ptr,
+                weight_ptr,
+                sum_dy_ptr,
+                sum_dy_xmu_ptr,
                 grad_input_ptr,
                 static_cast<accscalar_t>(norm_fct),
                 reduction_size,
                 stride);
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
-                reduction_size,
-                stride,
-                true,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
           } else {
-            auto kfn = BatchNormBackwardElemtChannelsLastKernelFunctor<
-                ELEMENTS_PER_ITER,
+            batch_norm_backward_elemt_channels_last_1d<
                 scalar_t,
                 accscalar_t,
-                scalar_t>(
+                scalar_t,
+                false,
+                int64_t>(
                 grad_output_ptr,
                 input_ptr,
-                mean.const_data_ptr<accscalar_t>(),
-                inv_std.const_data_ptr<accscalar_t>(),
-                weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr,
-                sum_dy.const_data_ptr<accscalar_t>(),
-                sum_dy_xmu.const_data_ptr<accscalar_t>(),
+                mean_ptr,
+                inv_std_ptr,
+                weight_ptr,
+                sum_dy_ptr,
+                sum_dy_xmu_ptr,
                 grad_input_ptr,
                 static_cast<accscalar_t>(norm_fct),
                 reduction_size,
                 stride);
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
-                reduction_size,
-                stride,
-                true,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
           }
         }
       });
@@ -3527,8 +3509,13 @@ at::Tensor batch_norm_backward_elemt_channels_last_template(
 
   // Input is guarunteed to be channels-last compatible
   at::Tensor grad_input = at::empty_like(input);
-  auto& queue = getCurrentSYCLQueue();
-  constexpr int VEC_SIZE = PREFERRED_VEC_SIZE;
+
+  // See batch_norm_elemt_channels_last_template for why the grid-stride loop's
+  // terminating increment forces this headroom check before the int32 path.
+  const int64_t index32_limit =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) -
+      at::xpu::getDeviceMaxWorkItems();
+  const bool can_use_32bit_index = canUse32BitIndexMath(input, index32_limit);
 
   if (weight.defined() && weight.scalar_type() != input.scalar_type()) {
     AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -3541,68 +3528,47 @@ at::Tensor batch_norm_backward_elemt_channels_last_template(
           auto grad_output_ptr = grad_output.const_data_ptr<scalar_t>();
           auto input_ptr = input.const_data_ptr<scalar_t>();
           auto grad_input_ptr = grad_input.mutable_data_ptr<scalar_t>();
-
-          if (!can_use_batch_norm_bwd_cnl_vec_kernel<scalar_t, VEC_SIZE>(
-                  grad_output_ptr, input_ptr, grad_input_ptr, stride)) {
-            auto kfn = BatchNormBackwardElemtChannelsLastKernelFunctor<
-                ELEMENTS_PER_ITER,
+          auto weight_ptr = weight.const_data_ptr<accscalar_t>();
+          if (can_use_32bit_index) {
+            batch_norm_backward_elemt_channels_last_1d<
                 scalar_t,
                 accscalar_t,
                 accscalar_t,
-                true>(
+                true,
+                int32_t>(
                 grad_output_ptr,
                 input_ptr,
                 mean.const_data_ptr<accscalar_t>(),
                 inv_std.const_data_ptr<accscalar_t>(),
-                weight.const_data_ptr<accscalar_t>(),
+                weight_ptr,
                 sum_dy.const_data_ptr<accscalar_t>(),
                 sum_dy_xmu.const_data_ptr<accscalar_t>(),
                 grad_input_ptr,
-                0,
+                accscalar_t(0),
                 reduction_size,
                 stride,
                 count.const_data_ptr<int>(),
                 count.numel());
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
+          } else {
+            batch_norm_backward_elemt_channels_last_1d<
+                scalar_t,
+                accscalar_t,
+                accscalar_t,
+                true,
+                int64_t>(
+                grad_output_ptr,
+                input_ptr,
+                mean.const_data_ptr<accscalar_t>(),
+                inv_std.const_data_ptr<accscalar_t>(),
+                weight_ptr,
+                sum_dy.const_data_ptr<accscalar_t>(),
+                sum_dy_xmu.const_data_ptr<accscalar_t>(),
+                grad_input_ptr,
+                accscalar_t(0),
                 reduction_size,
                 stride,
-                false,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
-          } else {
-            auto kfn =
-                BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor<
-                    ELEMENTS_PER_ITER / VEC_SIZE,
-                    VEC_SIZE,
-                    scalar_t,
-                    accscalar_t,
-                    accscalar_t,
-                    true>(
-                    grad_output_ptr,
-                    input_ptr,
-                    mean.const_data_ptr<accscalar_t>(),
-                    inv_std.const_data_ptr<accscalar_t>(),
-                    weight.const_data_ptr<accscalar_t>(),
-                    sum_dy.const_data_ptr<accscalar_t>(),
-                    sum_dy_xmu.const_data_ptr<accscalar_t>(),
-                    grad_input_ptr,
-                    0,
-                    reduction_size,
-                    stride,
-                    count.const_data_ptr<int>(),
-                    count.numel());
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
-                reduction_size,
-                stride / VEC_SIZE,
-                false,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
+                count.const_data_ptr<int>(),
+                count.numel());
           }
         });
   } else {
@@ -3624,69 +3590,48 @@ at::Tensor batch_norm_backward_elemt_channels_last_template(
           auto grad_output_ptr = grad_output.const_data_ptr<scalar_t>();
           auto input_ptr = input.const_data_ptr<scalar_t>();
           auto grad_input_ptr = grad_input.mutable_data_ptr<scalar_t>();
-
-          if (!can_use_batch_norm_bwd_cnl_vec_kernel<scalar_t, VEC_SIZE>(
-                  grad_output_ptr, input_ptr, grad_input_ptr, stride)) {
-            auto kfn = BatchNormBackwardElemtChannelsLastKernelFunctor<
-                ELEMENTS_PER_ITER,
+          auto weight_ptr =
+              weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr;
+          if (can_use_32bit_index) {
+            batch_norm_backward_elemt_channels_last_1d<
                 scalar_t,
                 accscalar_t,
                 scalar_t,
-                true>(
+                true,
+                int32_t>(
                 grad_output_ptr,
                 input_ptr,
                 mean.const_data_ptr<accscalar_t>(),
                 inv_std.const_data_ptr<accscalar_t>(),
-                weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr,
+                weight_ptr,
                 sum_dy.const_data_ptr<accscalar_t>(),
                 sum_dy_xmu.const_data_ptr<accscalar_t>(),
                 grad_input_ptr,
-                0,
+                accscalar_t(0),
                 reduction_size,
                 stride,
                 count.const_data_ptr<int>(),
                 count.numel());
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
+          } else {
+            batch_norm_backward_elemt_channels_last_1d<
+                scalar_t,
+                accscalar_t,
+                scalar_t,
+                true,
+                int64_t>(
+                grad_output_ptr,
+                input_ptr,
+                mean.const_data_ptr<accscalar_t>(),
+                inv_std.const_data_ptr<accscalar_t>(),
+                weight_ptr,
+                sum_dy.const_data_ptr<accscalar_t>(),
+                sum_dy_xmu.const_data_ptr<accscalar_t>(),
+                grad_input_ptr,
+                accscalar_t(0),
                 reduction_size,
                 stride,
-                false,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
-          } else {
-            auto kfn =
-                BatchNormBackwardElemtChannelsLastVectorizedKernelFunctor<
-                    ELEMENTS_PER_ITER / VEC_SIZE,
-                    VEC_SIZE,
-                    scalar_t,
-                    accscalar_t,
-                    scalar_t,
-                    true>(
-                    grad_output_ptr,
-                    input_ptr,
-                    mean.const_data_ptr<accscalar_t>(),
-                    inv_std.const_data_ptr<accscalar_t>(),
-                    weight.defined() ? weight.const_data_ptr<scalar_t>()
-                                     : nullptr,
-                    sum_dy.const_data_ptr<accscalar_t>(),
-                    sum_dy_xmu.const_data_ptr<accscalar_t>(),
-                    grad_input_ptr,
-                    0,
-                    reduction_size,
-                    stride,
-                    count.const_data_ptr<int>(),
-                    count.numel());
-            auto config = get_adaptive_launch_config(
-                at::xpu::getKernelMaxWorkGroupSize(kfn),
-                reduction_size,
-                stride / VEC_SIZE,
-                false,
-                ELEMENTS_PER_WORK_ITEM);
-            auto global_range = std::get<0>(config);
-            auto local_range = std::get<1>(config);
-            sycl_kernel_submit(global_range, local_range, queue, kfn);
+                count.const_data_ptr<int>(),
+                count.numel());
           }
         });
   }
@@ -3836,8 +3781,9 @@ void batch_norm_mean_var(
           (!save_var.defined() || save_var.is_contiguous())) {
         AT_DISPATCH_FLOATING_TYPES_AND2(
             kHalf, kBFloat16, self.scalar_type(), "batch_norm_stats_xpu", [&] {
+              auto functor = Var();
               batch_norm_stats_template<scalar_t, int32_t, Var>(
-                  save_mean, save_var, self, dummy_epsilon);
+                  save_mean, save_var, self, dummy_epsilon, functor);
             });
         return;
       }
@@ -3848,8 +3794,9 @@ void batch_norm_mean_var(
           (!save_var.defined() || save_var.is_contiguous())) {
         AT_DISPATCH_FLOATING_TYPES_AND2(
             kHalf, kBFloat16, self.scalar_type(), "batch_norm_stats_xpu", [&] {
+              auto functor = Var();
               batch_norm_stats_channels_last_template<scalar_t, Var>(
-                  save_mean, save_var, self, dummy_epsilon);
+                  save_mean, save_var, self, dummy_epsilon, functor);
             });
         return;
       }
@@ -4174,25 +4121,81 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t>
-struct BatchNormBackwardKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
-  SYCL_REQD_SUB_GROUP_SIZE(SIMD) void operator()(sycl::nd_item<2> item) const {
-    index_t plane = item.get_group(1);
-    index_t N = grad_output_.size(0) * grad_output_.size(2);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_non_vec_kernel(
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> input,
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> grad_output,
+    GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
+        grad_input,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_weight,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_bias,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> running_mean,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> running_var,
+    const GenericPackedTensorAccessor<
+        const stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> save_mean,
+    const GenericPackedTensorAccessor<
+        const stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> save_invstd,
+    bool train,
+    stat_accscalar_t epsilon) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  int nwg_x = item.get_group_range(1);
+  int C = input.size(1);
+  int planes_per_wg = (C + nwg_x - 1) / nwg_x;
+  index_t base_plane = item.get_group(1) * planes_per_wg;
+  index_t last_plane = std::min(base_plane + planes_per_wg, (index_t)C);
 
+  index_t N = grad_output.size(0) * grad_output.size(2);
+  stat_accscalar_t norm = stat_accscalar_t(1) / N;
+  int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto local_sum_ =
+      reinterpret_cast<Float2<input_scalar_t, stat_accscalar_t>*>(slm);
+
+  for (index_t plane = base_plane; plane < last_plane; plane++) {
     stat_accscalar_t mean, invstd;
-    if (train_) {
-      mean = save_mean_[plane];
-      invstd = save_invstd_[plane];
+    if (train) {
+      mean = save_mean[plane];
+      invstd = save_invstd[plane];
     } else {
-      mean = static_cast<stat_accscalar_t>(running_mean_[plane]);
+      mean = static_cast<stat_accscalar_t>(running_mean[plane]);
       invstd = sycl::rsqrt(
-          static_cast<stat_accscalar_t>(running_var_[plane]) + epsilon_);
+          static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
     }
 
-    stat_accscalar_t weight_val = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
+    stat_accscalar_t weight_val = weight.size(0) > 0
+        ? static_cast<stat_accscalar_t>(weight[plane])
         : stat_accscalar_t(1);
-    stat_accscalar_t norm = stat_accscalar_t(1) / N;
 
     // Compute two values across (batch, x/y/z) in one pass:
     // 1. Sum(grad_output)
@@ -4205,10 +4208,12 @@ struct BatchNormBackwardKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
             3,
             DefaultPtrTraits,
             index_t>>
-        g(mean, input_, grad_output_);
-    int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+        g(mean, input, grad_output);
     auto res = plane_reduce<SIMD, Float2<input_scalar_t, stat_accscalar_t>>(
-        item, g, grad_output_, plane, num_sg, local_sum_);
+        item, g, grad_output, plane, num_sg, local_sum_);
+    // All work-items must finish reading the previous channel's result
+    // before another channel reuses local_sum_.
+    sycl::group_barrier(item.get_group());
 
     stat_accscalar_t grad_output_sum = res.v1;
     stat_accscalar_t dot_p = res.v2;
@@ -4217,15 +4222,14 @@ struct BatchNormBackwardKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
     stat_accscalar_t proj_scale = dot_p * norm * invstd * invstd;
     stat_accscalar_t grad_scale = invstd * weight_val;
 
-    auto grad_input = grad_input_;
-    if (grad_input_.data() != NULL) {
-      for (int batch = item.get_local_id(0); batch < grad_output_.size(0);
+    if (grad_input.data() != NULL) {
+      for (int batch = item.get_local_id(0); batch < grad_output.size(0);
            batch += item.get_local_range(0)) {
-        for (int x = item.get_local_id(1); x < grad_output_.size(2);
+        for (int x = item.get_local_id(1); x < grad_output.size(2);
              x += item.get_local_range(1)) {
-          input_scalar_t go = grad_output_[batch][plane][x];
-          if (train_) {
-            stat_accscalar_t inp = input_[batch][plane][x];
+          input_scalar_t go = grad_output[batch][plane][x];
+          if (train) {
+            stat_accscalar_t inp = input[batch][plane][x];
             stat_accscalar_t proj = (inp - mean) * proj_scale;
             grad_input[batch][plane][x] = static_cast<input_scalar_t>(
                 (go - proj - grad_mean) * grad_scale);
@@ -4237,139 +4241,19 @@ struct BatchNormBackwardKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
       }
     }
 
-    if (grad_weight_.size(0) > 0) {
-      if (item.get_local_id(1) == 0) {
-        auto grad_weight = grad_weight_;
+    if (grad_weight.size(0) > 0) {
+      if (item.get_local_linear_id() == 0) {
         grad_weight[plane] = static_cast<stat_scalar_t>(dot_p * invstd);
       }
     }
 
-    if (grad_bias_.size(0) > 0) {
-      if (item.get_local_id(1) == 0) {
-        auto grad_bias = grad_bias_;
+    if (grad_bias.size(0) > 0) {
+      if (item.get_local_linear_id() == 0) {
         grad_bias[plane] = static_cast<stat_scalar_t>(grad_output_sum);
       }
     }
   }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    local_sum_ = sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>>(
-        sycl::range<1>{(size_t)wg_size_}, cgh);
-  }
-
-  BatchNormBackwardKernelFunctor(
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> input,
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> grad_output,
-      GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-          grad_input,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_weight,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_bias,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> running_mean,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> running_var,
-      const GenericPackedTensorAccessor<
-          const stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> save_mean,
-      const GenericPackedTensorAccessor<
-          const stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> save_invstd,
-      bool train,
-      stat_accscalar_t epsilon,
-      int wg_size)
-      : input_(input),
-        grad_output_(grad_output),
-        grad_input_(grad_input),
-        grad_weight_(grad_weight),
-        grad_bias_(grad_bias),
-        weight_(weight),
-        running_mean_(running_mean),
-        running_var_(running_var),
-        save_mean_(save_mean),
-        save_invstd_(save_invstd),
-        train_(train),
-        epsilon_(epsilon),
-        wg_size_(wg_size) {}
-
- private:
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      input_;
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      grad_output_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-      grad_input_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_weight_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_bias_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      running_mean_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      running_var_;
-  const GenericPackedTensorAccessor<
-      const stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      save_mean_;
-  const GenericPackedTensorAccessor<
-      const stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      save_invstd_;
-  bool train_;
-  stat_accscalar_t epsilon_;
-  int wg_size_;
-  sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>> local_sum_;
-};
+}
 
 template <
     int SIMD,
@@ -4378,26 +4262,81 @@ template <
     typename stat_scalar_t,
     typename stat_accscalar_t,
     typename index_t>
-struct BatchNormBackwardVectorizedKernelFunctor
-    : public __SYCL_KER_CONFIG_CONVENTION__ {
-  SYCL_REQD_SUB_GROUP_SIZE(SIMD) void operator()(sycl::nd_item<2> item) const {
-    index_t plane = item.get_group(1);
-    index_t N = grad_output_.size(0) * grad_output_.size(2);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void batch_norm_backward_vectorized_kernel(
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> input,
+    const GenericPackedTensorAccessor<
+        const input_scalar_t,
+        3,
+        DefaultPtrTraits,
+        index_t> grad_output,
+    GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
+        grad_input,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_weight,
+    GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
+        grad_bias,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> weight,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> running_mean,
+    const GenericPackedTensorAccessor<
+        const stat_scalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> running_var,
+    const GenericPackedTensorAccessor<
+        const stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> save_mean,
+    const GenericPackedTensorAccessor<
+        const stat_accscalar_t,
+        1,
+        DefaultPtrTraits,
+        index_t> save_invstd,
+    bool train,
+    stat_accscalar_t epsilon) {
+  auto item = syclext::this_work_item::get_nd_item<2>();
+  int nwg_x = item.get_group_range(1);
+  int C = input.size(1);
+  int planes_per_wg = (C + nwg_x - 1) / nwg_x;
+  index_t base_plane = item.get_group(1) * planes_per_wg;
+  index_t last_plane = std::min(base_plane + planes_per_wg, (index_t)C);
 
+  index_t N = grad_output.size(0) * grad_output.size(2);
+  stat_accscalar_t norm = stat_accscalar_t(1) / N;
+  int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+
+  char* slm = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  auto local_sum_ =
+      reinterpret_cast<Float2<input_scalar_t, stat_accscalar_t>*>(slm);
+
+  for (index_t plane = base_plane; plane < last_plane; plane++) {
     stat_accscalar_t mean, invstd;
-    if (train_) {
-      mean = save_mean_[plane];
-      invstd = save_invstd_[plane];
+    if (train) {
+      mean = save_mean[plane];
+      invstd = save_invstd[plane];
     } else {
-      mean = static_cast<stat_accscalar_t>(running_mean_[plane]);
+      mean = static_cast<stat_accscalar_t>(running_mean[plane]);
       invstd = sycl::rsqrt(
-          static_cast<stat_accscalar_t>(running_var_[plane]) + epsilon_);
+          static_cast<stat_accscalar_t>(running_var[plane]) + epsilon);
     }
 
-    stat_accscalar_t weight_val = weight_.size(0) > 0
-        ? static_cast<stat_accscalar_t>(weight_[plane])
+    stat_accscalar_t weight_val = weight.size(0) > 0
+        ? static_cast<stat_accscalar_t>(weight[plane])
         : stat_accscalar_t(1);
-    stat_accscalar_t norm = stat_accscalar_t(1) / N;
 
     // Compute two values across (batch, x/y/z) in one pass:
     // 1. Sum(grad_output)
@@ -4410,10 +4349,10 @@ struct BatchNormBackwardVectorizedKernelFunctor
             3,
             DefaultPtrTraits,
             index_t>>
-        g(mean, input_, grad_output_);
-    int num_sg = item.get_local_range(1) * item.get_local_range(0) / SIMD;
+        g(mean, input, grad_output);
     auto res = plane_reduce<SIMD, Float2<input_scalar_t, stat_accscalar_t>>(
-        item, g, grad_output_, plane, num_sg, local_sum_);
+        item, g, grad_output, plane, num_sg, local_sum_);
+    sycl::group_barrier(item.get_group());
 
     stat_accscalar_t grad_output_sum = res.v1;
     stat_accscalar_t dot_p = res.v2;
@@ -4422,21 +4361,19 @@ struct BatchNormBackwardVectorizedKernelFunctor
     stat_accscalar_t proj_scale = dot_p * norm * invstd * invstd;
     stat_accscalar_t grad_scale = invstd * weight_val;
 
-    auto grad_input = grad_input_;
-    if (grad_input_.data() != NULL) {
-      for (int batch = item.get_local_id(0); batch < grad_output_.size(0);
+    if (grad_input.data() != NULL) {
+      for (int batch = item.get_local_id(0); batch < grad_output.size(0);
            batch += item.get_local_range(0)) {
         for (int x_vec_begin = item.get_local_id(1) * VEC_SIZE;
-             x_vec_begin < grad_output_.size(2);
+             x_vec_begin < grad_output.size(2);
              x_vec_begin += VEC_SIZE * item.get_local_range(1)) {
           using vec_t = memory::aligned_vector<input_scalar_t, VEC_SIZE>;
           auto go_vec = *reinterpret_cast<vec_t*>(const_cast<input_scalar_t*>(
-              &grad_output_[batch][plane][x_vec_begin]));
+              &grad_output[batch][plane][x_vec_begin]));
           vec_t grad_input_vec;
-          if (train_) {
-            auto inp_vec =
-                *reinterpret_cast<vec_t*>(const_cast<input_scalar_t*>(
-                    &input_[batch][plane][x_vec_begin]));
+          if (train) {
+            auto inp_vec = *reinterpret_cast<vec_t*>(
+                const_cast<input_scalar_t*>(&input[batch][plane][x_vec_begin]));
 #pragma unroll
             for (int vt = 0; vt < VEC_SIZE; ++vt) {
               stat_accscalar_t proj =
@@ -4457,139 +4394,604 @@ struct BatchNormBackwardVectorizedKernelFunctor
       }
     }
 
-    if (grad_weight_.size(0) > 0) {
-      if (item.get_local_id(1) == 0) {
-        auto grad_weight = grad_weight_;
+    if (grad_weight.size(0) > 0) {
+      if (item.get_local_linear_id() == 0) {
         grad_weight[plane] = static_cast<stat_scalar_t>(dot_p * invstd);
       }
     }
 
-    if (grad_bias_.size(0) > 0) {
-      if (item.get_local_id(1) == 0) {
-        auto grad_bias = grad_bias_;
+    if (grad_bias.size(0) > 0) {
+      if (item.get_local_linear_id() == 0) {
         grad_bias[plane] = static_cast<stat_scalar_t>(grad_output_sum);
       }
     }
   }
+}
 
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    local_sum_ = sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>>(
-        sycl::range<1>{(size_t)wg_size_}, cgh);
+// ---------------------------------------------------------------------------
+// Physical channel-tile kernel for contiguous NCHW with small HW.
+//
+// A tile covers C_TILE adjacent channels. For every batch row n, the tile is
+// one contiguous segment of span = C_TILE * HW elements, so the tile is
+// [N, span] with row stride C * HW. Each work-item owns VEC consecutive
+// columns r .. r + VEC - 1 of the span and walks rows n = row0,
+// row0 + rows_per_it, ... All divisions happen once per work-item; adjacent
+// work-items touch adjacent addresses. With an odd HW a vector may straddle
+// two channels, so every element keeps its own bucket.
+// ---------------------------------------------------------------------------
+template <
+    int SIMD,
+    int C_TILE,
+    int VEC,
+    int UNROLL,
+    typename input_scalar_t,
+    typename stat_scalar_t,
+    typename accscalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_backward_channel_tile_kernel(
+    const input_scalar_t* input,
+    const input_scalar_t* grad_output,
+    input_scalar_t* grad_input,
+    stat_scalar_t* grad_weight,
+    stat_scalar_t* grad_bias,
+    const stat_scalar_t* weight,
+    const accscalar_t* save_mean,
+    const accscalar_t* save_invstd,
+    bool has_weight,
+    int N,
+    int C,
+    int HW,
+    int tiles_per_wg,
+    bool blocked) {
+  using vec_t = memory::aligned_vector<input_scalar_t, VEC>;
+  // Rows whose loads are issued before use (more bytes in flight when the
+  // device is not filled with work-groups).
+  static constexpr int kUnroll = UNROLL;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int t = item.get_local_linear_id();
+  const int wg = item.get_local_range(0);
+  auto sg = item.get_sub_group();
+  const int lane = sg.get_local_linear_id();
+  const int sg_id = sg.get_group_linear_id();
+  const int n_sg = wg / SIMD;
+  auto* scratch =
+      reinterpret_cast<accscalar_t*>(syclexp::get_work_group_scratch_memory());
+  auto* slm = scratch;
+  auto* stats = scratch + 2 * n_sg * C_TILE * 2;
+  const int n_tiles = (C + C_TILE - 1) / C_TILE;
+  const accscalar_t norm = accscalar_t(1) / (accscalar_t(N) * HW);
+  // batch_norm_backward_kernel() requires 32-bit indexing and
+  // batch_norm_backward_channel_tile() reserves INT_MAX headroom before
+  // launching this kernel.
+  const int row_stride = C * HW;
+
+  // Tile order. Interleaved (g, g + nwg, ...) keeps adjacent channels on
+  // adjacent work-groups at the same time, so lines / DRAM blocks shared by
+  // unaligned tile rows are fetched once. Blocked (WG g owns a contiguous
+  // run of tiles) spreads the concurrent tiles over the whole row stride,
+  // which avoids concentrating the in-flight data in a narrow address
+  // window when tile rows are 256 B aligned and nothing is shared.
+  const int nwg = item.get_group_range(0);
+  const int g = item.get_group(0);
+  int it_parity = 0;
+  for (int k = 0; k < tiles_per_wg; ++k, it_parity ^= 1) {
+    const int tile = blocked ? g * tiles_per_wg + k : g + k * nwg;
+    if (tile >= n_tiles)
+      break; // work-group uniform
+    const int c0 = tile * C_TILE;
+    const int cnt = std::min(C_TILE, C - c0);
+    const int lanes = cnt * HW / VEC;
+    // A row segment narrower than the work-group packs several rows per
+    // step; a wider one (only with C_TILE == 1, so a single bucket) is
+    // walked in work-group-wide column chunks.
+    const bool packed = lanes <= wg;
+    const int rows_per_it = packed ? wg / lanes : 1;
+    const int row0 = packed ? t / lanes : 0;
+    const int col0 = packed ? t - row0 * lanes : t;
+    const int col_step = packed ? lanes : wg;
+    const bool active = row0 < rows_per_it;
+    const int tile_base = c0 * HW;
+    // Double-buffered SLM: tile parity selects the slm/stats half.
+    const int buf = it_parity;
+    const int slm_off = buf * n_sg * C_TILE * 2;
+    const int st_off = buf * C_TILE * 2;
+
+    int bk[VEC];
+    accscalar_t mean[VEC];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      bk[e] = packed ? (col0 * VEC + e) / HW : 0;
+      mean[e] = active ? save_mean[c0 + bk[e]] : accscalar_t(0);
+    }
+
+    // Pass 1: per-element sum(dy) and sum(dy * (x - mean)).
+    accscalar_t s_dy[VEC], s_dxm[VEC];
+#pragma unroll
+    for (int e = 0; e < VEC; ++e) {
+      s_dy[e] = 0;
+      s_dxm[e] = 0;
+    }
+    auto accumulate = [&](const vec_t& gv_, const vec_t& xv_) {
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const accscalar_t gv = static_cast<accscalar_t>(gv_[e]);
+        s_dy[e] += gv;
+        s_dxm[e] += gv * (static_cast<accscalar_t>(xv_[e]) - mean[e]);
+      }
+    };
+    if (active && packed) {
+      // One column per work-item; issue kUnroll rows' loads before use.
+      const int base = tile_base + col0 * VEC;
+      int n = row0;
+      for (; n + (kUnroll - 1) * rows_per_it < N; n += kUnroll * rows_per_it) {
+        vec_t gu[kUnroll], xu[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+          const int idx = (n + u * rows_per_it) * row_stride + base;
+          gu[u] = *reinterpret_cast<const vec_t*>(grad_output + idx);
+          xu[u] = *reinterpret_cast<const vec_t*>(input + idx);
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u)
+          accumulate(gu[u], xu[u]);
+      }
+      for (; n < N; n += rows_per_it) {
+        const int idx = n * row_stride + base;
+        accumulate(
+            *reinterpret_cast<const vec_t*>(grad_output + idx),
+            *reinterpret_cast<const vec_t*>(input + idx));
+      }
+    } else if (active) {
+      for (int n = 0; n < N; ++n) {
+        for (int col = col0; col < lanes; col += col_step) {
+          const int idx = n * row_stride + tile_base + col * VEC;
+          accumulate(
+              *reinterpret_cast<const vec_t*>(grad_output + idx),
+              *reinterpret_cast<const vec_t*>(input + idx));
+        }
+      }
+    }
+
+    // Segmented reduction by bucket: subgroup reduce, then across subgroups.
+#pragma unroll
+    for (int k = 0; k < C_TILE; ++k) {
+      accscalar_t v0 = 0, v1 = 0;
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        if (active && bk[e] == k) {
+          v0 += s_dy[e];
+          v1 += s_dxm[e];
+        }
+      }
+      v0 = sycl::reduce_over_group(sg, v0, sycl::plus<accscalar_t>());
+      v1 = sycl::reduce_over_group(sg, v1, sycl::plus<accscalar_t>());
+      if (lane == 0) {
+        slm[slm_off + (sg_id * C_TILE + k) * 2 + 0] = v0;
+        slm[slm_off + (sg_id * C_TILE + k) * 2 + 1] = v1;
+      }
+    }
+    sycl::group_barrier(item.get_group());
+    if (t < 2 * C_TILE) {
+      const int k = t >> 1, comp = t & 1;
+      accscalar_t acc = 0;
+      for (int s = 0; s < n_sg; ++s)
+        acc += slm[slm_off + (s * C_TILE + k) * 2 + comp];
+      stats[st_off + t] = acc;
+    }
+    sycl::group_barrier(item.get_group());
+
+    // Pass 2: elementwise grad_input.
+    if (active) {
+      accscalar_t grad_mean[VEC], proj_scale[VEC], grad_scale[VEC];
+#pragma unroll
+      for (int e = 0; e < VEC; ++e) {
+        const int c = c0 + bk[e];
+        const accscalar_t invstd = save_invstd[c];
+        const accscalar_t w =
+            has_weight ? static_cast<accscalar_t>(weight[c]) : accscalar_t(1);
+        grad_mean[e] = stats[st_off + bk[e] * 2 + 0] * norm;
+        proj_scale[e] = stats[st_off + bk[e] * 2 + 1] * norm * invstd * invstd;
+        grad_scale[e] = invstd * w;
+      }
+      auto transform = [&](const vec_t& gv_, const vec_t& xv_) {
+        vec_t out;
+#pragma unroll
+        for (int e = 0; e < VEC; ++e) {
+          out[e] = static_cast<input_scalar_t>(
+              (static_cast<accscalar_t>(gv_[e]) -
+               (static_cast<accscalar_t>(xv_[e]) - mean[e]) * proj_scale[e] -
+               grad_mean[e]) *
+              grad_scale[e]);
+        }
+        return out;
+      };
+      if (packed) {
+        const int base = tile_base + col0 * VEC;
+        int n = row0;
+        for (; n + (kUnroll - 1) * rows_per_it < N;
+             n += kUnroll * rows_per_it) {
+          vec_t gu[kUnroll], xu[kUnroll];
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            const int idx = (n + u * rows_per_it) * row_stride + base;
+            gu[u] = *reinterpret_cast<const vec_t*>(grad_output + idx);
+            xu[u] = *reinterpret_cast<const vec_t*>(input + idx);
+          }
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            const int idx = (n + u * rows_per_it) * row_stride + base;
+            *reinterpret_cast<vec_t*>(grad_input + idx) =
+                transform(gu[u], xu[u]);
+          }
+        }
+        for (; n < N; n += rows_per_it) {
+          const int idx = n * row_stride + base;
+          *reinterpret_cast<vec_t*>(grad_input + idx) = transform(
+              *reinterpret_cast<const vec_t*>(grad_output + idx),
+              *reinterpret_cast<const vec_t*>(input + idx));
+        }
+      } else {
+        for (int n = 0; n < N; ++n) {
+          for (int col = col0; col < lanes; col += col_step) {
+            const int idx = n * row_stride + tile_base + col * VEC;
+            *reinterpret_cast<vec_t*>(grad_input + idx) = transform(
+                *reinterpret_cast<const vec_t*>(grad_output + idx),
+                *reinterpret_cast<const vec_t*>(input + idx));
+          }
+        }
+      }
+    }
+    if (t < cnt) {
+      if (grad_weight != nullptr) {
+        grad_weight[c0 + t] = static_cast<stat_scalar_t>(
+            stats[st_off + t * 2 + 1] * save_invstd[c0 + t]);
+      }
+      if (grad_bias != nullptr) {
+        grad_bias[c0 + t] =
+            static_cast<stat_scalar_t>(stats[st_off + t * 2 + 0]);
+      }
+    }
+    // No end-of-tile barrier. Tile j (local iteration index) uses half
+    // b = j & 1 of slm and stats; tile j+1 uses the other half, so it
+    // never touches what tile j's threads may still be reading. Half b is
+    // rewritten only in tile j+2: slm[b] by the sub-group partial writes
+    // (before barrier A of j+2) and stats[b] after barrier A of j+2. Any
+    // thread doing those writes has already passed barrier A (and B) of
+    // tile j+1, which every thread of the work-group reaches only after
+    // finishing all of its tile-j work in program order: the slm[b] reads
+    // (between A_j and B_j) and every stats[b] read (pass-2 grad_mean /
+    // proj_scale and the grad_weight / grad_bias epilogue, after B_j).
+    // The tile loop is work-group uniform, so all threads hit every
+    // barrier. Hence 2 barriers per tile suffice.
   }
+}
 
-  BatchNormBackwardVectorizedKernelFunctor(
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> input,
-      const GenericPackedTensorAccessor<
-          const input_scalar_t,
-          3,
-          DefaultPtrTraits,
-          index_t> grad_output,
-      GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-          grad_input,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_weight,
-      GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-          grad_bias,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> weight,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> running_mean,
-      const GenericPackedTensorAccessor<
-          const stat_scalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> running_var,
-      const GenericPackedTensorAccessor<
-          const stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> save_mean,
-      const GenericPackedTensorAccessor<
-          const stat_accscalar_t,
-          1,
-          DefaultPtrTraits,
-          index_t> save_invstd,
-      bool train,
-      stat_accscalar_t epsilon,
-      int wg_size)
-      : input_(input),
-        grad_output_(grad_output),
-        grad_input_(grad_input),
-        grad_weight_(grad_weight),
-        grad_bias_(grad_bias),
-        weight_(weight),
-        running_mean_(running_mean),
-        running_var_(running_var),
-        save_mean_(save_mean),
-        save_invstd_(save_invstd),
-        train_(train),
-        epsilon_(epsilon),
-        wg_size_(wg_size) {}
+// A vector of `vec` elements is legal for C_TILE `ct` when every row segment
+// (full tiles and the tail tile) starts on a vector boundary and has a length
+// divisible by `vec`.
+inline bool channel_tile_vec_ok(int C, int HW, int ct, int vec) {
+  if (vec == 1)
+    return true;
+  const int64_t tail = C % ct;
+  return (int64_t(C) * HW) % vec == 0 && (int64_t(ct) * HW) % vec == 0 &&
+      (tail * HW) % vec == 0;
+}
 
- private:
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      input_;
-  const GenericPackedTensorAccessor<
-      const input_scalar_t,
-      3,
-      DefaultPtrTraits,
-      index_t>
-      grad_output_;
-  GenericPackedTensorAccessor<input_scalar_t, 3, DefaultPtrTraits, index_t>
-      grad_input_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_weight_;
-  GenericPackedTensorAccessor<stat_scalar_t, 1, DefaultPtrTraits, index_t>
-      grad_bias_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      weight_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      running_mean_;
-  const GenericPackedTensorAccessor<
-      const stat_scalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      running_var_;
-  const GenericPackedTensorAccessor<
-      const stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      save_mean_;
-  const GenericPackedTensorAccessor<
-      const stat_accscalar_t,
-      1,
-      DefaultPtrTraits,
-      index_t>
-      save_invstd_;
-  bool train_;
-  stat_accscalar_t epsilon_;
-  int wg_size_;
-  sycl_local_acc_t<Float2<input_scalar_t, stat_accscalar_t>> local_sum_;
-};
+// Thread layout for a tile (the C_TILE-aware counterpart of get_num_threads).
+// A tile row is one contiguous segment of ct * HW elements (ct * HW / vec
+// lanes). The cost of a layout is the critical path of one work-group in row
+// steps: ceil(tiles / nwg) tiles per work-group times the row steps per tile,
+//   lanes <= wg: ceil(N / (wg / lanes)) steps (wg / lanes rows per step),
+//   lanes >  wg: N * ceil(lanes / wg) steps (C_TILE == 1, column chunks).
+// It counts idle lanes in a step, the idle tail of the last row step, and
+// idle work-groups when there are fewer tiles than resident work-groups.
+// A regular HW reaches the minimum with C_TILE == 1; an irregular HW pads its
+// rows with adjacent channels. Ties keep the smallest C_TILE.
+inline int64_t channel_tile_cost(
+    int64_t N,
+    int C,
+    int ct,
+    int64_t lanes,
+    int wg,
+    int64_t cap_wgs) {
+  const int64_t tiles = (C + ct - 1) / ct;
+  const int64_t nwg = std::max<int64_t>(1, std::min<int64_t>(cap_wgs, tiles));
+  const int64_t rounds = (tiles + nwg - 1) / nwg;
+  const int64_t steps = lanes <= wg ? (N + wg / lanes - 1) / (wg / lanes)
+                                    : N * ((lanes + wg - 1) / wg);
+  return rounds * steps;
+}
+
+inline int choose_channel_tile(
+    int64_t N,
+    int C,
+    int HW,
+    int wg,
+    int vec,
+    int64_t cap_wgs) {
+  int best = 0;
+  int64_t best_cost = 0;
+  for (int ct : {1, 2, 4, 8}) {
+    if (!channel_tile_vec_ok(C, HW, ct, vec))
+      continue;
+    const int64_t lanes = int64_t(ct) * HW / vec;
+    if (ct > 1 && lanes > wg)
+      break;
+    const int64_t cost = channel_tile_cost(N, C, ct, lanes, wg, cap_wgs);
+    if (best == 0 || cost < best_cost) {
+      best = ct;
+      best_cost = cost;
+    }
+  }
+  return best;
+}
+
+template <
+    int C_TILE,
+    int VEC,
+    int UNROLL,
+    typename input_scalar_t,
+    typename stat_scalar_t>
+bool launch_channel_tile(
+    const Tensor& input,
+    const Tensor& grad_out,
+    const Tensor& weight,
+    const Tensor& save_mean,
+    const Tensor& save_invstd,
+    Tensor& grad_input,
+    Tensor& grad_weight,
+    Tensor& grad_bias,
+    int wg,
+    int64_t cap_wgs) {
+  using accscalar_t = acc_type_device<stat_scalar_t, kXPU>;
+  constexpr int SIMD = SIMD32;
+  const int N = input.size(0);
+  const int C = input.size(1);
+  const int HW = input.numel() / (int64_t(N) * C);
+  const int tiles = (C + C_TILE - 1) / C_TILE;
+  // Launch only as many work-groups as needed to cover the tiles with
+  // tiles_per_wg tiles each, so the blocked order leaves no work-group empty.
+  const int64_t max_wgs = std::min<int64_t>(cap_wgs, tiles);
+  const int tiles_per_wg = (tiles + max_wgs - 1) / max_wgs;
+  const int nwg = (tiles + tiles_per_wg - 1) / tiles_per_wg;
+  const bool has_weight = weight.defined() && weight.numel() > 0;
+  constexpr auto kfn = batch_norm_backward_channel_tile_kernel<
+      SIMD,
+      C_TILE,
+      VEC,
+      UNROLL,
+      input_scalar_t,
+      stat_scalar_t,
+      accscalar_t>;
+  if (at::xpu::getKernelMaxWorkGroupSize<kfn>() < wg)
+    return false;
+  const size_t slm_size =
+      (size_t(2) * (wg / SIMD) * C_TILE * 2 + size_t(2) * C_TILE * 2) *
+      sizeof(accscalar_t);
+  sycl_kernel_submit<kfn>(
+      sycl::range<1>(size_t(nwg) * wg),
+      sycl::range<1>(wg),
+      getCurrentXPUStream(),
+      slm_size,
+      input.const_data_ptr<input_scalar_t>(),
+      grad_out.const_data_ptr<input_scalar_t>(),
+      grad_input.mutable_data_ptr<input_scalar_t>(),
+      grad_weight.defined() && grad_weight.numel() > 0
+          ? grad_weight.mutable_data_ptr<stat_scalar_t>()
+          : nullptr,
+      grad_bias.defined() && grad_bias.numel() > 0
+          ? grad_bias.mutable_data_ptr<stat_scalar_t>()
+          : nullptr,
+      has_weight ? weight.const_data_ptr<stat_scalar_t>() : nullptr,
+      save_mean.const_data_ptr<accscalar_t>(),
+      save_invstd.const_data_ptr<accscalar_t>(),
+      has_weight,
+      N,
+      C,
+      HW,
+      tiles_per_wg,
+      // 256 B aligned tile rows share no line or DRAM block with the
+      // neighbouring tile: spread the concurrent tiles (blocked order).
+      (int64_t(C_TILE) * HW * sizeof(input_scalar_t)) % 256 == 0);
+  return true;
+}
+
+template <int C_TILE, int VEC, typename input_scalar_t, typename stat_scalar_t>
+bool launch_channel_tile_unroll(
+    const Tensor& input,
+    const Tensor& grad_out,
+    const Tensor& weight,
+    const Tensor& save_mean,
+    const Tensor& save_invstd,
+    Tensor& gi,
+    Tensor& gw,
+    Tensor& gb,
+    int wg,
+    int64_t cap_wgs) {
+  // With fewer tiles than resident work-groups the device is not filled and
+  // one load step per thread keeps too few bytes in flight: issue 4 rows'
+  // loads before use. A filled device already has enough in flight.
+  const int64_t tiles = (input.size(1) + C_TILE - 1) / C_TILE;
+  if (tiles < cap_wgs)
+    return launch_channel_tile<C_TILE, VEC, 4, input_scalar_t, stat_scalar_t>(
+        input,
+        grad_out,
+        weight,
+        save_mean,
+        save_invstd,
+        gi,
+        gw,
+        gb,
+        wg,
+        cap_wgs);
+  else
+    return launch_channel_tile<C_TILE, VEC, 1, input_scalar_t, stat_scalar_t>(
+        input,
+        grad_out,
+        weight,
+        save_mean,
+        save_invstd,
+        gi,
+        gw,
+        gb,
+        wg,
+        cap_wgs);
+}
+
+template <int VEC, typename input_scalar_t, typename stat_scalar_t>
+bool launch_channel_tile_ct(
+    int ct,
+    const Tensor& input,
+    const Tensor& grad_out,
+    const Tensor& weight,
+    const Tensor& save_mean,
+    const Tensor& save_invstd,
+    Tensor& gi,
+    Tensor& gw,
+    Tensor& gb,
+    int wg,
+    int64_t cap_wgs) {
+  switch (ct) {
+    case 1:
+      return launch_channel_tile_unroll<1, VEC, input_scalar_t, stat_scalar_t>(
+          input,
+          grad_out,
+          weight,
+          save_mean,
+          save_invstd,
+          gi,
+          gw,
+          gb,
+          wg,
+          cap_wgs);
+    case 2:
+      return launch_channel_tile_unroll<2, VEC, input_scalar_t, stat_scalar_t>(
+          input,
+          grad_out,
+          weight,
+          save_mean,
+          save_invstd,
+          gi,
+          gw,
+          gb,
+          wg,
+          cap_wgs);
+    case 4:
+      return launch_channel_tile_unroll<4, VEC, input_scalar_t, stat_scalar_t>(
+          input,
+          grad_out,
+          weight,
+          save_mean,
+          save_invstd,
+          gi,
+          gw,
+          gb,
+          wg,
+          cap_wgs);
+    default:
+      return launch_channel_tile_unroll<8, VEC, input_scalar_t, stat_scalar_t>(
+          input,
+          grad_out,
+          weight,
+          save_mean,
+          save_invstd,
+          gi,
+          gw,
+          gb,
+          wg,
+          cap_wgs);
+  }
+}
+
+// Work-group size for the channel-tile kernel. One channel row holds
+// N * HW / vec vectors; with a fixed 1024-item work-group, small N * HW
+// (N == 1 or a few images) leaves most work-items idle and only a few
+// work-groups resident, so few channels are in flight. Size the work-group
+// for about four vectors per work-item, between 128 and 1024 items; a
+// smaller work-group also raises the number of resident work-groups.
+inline int channel_tile_wg_size(int64_t N, int64_t HW, int vec) {
+  constexpr int kMinWG = 128;
+  constexpr int kMaxWG = SIMD32 * SIMD32;
+  constexpr int64_t kVecsPerItem = 4;
+  const int64_t target = N * HW / (int64_t(vec) * kVecsPerItem);
+  int wg = kMinWG;
+  while (wg < kMaxWG && int64_t(wg) * 2 <= target)
+    wg *= 2;
+  return wg;
+}
+
+// Contiguous NCHW training backward: one kernel that walks channel tiles in
+// physical address order (see batch_norm_backward_channel_tile_kernel).
+template <typename input_scalar_t, typename stat_scalar_t>
+bool batch_norm_backward_channel_tile(
+    const Tensor& input,
+    const Tensor& grad_out,
+    const Tensor& weight,
+    const Tensor& save_mean,
+    const Tensor& save_invstd,
+    Tensor& grad_input,
+    Tensor& grad_weight,
+    Tensor& grad_bias) {
+  // 16-bit inputs use vec2 to avoid partial-word read-modify-write on
+  // stores; float32 uses scalar accesses.
+  constexpr int VEC = sizeof(input_scalar_t) == 2 ? 2 : 1;
+  const int64_t N = input.size(0);
+  const int64_t C = input.size(1);
+  const int64_t HW = input.numel() / (N * C);
+  // The kernel indexes with int. Its row and column loop counters can step
+  // past the end by up to 4 * 1024 rows or one work-group of vectors before
+  // the bound check, so keep that much headroom below INT_MAX.
+  constexpr int64_t kIndexHeadroom = int64_t(4) * SIMD32 * SIMD32 * VEC;
+  if (input.numel() > std::numeric_limits<int>::max() - kIndexHeadroom)
+    return false;
+
+  if constexpr (VEC > 1) {
+    const bool aligned = memory::can_vectorize_up_to<input_scalar_t>(
+                             (char*)input.const_data_ptr()) >= VEC &&
+        memory::can_vectorize_up_to<input_scalar_t>(
+            (char*)grad_out.const_data_ptr()) >= VEC &&
+        memory::can_vectorize_up_to<input_scalar_t>(
+            (char*)grad_input.mutable_data_ptr()) >= VEC;
+    if (aligned) {
+      const int wg = channel_tile_wg_size(N, HW, VEC);
+      const int64_t cap_wgs =
+          std::max<int64_t>(1, at::xpu::getDeviceMaxWorkItems() / wg);
+      const int ct = choose_channel_tile(N, C, HW, wg, VEC, cap_wgs);
+      if (ct != 0) {
+        return launch_channel_tile_ct<VEC, input_scalar_t, stat_scalar_t>(
+            ct,
+            input,
+            grad_out,
+            weight,
+            save_mean,
+            save_invstd,
+            grad_input,
+            grad_weight,
+            grad_bias,
+            wg,
+            cap_wgs);
+      }
+    }
+  }
+  // C_TILE == 1 is always legal for vec1.
+  const int wg = channel_tile_wg_size(N, HW, 1);
+  const int64_t cap_wgs =
+      std::max<int64_t>(1, at::xpu::getDeviceMaxWorkItems() / wg);
+  const int ct = choose_channel_tile(N, C, HW, wg, 1, cap_wgs);
+  return launch_channel_tile_ct<1, input_scalar_t, stat_scalar_t>(
+      ct,
+      input,
+      grad_out,
+      weight,
+      save_mean,
+      save_invstd,
+      grad_input,
+      grad_weight,
+      grad_bias,
+      wg,
+      cap_wgs);
+}
 
 template <typename input_scalar_t, typename stat_scalar_t, typename index_t>
 std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
@@ -4659,103 +5061,133 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_template(
       packed_accessor_or_dummy<const accscalar_t, 1, DefaultPtrTraits, index_t>(
           save_invstd_, "save_invstd");
 
-  int simd = get_prefer_simd(
-      input_reshaped.size(1), input_reshaped.size(0) * input_reshaped.size(1));
-
-  auto& queue = getCurrentSYCLQueue();
-
-#define LAUNCH_KERNEL_WITH_SIMD(SIMD_W)                           \
-  {                                                               \
-    using KernelClass = BatchNormBackwardKernelFunctor<           \
-        SIMD_W,                                                   \
-        input_scalar_t,                                           \
-        stat_scalar_t,                                            \
-        accscalar_t,                                              \
-        index_t>;                                                 \
-    int max_group_size = get_max_group_size<KernelClass>(SIMD_W); \
-    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W); \
-    int wg_sz_y = std::max<int>(1, max_group_size / tf);          \
-    sycl::range<2> local_range(wg_sz_y, tf);                      \
-    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf); \
-    auto kfn = KernelClass(                                       \
-        input,                                                    \
-        grad_output,                                              \
-        grad_input,                                               \
-        grad_weight,                                              \
-        grad_bias,                                                \
-        weight,                                                   \
-        running_mean,                                             \
-        running_var,                                              \
-        save_mean,                                                \
-        save_invstd,                                              \
-        train,                                                    \
-        epsilon,                                                  \
-        wg_sz_y * tf);                                            \
-    sycl_kernel_submit(global_range, local_range, queue, kfn);    \
-  }
-
-#define LAUNCH_VEC_KERNEL_WITH_SIMD(SIMD_W)                       \
-  {                                                               \
-    using KernelClass = BatchNormBackwardVectorizedKernelFunctor< \
-        SIMD_W,                                                   \
-        PREFERRED_VEC_SIZE,                                       \
-        input_scalar_t,                                           \
-        stat_scalar_t,                                            \
-        accscalar_t,                                              \
-        index_t>;                                                 \
-    int max_group_size = get_max_group_size<KernelClass>(SIMD_W); \
-    int tf = get_num_threads<KernelClass>(input.size(2), SIMD_W); \
-    int wg_sz_y = std::max<int>(1, max_group_size / tf);          \
-    sycl::range<2> local_range(wg_sz_y, tf);                      \
-    sycl::range<2> global_range(1 * wg_sz_y, input.size(1) * tf); \
-    auto kfn = KernelClass(                                       \
-        input,                                                    \
-        grad_output,                                              \
-        grad_input,                                               \
-        grad_weight,                                              \
-        grad_bias,                                                \
-        weight,                                                   \
-        running_mean,                                             \
-        running_var,                                              \
-        save_mean,                                                \
-        save_invstd,                                              \
-        train,                                                    \
-        epsilon,                                                  \
-        wg_sz_y * tf);                                            \
-    sycl_kernel_submit(global_range, local_range, queue, kfn);    \
-  }
-
-  auto input_ptr = (char*)input_reshaped.const_data_ptr();
-  auto grad_input_ptr = (char*)grad_input_reshaped.mutable_data_ptr();
-  auto grad_output_ptr = (char*)grad_output_reshaped.const_data_ptr();
-  bool can_use_vec_kernel =
-      (input_reshaped.is_contiguous() && grad_input_reshaped.is_contiguous() &&
-       grad_output_reshaped.is_contiguous() &&
-       memory::can_vectorize_up_to<input_scalar_t>(input_ptr) >=
-           PREFERRED_VEC_SIZE &&
-       memory::can_vectorize_up_to<input_scalar_t>(grad_input_ptr) >=
-           PREFERRED_VEC_SIZE &&
-       memory::can_vectorize_up_to<input_scalar_t>(grad_output_ptr) >=
-           PREFERRED_VEC_SIZE &&
-       input.size(2) % PREFERRED_VEC_SIZE == 0 && sizeof(input_scalar_t) <= 2);
-
-  if (simd == SIMD32) {
-    if (can_use_vec_kernel) {
-      LAUNCH_VEC_KERNEL_WITH_SIMD(SIMD32);
-    } else {
-      LAUNCH_KERNEL_WITH_SIMD(SIMD32);
-    }
-  } else {
-    if (can_use_vec_kernel) {
-      LAUNCH_VEC_KERNEL_WITH_SIMD(SIMD16);
-    } else {
-      LAUNCH_KERNEL_WITH_SIMD(SIMD16);
+  const auto& subgroup_sizes =
+      at::xpu::getDeviceProperties(at::xpu::current_device())->sub_group_sizes;
+  const bool supports_simd32 =
+      std::find(subgroup_sizes.begin(), subgroup_sizes.end(), SIMD32) !=
+      subgroup_sizes.end();
+  if (supports_simd32 &&
+      at::xpu::getDeviceMaxWorkGroupSize() >= SIMD32 * SIMD32 && train &&
+      grad_input_reshaped.defined() && input_reshaped.numel() > 0 &&
+      input_reshaped.is_contiguous() && grad_output_reshaped.is_contiguous() &&
+      (!weight_.defined() || weight_.is_contiguous()) &&
+      save_mean_.is_contiguous() && save_invstd_.is_contiguous()) {
+    if (batch_norm_backward_channel_tile<input_scalar_t, stat_scalar_t>(
+            input_reshaped,
+            grad_output_reshaped,
+            weight_,
+            save_mean_,
+            save_invstd_,
+            grad_input_reshaped,
+            grad_weight_,
+            grad_bias_)) {
+      return std::make_tuple(grad_input_, grad_weight_, grad_bias_);
     }
   }
 
-#undef LAUNCH_KERNEL_WITH_SIMD
-#undef LAUNCH_VEC_KERNEL_WITH_SIMD
-  return std::make_tuple(grad_input_, grad_weight_, grad_bias_);
+  // Use SIMD16 on devices without SIMD32 support.
+  auto launch_fused = [&](auto simd_tag) {
+    constexpr int SIMD_W = decltype(simd_tag)::value;
+    int feature_size = input.size(2);
+    int C = input.size(1);
+    int64_t tile_capacity = at::xpu::getDeviceMaxWorkItems();
+    int feature_size_padded = std::max(feature_size, SIMD_W);
+
+    auto input_ptr = (char*)input_reshaped.const_data_ptr();
+    auto grad_input_ptr = (char*)grad_input_reshaped.mutable_data_ptr();
+    auto grad_output_ptr = (char*)grad_output_reshaped.const_data_ptr();
+    bool can_use_vec_kernel =
+        (input_reshaped.is_contiguous() &&
+         grad_input_reshaped.is_contiguous() &&
+         grad_output_reshaped.is_contiguous() &&
+         memory::can_vectorize_up_to<input_scalar_t>(input_ptr) >=
+             PREFERRED_VEC_SIZE &&
+         memory::can_vectorize_up_to<input_scalar_t>(grad_input_ptr) >=
+             PREFERRED_VEC_SIZE &&
+         memory::can_vectorize_up_to<input_scalar_t>(grad_output_ptr) >=
+             PREFERRED_VEC_SIZE &&
+         feature_size % PREFERRED_VEC_SIZE == 0 && sizeof(input_scalar_t) <= 2);
+
+    if (can_use_vec_kernel) {
+      constexpr auto kfn = batch_norm_backward_vectorized_kernel<
+          SIMD_W,
+          PREFERRED_VEC_SIZE,
+          input_scalar_t,
+          stat_scalar_t,
+          accscalar_t,
+          index_t>;
+      int vec_max_group_size = get_max_group_size<kfn>(SIMD_W);
+      int vec_tf = get_num_threads<kfn>(feature_size_padded, SIMD_W);
+      int vec_wg_sz_y = std::max<int>(1, vec_max_group_size / vec_tf);
+      int vec_wg_thr = vec_wg_sz_y * vec_tf;
+      int vec_target_nwg = std::min<int>(tile_capacity / vec_wg_thr, C);
+      if (vec_target_nwg < 1)
+        vec_target_nwg = 1;
+      // Launch only the work-groups that own at least one channel plane.
+      int vec_planes_per_wg = (C + vec_target_nwg - 1) / vec_target_nwg;
+      int vec_nwg = (C + vec_planes_per_wg - 1) / vec_planes_per_wg;
+      sycl::range<2> vec_local_range(vec_wg_sz_y, vec_tf);
+      sycl::range<2> vec_global_range(vec_wg_sz_y, vec_nwg * vec_tf);
+      sycl_kernel_submit<kfn>(
+          vec_global_range,
+          vec_local_range,
+          getCurrentXPUStream(),
+          vec_wg_thr * sizeof(Float2<input_scalar_t, accscalar_t>),
+          input,
+          grad_output,
+          grad_input,
+          grad_weight,
+          grad_bias,
+          weight,
+          running_mean,
+          running_var,
+          save_mean,
+          save_invstd,
+          train,
+          static_cast<accscalar_t>(epsilon));
+    } else {
+      constexpr auto kfn = batch_norm_backward_non_vec_kernel<
+          SIMD_W,
+          input_scalar_t,
+          stat_scalar_t,
+          accscalar_t,
+          index_t>;
+      int max_group_size = get_max_group_size<kfn>(SIMD_W);
+      int tf = get_num_threads<kfn>(feature_size_padded, SIMD_W);
+      int wg_sz_y = std::max<int>(1, max_group_size / tf);
+      int wg_thr = wg_sz_y * tf;
+      int target_nwg = std::min<int>(tile_capacity / wg_thr, C);
+      if (target_nwg < 1)
+        target_nwg = 1;
+      // Launch only the work-groups that own at least one channel plane.
+      int planes_per_wg = (C + target_nwg - 1) / target_nwg;
+      int nwg = (C + planes_per_wg - 1) / planes_per_wg;
+      sycl::range<2> local_range(wg_sz_y, tf);
+      sycl::range<2> global_range(wg_sz_y, nwg * tf);
+      sycl_kernel_submit<kfn>(
+          global_range,
+          local_range,
+          getCurrentXPUStream(),
+          wg_thr * sizeof(Float2<input_scalar_t, accscalar_t>),
+          input,
+          grad_output,
+          grad_input,
+          grad_weight,
+          grad_bias,
+          weight,
+          running_mean,
+          running_var,
+          save_mean,
+          save_invstd,
+          train,
+          static_cast<accscalar_t>(epsilon));
+    }
+    return std::make_tuple(grad_input_, grad_weight_, grad_bias_);
+  };
+  if (supports_simd32) {
+    return launch_fused(std::integral_constant<int, SIMD32>{});
+  }
+  return launch_fused(std::integral_constant<int, SIMD16>{});
 }
 
 template <typename scalar_t, typename accscalar_t>
@@ -5072,99 +5504,67 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
 }
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
-struct BatchNormReduceStatisticsKernelFunctor {
-  void operator()(sycl::nd_item<1> item) const {
-    int feature_size = vec_mean_.size(1);
-    int world_size = vec_mean_.size(0);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_reduce_statistics_kernel(
+    const GenericPackedTensorAccessor<
+        accscalar_t,
+        2,
+        RestrictPtrTraits,
+        index_t> vec_mean,
+    const GenericPackedTensorAccessor<
+        accscalar_t,
+        2,
+        RestrictPtrTraits,
+        index_t> vec_invstd,
+    GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t>
+        mean,
+    GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t>
+        invstd,
+    GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
+        running_mean,
+    GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
+        running_var,
+    const accscalar_t epsilon,
+    const accscalar_t momentum,
+    const GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
+        counts) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int feature_size = vec_mean.size(1);
+  int world_size = vec_mean.size(0);
 
-    int bid = item.get_group(0);
-    int tid = item.get_local_id(0);
-    int group_size_x = item.get_local_range(0);
+  int bid = item.get_group(0);
+  int tid = item.get_local_id(0);
+  int group_size_x = item.get_local_range(0);
 
-    auto mean = mean_;
-    auto invstd = invstd_;
-    auto running_mean = running_mean_;
-    auto running_var = running_var_;
-
-    // first the reductions each thread does separately
-    for (int i = bid * group_size_x + tid; i < feature_size;
-         i += item.get_group_range(0) * group_size_x) {
-      accscalar_t avg = 0;
-      accscalar_t var_n = 0;
-      index_t n = 0;
-      for (int j = 0; j < world_size; j++) {
-        scalar_t count = counts_[j];
-        accscalar_t m = vec_mean_[j][i];
-        accscalar_t v = accscalar_t(1.0) / (vec_invstd_[j][i]);
-        v = (v * v - epsilon_) * count;
-        accscalar_t factor = 1.0 / (n + count);
-        var_n += v + (avg - m) * (avg - m) * n * count * factor;
-        avg = n * factor * avg + count * factor * m;
-        n += count;
-      }
-      mean[i] = avg;
-      invstd[i] = sycl::rsqrt(var_n / n + epsilon_);
-      if (running_mean.data() != NULL) {
-        running_mean[i] = static_cast<scalar_t>(
-            (1 - momentum_) * running_mean[i] + momentum_ * avg);
-      }
-      accscalar_t unbiasedVar = var_n / (n - 1);
-      if (running_var.data() != NULL) {
-        running_var[i] = static_cast<scalar_t>(
-            (1 - momentum_) * running_var[i] + momentum_ * unbiasedVar);
-      }
+  // first the reductions each thread does separately
+  for (int i = bid * group_size_x + tid; i < feature_size;
+       i += item.get_group_range(0) * group_size_x) {
+    accscalar_t avg = 0;
+    accscalar_t var_n = 0;
+    index_t n = 0;
+    for (int j = 0; j < world_size; j++) {
+      scalar_t count = counts[j];
+      accscalar_t m = vec_mean[j][i];
+      accscalar_t v = accscalar_t(1.0) / (vec_invstd[j][i]);
+      v = (v * v - epsilon) * count;
+      accscalar_t factor = 1.0 / (n + count);
+      var_n += v + (avg - m) * (avg - m) * n * count * factor;
+      avg = n * factor * avg + count * factor * m;
+      n += count;
+    }
+    mean[i] = avg;
+    invstd[i] = sycl::rsqrt(var_n / n + epsilon);
+    if (running_mean.data() != NULL) {
+      running_mean[i] = static_cast<scalar_t>(
+          (1 - momentum) * running_mean[i] + momentum * avg);
+    }
+    accscalar_t unbiasedVar = var_n / (n - 1);
+    if (running_var.data() != NULL) {
+      running_var[i] = static_cast<scalar_t>(
+          (1 - momentum) * running_var[i] + momentum * unbiasedVar);
     }
   }
-  BatchNormReduceStatisticsKernelFunctor(
-      const GenericPackedTensorAccessor<
-          accscalar_t,
-          2,
-          RestrictPtrTraits,
-          index_t> vec_mean,
-      const GenericPackedTensorAccessor<
-          accscalar_t,
-          2,
-          RestrictPtrTraits,
-          index_t> vec_invstd,
-      GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t>
-          mean,
-      GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t>
-          invstd,
-      GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-          running_mean,
-      GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-          running_var,
-      const accscalar_t epsilon,
-      const accscalar_t momentum,
-      const GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-          counts)
-      : vec_mean_(vec_mean),
-        vec_invstd_(vec_invstd),
-        mean_(mean),
-        invstd_(invstd),
-        running_mean_(running_mean),
-        running_var_(running_var),
-        epsilon_(epsilon),
-        momentum_(momentum),
-        counts_(counts) {}
-
- private:
-  const GenericPackedTensorAccessor<accscalar_t, 2, RestrictPtrTraits, index_t>
-      vec_mean_;
-  const GenericPackedTensorAccessor<accscalar_t, 2, RestrictPtrTraits, index_t>
-      vec_invstd_;
-  GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t> mean_;
-  GenericPackedTensorAccessor<accscalar_t, 1, RestrictPtrTraits, index_t>
-      invstd_;
-  GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-      running_mean_;
-  GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-      running_var_;
-  const accscalar_t epsilon_;
-  const accscalar_t momentum_;
-  const GenericPackedTensorAccessor<scalar_t, 1, RestrictPtrTraits, index_t>
-      counts_;
-};
+}
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
 std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel_template(
@@ -5207,25 +5607,28 @@ std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel_template(
       get_packed_accessor<accscalar_t, 1, RestrictPtrTraits, index_t>(
           save_invstd_, "save_invstd");
 
-  using KernelClass =
-      BatchNormReduceStatisticsKernelFunctor<scalar_t, accscalar_t, index_t>;
+  constexpr auto kfn =
+      batch_norm_reduce_statistics_kernel<scalar_t, accscalar_t, index_t>;
 
-  int group_size_x = get_num_threads<KernelClass>(features);
+  int group_size_x = get_num_threads<kfn>(features);
   sycl::range<1> local_range(group_size_x);
   sycl::range<1> global_range(
       group_size_x * std::max<int>(1, features / group_size_x));
 
-  auto caller = KernelClass(
+  sycl_kernel_submit<kfn>(
+      global_range,
+      local_range,
+      getCurrentXPUStream(),
+      0,
       mean,
       invstd,
       save_mean,
       save_invstd,
       running_mean,
       running_var,
-      epsilon,
-      momentum,
+      accscalar_t(epsilon),
+      accscalar_t(momentum),
       counts);
-  sycl_kernel_submit(global_range, local_range, getCurrentSYCLQueue(), caller);
 
   return std::make_tuple(save_mean_, save_invstd_);
 }
@@ -5244,6 +5647,27 @@ std::tuple<Tensor, Tensor> batch_norm_gather_stats_with_counts_kernel(
       at::borrow_from_optional_tensor(running_mean_opt);
   const Tensor& running_mean = *running_mean_maybe_owned;
   const Tensor& running_var = running_var_opt.value_or(Tensor());
+
+  // BatchNormReduceStatisticsKernelFunctor derives both of its loop bounds
+  // from mean alone, then indexes invstd and counts with them, so any
+  // disagreement is an out-of-bounds read.
+  TORCH_CHECK(
+      mean.dim() == 2,
+      "batch_norm_gather_stats_with_counts: expected mean to be 2-dimensional (world_size, num_features), but got mean of sizes ",
+      mean.sizes());
+  TORCH_CHECK(
+      invstd.sizes() == mean.sizes(),
+      "batch_norm_gather_stats_with_counts: expected invstd to have the same shape as mean (",
+      mean.sizes(),
+      "), but got invstd of sizes ",
+      invstd.sizes());
+  TORCH_CHECK(
+      counts.numel() >= mean.size(0),
+      "batch_norm_gather_stats_with_counts: expected counts to have at least one element per entry in mean's first dimension (",
+      mean.size(0),
+      "), but got ",
+      counts.numel(),
+      " elements");
 
   auto scalar_type =
       running_mean.defined() ? running_mean.scalar_type() : self.scalar_type();
@@ -5298,6 +5722,11 @@ std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel(
       at::borrow_from_optional_tensor(running_mean_opt);
   const Tensor& running_mean = *running_mean_maybe_owned;
   const Tensor& running_var = running_var_opt.value_or(Tensor());
+
+  TORCH_CHECK(
+      mean.dim() == 2,
+      "batch_norm_gather_stats: expected mean to be 2-dimensional (world_size, num_features), but got mean of sizes ",
+      mean.sizes());
 
   std::vector<int64_t> counts(mean.size(0), count);
   Tensor counts_ = at::from_blob(
