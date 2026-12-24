@@ -29,6 +29,10 @@ INDUCTOR_PERFORMANCE_COLS = ["speedup", "abs_latency", "eager_latency"]
 PT2E_ACCURACY_COLS = ["top1", "top5"]
 PT2E_PERFORMANCE_COLS = ["throughput", "quantization"]
 
+# Accuracy runs use the XPU wrapper so large-output RMSE checks are chunked
+# instead of materializing full-size fp64 temporaries.
+XPU_ACCURACY_SUITES = {"huggingface", "timm_models", "torchbench"}
+
 
 def _prefix_row(device: str, task: TestTask, status: str, batch_size: str = "0", elapsed: float = 0.0) -> list[str]:
     """Build the leading CSV cells common to every suite."""
@@ -112,6 +116,11 @@ class InductorSuite(BenchmarkSuite):
 
     uses_temp_csv = True
 
+    def env_overrides(self, task):
+        if task.suite in XPU_ACCURACY_SUITES and task.scenario == "accuracy":
+            return {"XPU_BENCHMARK_SUITE": task.suite}
+        return {}
+
     def build_command(self, task, device, backend, dataset_dir, output_csv):
         torch_ver = get_torch_version()
         if task.mode == "training":
@@ -143,8 +152,14 @@ class InductorSuite(BenchmarkSuite):
             else ""
         )
 
+        script = (
+            "_xpu_accuracy"
+            if task.suite in XPU_ACCURACY_SUITES and task.scenario == "accuracy"
+            else task.suite
+        )
+
         parts = [
-            f"python benchmarks/dynamo/{task.suite}.py",
+            f"python benchmarks/dynamo/{script}.py",
             f"-d {device}",
             f"--{task.scenario}",
             f"--{real_dt}",

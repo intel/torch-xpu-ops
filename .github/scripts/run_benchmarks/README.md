@@ -56,7 +56,7 @@ Models listed under `emulate_precision_casts` in the same file (XPU-local key, a
 
 ## Suites
 
-- **InductorSuite** (huggingface, timm_models, torchbench): runs the upstream `benchmarks/dynamo/<suite>.py` with `--backend`/flags from `BACKEND_FLAGS` and env from `BACKEND_ENV`. Timeout is `--timeout=<task_timeout_seconds>`. Results are read from the suite's output CSV and a row is appended to `inductor-<suite>-<dt>-<mode>-<device>-<scenario>.csv`.
+- **InductorSuite** (huggingface, timm_models, torchbench): runs the upstream `benchmarks/dynamo/<suite>.py` with `--backend`/flags from `BACKEND_FLAGS` and env from `BACKEND_ENV`. Accuracy runs go through `benchmarks/dynamo/_xpu_accuracy.py`, which selects the suite via `XPU_BENCHMARK_SUITE` and chunks large XPU fp64 RMSE checks to avoid accuracy-check OOM on large outputs. Timeout is `--timeout=<task_timeout_seconds>`. Results are read from the suite's output CSV and a row is appended to `inductor-<suite>-<dt>-<mode>-<device>-<scenario>.csv`.
 - **PT2ESuite**: accuracy runs `pt2e-accuracy/.../inductor_quant_acc.py` (needs `--dataset-dir`) and parses Acc@1/Acc@5 from the log. Performance runs `pt2e-performance/run_benchmark.py` and reads the `eval_throughput` value from a per-run scratch directory, which is removed afterward. Quant variant is passed via `XPU_QUANT_CONFIG` and `--quantization pt2e`.
 
 ## Backends
