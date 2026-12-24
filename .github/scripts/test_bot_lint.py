@@ -113,6 +113,16 @@ def test_lint_stack_reports_unfixable_issues(lint):
     assert calls[-1] == "ghstack submit"
 
 
+def test_lint_stack_fixes_main_in_bottom_pr(lint):
+    repo, lint_stack = lint
+    commit(repo, "main", "m.txt", "m  =  1\nBAD\n")
+    (updated, remaining), _ = lint_stack([("a.txt", "a = 1\n"), ("b.txt", "b = 1\n")])
+    assert updated == [1, 2]
+    assert remaining == "#1:\nm.txt:2:BAD"
+    assert git(repo, "show", "HEAD~1:m.txt") == "m = 1\nBAD"
+    assert git(repo, "diff", "--name-only", "HEAD~1", "HEAD") == "b.txt"
+
+
 def test_lint_stack_reports_issues_fixed_above(lint):
     _, lint_stack = lint
     (updated, remaining), _ = lint_stack([("b.txt", "BAD\n"), ("b.txt", "b = 1\n"), ("c.txt", "c = 1\n")])
