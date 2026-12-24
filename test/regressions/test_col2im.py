@@ -63,20 +63,53 @@ class TestCol2Im(TestCase):
             atol, rtol = 1e-5, 1e-5
         self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
 
+        # For 3-D floating fast-path inputs, also verify bitwise equality
+        # against the XPU fallback path (triggered via unaligned storage offset).
+        if x_cpu.dim() == 3 and x_cpu.dtype in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+        ):
+            flat = x_cpu.contiguous().reshape(-1)
+            buf = torch.empty(flat.numel() + 1, dtype=x_cpu.dtype, device=device)
+            buf[1:].copy_(flat)
+            out_fb = F.fold(
+                buf[1:].view_as(x_cpu),
+                output_size=output_size,
+                kernel_size=kernel_size,
+                dilation=dilation,
+                padding=padding,
+                stride=stride,
+            )
+            torch.xpu.synchronize()
+            self.assertEqual(out, out_fb, atol=0, rtol=0)
+
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    def test_col2im_32bit_dividers(self, device, dtype):
-        configs = [
+    def test_col2im_fast_path_tiled_kernel(self, device, dtype):
+        # Contiguous and permuted tiled fast path across all four cover classes:
+        # (1, 1), (2, 2), (9, 1), and (4, 4) (3x3/4x4 unit-stride folds), plus
+        # partial channel tiles and uncovered output gaps.
+        tile_configs = [
             (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
-            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),
-            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
+            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),  # partial CB
+            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),  # (1, 1)
             (2, 12, "permuted", (12, 12), (2, 2), (1, 1), (0, 0), (2, 2)),
-            (2, 5, "contig", (16, 16), (2, 2), (1, 1), (0, 0), (3, 3)),
-            (2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
-            (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
-            (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
-            (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
+            (
+                2,
+                5,
+                "contig",
+                (16, 16),
+                (2, 2),
+                (1, 1),
+                (0, 0),
+                (3, 3),
+            ),  # uncovered gaps
+            (2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),  # (4, 4)
+            (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),  # (4, 4)
+            (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
+            (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
         ]
-        for n, c, layout, osz, k, d, p, s in configs:
+        for n, c, layout, osz, k, d, p, s in tile_configs:
             length = _num_blocks(osz, k, d, p, s)
             ck = c * k[0] * k[1]
             if layout == "permuted":
@@ -85,7 +118,34 @@ class TestCol2Im(TestCase):
                 x = torch.randn((n, ck, length), dtype=dtype)
             self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_col2im_fast_path_1d_permuted(self, device, dtype):
+        # 1-D permuted unit-stride folds (KH in {3, 5, 7, 9}), exercising
+        # cover class (9, 1) and partial row-tile handling (oh=72, 128).
+        for kh in (3, 5, 7, 9):
+            for c in (16, 24, 32):
+                for oh in (72, 128):
+                    pad = (kh // 2, 0)
+                    length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+                    x = torch.randn((2, length, c * kh), dtype=dtype).transpose(1, 2)
+                    self._assert_col2im_matches_cpu(
+                        x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
+                    )
+
     def test_col2im_safety_guards_and_fallbacks(self, device):
+        # Unaligned contiguous length (24 bytes, not 16B multiple) -> must not OOB-read
+        x_unaligned = torch.randn((1, 2, 3), dtype=torch.float32)
+        self._assert_col2im_matches_cpu(
+            x_unaligned, (1, 4), (1, 2), (1, 1), (0, 0), (1, 1), device=device
+        )
+
+        # Storage-offset view (unaligned pointer)
+        raw = torch.randn(2 + 2 * 18 * 16, dtype=torch.float32)
+        x_view = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        self._assert_col2im_matches_cpu(
+            x_view, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
+        )
+
         # 64-bit stride parameter must fall back to 64-bit per-image kernel
         # (no uint32 truncation/div0)
         x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
