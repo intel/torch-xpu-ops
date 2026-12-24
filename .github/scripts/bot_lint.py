@@ -8,10 +8,10 @@ A regular PR gets one `[torchxpubot] Fix lint` commit on its head branch.
 
 Pushing to a ghstack head breaks its sync with orig, so on a ghstack PR, like
 `@torchxpubot merge`, the scope is the PR and the open PRs below it. Each of
-their commits on `gh/<user>/<N>/orig` is rebuilt from its own tree with the
-files changed so far in the stack linted, so every PR stays lint-clean on its
-own, no merge can conflict, and the stack is resubmitted with ghstack. Merged
-PRs below are left untouched, so ghstack skips them.
+their commits on `gh/<user>/<N>/orig` is rebuilt from its own tree with all
+files linted, so every PR stays lint-clean on its own, no merge can conflict,
+and the stack is resubmitted with ghstack. Merged PRs below are left untouched,
+so ghstack skips them.
 
 Usage:
     python bot_lint.py --pr-number 123 --repo intel/torch-xpu-ops
@@ -65,12 +65,13 @@ def lint_stack(repo, pr):
     run(f"git checkout -B bot-lint {base}")
     numbers = {rev: p["number"] for p, rev in stack}
     rewritten, remaining = {}, []
-    for rev in run(f"git rev-list --reverse {base}..{orig_ref}").split():
+    for i, rev in enumerate(run(f"git rev-list --reverse {base}..{orig_ref}").split()):
         run(f"git read-tree -u --reset {rev}")
         # Lint gives the same output for the same input, so files this commit does not touch stay as below.
-        fix_lint(f"--revision {base}")
+        fix_lint("--all-files")
         run("git add -u")
-        if issues := check_lint("--revision HEAD"):
+        # Issues already on the base are reported once, on the bottom PR.
+        if issues := check_lint("--revision HEAD" if i else "--all-files"):
             remaining.append(f"#{numbers[rev]}:\n{issues}")
         head, parent, tree = run(f"git rev-parse HEAD {rev}^ {rev}^{{tree}}").split()
         if (head, tree) == (parent, run("git write-tree").strip()):
@@ -95,6 +96,9 @@ def main():
         raise SystemExit(f"invalid --repo: {args.repo}")
 
     pr = get_pr(args.repo, args.pr_number)
+    if pr["state"] != "OPEN":
+        comment(args.repo, args.pr_number, f"PR #{args.pr_number} is closed, won't fix lint")
+        sys.exit(1)
     if pr["isCrossRepository"] and not pr["maintainerCanModify"]:
         comment(
             args.repo,
