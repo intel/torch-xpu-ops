@@ -30,6 +30,24 @@ struct FillFunctor {
   scalar_t val_;
 };
 
+// [Do Not Merge] Functor-style SYCL kernel to verify SYCL_FREE_FUNCTION.
+template <typename scalar_t>
+struct FillDemoKernelFunctor {
+  void operator()(sycl::nd_item<1> item) const {
+    auto id = item.get_global_linear_id();
+    if (id < numel_) {
+      out_[id] = val_;
+    }
+  }
+  FillDemoKernelFunctor(scalar_t* out, scalar_t val, int64_t numel)
+      : out_(out), val_(val), numel_(numel) {}
+
+ private:
+  scalar_t* out_;
+  scalar_t val_;
+  int64_t numel_;
+};
+
 void fill_kernel(TensorIterator& iter, const Scalar& value) {
   AT_DISPATCH_V2(
       iter.dtype(),
