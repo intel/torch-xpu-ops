@@ -883,9 +883,8 @@ jobs:
           git config --global user.name "torchxpubot"
           git config --global user.email "torchxpubot@users.noreply.github.com"
           # Only sets up the `lint` venv (nothing changed since HEAD, so nothing is linted); the script applies the fixes.
-          # CLANGFORMAT excluded: requires PyTorch headers checkout.
-          # PR CI handles clang formatting; bot only fixes Python linters.
-          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE --revision HEAD" bash .github/scripts/lintrunner.sh || true
+          # CLANGTIDY excluded: requires PyTorch headers checkout.
+          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE,CLANGFORMAT --revision HEAD" bash .github/scripts/lintrunner.sh || true
           pipx install ghstack
           python3 .github/scripts/bot_lint.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
