@@ -40,30 +40,17 @@ def repo(tmp_path, monkeypatch):
     return commit
 
 
-def test_c_code_lines():
-    text = "int a;\n/* c\n * c\n\n */ int b;\n// c\n#include <x>\n*p = 1;\nint c; /* c */\n/* c */ /* c\nc */\n\n"
-    assert psc.c_code_lines(text) == [True, False, False, False, True, False, True, True, True, False, False, True, True]
+def test_added_and_removed_lines_are_counted_with_comments(repo):
+    base = repo({"src/k.cpp": "int a;\n// old\n", "r.md": "x\n"})
+    head = repo({"src/k.cpp": "int a;\n// c\n/* c */\nint b;\n", "t.py": "# c\nimport os\n", "r.md": None})
+    assert psc.loc(base, head) == 3 + 1 + 2 + 1
+    assert psc.loc(base, head, psc.SENSITIVE_PATHS) == 4
 
 
-def test_py_code_lines():
-    text = '"""Doc.\n\nMore.\n"""\n# c\ndef f():\n    """Doc."""\n    x = """\n    data\n    """\n    return x\n'
-    assert psc.py_code_lines(text) == [False, False, False, False, False, True, False, True, True, True, True, True]
-    # A file that does not tokenize falls back to the `#` rule.
-    assert psc.py_code_lines('# c\n"""\nunclosed\n') == [False, True, True, True]
-
-
-def test_comments_are_not_counted(repo):
-    base = repo({"src/k.cpp": "int a;\n"})
-    head = repo(
-        {
-            "src/k.cpp": "int a;\n// c\n/* c\n * c\n */\n#include <x>\nint b;\n",
-            "t.py": "# c\nimport os\n  # c\n",
-            "CMakeLists.txt": "# c\nadd_library(x)\n",
-            "r.md": "# Title\ntext\n",
-        }
-    )
-    assert psc.loc(base, head) == 2 + 1 + 1 + 2
-    assert psc.loc(base, head, psc.SENSITIVE_PATHS) == 2 + 1
+def test_binary_files_count_as_zero(repo):
+    base = repo({"a.txt": "a\n"})
+    head = repo({"a.txt": "a\n\0\1\2"})
+    assert psc.loc(base, head) == 0
 
 
 def test_github_tests_only_count_towards_the_total(repo):
@@ -78,18 +65,6 @@ def test_github_tests_only_count_towards_the_total(repo):
     )
     assert psc.loc(base, head) == 5
     assert psc.loc(base, head, psc.SENSITIVE_PATHS + psc.SENSITIVE_EXCLUDES) == 2
-
-
-def test_lines_inside_a_block_opened_on_an_unchanged_line(repo):
-    base = repo({"k.cpp": "/*\nold\n*/\nint a;\n"})
-    head = repo({"k.cpp": "/*\nnew\nnewer\n*/\nint b;\n"})
-    assert psc.loc(base, head) == 2
-
-
-def test_removed_lines_use_the_old_file(repo):
-    base = repo({"k.cpp": "/*\nc\n*/\nint a;\n", "t.py": "# c\nx = 1\n"})
-    head = repo({"k.cpp": "int a;\n", "t.py": None})
-    assert psc.loc(base, head) == 1
 
 
 def test_rename_counts_only_changed_lines(repo):

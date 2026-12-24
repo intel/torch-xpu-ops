@@ -292,6 +292,33 @@ jobs:
           git show "${BASE}:.github/scripts/pr_sanity_check.py" > "${script}" 2>/dev/null || cp .github/scripts/pr_sanity_check.py "${script}"
           python3 "${script}" --base "${BASE}" --head "${HEAD}"
 
+  # Unit-test the CI and bot scripts under .github/scripts/: pure python / node, no GPU.
+  script-tests:
+    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: dorny/paths-filter@v4
+        id: changed
+        with:
+          filters: |
+            scripts:
+              - '.github/scripts/**'
+              - '.github/workflows/pull.yml'
+      - name: Checkout repository
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        uses: actions/checkout@v7
+      - name: Setup Python
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        uses: ./.github/actions/setup-python
+      - name: Run script tests
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        run: |
+          pip install pytest
+          python -m pytest .github/scripts/test_*.py -v
+          node .github/scripts/test_fold_details.js
+          node --test .github/scripts/test_bot_*.js
+
   conditions-filter-win:
     if: ${{ github.repository_owner == 'intel' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
