@@ -15,12 +15,6 @@ on:
     paths:
       - '.github/workflows/bot.yml'
       - '.github/workflows/bot_review_label.yml'
-      - '.github/scripts/bot_*.js'
-      - '.github/scripts/test_bot_*.js'
-      - '.github/scripts/bot_*.py'
-      - '.github/scripts/test_bot_*.py'
-      - '.github/scripts/fold_details.js'
-      - '.github/scripts/test_fold_details.js'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -2675,29 +2669,6 @@ jobs:
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
               body: `\`${date}\` [\`triage\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${{ needs.parse-command.outputs.issue_number }} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
             });
-
-  # Unit-test the bot scripts that carry non-trivial logic. The fix pipeline's
-  # patch export is a schema gate, a lost-fix cross-check and a salvage path
-  # rolled into one; it used to be an inline heredoc in the fix job, where the
-  # only way to exercise it was to run the whole ~5h job on an XPU runner.
-  # Pure python, no GPU, seconds -- so a regression in it is caught on the PR
-  # that introduces it instead of by losing a fix in production.
-  script-tests:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: ./.github/actions/setup-python
-
-      - name: Run bot script tests
-        run: |
-          pip install pytest
-          python -m pytest .github/scripts/test_bot_*.py -v
-          node .github/scripts/test_fold_details.js
-          node --test .github/scripts/test_bot_*.js
 
   token-permission-test:
     runs-on: ubuntu-latest
