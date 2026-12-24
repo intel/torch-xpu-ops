@@ -17,6 +17,7 @@
  */
 
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>
@@ -24,8 +25,15 @@
 #include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
+#include <ATen/native/xpu/sycl/IntegerDivider.h>
+
+#include <algorithm>
 
 namespace at::native::xpu {
+
+// ---------------------------------------------------------------------------
+// General per-image 64-bit fallback kernel (one work-item per output pixel)
+// ---------------------------------------------------------------------------
 
 template <typename T>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
@@ -53,7 +61,8 @@ void col2im_ff_kernel(
     return;
   }
 
-  T val = static_cast<T>(0);
+  using opmath_t = at::opmath_type<T>;
+  opmath_t val = static_cast<opmath_t>(0);
   const int64_t w_im = id % width + pad_w;
   const int64_t h_im = (id / width) % height + pad_h;
   const int64_t c_im = id / (width * height);
@@ -79,15 +88,139 @@ void col2im_ff_kernel(
              h_col) *
                 output_width +
             w_col;
-        val += in_ptr[data_col_index];
+        val += static_cast<opmath_t>(in_ptr[data_col_index]);
       }
     }
   }
   out_ptr[id] = static_cast<T>(val);
 }
 
+// ---------------------------------------------------------------------------
+// Per-image 32-bit IntDivider kernel (replaces 9 runtime int64 div/mod ops)
+// ---------------------------------------------------------------------------
+
+using U32Divider = at::detail::IntDivider<uint32_t>;
+
 template <typename T>
-static void col2im_kernel(
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void col2im_ff_32bit_kernel(
+    const T* in_data,
+    const uint32_t total_threads,
+    const uint32_t output_height,
+    const uint32_t output_width,
+    const uint32_t kernel_h,
+    const uint32_t kernel_w,
+    const uint32_t pad_h,
+    const uint32_t pad_w,
+    const uint32_t stride_h,
+    const uint32_t stride_w,
+    const uint32_t kernel_extent_h,
+    const uint32_t kernel_extent_w,
+    const U32Divider div_width,
+    const U32Divider div_height,
+    const U32Divider div_stride_h,
+    const U32Divider div_stride_w,
+    const U32Divider div_dilation_h,
+    const U32Divider div_dilation_w,
+    T* out_data) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t id = static_cast<uint32_t>(item.get_global_id(0));
+  if (id >= total_threads) {
+    return;
+  }
+
+  const auto w_dm = div_width.divmod(id);
+  const uint32_t w_im = w_dm.mod + pad_w;
+  const auto h_dm = div_height.divmod(w_dm.div);
+  const uint32_t h_im = h_dm.mod + pad_h;
+  const uint32_t c_im = h_dm.div;
+
+  const uint32_t w_col_start = (w_im < kernel_extent_w)
+      ? 0u
+      : div_stride_w.div(w_im - kernel_extent_w) + 1u;
+  const uint32_t w_col_end =
+      std::min(div_stride_w.div(w_im) + 1u, output_width);
+  const uint32_t h_col_start = (h_im < kernel_extent_h)
+      ? 0u
+      : div_stride_h.div(h_im - kernel_extent_h) + 1u;
+  const uint32_t h_col_end =
+      std::min(div_stride_h.div(h_im) + 1u, output_height);
+
+  using opmath_t = at::opmath_type<T>;
+  opmath_t val = static_cast<opmath_t>(0);
+  for (uint32_t h_col = h_col_start; h_col < h_col_end; ++h_col) {
+    const auto hk_dm = div_dilation_h.divmod(h_im - h_col * stride_h);
+    if (hk_dm.mod == 0u) {
+      for (uint32_t w_col = w_col_start; w_col < w_col_end; ++w_col) {
+        const auto wk_dm = div_dilation_w.divmod(w_im - w_col * stride_w);
+        if (wk_dm.mod == 0u) {
+          const size_t data_col_index =
+              ((static_cast<size_t>(c_im * kernel_h + hk_dm.div) * kernel_w +
+                wk_dm.div) *
+                   output_height +
+               h_col) *
+                  output_width +
+              w_col;
+          val += static_cast<opmath_t>(in_data[data_col_index]);
+        }
+      }
+    }
+  }
+  out_data[id] = static_cast<T>(val);
+}
+
+inline bool can_use_32bit_dividers(
+    int64_t channels,
+    int64_t height,
+    int64_t width,
+    int64_t output_height,
+    int64_t output_width,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t dilation_h,
+    int64_t dilation_w) {
+  constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
+  if (channels <= 0 || height <= 0 || width <= 0 || output_height <= 0 ||
+      output_width <= 0 || kernel_h <= 0 || kernel_w <= 0 || stride_h <= 0 ||
+      stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0 || pad_h < 0 ||
+      pad_w < 0) {
+    return false;
+  }
+  if (channels > kMaxInt || height > kMaxInt || width > kMaxInt ||
+      output_height > kMaxInt || output_width > kMaxInt || kernel_h > kMaxInt ||
+      kernel_w > kMaxInt || pad_h > kMaxInt || pad_w > kMaxInt ||
+      stride_h > kMaxInt || stride_w > kMaxInt || dilation_h > kMaxInt ||
+      dilation_w > kMaxInt) {
+    return false;
+  }
+  if (height + pad_h > kMaxInt || width + pad_w > kMaxInt) {
+    return false;
+  }
+  if (kernel_h - 1 > kMaxInt / dilation_h ||
+      kernel_w - 1 > kMaxInt / dilation_w) {
+    return false;
+  }
+  const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
+  const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
+  if (kernel_extent_h > kMaxInt || kernel_extent_w > kMaxInt) {
+    return false;
+  }
+  if (channels > kMaxInt / kernel_h) {
+    return false;
+  }
+  if (height > ((int64_t(1) << 31) - 1) / width ||
+      channels > ((int64_t(1) << 31) - 1) / (height * width)) {
+    return false;
+  }
+  return true;
+}
+
+template <typename T>
+static void col2im_per_image_launch(
     const T* data_col,
     const int64_t channels,
     const int64_t height,
@@ -103,22 +236,66 @@ static void col2im_kernel(
     const int64_t dilation_h,
     const int64_t dilation_w,
     T* data_im) {
-  auto total_threads = channels * width * height;
-
-  auto in_data = data_col;
-  auto out_data = data_im;
+  const int64_t total_threads = channels * width * height;
+  if (can_use_32bit_dividers(
+          channels,
+          height,
+          width,
+          output_height,
+          output_width,
+          kernel_h,
+          kernel_w,
+          pad_h,
+          pad_w,
+          stride_h,
+          stride_w,
+          dilation_h,
+          dilation_w)) {
+    const int64_t local_range =
+        at::xpu::getKernelMaxWorkGroupSize<col2im_ff_32bit_kernel<T>>();
+    const int64_t global_range =
+        ((total_threads + local_range - 1) / local_range) * local_range;
+    const uint32_t kernel_extent_h =
+        static_cast<uint32_t>((kernel_h - 1) * dilation_h + 1);
+    const uint32_t kernel_extent_w =
+        static_cast<uint32_t>((kernel_w - 1) * dilation_w + 1);
+    sycl_kernel_submit<col2im_ff_32bit_kernel<T>>(
+        ::sycl::range<1>(global_range),
+        ::sycl::range<1>(local_range),
+        at::xpu::getCurrentXPUStream(),
+        0,
+        data_col,
+        static_cast<uint32_t>(total_threads),
+        static_cast<uint32_t>(output_height),
+        static_cast<uint32_t>(output_width),
+        static_cast<uint32_t>(kernel_h),
+        static_cast<uint32_t>(kernel_w),
+        static_cast<uint32_t>(pad_h),
+        static_cast<uint32_t>(pad_w),
+        static_cast<uint32_t>(stride_h),
+        static_cast<uint32_t>(stride_w),
+        kernel_extent_h,
+        kernel_extent_w,
+        U32Divider(static_cast<uint32_t>(width)),
+        U32Divider(static_cast<uint32_t>(height)),
+        U32Divider(static_cast<uint32_t>(stride_h)),
+        U32Divider(static_cast<uint32_t>(stride_w)),
+        U32Divider(static_cast<uint32_t>(dilation_h)),
+        U32Divider(static_cast<uint32_t>(dilation_w)),
+        data_im);
+    return;
+  }
 
   int64_t local_range =
       at::xpu::getKernelMaxWorkGroupSize<col2im_ff_kernel<T>>();
   int64_t global_range =
       ((total_threads + local_range - 1) / local_range) * local_range;
-
   sycl_kernel_submit<col2im_ff_kernel<T>>(
       ::sycl::range<1>(global_range),
       ::sycl::range<1>(local_range),
       at::xpu::getCurrentXPUStream(),
       0,
-      in_data,
+      data_col,
       channels,
       height,
       width,
@@ -132,7 +309,7 @@ static void col2im_kernel(
       stride_w,
       dilation_h,
       dilation_w,
-      out_data);
+      data_im);
 }
 
 void col2im_kernel(
@@ -147,22 +324,18 @@ void col2im_kernel(
       output_size.size() == 2,
       "It is expected output_size equals to 2, but got size ",
       output_size.size());
-
   TORCH_CHECK(
       kernel_size.size() == 2,
       "It is expected kernel_size equals to 2, but got size ",
       kernel_size.size());
-
   TORCH_CHECK(
       dilation.size() == 2,
       "It is expected dilation equals to 2, but got size ",
       dilation.size());
-
   TORCH_CHECK(
       padding.size() == 2,
       "It is expected padding equals to 2, but got size ",
       padding.size());
-
   TORCH_CHECK(
       stride.size() == 2,
       "It is expected stride equals to 2, but got size ",
@@ -193,12 +366,15 @@ void col2im_kernel(
       stride_height,
       stride_width);
 
-  Tensor input = input_.contiguous();
-
   bool batched_input = true;
+  // Snapshot aliased input (e.g. contiguous out=self whose output grows on
+  // resize_()) before unsqueeze()/output.resize_() can overwrite its storage.
+  Tensor input = output.is_alias_of(input_)
+      ? input_.clone(at::MemoryFormat::Contiguous)
+      : input_.contiguous();
   if (input.dim() == 2) {
     batched_input = false;
-    input = input.view({1, input.size(0), input.size(1)});
+    input = input.unsqueeze(0);
   }
 
   auto batch_size = input.size(0);
@@ -214,9 +390,6 @@ void col2im_kernel(
       input.scalar_type(),
       "col2im_xpu",
       [&] {
-        Tensor input_n = Tensor();
-        Tensor output_n = Tensor();
-
         auto height_col = (output_height + 2 * pad_height -
                            (dilation_height * (kernel_height - 1) + 1)) /
                 stride_height +
@@ -227,10 +400,9 @@ void col2im_kernel(
             1;
 
         for (int64_t elt = 0; elt < batch_size; elt++) {
-          input_n = input.select(0, elt);
-          output_n = output.select(0, elt);
-
-          col2im_kernel<scalar_t>(
+          auto input_n = input.select(0, elt);
+          auto output_n = output.select(0, elt);
+          col2im_per_image_launch<scalar_t>(
               input_n.const_data_ptr<scalar_t>(),
               n_output_plane,
               output_height,
