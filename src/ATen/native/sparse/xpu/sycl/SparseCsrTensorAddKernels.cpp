@@ -172,8 +172,10 @@ void add_out_sparse_csr_kernel(
               auto a_col = A.col_indices().to(output_indices_dtype);
               auto b_crow = B.crow_indices().to(output_indices_dtype);
               auto b_col = B.col_indices().to(output_indices_dtype);
-              auto a_val = A.values().to(output_values_dtype);
-              auto b_val = B.values().to(output_values_dtype);
+              // The merge reads values as a flat buffer; materialize
+              // contiguous copies so strided inputs are read in element order.
+              auto a_val = A.values().to(output_values_dtype).contiguous();
+              auto b_val = B.values().to(output_values_dtype).contiguous();
 
               const index_t* a_crow_ptr = a_crow.const_data_ptr<index_t>();
               const index_t* a_col_ptr = a_col.const_data_ptr<index_t>();
@@ -200,7 +202,7 @@ void add_out_sparse_csr_kernel(
               sycl_kernel_submit<pass1_kernel>(
                   sycl::range<1>(pass1_group_num * pass1_group_size),
                   sycl::range<1>(pass1_group_size),
-                  getCurrentSYCLQueue(),
+                  getCurrentXPUStream(),
                   0,
                   a_crow_ptr,
                   a_col_ptr,
@@ -223,13 +225,16 @@ void add_out_sparse_csr_kernel(
               // Set out_crow[0] = 0 on device (no wait needed; the
               // in-order queue guarantees this completes before the
               // memcpy below).
-              getCurrentSYCLQueue().memset(out_crow_ptr, 0, sizeof(index_t));
+              getCurrentXPUStream().queue().memset(
+                  out_crow_ptr, 0, sizeof(index_t));
 
               // Read total nnz from device.
               index_t total_nnz = 0;
-              getCurrentSYCLQueue()
-                  .memcpy(&total_nnz, out_crow_ptr + nrows, sizeof(index_t))
-                  .wait();
+              c10::xpu::memcpy_and_sync(
+                  &total_nnz,
+                  out_crow_ptr + nrows,
+                  sizeof(index_t),
+                  getCurrentXPUStream());
 
               // Allocate output col_indices and values.
               Tensor out_col = at::empty({total_nnz}, dense_idx_options);
@@ -249,7 +254,7 @@ void add_out_sparse_csr_kernel(
                 sycl_kernel_submit<pass2_kernel>(
                     sycl::range<1>(pass2_group_num * pass2_group_size),
                     sycl::range<1>(pass2_group_size),
-                    getCurrentSYCLQueue(),
+                    getCurrentXPUStream(),
                     0,
                     a_crow_ptr,
                     a_col_ptr,

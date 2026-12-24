@@ -18,8 +18,8 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
@@ -30,6 +30,7 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #else
 #include <ATen/ops/aminmax.h>
 #include <ATen/ops/linspace.h>
+#include <ATen/ops/tensor.h>
 #endif
 
 #include <ATen/native/xpu/sycl/HistogramKernels.h>
@@ -177,7 +178,7 @@ void histogramdd_template(
   sycl_kernel_submit<histogramdd_kernel<scalar_t>>(
       num_wg * work_group_size,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       input,
       bin_edges_list,
@@ -259,7 +260,7 @@ void histogramdd_linear_template(
   sycl_kernel_submit<histogramdd_linear_kernel<scalar_t>>(
       num_wg * work_group_size,
       work_group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       input,
       bin_edges_list,

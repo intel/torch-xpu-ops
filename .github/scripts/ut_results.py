@@ -32,6 +32,7 @@ KNOWN_ISSUE_IDS = "known_issue_ids.json"
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 DEFAULTS_FILE = SCRIPT_DIR.parent / "ci-config" / "defaults.yaml"
+UTTEST_ACTION = SCRIPT_DIR.parent / "actions" / "linux-uttest" / "action.yml"
 
 
 def load_defaults(path: Path) -> dict:
@@ -89,14 +90,21 @@ MAIN_CATEGORIES = (
     "op_extended",
     "op_ut",
     "test_xpu",
+    "test_cpp_extensions_aot_xpu",
     "upstream_default",
     "upstream_inductor",
     "upstream_distributed",
     "xpu_distributed",
 )
 
-# A UT job name maps to the categories its reports carry.
-JOB_CATEGORIES = {"basic": ("op_regression", "op_extended", "op_regression_dev1")}
+# A UT job name maps to the categories its reports carry, per platform.
+JOB_CATEGORIES = {
+    "linux": {
+        "basic": ("op_regression", "op_extended", "op_regression_dev1"),
+        "xpu_distributed_weekly": ("xpu_distributed",),
+    },
+    "windows": {"basic": ("op_extended", "test_xpu", "test_cpp_extensions_aot_xpu")},
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -132,6 +140,14 @@ def expected_cases(category: str, platform: str) -> int | None:
     return EXPECTED_CASES.get(category)
 
 
+def expected_profiling_reports() -> set[str]:
+    """The junit reports the xpu_profiling step of linux-uttest writes."""
+    if not UTTEST_ACTION.is_file():
+        return set()
+    return set(re.findall(r"--junitxml=\S*/(xpu_profiling_\w+\.xml)",
+                          UTTEST_ACTION.read_text(encoding="utf-8")))
+
+
 def resolve_platform() -> str:
     raw = os.environ.get("TEST_PLATFORM", "linux")
     platform = raw.lower()
@@ -153,9 +169,9 @@ def issue_platform(platform: str, runner: str) -> str:
     return "Linux"
 
 
-def categories_of(ut_job: str) -> tuple[str, ...]:
-    if ut_job in JOB_CATEGORIES:
-        return JOB_CATEGORIES[ut_job]
+def categories_of(ut_job: str, platform: str = "linux") -> tuple[str, ...]:
+    if ut_job in JOB_CATEGORIES[platform]:
+        return JOB_CATEGORIES[platform][ut_job]
     return tuple(part for part in ut_job.split(",") if part)
 
 
@@ -227,7 +243,8 @@ FAILURE_HEADER = ["Category", "Class name", "Test name", "Status", "Message", "S
 
 
 def determine_category(ut: str, ut_job: str = "") -> str:
-    exact = {"op_regression", "op_regression_dev1", "op_extended", "test_xpu"}
+    exact = {"op_regression", "op_regression_dev1", "op_extended", "test_xpu",
+             "test_cpp_extensions_aot_xpu"}
     if ut in exact:
         return ut
     for marker in ("op_ut", "xpu_distributed", "upstream_distributed",
@@ -858,7 +875,15 @@ class Checker:
         print("\n📈 Final Summary:")
         print(f"   Reports: {report_count}, Tests: {total_tests}, "
               f"Failed: {total_failures}, Errors: {total_errors}")
-        ok = total_failures == 0 and total_errors == 0 and total_tests > 0
+        print(f"   New failures: {len(new)}, Known failures: {len(failed) - len(new)}")
+        unexplained = (total_failures + total_errors) - len(failed)
+        if unexplained > 0:
+            print(f"   ❌ {unexplained} failure(s)/error(s) in reports not matched to a case")
+        # A test file that crashed or timed out writes no report.
+        missing = sorted(expected_profiling_reports() - {p.name for p in reports})
+        if missing:
+            print(f"   ❌ Missing reports: {', '.join(missing)}")
+        ok = total_tests > 0 and not new and unexplained <= 0 and not missing
         print(f"{'✅ TEST PASSED' if ok else '❌ TEST FAILED'}: xpu_profiling")
         return CheckResult(category="xpu_profiling", passed=ok, total=total_tests,
                            new_failures=new, new_passes=new_passes, failures=failed)
@@ -1072,7 +1097,44 @@ NEW_FAILURES_TXT = "new_failures.txt"
 NEW_FAILURES_CSV = "new_failures.csv"
 KNOWN_FAILURES_CSV = "known_failures.csv"
 NEW_PASSES_CSV = "new_passes.csv"
+PATTERN_RERUNS_CSV = "pattern_reruns.csv"
+GPU_OFFLINE_CSV = "gpu_offline.csv"
+PATTERN_HEADER = ["Result", "Test", "Pattern", "Reruns", "GPU", "Message"]
+GPU_OFFLINE_HEADER = ["GPU", "Worker", "Detail"]
 CASE_LOG_KINDS = ("all_cases", "passed", "failures", "category")
+
+
+def read_xpu_events(artifacts: list[Path]) -> list[dict]:
+    """Events the pytest XPU plugin wrote: pattern reruns and GPU health."""
+    events = []
+    for artifact in artifacts:
+        for path in sorted(artifact.rglob("xpu_events/*.jsonl")):
+            for line in read_lines(path):
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    continue
+    return events
+
+
+def xpu_event_rows(ut_job: str, events: list[dict]) -> tuple[list[str], list[str]]:
+    """(pattern rerun rows, offline GPU rows), and a warning for each."""
+    reruns, offline = [], []
+    for e in events:
+        if e.get("event") == "pattern_result":
+            final = e.get("final", "unknown")
+            result = "⚠️ passed on rerun" if e.get("flaky") else f"❌ {final} after rerun"
+            gpus = ",".join(map(str, e.get("cards") or [])) or "-"
+            reruns.append(md_row([result, e.get("nodeid", ""), e.get("pattern", ""),
+                                  str(e.get("reruns", 0)), gpus,
+                                  (e.get("message") or "").replace("|", "\\|")[:200]]))
+            if e.get("flaky"):
+                warn(f"{ut_job}: {e.get('nodeid')} hit '{e.get('pattern')}' and passed on rerun")
+        elif e.get("event") == "gpu_offline":
+            offline.append(md_row([str(e.get("card")), str(e.get("worker", "")),
+                                   (e.get("detail") or "").replace("|", "\\|")[:200]]))
+            warn(f"{ut_job}: GPU {e.get('card')} went offline: {e.get('detail')}")
+    return reruns, offline
 
 
 def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: Path,
@@ -1133,7 +1195,7 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         known_lines: list[tuple[str, str]] = []
         pass_lines: list[tuple[str, str]] = []
         links: dict[tuple[str, str], str] = {}
-        for category in categories_of(meta.ut_job):
+        for category in categories_of(meta.ut_job, platform):
             known.write_for(category, meta, job_dir / "Known_issue.log")
             result = checker.run(category)
             failed = failed or not result.passed
@@ -1165,10 +1227,16 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
         write_lines(out_job / NEW_PASSES_CSV,
                     [md_row([category, *case_fields(line), links[category, line]])
                      for category, line in pass_lines])
+        rerun_rows, offline_rows = xpu_event_rows(
+            ut_job, read_xpu_events([artifact for artifact, _ in members]))
+        write_lines(out_job / PATTERN_RERUNS_CSV, rerun_rows)
+        write_lines(out_job / GPU_OFFLINE_CSV, offline_rows)
+        verdict["pattern_reruns"] = len(rerun_rows)
+        verdict["gpu_offline"] = len(offline_rows)
         (out_job / "verdict.json").write_text(json.dumps(verdict, indent=2),
                                               encoding="utf-8")
         case_logs = [job_dir / f"{kind}_{category}.log" for category in
-                     categories_of(ut_job) for kind in CASE_LOG_KINDS]
+                     categories_of(ut_job, platform) for kind in CASE_LOG_KINDS]
         for path in [*case_logs, job_dir / "ut_failure_list.csv"]:
             if path.is_file():
                 shutil.copy2(path, out_job / "cases" / path.name)
@@ -1207,6 +1275,9 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
     new_rows: list[str] = []
     known_rows: list[str] = []
     pass_rows: list[str] = []
+    rerun_rows: list[str] = []
+    offline_rows: list[str] = []
+    seen_jobs: set[Path] = set()
     for (os_name, _, category), (_, row, job_dir) in best.items():
         rows.append(row)
         for name, table in ((NEW_FAILURES_CSV, new_rows),
@@ -1215,6 +1286,13 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
             # A check artifact is one OS, so the OS is only a column once merged.
             table += [f"| {os_name} {line}" for line in read_lines(job_dir / name)
                      if line.strip("|").split(" | ")[0].strip() == category]
+        if job_dir not in seen_jobs:
+            seen_jobs.add(job_dir)
+            job = job_dir.name
+            rerun_rows += [f"| {os_name} | {job} {line}"
+                           for line in read_lines(job_dir / PATTERN_RERUNS_CSV)]
+            offline_rows += [f"| {os_name} | {job} {line}"
+                             for line in read_lines(job_dir / GPU_OFFLINE_CSV)]
 
     if not rows:
         warn("no UT check artifact to report on")
@@ -1238,6 +1316,11 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
     report += fold("New failures", new_rows, ["OS", *FAILURE_HEADER])
     report += fold("Known failures", known_rows, ["OS", *FAILURE_HEADER, "Issue"])
     report += fold("New passes", pass_rows, ["OS", *PASS_HEADER, "Issue"])
+    if offline_rows:
+        report += fold("⚠️ Offline GPUs", offline_rows, ["OS", "UT job", *GPU_OFFLINE_HEADER])
+    if rerun_rows:
+        report += fold("⚠️ Device-error pattern reruns", rerun_rows,
+                       ["OS", "UT job", *PATTERN_HEADER])
     out_dir.mkdir(parents=True, exist_ok=True)
     write_lines(out_dir / "ut_report.md", report)
     write_lines(out_dir / NEW_FAILURES_CSV, new_rows)

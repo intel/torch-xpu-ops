@@ -43,7 +43,7 @@ Tensor _sspaddmm_mkl_out(
       ? self.to_dense()
       : at::zeros({dim_i, dim_k}, mat2.options());
 
-  auto queue = at::xpu::getCurrentSYCLQueue();
+  auto queue = at::xpu::getCurrentXPUStream().queue();
   oneapi::mkl::sparse::matrix_handle_t handle = nullptr;
   oneapi::mkl::sparse::init_matrix_handle(&handle);
 

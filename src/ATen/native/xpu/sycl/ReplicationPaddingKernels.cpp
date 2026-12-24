@@ -14,13 +14,12 @@
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/ReplicationPaddingKernels.h>
@@ -57,7 +56,6 @@ void parallel_replication_pad1d(
     int64_t pad_left,
     int64_t pad_right,
     const F& f) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_plane_size = output.size(2);
 
   int64_t work_group_size = at::xpu::getKernelMaxWorkGroupSize<
@@ -75,7 +73,7 @@ void parallel_replication_pad1d(
       F>>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -177,7 +175,6 @@ void parallel_replication_pad2d(
     const int padT,
     const int padL,
     const F& f) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_plane_size = output.size(2) * output.size(3);
 
   int64_t work_group_size = at::xpu::getKernelMaxWorkGroupSize<
@@ -195,7 +192,7 @@ void parallel_replication_pad2d(
       F>>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,
@@ -314,7 +311,6 @@ void parallel_replication_pad3d(
     int64_t pad_top,
     int64_t pad_front,
     const F& f) {
-  auto queue = getCurrentSYCLQueue();
   int64_t output_plane_size = output.size(2) * output.size(3) * output.size(4);
 
   int64_t work_group_size = at::xpu::getKernelMaxWorkGroupSize<
@@ -332,7 +328,7 @@ void parallel_replication_pad3d(
       F>>(
       sycl::range<3>(nbatch, nplane, work_group_size * work_group_num),
       sycl::range<3>(1, 1, work_group_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       input,
       output,

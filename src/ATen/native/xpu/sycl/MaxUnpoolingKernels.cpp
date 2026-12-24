@@ -12,9 +12,10 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
-#include <ATen/NativeFunctions.h>
+#include <ATen/Dispatch.h>
+#include <ATen/TensorUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MaxUnpoolingKernels.h>
@@ -143,7 +144,7 @@ Tensor& max_unpooling2d_forward_kernel(
                   : ScalarType::Long,
               "max_unpooling2d_forward_xpu",
               [&] {
-                if (is_channels_last(memory_format)) {
+                if (::xpu::sycl::is_channels_last(memory_format)) {
                   int64_t group_size = at::xpu::getDeviceMaxSubGroupSize() *
                       at::xpu::getDeviceEUCountPerXeCore();
                   int64_t num_groups =
@@ -154,7 +155,7 @@ Tensor& max_unpooling2d_forward_kernel(
                       true>>(
                       num_groups * group_size,
                       group_size,
-                      getCurrentSYCLQueue(),
+                      getCurrentXPUStream(),
                       0,
                       count,
                       self.const_data_ptr<scalar_t>(),
@@ -177,7 +178,7 @@ Tensor& max_unpooling2d_forward_kernel(
                       false>>(
                       num_groups * group_size,
                       group_size,
-                      getCurrentSYCLQueue(),
+                      getCurrentXPUStream(),
                       0,
                       count,
                       self.const_data_ptr<scalar_t>(),
@@ -269,7 +270,7 @@ void max_unpooling3d_forward_template(
   sycl_kernel_submit<max_unpooling_3d_forward_kernel_impl<scalar_t, index_t>>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       input,
       indices,
@@ -339,7 +340,7 @@ void max_unpooling3d_cl_forward_template(
       max_unpooling_3d_cl_forward_kernel_impl<scalar_t, index_t>>(
       total_items,
       group_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numInputElements,
       input,
@@ -500,7 +501,7 @@ Tensor& max_unpooling3d_forward_kernel(
   }
 
   output.zero_();
-  if (is_channels_last(memory_format)) {
+  if (::xpu::sycl::is_channels_last(memory_format)) {
     AT_DISPATCH_ALL_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,

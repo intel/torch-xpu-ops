@@ -22,9 +22,7 @@
 #include <sycltla/collective/xe_fmha_fwd_mainloop.h>
 #include <sycltla/kernel/xe_tile_scheduler.h>
 
-namespace cutlass::fmha::kernel {
-
-using namespace cute;
+namespace sycltla::fmha::kernel {
 
 ///////////////////////////////////////////////////////////////////////////////
 template <bool IsVarLen_ = false>
@@ -35,6 +33,7 @@ struct FMHAProblemShape {
   int num_heads_q, num_heads_kv;
   SeqLenType seq_len_qo, seq_len_kv;
   int head_size_qk, head_size_vo;
+  int total_seq_len_qo = 0; // varlen only: rows in the packed Q, for LSE
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -94,7 +93,7 @@ class XeFMHAFwdKernel {
   };
 
   static constexpr int SharedStorageSize =
-      is_empty_v<SharedStorage> ? size_t(0) : sizeof(SharedStorage);
+      cute::is_empty_v<SharedStorage> ? size_t(0) : sizeof(SharedStorage);
 
   // Device side arguments
   struct KernelArguments {
@@ -123,7 +122,7 @@ class XeFMHAFwdKernel {
     KernelArguments kernel{};
     MainloopArguments mainloop{};
     EpilogueArguments epilogue{};
-    KernelHardwareInfo hw_info{};
+    cutlass::KernelHardwareInfo hw_info{};
   };
 
   // Kernel entry point API
@@ -161,24 +160,25 @@ class XeFMHAFwdKernel {
   static cutlass::Status initialize_workspace(
       Arguments const& args,
       void* workspace = nullptr,
-      cudaStream_t stream = nullptr,
-      CudaHostAdapter* cuda_adapter = nullptr) {
-    return Status::kSuccess;
+      cutlass::cudaStream_t stream = nullptr,
+      cutlass::CudaHostAdapter* cuda_adapter = nullptr) {
+    return cutlass::Status::kSuccess;
   }
 
-  static dim3 get_grid_shape(Params const& params) {
+  static cutlass::dim3 get_grid_shape(Params const& params) {
     return TileScheduler::template get_grid_shape<SGPerWG::value>(
         params.scheduler);
   }
 
-  static dim3 get_block_shape() {
-    return dim3(SGPerWG::value * intel::sg_size, 1, 1);
+  static cutlass::dim3 get_block_shape() {
+    return cutlass::dim3(SGPerWG::value * cute::intel::sg_size, 1, 1);
   }
 
   CUTLASS_DEVICE
-  Shape<int, int> get_sequence_length_shape(
+  cute::Shape<int, int> get_sequence_length_shape(
       ProblemShape const& problem_shape,
       int const& batch) {
+    using namespace cute;
     if constexpr (is_var_len) {
       return cutlass::fmha::collective::apply_variable_length(
           Shape<VariableLength, VariableLength>{
@@ -205,6 +205,7 @@ class XeFMHAFwdKernel {
 
   CUTLASS_DEVICE
   void operator()(Params const& params, char* smem_buf) {
+    using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
     SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
@@ -241,7 +242,7 @@ class XeFMHAFwdKernel {
       auto blk_qv = make_coord(blk_q, blk_v);
       int head = head_q / head_group_q;
 
-      FLASH_NAMESPACE::Dropout dropout(
+      sycltla::detail::Dropout dropout(
           std::get<0>(seed_offset),
           std::get<1>(seed_offset),
           params.mainloop.p_dropout_in_uint16_t,
@@ -264,23 +265,21 @@ class XeFMHAFwdKernel {
           : seq_len_kv;
       const int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
 
-      // Optimization - Skip the main loop when the causal mask rejects every
-      // column of this tile. The epilogue still runs, so that O and LSE are
-      // written for these rows instead of being left uninitialized.
-      const bool fully_masked = CollectiveMainloop::CausalMask && seq_len == 0;
+      // Skip the main loop when this tile sees no key: the causal mask rejects
+      // every column, or (varlen) the document has no keys. The epilogue still
+      // runs, so that O and LSE are written for these rows instead of being
+      // left uninitialized.
+      const bool fully_masked = seq_len == 0;
 
-      int offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
+      int64_t offset_q = 0, offset_k = 0, offset_v = 0, offset_o = 0;
       if constexpr (is_var_len) {
+        // Row offset only: the head is applied by Q(_, _, head_q, 0) below.
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         auto kv_cumulative = s.seq_len_kv.cumulative_length;
-        offset_q =
-            p.q_head_stride * head_q + p.q_row_stride * qo_cumulative[idx_b];
-        offset_k =
-            p.k_head_stride * head + p.k_row_stride * kv_cumulative[idx_b];
-        offset_v =
-            p.v_head_stride * head + p.v_row_stride * kv_cumulative[idx_b];
-        offset_o =
-            p.o_head_stride * head_q + p.o_row_stride * qo_cumulative[idx_b];
+        offset_q = p.q_row_stride * qo_cumulative[idx_b];
+        offset_k = p.k_row_stride * kv_cumulative[idx_b];
+        offset_v = p.v_row_stride * kv_cumulative[idx_b];
+        offset_o = p.o_row_stride * qo_cumulative[idx_b];
       }
 
       auto batch_dim = is_var_len ? 1 : s.batch;
@@ -331,9 +330,21 @@ class XeFMHAFwdKernel {
         mainloop.init_fully_masked_tile(
             tArA, tA_max, tA_sum, thr_id, rows_of_maxima, tile_row_idx);
       } else {
-        if (mainloop.params.p_ptr)
-          mainloop.params.p_ptr +=
-              (l_coord * s.num_heads_q + head_q) * seq_len_qo * seq_len_kv;
+        if (mainloop.params.p_ptr) {
+          if constexpr (is_var_len) {
+            // [B, Hq, max_q, max_k]: each document fills its top-left corner.
+            const int max_q = s.seq_len_qo.max_length;
+            const int max_k = s.seq_len_kv.max_length;
+            mainloop.params.p_ptr +=
+                (int64_t(idx_b) * s.num_heads_q + head_q) * max_q * max_k;
+            mainloop.params.p_row_stride = max_k;
+          } else {
+            mainloop.params.p_ptr +=
+                (int64_t(l_coord) * s.num_heads_q + head_q) * seq_len_qo *
+                seq_len_kv;
+            mainloop.params.p_row_stride = seq_len_kv;
+          }
+        }
         mainloop(
             Q(_, _, head_q, l_coord),
             K(_, _, head, l_coord),
@@ -349,7 +360,6 @@ class XeFMHAFwdKernel {
             seq_len,
             seq_len_qo,
             seq_len_kv,
-            idx_b,
             tile_row_idx,
             rows_of_maxima,
             is_dropout,
@@ -364,12 +374,18 @@ class XeFMHAFwdKernel {
 
       // Epilogue
       CollectiveEpilogue epilogue{params.epilogue, shared_storage.epilogue};
+      // LSE is [B, Hq, S] for dense and [Hq, total_q] for varlen.
+      int64_t lse_base;
+      if constexpr (is_var_len) {
+        lse_base = int64_t(head_q) * s.total_seq_len_qo +
+            s.seq_len_qo.cumulative_length[idx_b];
+      } else {
+        lse_base = (int64_t(idx_b) * s.num_heads_q + head_q) * seq_len_qo;
+      }
       auto metadata_for_lse = std::make_tuple(
           get<0>(TileShapePV{}),
-          s.num_heads_q,
+          lse_base,
           seq_len_qo,
-          idx_b,
-          head_q,
           tile_row_idx,
           rows_of_maxima);
       epilogue(
@@ -386,4 +402,4 @@ class XeFMHAFwdKernel {
   }
 };
 
-} // namespace cutlass::fmha::kernel
+} // namespace sycltla::fmha::kernel

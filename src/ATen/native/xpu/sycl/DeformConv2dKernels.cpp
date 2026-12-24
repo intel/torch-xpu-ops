@@ -79,13 +79,24 @@
 // clang-format off
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
+#include <ATen/Context.h>
+#include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
 #include <ATen/ceil_div.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/DistributionTemplates.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
+#include <c10/core/DeviceGuard.h>
 #include <comm/SYCLContext.h>
-#include <comm/xpu_aten.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/ones_like.h>
+#include <ATen/ops/zeros.h>
+#include <ATen/ops/zeros_like.h>
+#endif
 
 #include <ATen/native/xpu/sycl/DeformConv2dKernels.h>
 
@@ -258,7 +269,7 @@ void deformable_im2col(
           sycl_kernel_submit<deformable_im2col_kernel<scalar_t, int64_t>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               input.const_data_ptr<scalar_t>(),
@@ -288,7 +299,7 @@ void deformable_im2col(
           sycl_kernel_submit<deformable_im2col_kernel<scalar_t, int>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               input.const_data_ptr<scalar_t>(),
@@ -453,7 +464,7 @@ void compute_grad_input(
           sycl_kernel_submit<deformable_col2im_kernel<scalar_t, int64_t>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               columns.const_data_ptr<scalar_t>(),
@@ -483,7 +494,7 @@ void compute_grad_input(
           sycl_kernel_submit<deformable_col2im_kernel<scalar_t, int>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               columns.const_data_ptr<scalar_t>(),
@@ -709,7 +720,7 @@ void compute_grad_offset_and_mask(
           sycl_kernel_submit<deformable_col2im_coord_kernel<scalar_t, int64_t>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               columns.const_data_ptr<scalar_t>(),
@@ -742,7 +753,7 @@ void compute_grad_offset_and_mask(
           sycl_kernel_submit<deformable_col2im_coord_kernel<scalar_t, int>>(
               num_groups * group_size,
               group_size,
-              at::xpu::getCurrentSYCLQueue(),
+              at::xpu::getCurrentXPUStream(),
               0,
               num_kernels,
               columns.const_data_ptr<scalar_t>(),

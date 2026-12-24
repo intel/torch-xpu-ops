@@ -18,12 +18,12 @@
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
+#include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/macros/Macros.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUPair.h>
-#include <comm/xpu_aten.h>
 #include <functional>
 #include <iosfwd>
 #include <memory>
@@ -37,6 +37,11 @@ namespace xpu {
 
 using namespace at::xpu;
 using at::detail::Array;
+
+template <typename T>
+inline constexpr bool is_xpu_pair_v = false;
+template <typename T1, typename T2>
+inline constexpr bool is_xpu_pair_v<at::xpu::pair<T1, T2>> = true;
 
 namespace detail {
 
@@ -86,12 +91,12 @@ template <
 inline at::detail::Array<arg_t, out_vec_sz> group_reduce(
     item_t item,
     int wg_size,
-    sycl_local_ptr<void> shared,
+    char* shared,
     at::detail::Array<arg_t, out_vec_sz> value,
     CombineFunc combine,
     arg_t ident) {
   using vec_t = at::detail::Array<arg_t, out_vec_sz>;
-  sycl_local_ptr<vec_t> shared_(shared);
+  vec_t* shared_ = reinterpret_cast<vec_t*>(shared);
   int l_x = item.get_local_linear_id();
   // int dim_x = wg_size;
   auto sg = item.get_sub_group();
@@ -149,11 +154,11 @@ inline at::detail::Array<arg_t, out_vec_sz> group_reduce(
 template <class arg_t, class item_t, class CombineFunc, int out_vec_sz = 1>
 inline at::detail::Array<arg_t, out_vec_sz> group_x_reduce(
     item_t item,
-    sycl_local_ptr<void> shared,
+    char* shared,
     at::detail::Array<arg_t, out_vec_sz> value,
     CombineFunc combine) {
   using vec_t = at::detail::Array<arg_t, out_vec_sz>;
-  sycl_local_ptr<vec_t> shared_(shared);
+  vec_t* shared_ = reinterpret_cast<vec_t*>(shared);
   int l_x = item.get_local_id(1), l_y = item.get_local_id(0);
   int g_x = item.get_local_range(1);
   int dim_x = g_x;
@@ -193,11 +198,11 @@ inline at::detail::Array<arg_t, out_vec_sz> group_x_reduce(
 template <class arg_t, class item_t, class CombineFunc, int out_vec_sz = 1>
 inline at::detail::Array<arg_t, out_vec_sz> group_y_reduce(
     item_t item,
-    sycl_local_ptr<void> shared,
+    char* shared,
     at::detail::Array<arg_t, out_vec_sz> value,
     CombineFunc combine) {
   using vec_t = at::detail::Array<arg_t, out_vec_sz>;
-  sycl_local_ptr<vec_t> shared_(shared);
+  vec_t* shared_ = reinterpret_cast<vec_t*>(shared);
   int l_x = item.get_local_id(1), l_y = item.get_local_id(0);
   int g_x = item.get_local_range(1);
   int dim_y = item.get_local_range(0);
@@ -285,10 +290,17 @@ struct ReduceConfig {
   bool vectorize_input = false;
   int input_vec_size = 1;
   int output_vec_size = 1;
+  // Store a work-item's output_vec_size outputs as one explicitly built
+  // vector. Separate stores of 1/2-byte outputs leave dwords partially written
+  // in each store message, which runs several times slower on some platforms,
+  // and output_vec_size depends on the iterator layout, so the compiler cannot
+  // be relied on to vectorize the writes. Set on the host only when the outputs
+  // are dense and vector-aligned (can_vectorize_output_store).
+  bool explicit_vectorize_output = false;
 
-  template <typename T, class KernelClass>
+  template <typename T, auto* K>
   void set_group_dimension(int64_t dim0, int64_t dim1) {
-    int64_t max_wg_sz = at::xpu::getKernelMaxWorkGroupSize<KernelClass>();
+    int64_t max_wg_sz = at::xpu::getKernelMaxWorkGroupSize<K>();
     // Bypass reduction on SLM by sparing workload to other SGs. As the
     // result, reduction of small shape input only requires some shift
     // operations in side of SG. It is functional WA. We got case failures on
@@ -297,7 +309,10 @@ struct ReduceConfig {
     int64_t max_sg_sz = at::xpu::getDeviceMinSubGroupSize() == 8
         ? at::xpu::getDeviceMinSubGroupSize()
         : at::xpu::getDeviceMaxSubGroupSize();
-    const int max_num_items = max_wg_sz / output_vec_size;
+    // Tree reductions in group_x/y_reduce halve the dimension, so every group
+    // dimension must be a power of two; the per-kernel max work-group size is
+    // not (e.g. 768 for ArgMin on PTL).
+    const int max_num_items = last_pow2(max_wg_sz / output_vec_size);
     int dim0_pow2 = dim0 < max_num_items ? static_cast<int>(last_pow2(dim0))
                                          : max_num_items;
     int dim1_pow2 = dim1 < max_num_items ? static_cast<int>(last_pow2(dim1))
@@ -433,26 +448,10 @@ struct ReduceConfig {
 std::ostream& operator<<(std::ostream& out, const ReduceConfig& config);
 
 template <int output_vec_size, typename R>
-class ReduceKernel : public __SYCL_KER_CONFIG_CONVENTION__ {
- public:
-  ReduceKernel(R reduction, sycl::range<1> slm_sz)
-      : reduction_(reduction), slm_sz_(slm_sz), shared_(), finished_() {}
-
-  void operator()(sycl::nd_item<2> pos) const {
-    reduction_.template run<output_vec_size>(pos, shared_, finished_);
-  }
-
-  void sycl_ker_config_convention(sycl::handler& cgh) {
-    shared_ = sycl_local_acc_t<char>(slm_sz_, cgh);
-    finished_ = sycl_local_acc_t<bool>({1}, cgh);
-  }
-
- private:
-  R reduction_;
-  sycl::range<1> slm_sz_;
-  sycl_local_acc_t<char> shared_; /* group tree reduce */
-  sycl_local_acc_t<bool> finished_; /* last WG flag to broadcast inner WG */
-};
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
+void reduce_kernel(R reduction) {
+  reduction.template run<output_vec_size>();
+}
 
 template <typename index_t>
 static OffsetCalculator<2, index_t> make_output_calculator(
@@ -509,6 +508,19 @@ func_wrapper_t<out_scalar_t, func_t> func_wrapper(const func_t& op) {
   return func_wrapper_t<out_scalar_t, func_t>{op};
 }
 
+// Optional constexpr bool ops_t::single_accumulator defaults to false. When
+// true, each work-item shares one accumulator per output across vector/unrolled
+// elements; this must preserve the op's semantics. reduce() receives strictly
+// increasing indices per accumulator; combine() must handle unordered partials.
+template <typename ops_t, typename = void>
+struct single_accumulator : std::false_type {};
+
+template <typename ops_t>
+struct single_accumulator<
+    ops_t,
+    std::void_t<decltype(ops_t::single_accumulator)>>
+    : std::bool_constant<ops_t::single_accumulator> {};
+
 template <
     typename scalar_t,
     typename ops_t,
@@ -530,6 +542,9 @@ struct ReduceOp {
   static constexpr bool can_accumulate_in_output =
       std::is_convertible_v<arg_t, out_scalar_t> &&
       std::is_convertible_v<out_scalar_t, arg_t>;
+
+  static constexpr bool use_single_accumulator =
+      single_accumulator<ops_t>::value;
 
   static constexpr float acc_buffer_multiplier =
       (float)sizeof(arg_t) / sizeof(out_scalar_t);
@@ -585,10 +600,9 @@ struct ReduceOp {
   }
 
   template <int output_vec_size>
-  void run(
-      sycl::nd_item<2> pos,
-      sycl_local_ptr<char> shared,
-      sycl_local_ptr<bool> finished) const {
+  void run() const {
+    auto pos = syclext::this_work_item::get_nd_item<2>();
+    char* shared = static_cast<char*>(syclexp::get_work_group_scratch_memory());
     index_t output_idx = config.output_idx<output_vec_size>(pos);
     index_t input_idx = config.input_idx(pos);
     auto base_offsets1 = output_calc.get(output_idx)[1];
@@ -659,7 +673,7 @@ struct ReduceOp {
     }
 
     if (config.should_global_reduce()) {
-      value = global_reduce<output_vec_size>(pos, value, acc, shared, finished);
+      value = global_reduce<output_vec_size>(pos, value, acc, shared);
     } else if (config.should_store(pos, output_idx)) {
       if (accumulate) {
 #pragma unroll
@@ -740,6 +754,8 @@ struct ReduceOp {
   arg_t input_vectorized_item_reduce_impl(
       sycl::nd_item<2> pos,
       const scalar_t* data) const {
+    // Keep reduce() indices strictly increasing per accumulator through the
+    // head, vectorized body, and tail; index-free min/max relies on this.
     index_t end = config.num_inputs;
     // Handle the head of input slice where data is not aligned
     arg_t value = ident;
@@ -770,11 +786,13 @@ struct ReduceOp {
     const index_t stride = config.step_input;
 
     // multiple registers
-    arg_t value_list[input_vec_size];
+    constexpr int num_accumulators =
+        use_single_accumulator ? 1 : input_vec_size;
+    arg_t value_list[num_accumulators];
     value_list[0] = value;
 
 #pragma unroll
-    for (int i = 1; i < input_vec_size; ++i) {
+    for (int i = 1; i < num_accumulators; ++i) {
       value_list[i] = ident;
     }
 
@@ -782,8 +800,8 @@ struct ReduceOp {
       const auto values_vec = memory::load_vector<input_vec_size>(data, idx);
 #pragma unroll
       for (index_t i = 0; i < input_vec_size; ++i) {
-        value_list[i] = ops.reduce(
-            value_list[i], values_vec[i], shift + idx * input_vec_size + i);
+        auto& acc = value_list[use_single_accumulator ? 0 : i];
+        acc = ops.reduce(acc, values_vec[i], shift + idx * input_vec_size + i);
       }
       idx += stride;
     }
@@ -800,7 +818,7 @@ struct ReduceOp {
 
     // registers accumulation
 #pragma unroll
-    for (int i = 1; i < input_vec_size; ++i) {
+    for (int i = 1; i < num_accumulators; ++i) {
       value_list[0] = ops.combine(value_list[0], value_list[i]);
     }
     return value_list[0];
@@ -811,6 +829,8 @@ struct ReduceOp {
       sycl::nd_item<2> pos,
       const scalar_t* data_,
       offset_calc_t calc) const {
+    // Keep reduce() indices strictly increasing per accumulator through the
+    // unrolled body and tail; index-free min/max relies on this.
     index_t idx = config.input_idx(pos);
     const index_t end = config.num_inputs;
     const index_t stride = config.step_input;
@@ -819,10 +839,11 @@ struct ReduceOp {
     using load_t =
         at::native::memory::aligned_vector<scalar_t, output_vec_size>;
 
-    arg_vec_t value_list[vt0];
+    constexpr int num_accumulators = use_single_accumulator ? 1 : vt0;
+    arg_vec_t value_list[num_accumulators];
 
-#pragma unroll(vt0)
-    for (int i = 0; i < vt0; i++) {
+#pragma unroll
+    for (int i = 0; i < num_accumulators; i++) {
 #pragma unroll(output_vec_size)
       for (int j = 0; j < output_vec_size; ++j) {
         value_list[i][j] = ident;
@@ -841,8 +862,8 @@ struct ReduceOp {
       for (index_t i = 0; i < vt0; ++i) {
 #pragma unroll(output_vec_size)
         for (index_t j = 0; j < output_vec_size; ++j) {
-          value_list[i][j] =
-              ops.reduce(value_list[i][j], values[i][j], idx + i * stride);
+          auto& acc = value_list[use_single_accumulator ? 0 : i][j];
+          acc = ops.reduce(acc, values[i][j], idx + i * stride);
         }
       }
       idx += stride * vt0;
@@ -867,14 +888,15 @@ struct ReduceOp {
       }
 #pragma unroll(output_vec_size)
       for (index_t j = 0; j < output_vec_size; ++j) {
-        value_list[i][j] = ops.reduce(value_list[i][j], values[i][j], idx);
+        auto& acc = value_list[use_single_accumulator ? 0 : i][j];
+        acc = ops.reduce(acc, values[i][j], idx);
       }
       idx += stride;
     }
 
     // combine accumulators
-#pragma unroll(vt0)
-    for (int i = 1; i < vt0; ++i) {
+#pragma unroll
+    for (int i = 1; i < num_accumulators; ++i) {
 #pragma unroll(output_vec_size)
       for (index_t j = 0; j < output_vec_size; ++j) {
         value_list[0][j] = ops.combine(value_list[0][j], value_list[i][j]);
@@ -884,8 +906,9 @@ struct ReduceOp {
   }
 
   // In/out from slm pointers
-  void mark_group_finished(sycl::nd_item<2> pos, sycl_local_ptr<bool> finished)
-      const {
+  bool mark_group_finished(sycl::nd_item<2> pos) const {
+    syclexp::work_group_static<bool> finished;
+    sycl::atomic_fence(sycl_mem_odr_rel, sycl_mem_scp_dev);
     sycl::group_barrier(pos.get_group());
 
     if (pos.get_local_linear_id() == 0) {
@@ -893,9 +916,10 @@ struct ReduceOp {
       int prev_groups_finished = count.fetch_add(
           1, sycl_mem_odr_acq_rel
           /* , default memory scope is device */);
-      finished[0] = (prev_groups_finished == (int)(pos.get_group_range(0) - 1));
+      finished = (prev_groups_finished == (int)(pos.get_group_range(0) - 1));
     }
     sycl::group_barrier(pos.get_group());
+    return finished;
   }
 
   template <int output_vec_size, bool can_acc>
@@ -968,6 +992,19 @@ struct ReduceOp {
       at::detail::Array<arg_t, output_vec_size> value,
       at::detail::Array<index_t, output_vec_size> base_offset) const {
     assert(final_output);
+    using res_t = std::decay_t<decltype(ops.project(value[0]))>;
+    if constexpr (output_vec_size > 1 && !is_xpu_pair_v<res_t>) {
+      if (config.explicit_vectorize_output) {
+        using vec_t = memory::aligned_vector<out_scalar_t, output_vec_size>;
+        vec_t v;
+#pragma unroll(output_vec_size)
+        for (int i = 0; i < output_vec_size; ++i) {
+          v.val[i] = ops.project(value[i]);
+        }
+        *reinterpret_cast<vec_t*>((char*)dst[0] + base_offset[0]) = v;
+        return;
+      }
+    }
 #pragma unroll(output_vec_size)
     for (int i = 0; i < output_vec_size; ++i) {
       set_results(ops.project(value[i]), base_offset[i]);
@@ -979,8 +1016,7 @@ struct ReduceOp {
       sycl::nd_item<2> pos,
       at::detail::Array<arg_t, output_vec_size> value,
       at::detail::Array<arg_t, output_vec_size>* acc,
-      sycl_local_ptr<char> shared_memory,
-      sycl_local_ptr<bool> is_last_group_done) const {
+      char* shared_memory) const {
     using arg_vec_t = at::detail::Array<arg_t, output_vec_size>;
     using out_ptr_vec_t = at::detail::Array<out_scalar_t*, output_vec_size>;
     using offset_vec_t = at::detail::Array<index_t, output_vec_size>;
@@ -1002,9 +1038,10 @@ struct ReduceOp {
       reduce_buffer[offset] = value;
     }
 
-    mark_group_finished(pos, is_last_group_done);
+    bool is_last_group_done = mark_group_finished(pos);
 
-    if (is_last_group_done[0]) {
+    if (is_last_group_done) {
+      sycl::atomic_fence(sycl_mem_odr_acq, sycl_mem_scp_dev);
       value = ident;
       if (config.should_group_x_reduce()) {
         index_t input_offset =
@@ -1095,22 +1132,33 @@ template <typename R>
 static void launch_reduce_kernel(
     const ReduceConfig& config,
     const R& reduction) {
-  auto& queue = getCurrentSYCLQueue();
-  sycl::range<1> slm_sz{static_cast<uint32_t>(config.slm_sz())};
+  size_t shared_memory = config.slm_sz();
   switch (config.output_vec_size) {
     case 4: {
-      auto kfn = ReduceKernel<4, R>(reduction, slm_sz);
-      sycl_kernel_submit(config.global_sz(), config.group_sz(), queue, kfn);
+      sycl_kernel_submit<reduce_kernel<4, R>>(
+          config.global_sz(),
+          config.group_sz(),
+          getCurrentXPUStream(),
+          shared_memory,
+          reduction);
       break;
     }
     case 2: {
-      auto kfn = ReduceKernel<2, R>(reduction, slm_sz);
-      sycl_kernel_submit(config.global_sz(), config.group_sz(), queue, kfn);
+      sycl_kernel_submit<reduce_kernel<2, R>>(
+          config.global_sz(),
+          config.group_sz(),
+          getCurrentXPUStream(),
+          shared_memory,
+          reduction);
       break;
     }
     default: {
-      auto kfn = ReduceKernel<1, R>(reduction, slm_sz);
-      sycl_kernel_submit(config.global_sz(), config.group_sz(), queue, kfn);
+      sycl_kernel_submit<reduce_kernel<1, R>>(
+          config.global_sz(),
+          config.group_sz(),
+          getCurrentXPUStream(),
+          shared_memory,
+          reduction);
       break;
     }
   }
@@ -1179,6 +1227,32 @@ int get_output_vec_size(at::TensorIterator& iter) {
     j++;
   }
   return std::min(vec_size, vt1);
+}
+
+// A work-item's outputs are output_vec_size consecutive indices along output
+// dim 0, starting at a multiple of output_vec_size, and get_output_vec_size
+// makes output_vec_size divide that dim. So they form one aligned vector in
+// memory iff output dim 0 is dense and every output row starts vector-aligned.
+template <typename out_scalar_t>
+bool can_vectorize_output_store(at::TensorIterator& iter, int output_vec_size) {
+  if (output_vec_size == 1 || iter.noutputs() != 1) {
+    return false;
+  }
+  const int64_t vec_bytes = sizeof(out_scalar_t) * output_vec_size;
+  if (reinterpret_cast<uintptr_t>(iter.data_ptr(0)) % vec_bytes != 0) {
+    return false;
+  }
+  const int output_index = iter.num_reduce_dims();
+  const auto strides = iter.strides(0);
+  if (strides[output_index] != (int64_t)sizeof(out_scalar_t)) {
+    return false;
+  }
+  for (int dim = output_index + 1; dim < iter.ndim(); dim++) {
+    if (iter.shape()[dim] > 1 && strides[dim] % vec_bytes != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 struct ReduceKernelEmptyFunctor {
@@ -1354,6 +1428,9 @@ inline void gpu_reduce_kernel(
     } else if (!reduction_on_fastest_striding_dimension) {
       // Case 2: "vectorize along output"
       config.output_vec_size = get_output_vec_size<scalar_t, vt1>(iter);
+      config.explicit_vectorize_output =
+          can_vectorize_output_store<out_scalar_t>(
+              iter, config.output_vec_size);
       dim0 /= config.output_vec_size;
     }
   }
@@ -1363,15 +1440,15 @@ inline void gpu_reduce_kernel(
   using R = ReduceOp<scalar_t, ops_t, uint32_t, out_scalar_t, vt0>;
   switch (config.output_vec_size) {
     case 4: {
-      config.set_group_dimension<scalar_t, ReduceKernel<4, R>>(dim0, dim1);
+      config.set_group_dimension<scalar_t, reduce_kernel<4, R>>(dim0, dim1);
       break;
     }
     case 2: {
-      config.set_group_dimension<scalar_t, ReduceKernel<2, R>>(dim0, dim1);
+      config.set_group_dimension<scalar_t, reduce_kernel<2, R>>(dim0, dim1);
       break;
     }
     default: {
-      config.set_group_dimension<scalar_t, ReduceKernel<1, R>>(dim0, dim1);
+      config.set_group_dimension<scalar_t, reduce_kernel<1, R>>(dim0, dim1);
       break;
     }
   }

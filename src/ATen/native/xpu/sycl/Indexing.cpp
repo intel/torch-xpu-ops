@@ -443,7 +443,10 @@ struct MaskedScatterElementwiseFunctor {
 
 struct MaskedScatterSizeCheckFunctor {
   void operator()(sycl::nd_item<1> item) const {
-    const auto totalElements = *mask_exclusive_sum_ + *mask_;
+    // c10::load normalizes a bool whose storage holds a value other than 0/1
+    // (e.g. a uint8 tensor viewed as bool), as the prefix sum already does.
+    const auto totalElements =
+        *mask_exclusive_sum_ + (c10::load(mask_) ? 1 : 0);
     SYCL_KERNEL_ASSERT(totalElements <= srcSize_);
   }
   MaskedScatterSizeCheckFunctor(
@@ -483,7 +486,7 @@ void masked_scatter_kernel(
   // must be <= the number of elements available in `src`.
   auto caller = MaskedScatterSizeCheckFunctor(
       &maskPrefixSum_data[mask_numel - 1], &mask_data[mask_numel - 1], srcSize);
-  sycl_kernel_submit((size_t)1, (size_t)1, getCurrentSYCLQueue(), caller);
+  sycl_kernel_submit((size_t)1, (size_t)1, getCurrentXPUStream(), caller);
 
   // We are getting elements from `src` based on an offset from
   // `maskPrefixSum`, so that should be made contiguous too
@@ -721,8 +724,8 @@ struct TakePutLoopFunctor {
     const auto offsets = offset_calc_.get(i);
     auto& iterated = *reinterpret_cast<scalar_t*>(iterated_ptr_ + offsets[0]);
     const auto idx = *reinterpret_cast<int64_t*>(idx_ptr_ + offsets[1]);
-    SYCL_KERNEL_ASSERT(
-        idx < numel_ && idx >= -numel_ &&
+    XPU_KERNEL_ASSERT_WORKAROUND(
+        idx < numel_ && idx >= -numel_,
         "take_put_kernel_template() index out of bounds");
     index_t offset = static_cast<index_t>(idx);
     if (offset < 0) {
@@ -815,7 +818,7 @@ void take_put_kernel_template(
       at::xpu::getDeviceEUCountPerXeCore();
   auto num_wg =
       (N + wg_sz * TAKE_PUT_UNROLL_SZIE - 1) / (wg_sz * TAKE_PUT_UNROLL_SZIE);
-  sycl_kernel_submit(num_wg * wg_sz, wg_sz, getCurrentSYCLQueue(), caller);
+  sycl_kernel_submit(num_wg * wg_sz, wg_sz, getCurrentXPUStream(), caller);
 }
 
 template <typename scalar_t, typename index_t>
@@ -1382,24 +1385,24 @@ void index_reduce_add_xpu_template(
                 auto caller = SMALL_INDEX(
                     scalar_t, index_t, unsigned int, 1, 1, -2, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               } else if (
                   selfInfo.dims == 2 && sourceInfo.dims == 2 && indContig) {
                 auto caller = SMALL_INDEX(
                     scalar_t, index_t, unsigned int, 2, 2, -2, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               } else if (
                   selfInfo.dims == 3 && sourceInfo.dims == 3 && indContig) {
                 auto caller = SMALL_INDEX(
                     scalar_t, index_t, unsigned int, 3, 3, -2, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               } else {
                 auto caller = SMALL_INDEX(
                     scalar_t, index_t, unsigned int, -1, -1, -1, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               }
             } else {
               const bool indexIsMajor =
@@ -1416,19 +1419,19 @@ void index_reduce_add_xpu_template(
                 auto caller = LARGE_INDEX(
                     scalar_t, index_t, unsigned int, 1, 1, -2, true, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               } else if (
                   selfInfo.dims == 2 && sourceInfo.dims == 2 && indContig) {
                 if (indexIsMajor) {
                   auto caller = LARGE_INDEX(
                       scalar_t, index_t, unsigned int, 2, 2, -2, true, func_t);
                   sycl_kernel_submit(
-                      num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                      num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
                 } else {
                   auto caller = LARGE_INDEX(
                       scalar_t, index_t, unsigned int, 2, 2, -2, false, func_t);
                   sycl_kernel_submit(
-                      num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                      num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
                 }
               } else if (
                   selfInfo.dims == 3 && sourceInfo.dims == 3 && indContig) {
@@ -1436,18 +1439,18 @@ void index_reduce_add_xpu_template(
                   auto caller = LARGE_INDEX(
                       scalar_t, index_t, unsigned int, 3, 3, -2, true, func_t);
                   sycl_kernel_submit(
-                      num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                      num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
                 } else {
                   auto caller = LARGE_INDEX(
                       scalar_t, index_t, unsigned int, 3, 3, -2, false, func_t);
                   sycl_kernel_submit(
-                      num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                      num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
                 }
               } else {
                 auto caller = LARGE_INDEX(
                     scalar_t, index_t, unsigned int, -1, -1, -1, true, func_t);
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               }
             }
           });
@@ -1489,7 +1492,7 @@ void index_reduce_add_xpu_template(
                 ? sourceTotalSize
                 : defaultMaxGroupThreads;
             sycl_kernel_submit(
-                num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
           });
         });
   }
@@ -1675,7 +1678,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   } else if (
                       selfInfo.dims == 2 && sourceInfo.dims == 2 && indContig) {
@@ -1688,7 +1691,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   } else if (
                       selfInfo.dims == 3 && sourceInfo.dims == 3 && indContig) {
@@ -1701,7 +1704,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   } else {
                     auto caller = SMALL_INDEX(
@@ -1713,7 +1716,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   }
                 } else {
@@ -1741,7 +1744,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   } else if (
                       selfInfo.dims == 2 && sourceInfo.dims == 2 && indContig) {
@@ -1767,7 +1770,7 @@ void index_reduce_func_xpu_template(
                       sycl_kernel_submit(
                           num_wg * wg_size,
                           wg_size,
-                          getCurrentSYCLQueue(),
+                          getCurrentXPUStream(),
                           caller);
                     } else {
                       auto caller = LARGE_INDEX(
@@ -1791,7 +1794,7 @@ void index_reduce_func_xpu_template(
                       sycl_kernel_submit(
                           num_wg * wg_size,
                           wg_size,
-                          getCurrentSYCLQueue(),
+                          getCurrentXPUStream(),
                           caller);
                     }
                   } else if (
@@ -1818,7 +1821,7 @@ void index_reduce_func_xpu_template(
                       sycl_kernel_submit(
                           num_wg * wg_size,
                           wg_size,
-                          getCurrentSYCLQueue(),
+                          getCurrentXPUStream(),
                           caller);
                     } else {
                       auto caller = LARGE_INDEX(
@@ -1842,7 +1845,7 @@ void index_reduce_func_xpu_template(
                       sycl_kernel_submit(
                           num_wg * wg_size,
                           wg_size,
-                          getCurrentSYCLQueue(),
+                          getCurrentXPUStream(),
                           caller);
                     }
                   } else {
@@ -1866,7 +1869,7 @@ void index_reduce_func_xpu_template(
                     sycl_kernel_submit(
                         num_wg * wg_size,
                         wg_size,
-                        getCurrentSYCLQueue(),
+                        getCurrentXPUStream(),
                         caller);
                   }
                 }
@@ -1906,7 +1909,7 @@ void index_reduce_func_xpu_template(
                     ? sourceTotalSize
                     : defaultMaxGroupThreads;
                 sycl_kernel_submit(
-                    num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                    num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
               });
         });
   }
@@ -2227,22 +2230,22 @@ void index_select_out_impl(
             auto caller =
                 SMALL_INDEX(scalar_t, index_t, unsigned int, 1, 1, -2);
             sycl_kernel_submit(
-                num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
           } else if (outInfo.dims == 2 && selfInfo.dims == 2 && indContig) {
             auto caller =
                 SMALL_INDEX(scalar_t, index_t, unsigned int, 2, 2, -2);
             sycl_kernel_submit(
-                num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
           } else if (outInfo.dims == 3 && selfInfo.dims == 3 && indContig) {
             auto caller =
                 SMALL_INDEX(scalar_t, index_t, unsigned int, 3, 3, -2);
             sycl_kernel_submit(
-                num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
           } else {
             auto caller =
                 SMALL_INDEX(scalar_t, index_t, unsigned int, -1, -1, -1);
             sycl_kernel_submit(
-                num_wg * wg_size, wg_size, getCurrentSYCLQueue(), caller);
+                num_wg * wg_size, wg_size, getCurrentXPUStream(), caller);
           }
         });
   } else {
@@ -2296,8 +2299,8 @@ Tensor& index_select_kernel(
 template <typename index_t>
 struct IndexSelectSparse1Functor {
   index_t operator()(index_t idx) const {
-    SYCL_KERNEL_ASSERT(
-        idx >= -size_ && idx < size_ && "index_select(): index out of bounds");
+    XPU_KERNEL_ASSERT_WORKAROUND(
+        idx >= -size_ && idx < size_, "index_select(): index out of bounds");
     return idx < 0 ? idx + size_ : idx;
   }
   IndexSelectSparse1Functor(index_t size) : size_(size) {}

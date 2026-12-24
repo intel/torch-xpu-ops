@@ -26,8 +26,7 @@
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/PhiloxXpuState.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/DeviceProperties.h>
-#include <comm/Runtime.h>
+#include <comm/SYCLContext.h>
 
 #include <concepts>
 
@@ -75,21 +74,24 @@ void distribution_elementwise_kernel(
 
   int group_size = item.get_local_range(0);
   int num_groups = item.get_group_range(0);
-  int idx = item.get_global_linear_id();
+  int64_t idx = item.get_global_linear_id();
 
   auto seeds = at::xpu::philox::unpack(philox_args);
   randStatePhilox4_32_10_t state;
   rand_init(std::get<0>(seeds), idx, std::get<1>(seeds), &state);
 
-  int full_tile_work_size = group_size * num_groups * unroll_factor;
-  int rounded_size =
-      ((numel - 1) / full_tile_work_size + 1) * full_tile_work_size;
-  for (int linear_index = idx; linear_index < rounded_size;
+  // 64-bit so the last stride step cannot wrap when numel is near INT_MAX.
+  int64_t full_tile_work_size =
+      int64_t(group_size) * num_groups * unroll_factor;
+  // Elements li = linear_index + i * stride only grow with i, so a work-item
+  // whose linear_index is past numel writes nothing and can stop. Each
+  // work-item owns its Philox subsequence, so this does not change any value.
+  for (int64_t linear_index = idx; linear_index < numel;
        linear_index += full_tile_work_size) { // global range stride
     auto rand = dist_func(&state);
 #pragma unroll
     for (int i = 0; i < unroll_factor; i++) {
-      int li = linear_index + group_size * num_groups * i;
+      int64_t li = linear_index + int64_t(group_size) * num_groups * i;
       if (li < numel) {
         if constexpr (std::is_integral_v<offset_calc_t>) {
           scalar_t* out = (scalar_t*)&out_data[offset_calc * li];
@@ -157,7 +159,7 @@ void distribution_nullary_kernel(
         decltype(stride0)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
@@ -176,7 +178,7 @@ void distribution_nullary_kernel(
         decltype(offset_calc)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         rng_engine_inputs,
@@ -213,7 +215,7 @@ void distribution_unary_elementwise_kernel(
   randStatePhilox4_32_10_t state;
   rand_init(std::get<0>(seeds), global_idx, std::get<1>(seeds), &state);
 
-  for (int i = global_idx; i < numel; i += global_size) {
+  for (int64_t i = global_idx; i < numel; i += global_size) {
     auto in_offsets = inp_calc.get(i);
     auto out_offsets = out_calc.get(i);
     f(state, output_data[out_offsets[0]], input_data[in_offsets[0]]);
@@ -258,7 +260,7 @@ void distribution_unary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -278,7 +280,7 @@ void distribution_unary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -319,7 +321,7 @@ void distribution_binary_elementwise_kernel(
   randStatePhilox4_32_10_t state;
   rand_init(std::get<0>(seeds), global_idx, std::get<1>(seeds), &state);
 
-  for (int i = global_idx; i < numel; i += global_size) {
+  for (int64_t i = global_idx; i < numel; i += global_size) {
     auto in_offsets = inp_calc.get(i);
     auto out_offsets = out_calc.get(i);
     out_data[out_offsets[0]] =
@@ -377,7 +379,7 @@ void distribution_binary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,
@@ -399,7 +401,7 @@ void distribution_binary_kernel(
         decltype(output_offset_calculator)>>(
         num_groups * group_size,
         group_size,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         numel,
         f,

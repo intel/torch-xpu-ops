@@ -58,7 +58,7 @@ void barrier_impl_xpu(
   sycl_kernel_submit<barrier_kernel>(
       global_range,
       local_range,
-      stream.queue(),
+      stream,
       0,
       signal_pads,
       channel,
@@ -112,7 +112,7 @@ void put_signal_impl_xpu(
   sycl_kernel_submit<put_signal_kernel>(
       global_range,
       local_range,
-      stream.queue(),
+      stream,
       0,
       signal_pads,
       dst_rank,
@@ -167,7 +167,7 @@ void wait_signal_impl_xpu(
   sycl_kernel_submit<wait_signal_kernel>(
       global_range,
       local_range,
-      stream.queue(),
+      stream,
       0,
       signal_pads,
       src_rank,

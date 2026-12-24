@@ -13,7 +13,7 @@
 #include <ATen/native/xpu/sycl/Philox4x32.h>
 #include <cstdint>
 
-namespace FLASH_NAMESPACE {
+namespace sycltla::detail {
 
 inline at::native::xpu::uint4 philox(
     uint64_t seed,
@@ -30,4 +30,4 @@ inline at::native::xpu::uint4 philox(
   return {result.x, result.y, result.z, result.w};
 }
 
-} // namespace FLASH_NAMESPACE
+} // namespace sycltla::detail

@@ -117,7 +117,7 @@ void sparse_elementwise_kernel(
 //     TensorInfo<Real, IndexType> values,
 //     const IndexType nnz) {
 //   using KernelClass = SparseElementwiseKernellFunctor<Op, IndexType, Real>;
-//   auto& queue = getCurrentSYCLQueue();
+//   auto& queue = getCurrentXPUStream().queue();
 //   IndexType group_size =
 //   (IndexType)at::xpu::getKernelMaxWorkGroupSize<KernelClass>(); IndexType
 //   target_global_size = (IndexType)at::xpu::getDeviceMaxWorkItems(); auto
@@ -168,7 +168,7 @@ void sparse_elementwise_scalar_kernel(
 //     TensorInfo<Real, IndexType> values,
 //     const IndexType nnz) {
 //   using KernelClass = SparseElementwiseKernelScalarFunctor<Op, IndexType,
-//   Real>; auto& queue = getCurrentSYCLQueue(); IndexType group_size =
+//   Real>; auto& queue = getCurrentXPUStream().queue(); IndexType group_size =
 //   (IndexType)at::xpu::getKernelMaxWorkGroupSize<KernelClass>(); IndexType
 //   target_global_size = (IndexType)at::xpu::getDeviceMaxWorkItems(); auto
 //   max_work_group_num = target_global_size / group_size;
@@ -273,7 +273,7 @@ Tensor& add_out_dense_sparse_kernel(
             sycl_kernel_submit<kernel_ptr>(
                 num_groups * group_size,
                 group_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 op,
                 dense_info,
@@ -311,7 +311,7 @@ Tensor& add_out_dense_sparse_kernel(
             sycl_kernel_submit<kernel_ptr>(
                 num_groups * group_size,
                 group_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 op,
                 dense_info,
@@ -669,7 +669,7 @@ Tensor _sparse_sum_backward_kernel(
             sycl_kernel_submit<kernel_ptr>(
                 num_groups * group_size,
                 group_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 0,
                 input_nnz,
                 grad_indices_ti,
