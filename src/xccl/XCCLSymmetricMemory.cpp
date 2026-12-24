@@ -162,7 +162,7 @@ class XCCLPeerAllocInfo : public c10::intrusive_ptr_target {
 
     // Mirror the peer pointer arrays into device memory for kernel-side use.
     const size_t arr_size = sizeof(void*) * world_size_;
-    auto& queue = at::xpu::getCurrentSYCLQueue();
+    auto& queue = at::xpu::getCurrentXPUStream().queue();
     buffers_dev_ = reinterpret_cast<void**>(
         c10::xpu::XPUCachingAllocator::raw_alloc(arr_size));
     signal_pads_dev_ = reinterpret_cast<void**>(
@@ -326,7 +326,7 @@ class XCCLSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
     const size_t signal_pad_size = get_signal_pad_size();
     const size_t total_size = aligned_buffer_size + signal_pad_size;
 
-    auto& queue = at::xpu::getCurrentSYCLQueue();
+    auto& queue = at::xpu::getCurrentXPUStream().queue();
     void* ptr = nullptr;
     // onecclMemAlloc allocates on oneCCL's currently selected device; select
     // this device before allocating so the buffer lands on `device_idx`.
