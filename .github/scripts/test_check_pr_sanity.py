@@ -2,10 +2,10 @@
 # Copyright 2026 Intel Corporation
 # Licensed under the Apache License, Version 2.0
 
-"""Tests for pr_sanity_check.py.
+"""Tests for check_pr_sanity.py.
 
 Usage:
-    python -m pytest .github/scripts/test_pr_sanity_check.py
+    python -m pytest .github/scripts/test_check_pr_sanity.py
 """
 
 import os
@@ -15,7 +15,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import pr_sanity_check as psc  # noqa: E402
+import check_pr_sanity as psc  # noqa: E402
 from test_bot_merge import git, init_repo  # noqa: E402
 
 
@@ -79,7 +79,7 @@ def test_main_fails_over_the_limits(repo, monkeypatch, capsys):
     repo({"src/k.cpp": "int a;\nint b;\n", "a.txt": "a\nb\nc\n"})
     monkeypatch.setattr(psc, "MAX_SENSITIVE_LOC", 1)
     monkeypatch.setattr(psc, "MAX_LOC", 3)
-    monkeypatch.setattr(sys, "argv", ["pr_sanity_check.py"])
+    monkeypatch.setattr(sys, "argv", ["check_pr_sanity.py"])
     with pytest.raises(SystemExit):
         psc.main()
     out = capsys.readouterr().out
@@ -91,6 +91,41 @@ def test_main_fails_over_the_limits(repo, monkeypatch, capsys):
 def test_main_passes_under_the_limits(repo, monkeypatch, capsys):
     repo({"a.txt": "a\n"})
     repo({"a.txt": "a\nb\n"})
-    monkeypatch.setattr(sys, "argv", ["pr_sanity_check.py"])
+    monkeypatch.setattr(sys, "argv", ["check_pr_sanity.py"])
     psc.main()
     assert "::error::" not in capsys.readouterr().out
+
+
+def test_load_skip_allowlist_reads_from_base(repo):
+    base = repo({".github/merge_rules.yaml": "skip_pr_sanity_checks_allowlist:\n  - alice\n  - bob # comment\n"})
+    repo({".github/merge_rules.yaml": "skip_pr_sanity_checks_allowlist:\n  - alice\n  - bob\n  - mallory\n"})
+    assert psc.load_skip_allowlist(base) == ["alice", "bob"]
+
+
+def test_skip_label_requires_allowlisted_actor(repo, monkeypatch, capsys):
+    import json
+
+    repo({".github/merge_rules.yaml": "skip_pr_sanity_checks_allowlist:\n  - alice\n", "a.txt": "a\n"})
+    repo({"src/k.cpp": "int a;\nint b;\n"})
+    monkeypatch.setattr(psc, "MAX_SENSITIVE_LOC", 1)
+
+    def fake_gh(actor):
+        def _gh(*args):
+            if args[0] == "pr":
+                return json.dumps({"labels": [{"name": psc.SKIP_LABEL}]})
+            return json.dumps([[{"event": "labeled", "label": {"name": psc.SKIP_LABEL}, "actor": {"login": actor}}]])
+
+        return _gh
+
+    monkeypatch.setattr(sys, "argv", ["check_pr_sanity.py", "--repo", "intel/torch-xpu-ops", "--pr-number", "42"])
+
+    monkeypatch.setattr(psc, "gh", fake_gh("alice"))
+    psc.main()
+    assert "Skipping PR sanity checks" in capsys.readouterr().out
+
+    monkeypatch.setattr(psc, "gh", fake_gh("mallory"))
+    with pytest.raises(SystemExit):
+        psc.main()
+    out = capsys.readouterr().out
+    assert "::warning::Ignoring skip-pr-sanity-checks added by @mallory" in out
+    assert "::error::Your PR changes 2 LOC under" in out
