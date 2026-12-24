@@ -30,7 +30,9 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <numeric>
+#include <vector>
 
 namespace at::native::xpu {
 
@@ -293,6 +295,12 @@ constexpr int kCacheLineBytes = 64;
 // Sentinel offset for out-of-bounds window entries; clamped to zero slot.
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
+constexpr int64_t kMinPermutedChannelBytes = 256;
+constexpr int kMaxRowTiles = 4096;
+constexpr int kMaxCandidateLinearSteps = 64;
+constexpr int kLinearPrefixSteps = 32;
+constexpr size_t kPlanCacheLimit = 1024;
+constexpr double kCostTolerance = 1.03;
 
 // Parameters for col2im_tiled_kernel_impl: each work-group handles one
 // (batch, channel_tile, row_tile) task staged in SLM (slm_tile_vecs 16-byte
@@ -571,6 +579,69 @@ inline int input_rows_for_slice(
   return std::max(0, hi - lo + 1);
 }
 
+inline std::vector<int> bounded_candidates(int step, int limit, int full_dim) {
+  std::vector<int> vals;
+  if (step <= 0 || limit <= 0) {
+    return vals;
+  }
+  if (limit >= step) {
+    const int top_mult = (limit / step) * step;
+    const int count = limit / step;
+    if (count <= kMaxCandidateLinearSteps) {
+      for (int v = step; v <= top_mult; v += step) {
+        vals.push_back(v);
+      }
+    } else {
+      for (int i = 1; i <= kLinearPrefixSteps; ++i) {
+        vals.push_back(i * step);
+      }
+      for (int v = kLinearPrefixSteps * step; v < top_mult;) {
+        int next =
+            std::min(top_mult, std::max(v + step, (v * 5 / 4) / step * step));
+        if (next <= v) {
+          next = std::min(top_mult, v + step);
+        }
+        vals.push_back(next);
+        v = next;
+      }
+    }
+  }
+  if (full_dim > 0 && full_dim <= limit && full_dim % step != 0) {
+    vals.push_back(full_dim);
+  }
+  return vals;
+}
+
+inline double compute_wg_iter_overhead(
+    int channels,
+    int out_height,
+    int out_width,
+    int vec_elems,
+    int ch_tile,
+    int num_ch_tiles,
+    int row_tile,
+    int num_row_tiles,
+    int wg_size) {
+  const int tail_ch = channels - (num_ch_tiles - 1) * ch_tile;
+  const int tail_rows = out_height - (num_row_tiles - 1) * row_tile;
+  const int ch_sizes[2] = {ch_tile, tail_ch};
+  const int64_t ch_counts[2] = {num_ch_tiles - 1, 1};
+  const int row_sizes[2] = {row_tile, tail_rows};
+  const int64_t row_counts[2] = {num_row_tiles - 1, 1};
+  int64_t work_item_iters = 0;
+  for (int a = 0; a < 2; ++a) {
+    for (int b = 0; b < 2; ++b) {
+      const int64_t num_vecs = static_cast<int64_t>(ch_sizes[a]) *
+          row_sizes[b] * out_width / vec_elems;
+      work_item_iters +=
+          ch_counts[a] * row_counts[b] * ceil_div(num_vecs, wg_size) * wg_size;
+    }
+  }
+  const int64_t total_vecs =
+      static_cast<int64_t>(channels) * out_height * out_width / vec_elems;
+  return static_cast<double>(work_item_iters) / static_cast<double>(total_vecs);
+}
+
 inline int compute_max_input_rows(
     int out_height,
     int row_tile,
@@ -578,8 +649,10 @@ inline int compute_max_input_rows(
     int kernel_h,
     int stride_h,
     int pad_h,
-    int col_height) {
+    int col_height,
+    int64_t* total_rows_out = nullptr) {
   int max_in_rows = 0;
+  int64_t total_rows = 0;
   for (int i = 0; i < num_row_tiles; ++i) {
     const int slice_rows = input_rows_for_slice(
         i * row_tile,
@@ -589,13 +662,21 @@ inline int compute_max_input_rows(
         pad_h,
         col_height);
     max_in_rows = std::max(max_in_rows, slice_rows);
+    total_rows += slice_rows;
+  }
+  if (total_rows_out != nullptr) {
+    *total_rows_out = total_rows;
   }
   return max_in_rows;
 }
 
-// Simple SLM-fit tile sizing (replaced by adaptive occupancy planner in PR 5).
-inline TilePlan make_simple_tile_plan(
+// Select (channels_per_tile, rows_per_tile, wg_size) balancing halo overlap,
+// work-item tail efficiency, and full-GPU effective occupancy (combining
+// XVE thread-slot / SLM residency per Xe-core with multi-wave fill across all
+// Xe-cores).
+inline TilePlan make_tile_plan(
     bool is_permuted,
+    int batch_size,
     int channels,
     int kernel_h,
     int kernel_w,
@@ -609,116 +690,257 @@ inline TilePlan make_simple_tile_plan(
     int max_cover_h,
     int max_cover_w,
     int64_t dev_slm_bytes,
+    int64_t num_xe_cores,
+    int64_t slots_per_core,
     int max_wg_cand) {
-  TilePlan plan;
-  if (dev_slm_bytes <= kVecBytes || max_wg_cand < kSubgroupSize) {
-    return plan;
-  }
-  const int kernel_area = kernel_h * kernel_w;
-  const int num_blocks = col_height * col_width;
-  const int vec_elems = kVecBytes / elem_bytes;
   const bool has_tables = max_cover_h > 0 && max_cover_w > 0;
+  const int64_t zero_slot_bytes = has_tables ? kVecBytes : 0;
   const int64_t col_table_bytes = has_tables ? static_cast<int64_t>(out_width) *
           max_cover_w * static_cast<int64_t>(sizeof(int))
                                              : 0;
-  const int64_t zero_slot_bytes = has_tables ? kVecBytes : 0;
-  const int64_t target_slm = std::max<int64_t>(kVecBytes, dev_slm_bytes / 4);
+  const int64_t min_row_table_bytes = has_tables
+      ? static_cast<int64_t>(max_cover_h) * static_cast<int64_t>(sizeof(int))
+      : 0;
+  const int64_t max_tile_bytes =
+      dev_slm_bytes - zero_slot_bytes - col_table_bytes - min_row_table_bytes;
+  if (max_tile_bytes <= 0 || max_wg_cand < kSubgroupSize) {
+    return TilePlan{};
+  }
 
-  int ch_tile = 1;
-  int row_tile = out_height;
-  if (!is_permuted) {
-    const int64_t row_table_bytes = has_tables
-        ? static_cast<int64_t>(out_height) * max_cover_h *
-            static_cast<int64_t>(sizeof(int))
-        : 0;
-    const int64_t tile_budget = std::max<int64_t>(
-        0, target_slm - zero_slot_bytes - col_table_bytes - row_table_bytes);
-    const int64_t unit_ch_bytes =
-        static_cast<int64_t>(kernel_area) * num_blocks * elem_bytes;
-    if (unit_ch_bytes <= 0) {
-      return plan;
-    }
-    // Align contiguous channel tiles to whole 64-byte output cache lines to
-    // avoid cross-work-group partial cache-line write amplification.
-    const int ch_quantum = static_cast<int>(
-        kCacheLineBytes /
-        std::gcd<int64_t>(
-            kCacheLineBytes,
-            static_cast<int64_t>(out_height) * out_width * elem_bytes));
-    const int max_ch = static_cast<int>(std::max<int64_t>(
-        1, std::min<int64_t>(channels, tile_budget / unit_ch_bytes)));
-    ch_tile =
-        max_ch >= ch_quantum ? (max_ch / ch_quantum) * ch_quantum : max_ch;
-  } else {
-    const int ch_quantum = static_cast<int>(
+  const int kernel_area = kernel_h * kernel_w;
+  const int num_blocks = col_height * col_width;
+  const int vec_elems = kVecBytes / elem_bytes;
+  // Align contiguous channel tiles to whole 64-byte output cache lines.
+  int ch_quantum = static_cast<int>(
+      kCacheLineBytes /
+      std::gcd<int64_t>(
+          kCacheLineBytes,
+          static_cast<int64_t>(out_height) * out_width * elem_bytes));
+  int row_quantum = out_height;
+  if (is_permuted) {
+    ch_quantum = static_cast<int>(
         kVecBytes /
         std::gcd<int64_t>(
             kVecBytes, static_cast<int64_t>(kernel_area) * elem_bytes));
-    const int row_quantum = vec_elems / std::gcd(vec_elems, out_width);
-    ch_tile = std::min(channels, ch_quantum);
-    row_tile = std::min(out_height, row_quantum);
-    const int64_t unit_row_bytes =
-        static_cast<int64_t>(col_width) * ch_tile * kernel_area * elem_bytes;
-    if (unit_row_bytes <= 0) {
-      return plan;
+    row_quantum = vec_elems / std::gcd(vec_elems, out_width);
+  }
+
+  const int64_t unit_ch_bytes = is_permuted
+      ? static_cast<int64_t>(col_width) * kernel_area * elem_bytes
+      : static_cast<int64_t>(kernel_area) * num_blocks * elem_bytes;
+  const int64_t ch_budget =
+      is_permuted ? max_tile_bytes : (max_tile_bytes - kVecBytes);
+  if (unit_ch_bytes <= 0 || ch_budget <= 0) {
+    return TilePlan{};
+  }
+  const int max_ch =
+      static_cast<int>(std::min<int64_t>(channels, ch_budget / unit_ch_bytes));
+  if (max_ch < 1) {
+    return TilePlan{};
+  }
+  const int64_t max_rows_for_table = has_tables
+      ? ((dev_slm_bytes - zero_slot_bytes - col_table_bytes) /
+         static_cast<int64_t>(sizeof(int))) /
+          std::max(1, max_cover_h)
+      : static_cast<int64_t>(out_height);
+  if (max_rows_for_table < 1) {
+    return TilePlan{};
+  }
+  const int max_rows =
+      static_cast<int>(std::min<int64_t>(out_height, max_rows_for_table));
+
+  std::vector<int> ch_cands = bounded_candidates(ch_quantum, max_ch, channels);
+  std::vector<int> row_cands;
+  if (is_permuted) {
+    row_cands = bounded_candidates(row_quantum, max_rows, out_height);
+  } else if (out_height <= max_rows) {
+    row_cands.push_back(out_height);
+  }
+  if (ch_cands.empty() || row_cands.empty()) {
+    return TilePlan{};
+  }
+
+  const int64_t min_ch_bytes = is_permuted
+      ? std::min<int64_t>(
+            static_cast<int64_t>(channels) * kernel_area * elem_bytes,
+            kMinPermutedChannelBytes)
+      : unit_ch_bytes;
+  // Kernels are compiled with automatic large register file mode, which halves
+  // concurrent XVE threads per XVE; latency hiding saturates at half the
+  // nominal slot count, while higher active_sgs still wins tie-breaks.
+  const double sat_slots_per_core =
+      static_cast<double>(std::max<int64_t>(1, slots_per_core / 2));
+
+  struct PlanCandidate {
+    double cost;
+    int64_t active_sgs;
+    int wg_size;
+    int ch_tile;
+    int row_tile;
+    int64_t tile_bytes;
+  };
+  std::vector<PlanCandidate> candidates;
+
+  for (int row_tile : row_cands) {
+    const int num_row_tiles = static_cast<int>(ceil_div(out_height, row_tile));
+    if (num_row_tiles > kMaxRowTiles) {
+      continue;
     }
-    // Grow row_tile up to target_slm (including offset tables) while aligned
-    // to row_quantum.
-    while (row_tile + row_quantum <= out_height) {
-      const int next_rows = row_tile + row_quantum;
-      const int next_num = static_cast<int>(ceil_div(out_height, next_rows));
-      const int next_in = compute_max_input_rows(
+    const int64_t table_bytes = has_tables
+        ? (col_table_bytes +
+           static_cast<int64_t>(row_tile) * max_cover_h *
+               static_cast<int64_t>(sizeof(int)))
+        : 0;
+    const int64_t row_tile_budget =
+        dev_slm_bytes - zero_slot_bytes - table_bytes;
+    if (row_tile_budget <= 0) {
+      continue;
+    }
+    int max_in_rows = 1;
+    int64_t total_in_blocks = 0;
+    if (is_permuted) {
+      int64_t total_in_rows = 0;
+      max_in_rows = compute_max_input_rows(
           out_height,
-          next_rows,
-          next_num,
+          row_tile,
+          num_row_tiles,
           kernel_h,
           stride_h,
           pad_h,
-          col_height);
-      const int64_t next_table_bytes = col_table_bytes +
-          (has_tables ? static_cast<int64_t>(next_rows) * max_cover_h *
-                   static_cast<int64_t>(sizeof(int))
-                      : 0);
-      if (static_cast<int64_t>(next_in) * unit_row_bytes + zero_slot_bytes +
-              next_table_bytes >
-          target_slm) {
+          col_height,
+          &total_in_rows);
+      if (max_in_rows <= 0 ||
+          static_cast<int64_t>(max_in_rows) * col_width * min_ch_bytes >
+              row_tile_budget) {
+        continue;
+      }
+      total_in_blocks = total_in_rows * col_width;
+    }
+
+    for (int ch_tile : ch_cands) {
+      if (is_permuted &&
+          static_cast<int64_t>(ch_tile) * kernel_area * elem_bytes <
+              kMinPermutedChannelBytes &&
+          ch_tile < channels) {
+        continue;
+      }
+      const int64_t tile_bytes = is_permuted
+          ? static_cast<int64_t>(max_in_rows) * col_width * ch_tile *
+              kernel_area * elem_bytes
+          : static_cast<int64_t>(ch_tile) * kernel_area * num_blocks *
+                  elem_bytes +
+              kVecBytes;
+      if (tile_bytes > row_tile_budget) {
         break;
       }
-      row_tile = next_rows;
+      if (tile_bytes <= 0) {
+        continue;
+      }
+      const int num_ch_tiles = static_cast<int>(ceil_div(channels, ch_tile));
+      const double halo_factor = is_permuted
+          ? static_cast<double>(total_in_blocks) /
+              static_cast<double>(std::max(1, num_blocks))
+          : 1.0;
+      const int slm_tile_vecs = compute_slm_tile_vecs(
+          is_permuted,
+          ch_tile,
+          max_in_rows,
+          col_width,
+          kernel_area,
+          num_blocks,
+          elem_bytes);
+      const int64_t slm_bytes = compute_tile_slm_bytes(
+          slm_tile_vecs, out_width, row_tile, max_cover_h, max_cover_w);
+      if (slm_bytes > dev_slm_bytes) {
+        continue;
+      }
+      const int64_t max_wgs_slm =
+          std::max<int64_t>(1, dev_slm_bytes / slm_bytes);
+      const int64_t total_tasks = static_cast<int64_t>(batch_size) *
+          static_cast<int64_t>(num_ch_tiles) *
+          static_cast<int64_t>(num_row_tiles);
+      for (int wg_size = kSubgroupSize; wg_size <= max_wg_cand;
+           wg_size += kSubgroupSize) {
+        const double iter_overhead = compute_wg_iter_overhead(
+            channels,
+            out_height,
+            out_width,
+            vec_elems,
+            ch_tile,
+            num_ch_tiles,
+            row_tile,
+            num_row_tiles,
+            wg_size);
+        const int64_t sgs_per_wg = wg_size / kSubgroupSize;
+        const int64_t wgs_per_core = std::min(
+            std::max<int64_t>(1, slots_per_core / sgs_per_wg), max_wgs_slm);
+        const int64_t active_sgs =
+            std::min<int64_t>(slots_per_core, wgs_per_core * sgs_per_wg);
+        const int64_t max_resident_wgs =
+            std::max<int64_t>(1, num_xe_cores * wgs_per_core);
+        const int64_t waves = ceil_div(total_tasks, max_resident_wgs);
+        const double wave_fill = static_cast<double>(total_tasks) /
+            static_cast<double>(waves * max_resident_wgs);
+        const double core_occ =
+            std::min(1.0, static_cast<double>(active_sgs) / sat_slots_per_core);
+        const double eff_occ = core_occ * wave_fill;
+        candidates.push_back(
+            {(halo_factor * iter_overhead) / eff_occ,
+             active_sgs,
+             wg_size,
+             ch_tile,
+             row_tile,
+             tile_bytes});
+      }
     }
   }
 
-  const int num_row_tiles = static_cast<int>(ceil_div(out_height, row_tile));
+  TilePlan plan;
+  if (candidates.empty()) {
+    return plan;
+  }
+  double min_cost = candidates[0].cost;
+  for (const auto& cand : candidates) {
+    min_cost = std::min(min_cost, cand.cost);
+  }
+  const PlanCandidate* best = nullptr;
+  for (const auto& cand : candidates) {
+    if (cand.cost > min_cost * kCostTolerance) {
+      continue;
+    }
+    if (!best || cand.active_sgs > best->active_sgs ||
+        (cand.active_sgs == best->active_sgs &&
+         (cand.wg_size > best->wg_size ||
+          (cand.wg_size == best->wg_size &&
+           cand.tile_bytes > best->tile_bytes)))) {
+      best = &cand;
+    }
+  }
+  plan.valid = true;
+  plan.channels_per_tile = best->ch_tile;
+  plan.rows_per_tile = best->row_tile;
+  plan.wg_size = best->wg_size;
+  plan.num_channel_tiles =
+      static_cast<int>(ceil_div(channels, plan.channels_per_tile));
+  plan.num_row_tiles =
+      static_cast<int>(ceil_div(out_height, plan.rows_per_tile));
   const int max_in_rows = is_permuted ? compute_max_input_rows(
                                             out_height,
-                                            row_tile,
-                                            num_row_tiles,
+                                            plan.rows_per_tile,
+                                            plan.num_row_tiles,
                                             kernel_h,
                                             stride_h,
                                             pad_h,
                                             col_height)
                                       : 1;
-  const int slm_tile_vecs = compute_slm_tile_vecs(
+  plan.slm_tile_vecs = compute_slm_tile_vecs(
       is_permuted,
-      ch_tile,
+      plan.channels_per_tile,
       max_in_rows,
       col_width,
       kernel_area,
       num_blocks,
       elem_bytes);
-  if (compute_tile_slm_bytes(
-          slm_tile_vecs, out_width, row_tile, max_cover_h, max_cover_w) >
-      dev_slm_bytes) {
-    return plan;
-  }
-
-  plan.valid = true;
-  plan.channels_per_tile = ch_tile;
-  plan.rows_per_tile = row_tile;
-  plan.wg_size = max_wg_cand;
-  plan.num_channel_tiles = static_cast<int>(ceil_div(channels, ch_tile));
-  plan.num_row_tiles = num_row_tiles;
-  plan.slm_tile_vecs = slm_tile_vecs;
   return plan;
 }
 
@@ -1006,14 +1228,25 @@ void col2im_tiled_dynamic_kernel_impl(col2im_detail::Col2ImTileParams params) {
 
 namespace {
 
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
 template <typename T>
 bool launch_col2im_tiled_dynamic(
     const col2im_detail::Col2ImTileParams& params,
     int64_t num_tasks) {
   constexpr auto kfn = col2im_tiled_dynamic_kernel_impl<T>;
   const auto stream = at::xpu::getCurrentXPUStream();
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
-          stream.device_index())) < params.wg_size) {
+  if (cached_kernel_max_wg_size<kfn>(stream.device_index()) < params.wg_size) {
     return false;
   }
   const size_t slm_bytes =
@@ -1030,8 +1263,7 @@ bool launch_col2im_tiled(
     int64_t num_tasks) {
   constexpr auto kfn = col2im_tiled_kernel_impl<T, kMaxCoverH, kMaxCoverW>;
   const auto stream = at::xpu::getCurrentXPUStream();
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
-          stream.device_index())) < params.wg_size) {
+  if (cached_kernel_max_wg_size<kfn>(stream.device_index()) < params.wg_size) {
     return false;
   }
   const size_t slm_bytes =
@@ -1044,6 +1276,44 @@ bool launch_col2im_tiled(
   sycl_kernel_submit<kfn>(
       num_tasks * params.wg_size, params.wg_size, stream, slm_bytes, params);
   return true;
+}
+
+template <typename T>
+int64_t get_col2im_tiled_max_wg_size_for_dtype(
+    int cover_class,
+    at::DeviceIndex dev_id) {
+  switch (cover_class) {
+    case 0:
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 1, 1>>(
+          dev_id);
+    case 1:
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 2, 2>>(
+          dev_id);
+    case 2:
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 9, 1>>(
+          dev_id);
+    case 3:
+      return cached_kernel_max_wg_size<col2im_tiled_kernel_impl<T, 4, 4>>(
+          dev_id);
+    default:
+      return cached_kernel_max_wg_size<col2im_tiled_dynamic_kernel_impl<T>>(
+          dev_id);
+  }
+}
+
+int64_t get_col2im_tiled_max_wg_size(
+    at::ScalarType dtype,
+    int cover_class,
+    at::DeviceIndex dev_id) {
+  if (dtype == at::kHalf) {
+    return get_col2im_tiled_max_wg_size_for_dtype<c10::Half>(
+        cover_class, dev_id);
+  }
+  if (dtype == at::kBFloat16) {
+    return get_col2im_tiled_max_wg_size_for_dtype<c10::BFloat16>(
+        cover_class, dev_id);
+  }
+  return get_col2im_tiled_max_wg_size_for_dtype<float>(cover_class, dev_id);
 }
 
 template <typename T>
@@ -1209,6 +1479,73 @@ bool select_cover_class(
   return true;
 }
 
+const col2im_detail::TilePlan& get_or_create_tile_plan(
+    const ValidatedCol2ImShape& shape,
+    int64_t kernel_h,
+    int64_t kernel_w,
+    int64_t stride_h,
+    int64_t pad_h,
+    int64_t out_height,
+    int64_t out_width,
+    int max_cover_h,
+    int max_cover_w,
+    int64_t dev_slm_bytes,
+    int64_t num_xe_cores,
+    int64_t slots_per_core,
+    int max_wg_cand) {
+  using PlanKey = std::array<int64_t, 18>;
+  static thread_local std::map<PlanKey, col2im_detail::TilePlan> plan_cache;
+  const PlanKey key{
+      shape.is_permuted ? 1 : 0,
+      shape.batch_size,
+      shape.channels,
+      kernel_h,
+      kernel_w,
+      stride_h,
+      pad_h,
+      out_height,
+      out_width,
+      shape.col_height,
+      shape.col_width,
+      shape.elem_bytes,
+      max_cover_h,
+      max_cover_w,
+      dev_slm_bytes,
+      num_xe_cores,
+      slots_per_core,
+      max_wg_cand};
+  auto it = plan_cache.find(key);
+  if (it == plan_cache.end()) {
+    if (plan_cache.size() >= col2im_detail::kPlanCacheLimit) {
+      plan_cache.clear();
+    }
+    it = plan_cache
+             .emplace(
+                 key,
+                 col2im_detail::make_tile_plan(
+                     shape.is_permuted,
+                     static_cast<int>(shape.batch_size),
+                     static_cast<int>(shape.channels),
+                     static_cast<int>(kernel_h),
+                     static_cast<int>(kernel_w),
+                     static_cast<int>(stride_h),
+                     static_cast<int>(pad_h),
+                     static_cast<int>(out_height),
+                     static_cast<int>(out_width),
+                     static_cast<int>(shape.col_height),
+                     static_cast<int>(shape.col_width),
+                     shape.elem_bytes,
+                     max_cover_h,
+                     max_cover_w,
+                     dev_slm_bytes,
+                     num_xe_cores,
+                     slots_per_core,
+                     max_wg_cand))
+             .first;
+  }
+  return it->second;
+}
+
 col2im_detail::Col2ImTileParams build_tile_params(
     const Tensor& input,
     const Tensor& output,
@@ -1348,14 +1685,16 @@ bool try_col2im_fast_path(
 
   const int64_t dev_slm_bytes =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  const int64_t num_xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
   const int64_t eu_per_xc = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore()));
-  const int max_wg_cand =
-      (std::min<int>(
-           static_cast<int>(eu_per_xc) * col2im_detail::kSubgroupSize,
-           static_cast<int>(at::xpu::getDeviceMaxWorkGroupSize())) /
-       col2im_detail::kSubgroupSize) *
-      col2im_detail::kSubgroupSize;
+  const int64_t slots_per_core = std::max<int64_t>(
+      1, eu_per_xc * static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+  const auto stream = at::xpu::getCurrentXPUStream();
+  const int64_t dev_max_wg =
+      static_cast<int64_t>(at::xpu::getDeviceMaxWorkGroupSize());
+  const int64_t xve_wg_cap = eu_per_xc * col2im_detail::kSubgroupSize;
 
   int cover_class = -1;
   int max_cover_h = 0;
@@ -1372,42 +1711,54 @@ bool try_col2im_fast_path(
   col2im_detail::TilePlan plan;
   bool use_table_kernel = false;
   if (has_cover_class) {
-    plan = col2im_detail::make_simple_tile_plan(
-        shape.is_permuted,
-        static_cast<int>(shape.channels),
-        static_cast<int>(kernel_h),
-        static_cast<int>(kernel_w),
-        static_cast<int>(stride_h),
-        static_cast<int>(pad_h),
-        static_cast<int>(out_height),
-        static_cast<int>(out_width),
-        static_cast<int>(shape.col_height),
-        static_cast<int>(shape.col_width),
-        shape.elem_bytes,
+    const int64_t kernel_max_wg = get_col2im_tiled_max_wg_size(
+        input.scalar_type(), cover_class, stream.device_index());
+    // Cap candidate work-group size at one subgroup per XVE of an Xe-core and
+    // at the compiled kernel's max work-group size.
+    const int max_wg_cand =
+        (static_cast<int>(
+             std::min(xve_wg_cap, std::min(dev_max_wg, kernel_max_wg))) /
+         col2im_detail::kSubgroupSize) *
+        col2im_detail::kSubgroupSize;
+    plan = get_or_create_tile_plan(
+        shape,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        pad_h,
+        out_height,
+        out_width,
         max_cover_h,
         max_cover_w,
         dev_slm_bytes,
+        num_xe_cores,
+        slots_per_core,
         max_wg_cand);
     use_table_kernel = plan.valid;
   }
   if (!use_table_kernel) {
     max_cover_h = 0;
     max_cover_w = 0;
-    plan = col2im_detail::make_simple_tile_plan(
-        shape.is_permuted,
-        static_cast<int>(shape.channels),
-        static_cast<int>(kernel_h),
-        static_cast<int>(kernel_w),
-        static_cast<int>(stride_h),
-        static_cast<int>(pad_h),
-        static_cast<int>(out_height),
-        static_cast<int>(out_width),
-        static_cast<int>(shape.col_height),
-        static_cast<int>(shape.col_width),
-        shape.elem_bytes,
+    const int64_t kernel_max_wg = get_col2im_tiled_max_wg_size(
+        input.scalar_type(), /*cover_class=*/-1, stream.device_index());
+    const int max_wg_cand =
+        (static_cast<int>(
+             std::min(xve_wg_cap, std::min(dev_max_wg, kernel_max_wg))) /
+         col2im_detail::kSubgroupSize) *
+        col2im_detail::kSubgroupSize;
+    plan = get_or_create_tile_plan(
+        shape,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        pad_h,
+        out_height,
+        out_width,
         0,
         0,
         dev_slm_bytes,
+        num_xe_cores,
+        slots_per_core,
         max_wg_cand);
   }
   if (!plan.valid) {
