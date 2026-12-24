@@ -171,8 +171,22 @@ class TestCol2Im(TestCase):
             x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
 
-        # Regression: aliased out=self with transposed 3-D and 2-D inputs must
-        # preserve original strides before output.resize_().
+        # Regression: aliased contiguous out=self whose output grows on
+        # resize_() must snapshot input storage before resize_() reallocates
+        # (fails on base without clone() because batch 0 output overwrites
+        # batch 1 input in shared storage).
+        x_grow_cpu = torch.arange(1, 129, dtype=torch.float32).reshape(2, 16, 4)
+        ref_grow = F.fold(
+            x_grow_cpu, output_size=(4, 4), kernel_size=(1, 1), stride=(2, 2)
+        ).clone()
+        x_grow_xpu = x_grow_cpu.to(device)
+        torch.ops.aten.col2im.out(
+            x_grow_xpu, (4, 4), (1, 1), (1, 1), (0, 0), (2, 2), out=x_grow_xpu
+        )
+        torch.xpu.synchronize()
+        self.assertEqual(x_grow_xpu.cpu(), ref_grow, atol=0, rtol=0)
+
+        # Also cover transposed 3-D and 2-D aliased out=self inputs.
         for shape in ((1, 4, 4), (4, 4)):
             t_dims = (1, 2) if len(shape) == 3 else (0, 1)
             x_alias_cpu = (
