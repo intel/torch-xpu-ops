@@ -14,6 +14,10 @@ verification workflow.
 
 ## Instructions
 
+In Bot Fix runs, use the workflow's `$VENV_ROOT` for both the editable build
+and tests. It already contains the build and test dependencies. Do not create
+a separate build environment or reinstall the requirements during submodule setup.
+
 Always check local memory for build configuration (env vars, paths, incremental-build shortcuts)
 before running the build. Apply what you find; if nothing applicable is in memory, ask the user.
 
