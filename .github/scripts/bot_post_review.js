@@ -3,7 +3,7 @@
 
 const crypto = require('node:crypto');
 const {
-  defuseBotCommands, MARKER, PREFIX,
+  composeReviewBody, inlineComments, defuseBotCommands, neutralize, MAX_MESSAGE, MARKER, PREFIX, VERDICTS,
 } = require('./bot_review_verdict');
 
 const BOT_LOGIN = 'torchxpubot';
@@ -41,6 +41,12 @@ const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cu
 
 const RESOLVE_MUTATION = `mutation($id: ID!) {
   resolveReviewThread(input: { threadId: $id }) {
+    thread { isResolved }
+  }
+}`;
+
+const UNRESOLVE_MUTATION = `mutation($id: ID!) {
+  unresolveReviewThread(input: { threadId: $id }) {
     thread { isResolved }
   }
 }`;
@@ -237,4 +243,246 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
   }
 }
 
-module.exports = { withdrawBotChangeRequests, fetchBotThreads, threadDigest, resolveOptedOutBotThreads, foldAndMinimizeReviews };
+async function postReview(github, core, {
+  owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
+  header = '', jobUrl = '', previous_findings = [], expectedDigest,
+}) {
+  const target = { owner, repo, pull_number };
+  const { pulls } = github.rest;
+  const issueComment = async (body, status = 'comment') => {
+    await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+    return { status };
+  };
+
+  const jobLink = jobUrl ? ` ([review job](${jobUrl}))` : '';
+  if (!VERDICTS.has(verdict) || !summary || !sha) {
+    return issueComment(
+      `${header}**Bot review: did not finish.** No valid structured verdict was produced, so it does not count as a review. Comment \`@torchxpubot review\` to re-run it.${jobLink}`, 'incomplete'
+    );
+  }
+  if (!isCurrentPR(pr, sha)) {
+    return issueComment(
+      `${header}**Bot review of ${sha.slice(0, 7)}:** The PR changed or opted out before publication. No review threads were created.${jobLink}`,
+      'stale'
+    );
+  }
+
+  const clean = verdict === 'ready_for_human_review';
+  const inGate = isInGatePR(pr, sha);
+  const wantRequest = verdict === 'changes_requested' && inGate;
+  const author = pr.user?.login || '';
+
+  const current = async () => {
+    const live = (await pulls.get(target)).data;
+    return inGate ? isInGatePR(live, sha) : isCurrentPR(live, sha);
+  };
+  const decisions = new Map(previous_findings.map(d => [d.thread_id, d]));
+  const before = await fetchBotThreads(github, core, target);
+  const open = new Map((before || []).filter(t => !t.isResolved).map(t => [t.id, t]));
+  const link = t => `https://github.com/${owner}/${repo}/pull/${pull_number}#discussion_r${t.rootCommentId}`;
+  const annotated = findings.map(f => {
+    const thread = open.get(f.previous_thread_id);
+    if (!thread) return f;
+    return { ...f, discussion: link(thread) };
+  });
+  const settled = t => ['fixed', 'accepted_explanation', 'downgraded'].includes(decisions.get(t.id)?.resolution) &&
+    !findings.some(f => f.previous_thread_id === t.id && f.severity === 'blocking');
+  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}${jobLink}`, 'incomplete');
+  if (!before) return incomplete('Could not read review threads. Please retry.');
+  const beforeDigest = threadDigest([...open.values()]);
+  if (expectedDigest !== undefined && (beforeDigest !== expectedDigest ||
+      [...decisions.keys()].some(id => !open.has(id)))) {
+    return incomplete('Review threads changed during the run. Please retry against the latest discussion.');
+  }
+  if (clean) {
+    if (findings.some(f => f.severity === 'blocking')) return incomplete('The verdict contradicts a blocking finding.');
+    const unsettled = [...open.values()].filter(t => !settled(t));
+    if (unsettled.length) return incomplete(`Could not verify resolution. Please check: ${unsettled.map(link).join(' ')}`);
+  }
+
+  // An objection from anyone other than the PR author needs human resolution.
+  const candidates = [...open.values()].filter(t => decisions.has(t.id));
+  const canResolve = t => settled(t) && (t.replies || []).every(c =>
+    c.author === BOT_LOGIN || (author && c.author === author));
+  if (clean) {
+    const manual = candidates.filter(t => !canResolve(t));
+    if (manual.length) return incomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
+  }
+
+  const bodyFor = inline => composeReviewBody({
+    owner, repo, pull_number, sha, verdict, summary, findings: annotated,
+    inline, header, jobUrl, inGate, author,
+  });
+
+  async function retract(posted, event, postedBody, expected) {
+    const reviewId = posted.id;
+    if (event === 'REQUEST_CHANGES') {
+      try {
+        await pulls.dismissReview({
+          ...target, review_id: reviewId,
+          message: 'Withdrawn: PR changed or opted out before automated review publication.',
+        });
+      } catch (error) {
+        core.warning(`Could not dismiss stale review ${reviewId}: ${error.message}`);
+      }
+    }
+    const threads = await fetchBotThreads(github, core, target);
+    const own = threads?.filter(t => t.reviewId === reviewId);
+    if (!own || own.length < expected) throw new Error(`Could not verify stale review threads for ${reviewId}`);
+    const result = await resolveThreads(github, core, target, own.filter(t => !t.isResolved), () => true);
+    if (result.threads.some(t => t.reviewId === reviewId && !t.isResolved)) {
+      throw new Error(`Unresolved threads on stale review ${reviewId}`);
+    }
+    if (event === 'REQUEST_CHANGES') {
+      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      if (reviews.some(r => r.id === reviewId && r.state === 'CHANGES_REQUESTED')) {
+        throw new Error(`Could not retract stale change request ${reviewId}`);
+      }
+    }
+    await foldAndMinimizeReviews(
+      github, core, target,
+      [{ id: reviewId, node_id: posted.node_id, commit_id: sha, body: postedBody }],
+      'withdrawn: the PR changed while it was posted'
+    );
+    return { status: 'retracted', reviewId };
+  }
+
+  const base = { ...target, commit_id: sha, event: wantRequest ? 'REQUEST_CHANGES' : 'COMMENT' };
+  const comments = inlineComments(annotated);
+  const fallbackBody = bodyFor(false);
+  const attempts = [{ ...base, body: fallbackBody }];
+  if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
+  if (wantRequest) attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
+  let posted, request, fallback;
+  for (request of attempts) {
+    if (!await current()) return { status: 'stale' };
+    try {
+      posted = (await pulls.createReview(request)).data;
+      break;
+    } catch (error) {
+      if (error.status !== 422) throw error;
+      core.warning(`GitHub rejected ${request.event} review; falling back`);
+    }
+  }
+  if (!posted) {
+    if (!await current()) return { status: 'stale' };
+    fallback = await github.rest.issues.createComment({
+      owner, repo, issue_number: pull_number, body: fallbackBody.replace(PREFIX, ''),
+    });
+  }
+  async function stale() {
+    if (posted) return retract(posted, request.event, request.body, request.comments?.length || 0);
+    if (!fallback?.data?.id) return { status: 'stale' };
+    await github.rest.issues.updateComment({
+      owner, repo, comment_id: fallback.data.id,
+      body: `${header}**Bot review of ${sha.slice(0, 7)} withdrawn:** The PR changed or opted out during publication.`,
+    });
+    return { status: 'retracted' };
+  }
+  const outcome = posted ? { status: 'published', reviewId: posted.id, event: request.event } : { status: 'comment' };
+
+  async function markIncomplete(reason) {
+    if (clean) {
+      const body = `${header}**Bot review: incomplete.** ${reason} Please retry.${jobLink}`;
+      if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
+      else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
+    } else core.warning(`Review cleanup skipped: ${reason}`);
+    return { status: 'incomplete' };
+  }
+
+  let remaining;
+  let stage = 'PR status';
+  try {
+    if (!await current()) return stale();
+    // Never act on a discussion that changed during publication.
+    const live = await fetchBotThreads(github, core, target);
+    if (!live) return markIncomplete('Could not read review threads.');
+    // Exclude new inline threads created by this publication.
+    const existing = live.filter(t => !t.isResolved && t.reviewId !== posted?.id);
+    if (threadDigest(existing) !== beforeDigest) {
+      return markIncomplete('Review threads changed during publication.');
+    }
+    const pending = [];
+    for (const t of candidates) {
+      const { resolution, reason } = decisions.get(t.id);
+      const body = neutralize(reason, MAX_MESSAGE);
+      if (body && resolution !== 'unverified' && author && t.replies?.at(-1)?.author === author) {
+        if (!await current()) return stale();
+        try {
+          const { data } = await pulls.createReplyForReviewComment({ ...target, comment_id: t.rootCommentId, body });
+          if (!data?.id || data.user?.login !== BOT_LOGIN) return markIncomplete(`Could not verify reply to ${link(t)}.`);
+          t.replies.push(replySnapshot(data));
+          t.commentCount++;
+        } catch (error) {
+          core.warning(`Could not reply to ${t.id}: ${error.message}`);
+          if (!await current()) return stale();
+          if (!clean) continue;
+          return markIncomplete(`Could not reply to ${link(t)}.`);
+        }
+      }
+      if (canResolve(t)) pending.push(t);
+    }
+    stage = 'thread resolution';
+    const ids = new Set(pending.map(t => t.id));
+    const matches = (threads, isResolved) => threadDigest(threads.filter(t => ids.has(t.id))) ===
+      threadDigest(pending.map(t => ({ ...t, isResolved })));
+    if (pending.length) {
+      const latest = await fetchBotThreads(github, core, target);
+      if (!latest || !matches(latest, false)) return markIncomplete('Could not verify discussions before resolution.');
+    }
+    const verified = pending.length ? await resolveThreads(github, core, target, pending, current, ids) : { threads: live };
+    stage = 'PR status';
+    if (verified.stale || !await current()) return stale();
+    if (!matches(verified.threads, true)) {
+      stage = 'thread resolution';
+      const byId = new Map(verified.threads.map(t => [t.id, t]));
+      const changed = [];
+      for (const t of pending) {
+        const actual = byId.get(t.id);
+        if (actual && threadDigest([actual]) === threadDigest([{ ...t, isResolved: true }])) continue;
+        changed.push(t);
+        if (!actual?.isResolved || actual.resolvedBy !== BOT_LOGIN) continue;
+        const result = await github.graphql(UNRESOLVE_MUTATION, { id: t.id });
+        if (result?.unresolveReviewThread?.thread?.isResolved !== false) {
+          throw new Error(`Could not reopen bot thread ${t.id}`);
+        }
+      }
+      const links = changed.length ? ` (${changed.map(link).join(' ')})` : '';
+      return markIncomplete(`Review discussions changed during resolution${links}.`);
+    }
+    remaining = verified.threads.filter(t => !t.isResolved);
+    if ([...open.keys()].some(id => !verified.threads.some(t => t.id === id))) return markIncomplete('A review thread disappeared.');
+    if (clean) {
+      if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
+      stage = 'withdrawal of earlier bot change requests';
+      const result = await withdrawBotChangeRequests(github, core, {
+        ...target, sha, olderThan: posted?.id, requireGate: inGate,
+        reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
+      });
+      stage = 'PR status';
+      if (result.stale || !await current()) return stale();
+    }
+  } catch (error) {
+    await markIncomplete(`Could not verify ${stage}.`).catch(e => core.warning(`Could not update incomplete review: ${e.message}`));
+    throw error;
+  }
+  if (posted) {
+    try {
+      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      const superseded = reviews.filter(old => old.id < posted.id && isBotReview(old) &&
+        !remaining.some(t => t.reviewId === old.id) &&
+        (old.state !== 'CHANGES_REQUESTED' || request.event === 'REQUEST_CHANGES'));
+      await foldAndMinimizeReviews(github, core, target, superseded);
+    } catch (error) {
+      core.warning(`Could not clean earlier bot reviews (${error.message})`);
+    }
+  }
+  return outcome;
+}
+
+postReview.withdrawBotChangeRequests = withdrawBotChangeRequests;
+postReview.fetchBotThreads = fetchBotThreads;
+postReview.threadDigest = threadDigest;
+postReview.resolveOptedOutBotThreads = resolveOptedOutBotThreads;
+postReview.foldAndMinimizeReviews = foldAndMinimizeReviews;
+module.exports = postReview;
