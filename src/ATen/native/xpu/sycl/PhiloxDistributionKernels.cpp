@@ -11,7 +11,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 
 #include <ATen/Dispatch_v2.h>
-#include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/PhiloxStatelessRNG.h>
@@ -21,6 +21,7 @@
 #include <ATen/native/xpu/sycl/Philox4x32.h>
 #include <ATen/native/xpu/sycl/PhiloxDistributionKernels.h>
 #include <c10/util/SmallVector.h>
+#include <c10/util/irange.h>
 #include <comm/SYCLContext.h>
 
 #include <limits>
@@ -28,11 +29,13 @@
 #include <type_traits>
 
 #ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/_philox_normal_native.h>
 #include <ATen/ops/_philox_randint_native.h>
 #include <ATen/ops/_philox_uniform_native.h>
+#include <ATen/ops/empty.h>
 #endif
 
 namespace at::native::xpu {
@@ -169,105 +172,44 @@ struct PhiloxRandintBoundedParam {
   u_t range_;
 };
 
-// One kernel type covers both of CUDA's key kernels: TrivialOffsetCalculator
-// selects the single-key path and OffsetCalculator the batched-key path.
+// One kernel function covers both of CUDA's key kernels:
+// TrivialOffsetCalculator selects the single-key path and OffsetCalculator the
+// batched-key path.
 template <
     typename scalar_t,
     typename sample_t,
     typename param_t,
     typename key_offset_calc_t>
-struct PhiloxDistributionFunctor {
-  void operator()(sycl::nd_item<1> item) const {
-    constexpr int epc = at::native::elems_per_call<scalar_t>;
-    XPU_KERNEL_LOOP_TYPE(item, index, total_chunks_, int64_t) {
-      const int64_t key_idx = index / chunks_per_key_;
-      const int64_t chunk = index % chunks_per_key_;
-      const auto key_offset = key_offset_calc_.get(key_idx)[0];
-      const auto key_vec = memory::ld_vec<16>(keys_ + key_offset);
-      const auto* key_vals = reinterpret_cast<const uint64_t*>(&key_vec);
-      const uint64_t seed = key_vals[0];
-      const uint64_t offset = key_vals[1];
-      const int64_t chunk_offset = chunk * epc;
-      const int64_t base = key_idx * elems_per_key_ + chunk_offset;
-      const int64_t remaining = elems_per_key_ - chunk_offset;
-      const int count = static_cast<int>(remaining < epc ? remaining : epc);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void philox_distribution_kernel_impl(
+    scalar_t* output,
+    const uint64_t* keys,
+    int64_t elems_per_key,
+    int64_t chunks_per_key,
+    int64_t total_chunks,
+    key_offset_calc_t key_offset_calc,
+    sample_t sample_func,
+    param_t param_func) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  constexpr int epc = at::native::elems_per_call<scalar_t>;
+  XPU_KERNEL_LOOP_TYPE(item, index, total_chunks, int64_t) {
+    const int64_t key_idx = index / chunks_per_key;
+    const int64_t chunk = index % chunks_per_key;
+    const auto key_offset = key_offset_calc.get(key_idx)[0];
+    const auto key_vec = memory::ld_vec<16>(keys + key_offset);
+    const auto* key_vals = reinterpret_cast<const uint64_t*>(&key_vec);
+    const uint64_t seed = key_vals[0];
+    const uint64_t offset = key_vals[1];
+    const int64_t chunk_offset = chunk * epc;
+    const int64_t base = key_idx * elems_per_key + chunk_offset;
+    const int64_t remaining = elems_per_key - chunk_offset;
+    const int count = static_cast<int>(remaining < epc ? remaining : epc);
 
-      const uint64_t chunk_seq = offset + static_cast<uint64_t>(chunk);
-      const auto sample = sample_func_(seed, chunk_seq);
-      for (int j = 0; j < count; j++) {
-        output_[base + j] = param_func_(sample[j], base + j);
-      }
+    const uint64_t chunk_seq = offset + static_cast<uint64_t>(chunk);
+    const auto sample = sample_func(seed, chunk_seq);
+    for (int j = 0; j < count; j++) {
+      output[base + j] = param_func(sample[j], base + j);
     }
-  }
-
-  PhiloxDistributionFunctor(
-      scalar_t* output,
-      const uint64_t* keys,
-      int64_t elems_per_key,
-      int64_t chunks_per_key,
-      int64_t total_chunks,
-      key_offset_calc_t key_offset_calc,
-      sample_t sample_func,
-      param_t param_func)
-      : output_(output),
-        keys_(keys),
-        elems_per_key_(elems_per_key),
-        chunks_per_key_(chunks_per_key),
-        total_chunks_(total_chunks),
-        key_offset_calc_(key_offset_calc),
-        sample_func_(sample_func),
-        param_func_(param_func) {}
-
- private:
-  scalar_t* output_;
-  const uint64_t* keys_;
-  int64_t elems_per_key_;
-  int64_t chunks_per_key_;
-  int64_t total_chunks_;
-  key_offset_calc_t key_offset_calc_;
-  sample_t sample_func_;
-  param_t param_func_;
-};
-
-void philox_distribution_validate(
-    const char* op_name,
-    const Tensor& self,
-    const Tensor& key) {
-  TORCH_CHECK(
-      key.scalar_type() == kUInt64,
-      op_name,
-      ": key must have dtype uint64, got ",
-      key.scalar_type());
-  TORCH_CHECK(
-      self.device() == key.device(),
-      op_name,
-      ": self and key must be on the same device, got ",
-      self.device(),
-      " and ",
-      key.device());
-  TORCH_CHECK(
-      key.dim() >= 1 && key.size(-1) == 2,
-      op_name,
-      ": key must have shape (2,) or (*batch, 2), got shape ",
-      key.sizes());
-
-  if (key.dim() > 1) {
-    TORCH_CHECK(
-        key.dim() == self.dim() + 1,
-        op_name,
-        ": batched key must have ndim == output ndim + 1, "
-        "got key shape ",
-        key.sizes(),
-        " with output shape ",
-        self.sizes());
-    auto key_batch = key.sizes().slice(0, self.dim());
-    TORCH_CHECK(
-        is_expandable_to(key_batch, self.sizes()),
-        op_name,
-        ": key batch shape ",
-        key_batch,
-        " is not broadcastable with output shape ",
-        self.sizes());
   }
 }
 
@@ -284,8 +226,6 @@ void submit_philox_kernel(
     key_offset_calc_t key_offset_calc,
     sample_t sample_func,
     param_t param_func) {
-  using functor_t =
-      PhiloxDistributionFunctor<scalar_t, sample_t, param_t, key_offset_calc_t>;
   constexpr int64_t epc = at::native::elems_per_call<scalar_t>;
   const int64_t chunks_per_key = at::ceil_div(elems_per_key, epc);
   const int64_t total_chunks = num_keys * chunks_per_key;
@@ -294,7 +234,16 @@ void submit_philox_kernel(
   const int64_t work_group_num =
       xpuKernelLoopGroupRange(total_chunks, work_group_size);
 
-  const auto functor = functor_t(
+  constexpr auto kptr = philox_distribution_kernel_impl<
+      scalar_t,
+      sample_t,
+      param_t,
+      key_offset_calc_t>;
+  sycl_kernel_submit<kptr>(
+      work_group_num * work_group_size,
+      work_group_size,
+      at::xpu::getCurrentXPUStream(),
+      0,
       output.mutable_data_ptr<scalar_t>(),
       key.const_data_ptr<uint64_t>(),
       elems_per_key,
@@ -303,12 +252,6 @@ void submit_philox_kernel(
       key_offset_calc,
       sample_func,
       param_func);
-
-  sycl_kernel_submit(
-      sycl::range<1>(work_group_num * work_group_size),
-      sycl::range<1>(work_group_size),
-      at::xpu::getCurrentSYCLQueue(),
-      functor);
 }
 
 template <typename scalar_t, typename sample_t, typename param_t>
@@ -318,13 +261,35 @@ void philox_distribution_kernel(
     const Tensor& key,
     sample_t sample_func,
     param_t param_func) {
-  philox_distribution_validate(op_name, self, key);
+  philox_check_gen_args(op_name, self, key);
   if (self.numel() == 0) {
     return;
   }
 
-  auto output = self.contiguous();
-  const auto key_contig = key.contiguous();
+  const bool output_is_contiguous = self.is_contiguous();
+  Tensor output =
+      output_is_contiguous ? self : at::empty(self.sizes(), self.options());
+
+  // Vector loads need adjacent elements and aligned addresses for every key.
+  constexpr auto key_alignment = alignof(memory::uint4);
+  bool use_key_in_place = key.stride(-1) == 1 &&
+      memory::get_alignment(key.const_data_ptr()) >= key_alignment;
+  if (use_key_in_place && !key.is_contiguous()) {
+    for (const auto dim : c10::irange(key.dim() - 1)) {
+      if (key.size(dim) > 1 &&
+          key.stride(dim) % (key_alignment / sizeof(uint64_t)) != 0) {
+        use_key_in_place = false;
+        break;
+      }
+    }
+  }
+  // The shared validator can miss overlap with a non-dense key.
+  if (use_key_in_place && key.is_alias_of(output)) {
+    use_key_in_place =
+        at::get_overlap_status(output, key) == at::MemOverlapStatus::No;
+  }
+  const auto key_in =
+      use_key_in_place ? key : key.clone(MemoryFormat::Contiguous);
 
   int64_t elems_per_key = 1;
   int64_t key_dims = self.dim();
@@ -345,7 +310,7 @@ void philox_distribution_kernel(
   if (key.dim() == 1) {
     submit_philox_kernel<scalar_t>(
         output,
-        key_contig,
+        key_in,
         num_keys,
         elems_per_key,
         TrivialOffsetCalculator<1, int64_t>(),
@@ -357,14 +322,14 @@ void philox_distribution_kernel(
     for (int64_t i = 0; i < key_dims; i++) {
       const int64_t dim = key_dims - 1 - i;
       key_sizes[i] = self.size(dim);
-      key_strides[i] = key_contig.size(dim) > 1 ? key_contig.stride(dim) : 0;
+      key_strides[i] = key_in.size(dim) > 1 ? key_in.stride(dim) : 0;
     }
     const int64_t* key_strides_ptr = key_strides.data();
     const auto key_offset_calc = OffsetCalculator<1, int64_t>(
         key_dims, key_sizes.data(), &key_strides_ptr);
     submit_philox_kernel<scalar_t>(
         output,
-        key_contig,
+        key_in,
         num_keys,
         elems_per_key,
         key_offset_calc,
@@ -372,7 +337,7 @@ void philox_distribution_kernel(
         param_func);
   }
 
-  if (output.data_ptr() != self.data_ptr()) {
+  if (!output_is_contiguous) {
     self.copy_(output);
   }
 }

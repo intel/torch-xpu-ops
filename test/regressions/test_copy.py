@@ -75,6 +75,15 @@ class TestSimpleCopy(TestCase):
         y_xpu.copy_(x_xpu)
         self.assertEqual(y_xpu, x_xpu)
 
+    # A D2H copy after an eventless kernel launch could read stale data on
+    # pre-Xe2 GPUs. See https://github.com/pytorch/pytorch/issues/208961
+    def test_copy_engine_order(self, device):
+        a = torch.randn(1000)
+        ref = torch.sort(a).values
+        for i in range(30):
+            out = torch.sort(a.to(device)).values.cpu()
+            self.assertEqual(out, ref, atol=0, rtol=0, msg=f"iteration {i}")
+
 
 @unittest.skipIf(not torch.xpu.is_available(), "XPU not available")
 class TestConvertingCopyVectorized(TestCase):

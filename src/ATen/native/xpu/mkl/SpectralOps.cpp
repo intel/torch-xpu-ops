@@ -45,7 +45,7 @@ void _mkl_dft(
     bool inverse,
     IntArrayRef checked_signal_sizes,
     bool onesided) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   int64_t batch = checked_signal_sizes[0];
   std::vector<int64_t> mkl_signal_sizes(
       checked_signal_sizes.begin() + 1, checked_signal_sizes.end());

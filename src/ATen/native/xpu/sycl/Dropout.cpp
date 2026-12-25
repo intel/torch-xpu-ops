@@ -18,7 +18,6 @@
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
 #include <comm/TensorInfo.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/zeros_like.h>
@@ -281,7 +280,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -299,7 +298,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -317,7 +316,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -337,7 +336,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,
@@ -355,7 +354,7 @@ inline void launcher(
               mask_t>>(
               num_groups * group_size,
               group_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               0,
               self_info,
               ret_info,

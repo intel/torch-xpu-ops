@@ -16,6 +16,8 @@
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 
+#include <ATen/Dispatch.h>
+#include <ATen/TensorOperators.h>
 #include <ATen/native/xpu/sycl/DistanceKernels.h>
 
 namespace at::native::xpu {
@@ -343,11 +345,10 @@ static void launch_cdist_forward_kernel(
   auto x1_data = x1.const_data_ptr<scalar_t>();
   auto x2_data = x2.const_data_ptr<scalar_t>();
 
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<cdist_forward_kernel<scalar_t, F, p_type, accscalar_t>>(
       ngroups * wgroup_size,
       wgroup_size,
-      queue,
+      getCurrentXPUStream(),
       wgroup_size * sizeof(scalar_t),
       r1,
       r2,
@@ -540,7 +541,7 @@ static void cdist_backward_kernel_impl(
       3>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       r1,
       r2,
@@ -746,11 +747,10 @@ static void pdist_kernel_impl(
   auto out_data = result.mutable_data_ptr<scalar_t>();
   auto in_data = self.const_data_ptr<scalar_t>();
 
-  auto& queue = getCurrentSYCLQueue();
   sycl_kernel_submit<pdist_kernel<scalar_t, F, accscalar_t>>(
       ngroups * wgroup_size,
       wgroup_size,
-      queue,
+      getCurrentXPUStream(),
       (wgroup_size / min_sg_size) * sizeof(scalar_t),
       n,
       m,
@@ -876,7 +876,7 @@ void pdist_backward_kernel(
           2>(
           global_range,
           local_range,
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           0,
           buffer_ptr,
           grad_ptr,
@@ -895,7 +895,7 @@ void pdist_backward_kernel(
           2>(
           global_range,
           local_range,
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           0,
           buffer_ptr,
           grad_ptr,
@@ -914,7 +914,7 @@ void pdist_backward_kernel(
           2>(
           global_range,
           local_range,
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           0,
           buffer_ptr,
           grad_ptr,
@@ -933,7 +933,7 @@ void pdist_backward_kernel(
           2>(
           global_range,
           local_range,
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           0,
           buffer_ptr,
           grad_ptr,
@@ -952,7 +952,7 @@ void pdist_backward_kernel(
           2>(
           global_range,
           local_range,
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           0,
           buffer_ptr,
           grad_ptr,

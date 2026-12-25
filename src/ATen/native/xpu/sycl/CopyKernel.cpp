@@ -10,8 +10,6 @@
 
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 
-#include <comm/xpu_aten.h>
-
 #include <ATen/Dispatch_v2.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/TensorIterator.h>
