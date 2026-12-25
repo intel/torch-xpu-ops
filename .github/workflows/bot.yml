@@ -667,12 +667,16 @@ jobs:
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
+          FORCE: ${{ needs.parse-command.outputs.force }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
             const writePermissions = new Set(['write', 'admin']);
+            const force = process.env.FORCE === 'true';
+            const actor = process.env.ACTOR;
             const permissions = new Map();
             // Fail closed: an unknown permission cannot approve but still blocks on a change request.
             const permissionOf = async (username) => {
@@ -685,6 +689,29 @@ jobs:
               }
               return permissions.get(username);
             };
+            const forceMergeAllowlist = new Set();
+            if (force) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  path: '.github/merge_rules.yaml',
+                  ref: context.payload.repository.default_branch,
+                });
+                const text = Buffer.from(data.content, 'base64').toString('utf8');
+                let inList = false;
+                for (const line of text.split('\n')) {
+                  const s = line.split('#', 1)[0].trim();
+                  if (!s) continue;
+                  if (s === 'force_merge_allowlist:') inList = true;
+                  else if (inList && s.startsWith('- ')) forceMergeAllowlist.add(s.slice(2).trim());
+                  else if (inList) break;
+                }
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            const canSingleForceMerge = force && forceMergeAllowlist.has(actor);
             const missing = [];
             const blocked = [];
             const approvedBy = {};
@@ -705,15 +732,16 @@ jobs:
                 if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
                   changesRequested.push(login);
                 } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
-                  approvals.push(r);
+                  approvals.push(login);
                 }
               }
               if (changesRequested.length > 0) {
                 const who = changesRequested.map(u => `@${u}`).join(', ');
                 blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
               }
-              approvedBy[n] = approvals.map(r => r.user.login);
-              if (approvals.length < 2) {
+              approvedBy[n] = approvals;
+              const hasForceApprover = canSingleForceMerge && approvals.some(u => forceMergeAllowlist.has(u));
+              if (approvals.length < 2 && !hasForceApprover) {
                 missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
               }
             }
@@ -723,7 +751,10 @@ jobs:
               errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
             }
             if (missing.length > 0) {
-              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from human reviewers with write access or above are required to merge.`);
+              const rule = force
+                ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
+                : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
+              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({

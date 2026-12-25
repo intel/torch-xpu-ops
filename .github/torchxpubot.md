@@ -79,7 +79,10 @@ lands atomically.
    `orig` trees match and whose `base` matches the `head` of the PR below it.
 4. Every PR to land has no unresolved change requests and at least **2** human
    approvals from reviewers with write access or above, counting each reviewer's
-   latest non-comment review.
+   latest non-comment review. With `-f` (for urgent cases), **1** approval
+   suffices when both the user invoking `merge -f` and an approver are in
+   `force_merge_allowlist` (`.github/merge_rules.yaml`), though unresolved
+   change requests still block.
 5. All checks and statuses on the head of every PR to land must have completed
    and passed (`bot-review` is ignored); with `-f`, only `preci-lint-check` and
    `pr-sanity-checks` are required. If any required check is still running, the
