@@ -704,7 +704,7 @@ jobs:
                 const perm = await permissionOf(login);
                 if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
                   changesRequested.push(login);
-                } else if (r.state === 'APPROVED' && writePermissions.has(perm)) {
+                } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
                   approvals.push(r);
                 }
               }
