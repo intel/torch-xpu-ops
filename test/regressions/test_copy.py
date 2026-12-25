@@ -72,6 +72,26 @@ class TestSimpleCopy(TestCase):
         y_xpu.copy_(x_xpu)
         self.assertEqual(y_xpu, x_xpu)
 
+    @dtypes(
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    )
+    def test_copy_cast_strided_view_span_over_2gb(self, dtypes):
+        src_dtype, dst_dtype = dtypes
+        kvh, d, n = 8, 128, 512
+        es = torch.empty(0, dtype=src_dtype).element_size()
+        # Source span of the view exceeds 2 GiB, so TensorIterator splits it.
+        rows = (2**31 // es) // ((kvh - 1) * d) + 1024
+        pool = torch.zeros(kvh, rows, d, dtype=src_dtype, device="xpu")
+        tail = (torch.arange(kvh * n * d) * 37 % 251).reshape(kvh, n, d)
+        tail = tail.to(src_dtype)
+        pool[:, rows - n :] = tail.to("xpu")
+        view = pool.permute(1, 0, 2)[rows - n :]
+        out = torch.empty(view.shape, dtype=dst_dtype, device="xpu").copy_(view)
+        expected = tail.permute(1, 0, 2).to(dst_dtype)
+        self.assertEqual(out.cpu(), expected)
+
     # A D2H copy after an eventless kernel launch could read stale data on
     # pre-Xe2 GPUs. See https://github.com/pytorch/pytorch/issues/208961
     def test_copy_engine_order(self, device):
