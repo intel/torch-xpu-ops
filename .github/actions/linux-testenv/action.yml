@@ -287,3 +287,11 @@ runs:
         uv pip uninstall torch || true
         uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu --index-strategy unsafe-best-match
         uv pip list |grep -E 'intel|torch|triton'
+    - name: Update Intel compiler runtime wheels
+      shell: bash -xe {0}
+      run: |
+        AF_BASE="/home/jenkins/compiler_2026.3.1"
+        if [ -d "${AF_BASE}" ]; then
+          pip install --no-deps --force-reinstall --no-index "${AF_BASE}"/*.whl
+        fi
+        uv pip list | grep -E 'torch|intel|dpcpp' || true

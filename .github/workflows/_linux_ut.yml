@@ -64,6 +64,7 @@ jobs:
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
         - /opt/xpu-test/_cache:/github/home/.cache/:rw
+        - /home/jenkins/compiler_2026.3.1:/home/jenkins/compiler_2026.3.1:ro
       options: ${{ inputs.container_options }}
     steps:
       - name: Checkout torch-xpu-ops
