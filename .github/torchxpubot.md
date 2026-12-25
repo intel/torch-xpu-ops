@@ -140,3 +140,190 @@ label.
   second can cherry-pick a commit the first already landed. The cherry-pick
   is empty and fails with a "does not apply cleanly" error; nothing wrong
   lands, and rerunning `merge` succeeds.
+
+## PR review
+
+Bot review determines when to request human review. It does not replace
+human approvals or the [merge checks](#merge-checks). CI failures do not
+block human review. Draft PRs wait until the author marks them ready.
+
+```mermaid
+flowchart TD
+    PR[Open PR] --> Access{Internal contributor?}
+    Access -->|Yes| Auto[Automatic trigger]
+    Access -->|No| Manual[Wait for manual trigger]
+    Auto --> Review["in progress: review head commit"]
+    Manual --> Review
+    Review -->|Blocking findings| Wait["in progress: wait for author"]
+    Wait -->|Push or explicit review request| Review
+    PR -->|Skip bot review| Ready[ready for review]
+    Review -->|Current head passes| Ready
+    Review -->|Author disputes bot findings| Ready
+    Ready --> Human[Human review]
+    Human -->|Maintainer requests changes| Wait
+    Human -->|Approved| Merge[Merge checks]
+```
+
+### Trigger review
+
+- **Automatic:** [`bot_review_label.yml`](workflows/bot_review_label.yml)
+  adds `in progress` for internal contributors.
+  It identifies them by repository role (`triage`, `write`, `maintain`, or
+  `admin`), not organization membership.
+- **Manual:** An owner, member, or collaborator can comment `@torchxpubot review`.
+  Anyone with permission to label the PR can also add `in progress`.
+- **Re-review:** Each push while `in progress` triggers a new review.
+  [`bot_review_demote.yml`](workflows/bot_review_demote.yml) captures change
+  requests. If a maintainer's request is still outstanding, the label workflow
+  restores `in progress` and waits for the next push or explicit command.
+
+[`bot.yml`](workflows/bot.yml) runs the [PR review skill](../.claude/skills/pr-review/SKILL.md)
+and records `bot-review` on the reviewed commit.
+[`bot_review_promote.py`](scripts/bot_review_promote.py)
+checks the current head so a pass on an older commit cannot promote a newer one.
+
+### Skip review
+
+For urgent PRs, an owner, member, or collaborator can comment
+`@torchxpubot review --skip`. This adds `no automated review`. Applying the
+label directly has the same effect: the PR goes straight to `ready for review`.
+
+### Dispute blocking findings
+
+If the bot reports blocking findings on the current head of an `in progress`
+PR, the author can comment `@torchxpubot dispute <reason>` and explain why
+the findings do not apply. The bot marks that commit's `bot-review` status
+as successful and flags the dispute for human reviewers to judge. Unlike
+`--skip`, a dispute does not opt the PR out of future reviews.
+
+## Issue triage and fix
+
+### Issue routing
+
+The bot listens for comments in `intel/torch-xpu-ops`. Both repositories
+use the same fix pipeline, but the trigger goes on a different issue.
+
+```mermaid
+flowchart TD
+    Source{Issue repository?} -->|torch-xpu-ops| Local[Comment on the issue]
+    Source -->|pytorch/pytorch| Upstream{In the CI DISABLED queue?}
+    Upstream -->|Yes| Queue["Automatic trigger from CI report #5490"]
+    Upstream -->|No| Manual[Manual trigger]
+    Queue --> Tracker["Tracking issue #5272"]
+    Manual --> Tracker
+    Local -->|triage| Labels[Classify and label only]
+    Local -->|fix| Fix[Fix pipeline]
+    Tracker -->|fix| Fix
+```
+
+**torch-xpu-ops:** Comment `@torchxpubot triage` to classify the issue without
+running the reproducer, or `@torchxpubot fix` to investigate it on an XPU.
+
+**PyTorch:** The [CI DISABLED queue](workflows/ci_disabled_queue.yml) posts
+fix requests on [#5272](https://github.com/intel/torch-xpu-ops/issues/5272).
+For a manual run, comment on the same issue.
+Only the upstream issues listed in that comment enter the batch. For example:
+
+```text
+@torchxpubot fix
+`pytorch/pytorch#197334`
+```
+
+### Fix pipeline
+
+`fix` and `triage` share the same [text-only classification](../.claude/skills/issue-handler/references/triage.md).
+For each actionable failure, [`issue-handler`](../.claude/skills/issue-handler/SKILL.md)
+tries to reproduce it and identifies which repository needs the fix.
+
+```mermaid
+flowchart TD
+    T[Triage] --> R{Reproduced on nightly?}
+    R -->|No| Report[Report outcome on the issue]
+    R -->|Yes| Cause[Identify root cause and target repository]
+    Cause --> Patch[Implement candidate fix]
+    Patch --> Verify{Passes on the modified build?}
+    Verify -->|No, retries remain| Cause
+    Verify -->|Cannot verify or attempts exhausted| Human[NEEDS_HUMAN]
+    Human --> Report
+    Verify -->|Yes| Candidate[Review and export verified candidate]
+    Candidate --> Report
+```
+
+### Batch handling
+
+The bot prepares the nightly environment once per batch, processes failures
+sequentially, and uses separate local branches for independent fixes. If one
+failure needs human help, the bot records the outcome and continues.
+
+### Independent fix review
+
+Verification checks whether the reproducer passes. With `--review true`,
+[`bot_fix_review.py`](scripts/bot_fix_review.py) asks a second model whether
+the patch addresses the root cause and the evidence supports the fix.
+
+```mermaid
+flowchart TD
+    Candidate[Verified candidate] --> Enabled{Review enabled?}
+    Enabled -->|No| Export[Export verified patch]
+    Enabled -->|Yes| Review[Independent review]
+    Review -->|Approved| Export
+    Review -->|Need evidence| Check[Run missing checks]
+    Review -->|Wrong root cause| Diagnose[Revisit root cause]
+    Diagnose --> Revise[Revise and verify]
+    Review -->|Changes requested| Revise
+    Check -->|Checks pass| Review
+    Check -->|Checks fail| Revise
+    Revise -->|Verified| Review
+    Review -->|Cannot decide or rounds exhausted| Human[NEEDS_HUMAN]
+```
+
+`FIX_REVIEW_MODEL` must differ from the fixer model. `FIX_REVIEW_MAX_ROUNDS`
+limits each fix to 1, 2, or 3 review rounds (default: 3). When review is
+enabled, [patch export](scripts/bot_export_fix_patch.py) checks that approval
+matches the exact commits and verification attempt. An amended commit needs
+fresh verification and review.
+
+### Results and artifacts
+
+The bot never pushes fix branches or opens PRs. The issue comment links to
+the workflow run. Artifact names use the triggering issue number `<N>`
+(5272 for upstream batches).
+
+| Artifact | Contents |
+|---|---|
+| `fix-issue-<N>-patch` | Patch series, with unverified candidates under `unverified/`. |
+| `fix-issue-<N>-result` | Target repository, base commit, verification results, and batch summary when applicable. |
+| `fix-issue-<N>-transcript` | Redacted agent session for diagnosing failures. |
+| `fix-issue-<N>-review` | Independent review decisions and outstanding findings, when enabled. |
+
+### Human feedback
+
+Record a [human verdict](https://github.com/intel/torch-xpu-ops/wiki/torchxpubot-User-Guide#how-to-post-a-review-verdict)
+on the issue separately from the automated result. For batches, review each
+sub-item. If the fix is sound, a human submits the PR. If the agent made a
+mistake, trace it to the first incorrect stage, update that stage's instructions
+with a reusable rule, and rerun a similar case after the change lands.
+
+### Known limitations
+
+- A failure may still occur on hardware or software not covered by the runner.
+- All sub-items and review rounds share the fix job's 300-minute limit.
+- Passing tests and independent review cannot replace human judgment about
+  the root cause and the scope of the change.
+
+### Fix options
+
+Owners and members can comment `@torchxpubot fix` on an open issue.
+Use the defaults or combine any of these options:
+
+| Option | Accepted values | Default | Effect |
+|---|---|---|---|
+| `--on <platform>` | `bmg`, `pvc` | `bmg` | Selects the XPU runner for reproduction and verification. |
+| `--with omix <version>` | `latest` or `X.Y.Z` | `latest` | Selects an `intel/omix` image published for the chosen platform. |
+| `--review <boolean>` | `true`, `false` | Repository variable `FIX_REVIEW_ENABLED` (`false` if unset) | Enables or skips independent review of the patch by a second model. It does not disable test verification. |
+
+For example, to run on PVC with a pinned OMIX version and independent review:
+
+```text
+@torchxpubot fix --on pvc --with omix 0.4.0 --review true
+```
