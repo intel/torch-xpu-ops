@@ -752,24 +752,9 @@ jobs:
             }
             if (missing.length > 0) {
               const rule = force
-<<<<<<< HEAD
                 ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
                 : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
-=======
-<<<<<<< HEAD
-                ? 'At least 2 approvals from reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
-=======
-<<<<<<< HEAD
-                ? 'At least 2 approvals from reviewers with write access or above, or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge.'
->>>>>>> ed3d6394 ([CI] enable torchxpubot approve/request change on PR)
-                : 'At least 2 approvals from reviewers with write access or above are required to merge.';
->>>>>>> b8c325c0 ([CI] enable torchxpubot approve/request change on PR)
-              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
-=======
-                ? 'At least 2 human approvals from maintainers (triage access or above), or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge (bot approvals do not count).'
-                : 'At least 2 human approvals from maintainers (triage access or above) are required to merge (bot approvals do not count).';
               errors.push(`Not enough human approvals (${missing.join(', ')}). ${rule}`);
->>>>>>> 43662ee5 ([CI] enable torchxpubot approve/request change on PR)
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
