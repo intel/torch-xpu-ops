@@ -66,7 +66,7 @@ def test_parse_command_fix_review():
         "const assert = require('node:assert/strict');\n"
         "async function parse(body, def='false', limit='3', model='global.openai.gpt-6.3-astra', fixer='global.anthropic.claude-opus-5-5') {\n"
         "  Object.assign(process.env, {FIX_REVIEW_DEFAULT: def, FIX_REVIEW_LIMIT: limit, FIX_REVIEW_MODEL_DEFAULT: model, FIXER_MODEL: fixer});\n"
-        "  const out = {}, core = {setOutput: (k, v) => out[k] = v, setFailed: m => { throw new Error(m); }};\n"
+        "  const out = {}, core = {setOutput: (k, v) => out[k] = v, setFailed: m => { throw new Error(m); }, warning: () => {}};\n"
         "  const context = {repo: {owner: 'intel', repo: 'torch-xpu-ops'}, payload: {issue: {number: 1, state: 'open', labels: [], user: {login: 't'}}, comment: {body, user: {login: 't'}, author_association: 'MEMBER'}}};\n"
         "  const fetch = async () => ({ok: true, status: 200, json: async () => ({results: [], digest: 'd'})});\n"
         "  const github = {rest: {repos: {getContent: async () => { throw new Error(); }}}};\n"
@@ -275,7 +275,7 @@ def test_mixed_batch_export_and_round_trip(review_env, tmp_path, monkeypatch, fi
     assert f"`{good.name}`: APPROVED (1r)" in md
     assert len(patches(out / "unverified")) == 2
 
-    workflow = (Path(__file__).parents[1] / "workflows/bot.yml").read_text()
+    workflow = (Path(__file__).parents[1] / "workflows/_bot_fix.yml").read_text()
     script = workflow.split("- name: Redact secrets from agent artifacts", 1)[1].split("run: |", 1)[1]
     script = textwrap.dedent(script.split('done <<< "$SECRETS"', 1)[0] + 'done <<< "$SECRETS"')
     subprocess.run(["bash", "-e", "-c", script], check=True,
