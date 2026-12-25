@@ -24,6 +24,26 @@ void uniform(at::Tensor out, const at::Tensor& key) {
   xpu::_philox_uniform_xpu_(out, key, 0.0, 1.0);
 }
 
+void uniform_scalar(
+    at::Tensor out,
+    const at::Tensor& key,
+    double low,
+    double high) {
+  xpu::_philox_uniform_xpu_(out, key, low, high);
+}
+
+void uniform_tensor(
+    at::Tensor out,
+    const at::Tensor& key,
+    const at::Tensor& low,
+    const at::Tensor& high) {
+  xpu::_philox_uniform_tensor_xpu_(out, key, low, high);
+}
+
+at::Tensor dropout(const at::Tensor& self, const at::Tensor& key, double p) {
+  return xpu::_philox_dropout_xpu(self, key, p);
+}
+
 void normal(at::Tensor out, const at::Tensor& key) {
   xpu::_philox_normal_xpu_(out, key, 0.0, 1.0);
 }
@@ -47,7 +67,12 @@ class TestPhiloxDistribution(TestCase):
         cls.philox = load_inline(
             name="_philox_distribution_xpu_test",
             cpp_sources=_PHILOX_BINDINGS,
-            functions=[op for op, _ in _DISTRIBUTIONS],
+            functions=[
+                *(op for op, _ in _DISTRIBUTIONS),
+                "uniform_scalar",
+                "uniform_tensor",
+                "dropout",
+            ],
             extra_include_paths=[str(Path(__file__).resolve().parents[2] / "src")],
             extra_ldflags=["-ltorch_xpu"],
         )
@@ -110,6 +135,210 @@ class TestPhiloxDistribution(TestCase):
         sample(out, key)
         self.assertEqual(out, expected, atol=0, rtol=0)
         self.assertTrue((buf[:, 1::2] == -1).all().item())
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    def test_uniform_tensor_matches_scalar(self, device, dtype):
+        single_key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(
+            torch.uint64
+        )
+        batch_key = (
+            torch.arange(8, dtype=torch.int64, device=device)
+            .view(torch.uint64)
+            .view(4, 1, 2)
+        )
+
+        # Scalar-broadcast tensor bounds match scalar overload bitwise.
+        lo_s = torch.tensor(-3.5, dtype=dtype, device=device)
+        hi_s = torch.tensor(2.25, dtype=dtype, device=device)
+        for key in (single_key, batch_key):
+            expected = torch.empty((4, 33), dtype=dtype, device=device)
+            actual = torch.empty_like(expected)
+            self.philox.uniform_scalar(expected, key, -3.5, 2.25)
+            self.philox.uniform_tensor(actual, key, lo_s, hi_s)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+        # Mixed-dtype bounds cast to output dtype before transform.
+        lo_f64 = torch.tensor(0.123456789, dtype=torch.float64, device=device)
+        hi_f64 = torch.tensor(1.23456789, dtype=torch.float64, device=device)
+        expected_cast = torch.empty((4, 33), dtype=dtype, device=device)
+        actual_cast = torch.empty_like(expected_cast)
+        self.philox.uniform_scalar(
+            expected_cast, single_key, lo_f64.to(dtype).item(), hi_f64.to(dtype).item()
+        )
+        self.philox.uniform_tensor(actual_cast, single_key, lo_f64, hi_f64)
+        self.assertEqual(actual_cast, expected_cast, atol=0, rtol=0)
+
+        # Per-row and per-column broadcast bounds (including non-contiguous).
+        row_lo_vals = [-2.0, -0.5, 0.0, 1.5]
+        row_hi_vals = [-1.0, 0.5, 2.0, 4.5]
+        row_lo = torch.tensor(row_lo_vals, dtype=dtype, device=device).unsqueeze(1)
+        row_hi = torch.tensor(row_hi_vals, dtype=dtype, device=device).unsqueeze(1)
+        actual_rows = torch.empty((4, 33), dtype=dtype, device=device)
+        self.philox.uniform_tensor(actual_rows, batch_key, row_lo, row_hi)
+        for i, (lo_v, hi_v) in enumerate(zip(row_lo_vals, row_hi_vals)):
+            expected_row = torch.empty((33,), dtype=dtype, device=device)
+            self.philox.uniform_scalar(expected_row, batch_key[i, 0], lo_v, hi_v)
+            self.assertEqual(actual_rows[i], expected_row, atol=0, rtol=0)
+
+        col_lo_vals = [-1.0, 0.0, 2.5]
+        col_hi_vals = [0.5, 1.0, 5.0]
+        col_lo_src = torch.tensor(col_lo_vals, dtype=dtype, device=device)
+        col_hi_src = torch.tensor(col_hi_vals, dtype=dtype, device=device)
+        col_lo = torch.stack([col_lo_src, col_lo_src], dim=-1)[:, 0]
+        col_hi = torch.stack([col_hi_src, col_hi_src], dim=-1)[:, 0]
+        buf = torch.full((4, 6), -9.0, dtype=dtype, device=device)
+        out_noncontig = buf[:, ::2]
+        self.philox.uniform_tensor(out_noncontig, single_key, col_lo, col_hi)
+        for j, (lo_v, hi_v) in enumerate(zip(col_lo_vals, col_hi_vals)):
+            expected_full = torch.empty((4, 3), dtype=dtype, device=device)
+            self.philox.uniform_scalar(expected_full, single_key, lo_v, hi_v)
+            self.assertEqual(out_noncontig[:, j], expected_full[:, j], atol=0, rtol=0)
+        self.assertTrue((buf[:, 1::2] == -9.0).all().item())
+
+        # Empty output.
+        empty_out = torch.empty((0, 3), dtype=dtype, device=device)
+        self.philox.uniform_tensor(empty_out, single_key, col_lo, col_hi)
+        self.assertEqual(empty_out.shape, (0, 3))
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    @parametrize("arg", ["low", "high"])
+    def test_uniform_tensor_alias_output(self, device, dtype, arg):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        out = torch.full((4, 3), 0.5, dtype=dtype, device=device)
+        param = torch.full((4, 1), 0.5, dtype=dtype, device=device)
+        other = torch.full(
+            (4, 1), 1.0 if arg == "low" else 0.0, dtype=dtype, device=device
+        )
+        expected = torch.empty((4, 3), dtype=dtype, device=device)
+        if arg == "low":
+            self.philox.uniform_tensor(expected, key, param, other)
+            self.philox.uniform_tensor(out, key, out[:, :1], other)
+        else:
+            self.philox.uniform_tensor(expected, key, other, param)
+            self.philox.uniform_tensor(out, key, other, out[:, :1])
+        self.assertEqual(out, expected, atol=0, rtol=0)
+
+    def test_uniform_tensor_errors(self, device):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        out = torch.zeros((4, 3), dtype=torch.float32, device=device)
+        lo = torch.zeros((4, 1), dtype=torch.float32, device=device)
+        hi = torch.ones((4, 1), dtype=torch.float32, device=device)
+
+        int_out = torch.empty((4, 3), dtype=torch.int64, device=device)
+        with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+            self.philox.uniform_tensor(int_out, key, lo, hi)
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            self.philox.uniform_tensor(out, key, torch.zeros((5,), device=device), hi)
+        for bad_dtype in (torch.complex64, torch.int64, torch.bool):
+            with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                self.philox.uniform_tensor(out, key, lo.to(bad_dtype), hi)
+        with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+            self.philox.uniform_tensor(
+                out, key.view(torch.int64), lo.to(torch.int64), hi
+            )
+        with self.assertRaisesRegex(RuntimeError, "on the same device"):
+            self.philox.uniform_tensor(out, key, torch.zeros((4, 1)), hi)
+        with self.assertRaisesRegex(RuntimeError, "on the same device"):
+            self.philox.uniform_tensor(out, key, lo, torch.ones((4, 1)))
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            self.philox.uniform_tensor(out, key, out, hi)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            self.philox.uniform_tensor(out, key, lo, out)
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    def test_dropout_matches_uniform_mask(self, device, dtype):
+        single_key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(
+            torch.uint64
+        )
+        batch_key = (
+            torch.arange(8, dtype=torch.int64, device=device)
+            .view(torch.uint64)
+            .view(4, 1, 2)
+        )
+        compute_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        p = 0.3
+        scale = 1.0 / (1.0 - p)
+        for key in (single_key, batch_key):
+            for cols in (36, 37):
+                x = torch.randn((4, cols), dtype=dtype, device=device)
+                u = torch.empty((4, cols), dtype=compute_dtype, device=device)
+                self.philox.uniform(u, key)
+                mask = (u >= p).to(compute_dtype) * scale
+                expected = (x.to(compute_dtype) * mask).to(dtype)
+                actual = self.philox.dropout(x, key, p)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    def test_dropout_edge_cases(self, device, dtype):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        batch_key = (
+            torch.arange(8, dtype=torch.int64, device=device)
+            .view(torch.uint64)
+            .view(4, 1, 2)
+        )
+        x = torch.randn((4, 37), dtype=dtype, device=device)
+        # p == 0 preserves input; p == 1 zeros finite values.
+        self.assertEqual(self.philox.dropout(x, key, 0.0), x, atol=0, rtol=0)
+        self.assertEqual(
+            self.philox.dropout(x, key, 1.0), torch.zeros_like(x), atol=0, rtol=0
+        )
+
+        # Non-contiguous input preserves strides and matches contiguous result.
+        x_t = x.t().contiguous().t()
+        for k in (key, batch_key):
+            expected = self.philox.dropout(x, k, 0.4)
+            actual = self.philox.dropout(x_t, k, 0.4)
+            self.assertEqual(actual.stride(), x_t.stride())
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+        # Expanded (stride-0) input with contiguous output matches contiguous input.
+        x_exp = torch.randn((4, 1), dtype=dtype, device=device).expand((4, 37))
+        self.assertEqual(
+            self.philox.dropout(x_exp, key, 0.4),
+            self.philox.dropout(x_exp.contiguous(), key, 0.4),
+            atol=0,
+            rtol=0,
+        )
+
+        # Non-finite values propagate through multiplication (inf * 0 -> nan).
+        nonfinite = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), 1.0],
+            dtype=dtype,
+            device=device,
+        )
+        out_zero = self.philox.dropout(nonfinite, key, 1.0)
+        self.assertTrue(torch.isnan(out_zero[:3]).all().item())
+        self.assertEqual(out_zero[3].item(), 0.0)
+
+        # Empty input.
+        for shape in ((0, 3), (3, 0)):
+            empty_in = torch.empty(shape, dtype=dtype, device=device)
+            empty_out = self.philox.dropout(empty_in, key, 0.5)
+            self.assertEqual(empty_out.shape, shape)
+
+    def test_dropout_errors(self, device):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        x = torch.ones((4, 3), dtype=torch.float32, device=device)
+        int_x = torch.ones((4, 3), dtype=torch.int64, device=device)
+        with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+            self.philox.dropout(int_x, key, 0.5)
+        for bad_p in (-0.1, 1.1, float("nan")):
+            with self.assertRaisesRegex(RuntimeError, r"p must be in \[0, 1\]"):
+                self.philox.dropout(x, key, bad_p)
+        with self.assertRaisesRegex(RuntimeError, "same device"):
+            self.philox.dropout(x, key.cpu(), 0.5)
 
 
 instantiate_device_type_tests(

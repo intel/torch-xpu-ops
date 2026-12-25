@@ -14,6 +14,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ceil_div.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/PhiloxStatelessRNG.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
@@ -24,6 +25,7 @@
 #include <c10/util/irange.h>
 #include <comm/SYCLContext.h>
 
+#include <array>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -36,6 +38,7 @@
 #include <ATen/ops/_philox_randint_native.h>
 #include <ATen/ops/_philox_uniform_native.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #endif
 
 namespace at::native::xpu {
@@ -111,21 +114,26 @@ struct PhiloxNormalSample {
   }
 };
 
+// Shared by scalar and tensor bounds so both round identically.
+template <typename scalar_t, typename rand_t>
+inline scalar_t philox_uniform_real(rand_t rand, scalar_t lo, scalar_t hi) {
+  if constexpr (
+      std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double>) {
+    const auto unit = transformation::uniform_real(
+        rand, static_cast<scalar_t>(0), static_cast<scalar_t>(1));
+    // Preserve CPU's intermediate rounding instead of contracting the FMA.
+    volatile scalar_t scaled = unit * (hi - lo);
+    return scaled + lo;
+  } else {
+    return static_cast<scalar_t>(transformation::uniform_real(rand, lo, hi));
+  }
+}
+
 template <typename scalar_t>
 struct PhiloxUniformParam {
   template <typename rand_t>
   scalar_t operator()(rand_t rand, int64_t /*idx*/) const {
-    if constexpr (
-        std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double>) {
-      const auto unit = transformation::uniform_real(
-          rand, static_cast<scalar_t>(0), static_cast<scalar_t>(1));
-      // Preserve CPU's intermediate rounding instead of contracting the FMA.
-      volatile scalar_t scaled = unit * (hi_ - lo_);
-      return scaled + lo_;
-    } else {
-      return static_cast<scalar_t>(
-          transformation::uniform_real(rand, lo_, hi_));
-    }
+    return philox_uniform_real<scalar_t>(rand, lo_, hi_);
   }
 
   PhiloxUniformParam(scalar_t lo, scalar_t hi) : lo_(lo), hi_(hi) {}
@@ -133,6 +141,58 @@ struct PhiloxUniformParam {
  private:
   scalar_t lo_;
   scalar_t hi_;
+};
+
+template <typename scalar_t, typename calc_index_t>
+struct PhiloxUniformTensorParam {
+  template <typename rand_t>
+  scalar_t operator()(rand_t rand, int64_t idx) const {
+    const auto offsets = calc_.get(static_cast<calc_index_t>(idx));
+    return philox_uniform_real<scalar_t>(
+        rand, lo_[offsets[0]], hi_[offsets[1]]);
+  }
+
+  PhiloxUniformTensorParam(
+      const scalar_t* lo,
+      const scalar_t* hi,
+      OffsetCalculator<2, calc_index_t> calc)
+      : lo_(lo), hi_(hi), calc_(calc) {}
+
+ private:
+  const scalar_t* lo_;
+  const scalar_t* hi_;
+  OffsetCalculator<2, calc_index_t> calc_;
+};
+
+template <
+    typename scalar_t,
+    typename compute_t,
+    typename calc_index_t,
+    typename offset_calc_t>
+struct PhiloxDropoutParam {
+  template <typename rand_t>
+  scalar_t operator()(rand_t rand, int64_t idx) const {
+    const compute_t u =
+        transformation::uniform_real(rand, compute_t(0), compute_t(1));
+    const auto offset = calc_.get(static_cast<calc_index_t>(idx))[0];
+    // Multiply rather than select so NaN and inf propagate like native dropout.
+    return static_cast<scalar_t>(
+        static_cast<compute_t>(in_ptr_[offset]) *
+        (u >= threshold_ ? scale_ : compute_t(0)));
+  }
+
+  PhiloxDropoutParam(
+      const scalar_t* in_ptr,
+      compute_t threshold,
+      compute_t scale,
+      offset_calc_t calc)
+      : in_ptr_(in_ptr), threshold_(threshold), scale_(scale), calc_(calc) {}
+
+ private:
+  const scalar_t* in_ptr_;
+  compute_t threshold_;
+  compute_t scale_;
+  offset_calc_t calc_;
 };
 
 template <typename scalar_t, typename compute_t>
@@ -362,6 +422,144 @@ Tensor& _philox_uniform_xpu_(
                 static_cast<scalar_t>(low), static_cast<scalar_t>(high)));
       });
   return self;
+}
+
+// Maps a row-major output index to offsets into tensors broadcast to the
+// output.
+template <typename index_t, typename... Ts>
+OffsetCalculator<1 + sizeof...(Ts), index_t> make_row_major_offset_calculator(
+    const Tensor& a,
+    const Ts&... rest) {
+  constexpr int N = 1 + sizeof...(Ts);
+  // Empty outputs launch no kernel, and IntDivider can't take a size of 0.
+  const int64_t ndim = a.numel() == 0 ? 0 : a.dim();
+  TORCH_CHECK(
+      ndim <= MAX_DIMS,
+      "philox: tensor arguments support at most ",
+      MAX_DIMS,
+      " dims, got ",
+      ndim);
+  auto reversed = [](IntArrayRef r) {
+    return c10::SmallVector<int64_t, MAX_DIMS>(r.rbegin(), r.rend());
+  };
+  auto sizes = reversed(a.sizes());
+  std::array<c10::SmallVector<int64_t, MAX_DIMS>, N> strides{
+      reversed(a.strides()), reversed(rest.strides())...};
+  const int64_t* stride_ptrs[N];
+  for (int i = 0; i < N; i++) {
+    stride_ptrs[i] = strides[i].data();
+  }
+  return OffsetCalculator<N, index_t>(ndim, sizes.data(), stride_ptrs);
+}
+
+Tensor& _philox_uniform_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& low,
+    const Tensor& high) {
+  TORCH_CHECK(
+      self.is_floating_point(),
+      "_philox_uniform_: self must be a floating point tensor, got ",
+      self.scalar_type());
+  TORCH_CHECK(
+      low.device() == self.device(),
+      "_philox_uniform_: Expected all tensors to be on the same device, but "
+      "found at least two devices, ",
+      self.device(),
+      " and ",
+      low.device(),
+      "!");
+  TORCH_CHECK(
+      high.device() == self.device(),
+      "_philox_uniform_: Expected all tensors to be on the same device, but "
+      "found at least two devices, ",
+      self.device(),
+      " and ",
+      high.device(),
+      "!");
+  auto lo = at::native::philox_prepare_bound(
+                "_philox_uniform_", "low", low, self, self.scalar_type())
+                .expand(self.sizes());
+  auto hi = at::native::philox_prepare_bound(
+                "_philox_uniform_", "high", high, self, self.scalar_type())
+                .expand(self.sizes());
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_", [&] {
+        const scalar_t* lo_ptr = lo.const_data_ptr<scalar_t>();
+        const scalar_t* hi_ptr = hi.const_data_ptr<scalar_t>();
+        const auto index_type =
+            canUse32BitIndexMath(lo) && canUse32BitIndexMath(hi) ? kInt : kLong;
+        AT_DISPATCH_INDEX_TYPES(index_type, "_philox_uniform_", [&] {
+          using calc_index_t = std::make_unsigned_t<index_t>;
+          const auto calc =
+              make_row_major_offset_calculator<calc_index_t>(lo, hi);
+          philox_distribution_kernel<scalar_t>(
+              "_philox_uniform_",
+              self,
+              key,
+              PhiloxRawSample<scalar_t>(),
+              PhiloxUniformTensorParam<scalar_t, calc_index_t>(
+                  lo_ptr, hi_ptr, calc));
+        });
+      });
+  return self;
+}
+
+Tensor _philox_dropout_xpu(const Tensor& self, const Tensor& key, double p) {
+  TORCH_CHECK(
+      self.is_floating_point(),
+      "_philox_dropout: self must be a floating point tensor, got ",
+      self.scalar_type());
+  TORCH_CHECK(
+      p >= 0.0 && p <= 1.0, "_philox_dropout: p must be in [0, 1], got ", p);
+  // Match native dropout by preserving input strides.
+  Tensor result = at::empty_like(self);
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, self.scalar_type(), "_philox_dropout", [&] {
+        using compute_t =
+            std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+        // With p == 1, u in [0, 1) is always < threshold (1), so scale is
+        // unused; avoid 1 / 0.
+        const compute_t threshold = static_cast<compute_t>(p);
+        const compute_t scale =
+            p == 1.0 ? compute_t(0) : static_cast<compute_t>(1.0 / (1.0 - p));
+        const auto* in_ptr = self.const_data_ptr<scalar_t>();
+        if (self.is_contiguous()) {
+          philox_distribution_kernel<scalar_t>(
+              "_philox_dropout",
+              result,
+              key,
+              PhiloxRawSample<compute_t>(),
+              PhiloxDropoutParam<
+                  scalar_t,
+                  compute_t,
+                  int64_t,
+                  TrivialOffsetCalculator<1, int64_t>>(
+                  in_ptr,
+                  threshold,
+                  scale,
+                  TrivialOffsetCalculator<1, int64_t>()));
+        } else {
+          const auto index_type = canUse32BitIndexMath(self) ? kInt : kLong;
+          AT_DISPATCH_INDEX_TYPES(index_type, "_philox_dropout", [&] {
+            using calc_index_t = std::make_unsigned_t<index_t>;
+            const auto calc =
+                make_row_major_offset_calculator<calc_index_t>(self);
+            philox_distribution_kernel<scalar_t>(
+                "_philox_dropout",
+                result,
+                key,
+                PhiloxRawSample<compute_t>(),
+                PhiloxDropoutParam<
+                    scalar_t,
+                    compute_t,
+                    calc_index_t,
+                    OffsetCalculator<1, calc_index_t>>(
+                    in_ptr, threshold, scale, calc));
+          });
+        }
+      });
+  return result;
 }
 
 Tensor& _philox_normal_xpu_(
