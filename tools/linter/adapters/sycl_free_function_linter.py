@@ -40,7 +40,8 @@ DESCRIPTION = (
     "SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<N>)) that get "
     "the item via syclext::this_work_item::get_nd_item<N>(), launched with "
     "sycl_kernel_submit<&kernel>(...). See "
-    "src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp."
+    "src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp. "
+    "gpu_kernel/opmath_gpu_kernel_with_scalars functors are exempt."
 )
 
 

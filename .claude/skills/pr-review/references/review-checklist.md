@@ -138,7 +138,6 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 
 ### Conventions
 
-- [ ] **Kernel style** — new kernels must be free functions annotated with `SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<N>))` (see `src/ATen/native/xpu/sycl/AdaptiveAveragePooling3dKernels.cpp`); the `SYCL_FREE_FUNCTION` lint enforces this. Check by hand only new kernels in files listed in `SYCL_FREE_FUNCTION.exclude_patterns` of `.lintrunner.toml`, and kernels the lint cannot see (templated or aliased item types, generic `auto` lambdas). `gpu_kernel`/`opmath_gpu_kernel_with_scalars` functors are exempt.
 - [ ] **Kernel launch** — reuse `sycl_kernel_submit` (free-function `sycl_kernel_submit<&my_kernel_fn>(...)` overloads and functor forms in `src/comm/SYCLHelpers.h`) rather than calling `.submit(...)` directly on a `sycl::queue` instance (e.g. `queue.submit(...)`, `q.submit(...)`), except inside the implementation of `sycl_kernel_submit` itself.
 - [ ] **Device properties** — use the getters in `<ATen/xpu/XPUContext.h>` if one is available for the property (e.g., `getDeviceMaxWorkGroupSize`, `getDeviceMaxSubGroupSize`, `getKernelMaxWorkGroupSize<K>`); otherwise read `DeviceProp` fields via `getCurrentDeviceProperties()` / `getDeviceProperties()`. Do not use SYCL `get_info()` directly.
 - [ ] **Grid-stride loops** — Internal grid-stride loops use `XPU_KERNEL_LOOP(item, index, bound)` rather than hand-written `get_global_id`/`get_global_range` iteration, unless a documented custom mapping is required
