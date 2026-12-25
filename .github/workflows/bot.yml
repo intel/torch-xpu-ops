@@ -83,6 +83,7 @@ jobs:
       authorized: ${{ steps.parse.outputs.authorized }}
       enter_gate: ${{ steps.parse.outputs.enter_gate }}
       skip_review: ${{ steps.parse.outputs.skip_review }}
+      merge_head_sha: ${{ steps.parse.outputs.merge_head_sha }}
     steps:
       - name: Checkout CI config
         uses: actions/checkout@v7
@@ -221,8 +222,16 @@ jobs:
             let fixRunner = '';
             let fixImage = '';
             let omixNote = '';
+            let mergeHeadSha = '';
 
             if (command === 'merge') {
+              if (isPR && prNumber) {
+                // Record the head when this step runs, as close to comment time as the
+                // workflow can get; the REST timeline cannot tell when a commit was
+                // pushed (committed events have no usable timestamps). The remaining
+                // lag from the concurrency queue is documented in the merge job.
+                mergeHeadSha = (await github.rest.pulls.get({ ...context.repo, pull_number: Number(prNumber) })).data.head.sha;
+              }
               if (args.includes('-f')) {
                 force = 'true';
                 if (!maintainerOnly.includes(assoc)) {
@@ -406,6 +415,7 @@ jobs:
             core.setOutput('fix_runner', fixRunner);
             core.setOutput('fix_image', fixImage);
             core.setOutput('omix_note', omixNote);
+            core.setOutput('merge_head_sha', mergeHeadSha);
             core.setOutput('authorized', String(authorized));
             // `@torchxpubot review` on an open PR with no gate label enters the gate
             // (adds `in progress`) instead of running a one-off review.
@@ -585,26 +595,15 @@ jobs:
             if (!isGhstack) {
               // Like pytorchbot, land only the head the merge command was posted against. It skips
               // this for ghstack PRs, as pushing gh/* branches already needs write access.
-              let headAtComment = null;
-              let found = false;
-              const timeline = github.paginate.iterator(github.rest.issues.listEventsForTimeline,
-                { owner, repo, issue_number: prNumber, per_page: 100 });
-              for await (const { data } of timeline) {
-                for (const ev of data) {
-                  if (ev.event === 'committed') headAtComment = ev.sha;
-                  else if (ev.event === 'head_ref_force_pushed') headAtComment = ev.commit_id;
-                  else if (ev.event === 'commented' && ev.id === context.payload.comment.id) {
-                    found = true;
-                    break;
-                  }
-                }
-                if (found) break;
-              }
-              if (!found) {
-                return fail('Cannot find the merge command in the PR timeline. Please rerun the merge command.');
+              // The SHA was recorded by parse-command when it ran, which the concurrency queue can
+              // delay past comment time, so a push during that wait can land; the REST timeline
+              // alternative could not even tell when a commit was pushed.
+              const headAtComment = '${{ needs.parse-command.outputs.merge_head_sha }}';
+              if (!headAtComment) {
+                return fail('Cannot determine the PR head at comment time. Please rerun the merge command.');
               }
               if (headAtComment !== pr.data.head.sha) {
-                return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
+                return fail(`Commit ${headAtComment.slice(0, 7)} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha.slice(0, 7)}. Please rerun the merge command to merge the latest commit.`);
               }
               core.setOutput('stack', JSON.stringify([[prNumber, pr.data.head.sha]]));
               return;
