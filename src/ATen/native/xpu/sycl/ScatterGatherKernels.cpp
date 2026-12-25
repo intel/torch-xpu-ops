@@ -817,12 +817,11 @@ struct ScatterFillBaseKernel {
     auto index_size = ensure_nonempty_size(self, dim);
     auto index_stride = ensure_nonempty_stride(self, dim);
 
-    AT_DISPATCH_ALL_TYPES_AND2(
-        at::ScalarType::Half,
-        at::ScalarType::BFloat16,
+    // No kComplexDouble: atomicMul has no 16-byte implementation.
+    AT_DISPATCH_V2(
         iter.dtype(),
         "scatter_fill_base_kernel_reduce_multiply",
-        [&] {
+        AT_WRAP([&] {
           using dtype = typename std::conditional<
               cast_to_opaque,
               OpaqueType<sizeof(scalar_t)>,
@@ -837,7 +836,11 @@ struct ScatterFillBaseKernel {
                 ScatterFillInternalKernel<dtype, index_t>()(
                     iter, src_val, index_size, index_stride, self.numel(), f);
               });
-        });
+        }),
+        AT_EXPAND(AT_ALL_TYPES),
+        kHalf,
+        kBFloat16,
+        kComplexFloat);
   }
 };
 

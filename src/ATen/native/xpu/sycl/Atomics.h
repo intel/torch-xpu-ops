@@ -231,7 +231,11 @@ static inline void atomicMul(const sycl_local_ptr<T>& address, T val) {
 }
 
 // Unlike atomicAdd, a complex product mixes real and imag, so it cannot be
-// split into per-component atomics.
+// split into per-component atomics. Relies on c10::complex<float> being
+// alignas(8), so it can be safely reinterpreted as unsigned long long for
+// the 64-bit CAS.
+static_assert(sizeof(c10::complex<float>) == sizeof(unsigned long long));
+static_assert(alignof(c10::complex<float>) >= alignof(unsigned long long));
 static inline void atomicMul(
     const sycl_global_ptr<c10::complex<float>>& address,
     c10::complex<float> val) {

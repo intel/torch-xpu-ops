@@ -7,6 +7,8 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 
 # Owner(s): ["module: intel"]
+import unittest
+
 import torch
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
@@ -143,15 +145,34 @@ class TestScatterReduceProdComplex(TestCase):
         nan_out = nan_base.scatter_reduce_(0, nan_idx, nan_src, reduce="prod")
         self.assertTrue(torch.isnan(nan_out[0]).item())
 
+    @dtypes(torch.complex64)
+    @toleranceOverride({torch.complex64: tol(rtol=1e-4, atol=1e-5)})
+    def test_scatter_multiply_scalar(self, device, dtype):
+        x = torch.ones(4, device=device, dtype=dtype)
+        idx = torch.tensor([0, 0, 1], device=device, dtype=torch.int64)
+        actual = x.clone().scatter_(0, idx, 2 + 1j, reduce="multiply")
+        expected = x.cpu().clone().scatter_(0, idx.cpu(), 2 + 1j, reduce="multiply")
+        self.assertEqual(actual.cpu(), expected)
+
+        base = make_tensor((8, 8), device=device, dtype=dtype, low=-2.0, high=2.0)
+        idx2d = torch.randint(0, 8, (8, 16), device=device, dtype=torch.int64)
+        actual2d = base.clone().scatter_(1, idx2d, 1.5 - 0.5j, reduce="multiply")
+        expected2d = (
+            base.cpu().clone().scatter_(1, idx2d.cpu(), 1.5 - 0.5j, reduce="multiply")
+        )
+        self.assertEqual(actual2d.cpu(), expected2d)
+
+    @unittest.expectedFailure  # atomicMul has no 16-byte CAS for complex128 yet
     @dtypes(torch.complex128)
-    def test_scatter_reduce_prod_complex128_unsupported(self, device, dtype):
+    def test_scatter_reduce_prod_complex128(self, device, dtype):
         base = make_tensor((2, 2), device=device, dtype=dtype)
         src = make_tensor((2, 2), device=device, dtype=dtype)
         idx = torch.zeros((2, 2), device=device, dtype=torch.int64)
-        with self.assertRaisesRegex(NotImplementedError, "ComplexDouble"):
-            base.scatter_reduce_(0, idx, src, reduce="prod")
-        with self.assertRaisesRegex(NotImplementedError, "ComplexDouble"):
-            base.scatter_(0, idx, src, reduce="multiply")
+        actual = base.clone().scatter_reduce_(0, idx, src, reduce="prod")
+        expected = (
+            base.cpu().clone().scatter_reduce_(0, idx.cpu(), src.cpu(), reduce="prod")
+        )
+        self.assertEqual(actual.cpu(), expected)
 
 
 instantiate_device_type_tests(
