@@ -32,6 +32,18 @@ on:
         required: false
         type: string
         default: 'false'
+      fix_review:
+        required: false
+        type: string
+        default: 'false'
+      fix_review_model:
+        required: false
+        type: string
+        default: ''
+      fix_review_limit:
+        required: false
+        type: string
+        default: '3'
       session_comment_id:
         required: false
         type: string
@@ -93,6 +105,9 @@ jobs:
       ROUTING_NOTE: ${{ inputs.routing_note }}
       FIX_IMAGE: ${{ inputs.image }}
       FALLBACK_ALLOWED: ${{ inputs.fallback_allowed }}
+      FIX_REVIEW_ENABLED: ${{ inputs.fix_review }}
+      FIX_REVIEW_MODEL: ${{ inputs.fix_review_model }}
+      FIX_REVIEW_MAX_ROUNDS: ${{ inputs.fix_review_limit }}
       PRIOR_SESSION_COMMENT_ID: ${{ inputs.session_comment_id }}
       FALLBACK_ITEMS: ${{ inputs.fallback_items }}
       HANDOFF_ARTIFACT: ${{ inputs.handoff_artifact }}
@@ -141,11 +156,12 @@ jobs:
             const routingLine = process.env.ROUTING_NOTE
               ? `\n> **Platform:** \`${process.env.FIX_PLATFORM}\` (${process.env.ROUTING_NOTE})`
               : `\n> **Platform:** \`${process.env.FIX_PLATFORM}\``;
+            const reviewLine = `\n> **Independent review:** ${process.env.FIX_REVIEW_ENABLED === 'true' ? `${process.env.FIX_REVIEW_MODEL}, max ${process.env.FIX_REVIEW_MAX_ROUNDS} rounds` : 'skipped'}`;
             const comment = await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: Number(process.env.ISSUE_NUMBER),
-              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\`${routingLine}`
+              body: `Starting automated fix on this issue. Follow progress in the [workflow run](${runUrl}).\n\n> **Environment:** ${process.env.OMIX_NOTE} · \`${process.env.FIX_IMAGE}\`${routingLine}${reviewLine}`
             });
             // Handed to the agent as SESSION_COMMENT_ID: the pipeline edits this
             // same comment at every stage, so a run leaves exactly one comment.
@@ -174,7 +190,7 @@ jobs:
         uses: ./.github/actions/setup-python
 
       - name: Prepare agent scratch dir
-        run: mkdir -p "$AGENT_SPACE"
+        run: mkdir -p "$AGENT_SPACE" "$RUNNER_TEMP/fix-review"
 
       # Fail in seconds if the container lacks a prerequisite, instead of after
       # the agent burns turns (or the whole ~5h job) discovering it. Covers the
@@ -217,6 +233,7 @@ jobs:
 
       - name: Run AI fix
         id: ai-fix
+        timeout-minutes: 270
         uses: anthropics/claude-code-action@v1
         with:
           use_bedrock: "true"
@@ -238,6 +255,10 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ inputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
+
+            Independent fix review: ${{ inputs.fix_review }}.
+            When true, follow Stage 5 independent review before reporting any
+            unit verified. The workflow checks approval again at export.
 
             Scope, by issue number:
 
@@ -338,6 +359,8 @@ jobs:
           FALLBACK_ITEMS: ${{ inputs.fallback_items }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
 
       # Turn the pipeline's fixes into downloadable patch series. The schema
       # gate, the lost-fix cross-check and the salvage rules live in the script
@@ -345,9 +368,12 @@ jobs:
       # here: before the reclaim wipes $AGENT_SPACE, and before redaction so
       # the patches it writes are scrubbed too.
       - name: Export fix patch
+        id: fix-export
         if: always()
         env:
           OUT: ${{ runner.temp }}/fixpatch
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
+          FIXER_MODEL: ${{ secrets.AWS_BEDROCK_MODEL_FIX || env.AWS_BEDROCK_MODEL }}
         run: |
           mkdir -p "$OUT"
           python3 .github/scripts/bot_export_fix_patch.py
@@ -378,7 +404,8 @@ jobs:
           while IFS= read -r f; do targets+=("$f"); done < <(
             find "$AGENT_SPACE" -maxdepth 1 -type f \
               \( -name 'fix_result*.json' -o -name 'batch_summary.json' \) 2>/dev/null
-            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null)
+            find "$RUNNER_TEMP/fixpatch" -type f -name '*.patch' 2>/dev/null
+            find "$RUNNER_TEMP/fix-review" -maxdepth 1 -type f -name 'fix_review*.json' 2>/dev/null || true)
           [ ${#targets[@]} -eq 0 ] && exit 0
           # Fail (not silently skip) if perl is missing, so the upload gates
           # (steps.redact.outcome == 'success') block an unredacted artifact.
@@ -547,6 +574,8 @@ jobs:
         continue-on-error: true
         env:
           ID: ${{ steps.start-comment.outputs.comment_id }}
+          EXPORT_OUTCOME: ${{ steps.fix-export.outcome }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         run: |
           [ -n "$ID" ] || exit 0
           C="/repos/${{ github.repository }}/issues/comments/$ID"
@@ -560,6 +589,15 @@ jobs:
           fi
           if [ -n "$ROUTING_NOTE" ]; then
             printf '> **Routing:** %s\n' "$ROUTING_NOTE" >> body.md
+          fi
+          if [ "$FIX_REVIEW_ENABLED" = true ]; then
+            review_summary="$(python3 .github/scripts/bot_fix_review.py summary --markdown 2>/dev/null || echo 'summary unavailable')"
+            printf '> **Independent review:** `%s` (limit %s) -- %s. Patch export: %s. Only patches outside `unverified/` are approved.\n' "$FIX_REVIEW_MODEL" "$FIX_REVIEW_MAX_ROUNDS" "$review_summary" "$EXPORT_OUTCOME" >> body.md
+            if [ "$EXPORT_OUTCOME" != success ]; then
+              printf '> **Export gate:** `NEEDS_HUMAN` -- export errors supersede earlier FIXED claims. Check final per-unit results and `unverified/`.\n' >> body.md
+            fi
+          else
+            printf '> **Independent review:** skipped.\n' >> body.md
           fi
           cat >> body.md <<'EOF'
 
@@ -683,6 +721,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           COST_TRACKING_TOKEN: ${{ secrets.COST_TRACKING_TOKEN }}
+          FIX_REVIEW_LEDGER_DIR: ${{ runner.temp }}/fix-review
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -707,6 +746,16 @@ jobs:
             const inTok = ((usage.inputTokens || 0) + (usage.cacheReadInputTokens || 0) + (usage.cacheCreationInputTokens || 0)).toLocaleString();
             const outTok = (usage.outputTokens || 0).toLocaleString();
             const status = result.is_error ? 'error' : 'ok';
+            let reviewerNote = '';
+            if (process.env.FIX_REVIEW_ENABLED === 'true') {
+              try {
+                const { execFileSync } = require('child_process');
+                const rev = JSON.parse(execFileSync('python3', ['.github/scripts/bot_fix_review.py', 'summary'], { encoding: 'utf8' }));
+                if (rev.calls > 0) {
+                  reviewerNote = ` + reviewer \`${process.env.FIX_REVIEW_MODEL}\`: ${rev.calls} calls (${rev.input_tokens.toLocaleString()} in / ${rev.output_tokens.toLocaleString()} out)`;
+                }
+              } catch (_) {}
+            }
             const [costOwner, costRepo] = '${{ env.COST_TRACKING_REPO }}'.split('/');
             // The tracker lives in another org, so the row is written with a
             // token scoped to it rather than MERGE_TOKEN, which is not.
@@ -718,7 +767,7 @@ jobs:
             await costClient.rest.issues.createComment({
               owner: costOwner, repo: costRepo,
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
-              body: `\`${date}\` [\`fix (${process.env.FIX_PLATFORM})\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
+              body: `\`${date}\` [\`fix (${process.env.FIX_PLATFORM})\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${process.env.ISSUE_NUMBER} — **$${cost}** (${inTok} in / ${outTok} out)${reviewerNote} [${status}]`
             });
 
       # Publish the 3 canonical artifacts ONCE per workflow run (skipped on BMG
@@ -761,6 +810,7 @@ jobs:
           name: fix-issue-${{ inputs.issue_number }}-review
           path: ${{ inputs.handoff_artifact != '' && format('{0}/merged_reviews', runner.temp) || format('{0}/fix-review/fix_review*.json', runner.temp) }}
           if-no-files-found: ignore
+
       - name: Upload fix patch
         id: upload-patch
         if: always() && steps.redact.outcome == 'success' && steps.fallback-check.outputs.needs_pvc_fallback != 'true'

@@ -1807,12 +1807,14 @@ jobs:
       comment_id: ${{ github.event.comment.id }}
       runner: ${{ needs.parse-command.outputs.fix_runner }}
       image: ${{ needs.parse-command.outputs.fix_image }}
-      volumes:
       container_options: ${{ needs.parse-command.outputs.container_options }}
       platform: ${{ needs.parse-command.outputs.fix_platform }}
       omix_note: ${{ needs.parse-command.outputs.omix_note }}
       routing_note: ${{ needs.parse-command.outputs.routing_note }}
       fallback_allowed: ${{ needs.parse-command.outputs.pvc_fallback_allowed }}
+      fix_review: ${{ needs.parse-command.outputs.fix_review }}
+      fix_review_model: ${{ needs.parse-command.outputs.fix_review_model }}
+      fix_review_limit: ${{ needs.parse-command.outputs.fix_review_limit }}
       caller_job_name: fix
     secrets: inherit
 
@@ -1842,6 +1844,9 @@ jobs:
       omix_note: ${{ needs.parse-command.outputs.pvc_omix_note }}
       routing_note: ${{ needs.parse-command.outputs.routing_note }}
       fallback_allowed: 'false'
+      fix_review: ${{ needs.parse-command.outputs.fix_review }}
+      fix_review_model: ${{ needs.parse-command.outputs.fix_review_model }}
+      fix_review_limit: ${{ needs.parse-command.outputs.fix_review_limit }}
       session_comment_id: ${{ needs.fix.outputs.session_comment_id }}
       fallback_items: ${{ needs.fix.outputs.fallback_items }}
       handoff_artifact: ${{ needs.fix.outputs.handoff_artifact }}
