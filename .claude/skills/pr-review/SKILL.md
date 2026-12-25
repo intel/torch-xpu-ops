@@ -226,7 +226,7 @@ GATE: <ready_for_human_review | changes_requested>
 ## Branch Review: <branch-name> (vs main)
 
 ### Summary
-What the PR does (1 sentence), applied `REVIEW.md` files (if any), checked **(Blocking)** headings from [review-checklist.md](references/review-checklist.md) (list applicable headings checked or note why N/A — scope metadata only, no praise), then the overall verdict.
+What the PR does (1 sentence), applied `REVIEW.md` files (if any), one comma-separated line of checked **(Blocking)** headings from [review-checklist.md](references/review-checklist.md) (heading names only, or `N/A`; no pass/fail commentary or praise), then the overall verdict.
 
 ### Correctness & Security
 [Problems only — CUDA semantic parity, edge cases, cross-stream races, indexing/layout/precision, dispatch/fallback, CI/workflow security]
