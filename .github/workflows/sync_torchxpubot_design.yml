@@ -1,0 +1,57 @@
+# Copyright 2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+
+name: Sync torchxpubot design to Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/torchxpubot.md
+      - .github/workflows/sync_torchxpubot_design.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: sync-torchxpubot-design
+
+jobs:
+  sync:
+    if: github.repository == 'intel/torch-xpu-ops' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Publish design and link it from both guides
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git clone --depth 1 "$repo.wiki.git" wiki
+          page=torchxpubot-Design.md
+          source_path=.github/torchxpubot.md
+          base="$repo/blob/main"
+          # Repository-relative links would otherwise resolve inside the Wiki.
+          {
+            printf '> Generated from [%s](%s/%s). Edit the source in a PR.\n\n' "$source_path" "$base" "$source_path"
+            sed -E -e "s|\]\(\.\./|]($base/|g" \
+                   -e "s@\]\((workflows|scripts)/@]($base/.github/\1/@g" "$source_path"
+          } > "wiki/$page"
+
+          cd wiki
+          for guide in torchxpubot-Quick-Guide.md torchxpubot-User-Guide.md; do
+            if ! grep -Fq 'torchxpubot-Design' "$guide"; then
+              sed -i "1a\\\nSee [torchxpubot Design]($repo/wiki/torchxpubot-Design) for the bot workflows." "$guide"
+            fi
+          done
+          git add -- "$page" torchxpubot-Quick-Guide.md torchxpubot-User-Guide.md
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Sync torchxpubot design from main'
+          git -c credential.helper='!gh auth git-credential' push
