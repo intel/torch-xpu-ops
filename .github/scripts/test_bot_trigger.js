@@ -66,6 +66,7 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.match(bot, /\nrun-name: >-\n[\s\S]*?bot review PR #\{0\}/);
   const parsePerms = bot.split('\n  parse-command:')[1].split('\n    outputs:')[0];
   assert.match(parsePerms, /\n      actions: read\b/);
+  assert.match(parsePerms, /\n      statuses: read\b/);
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
   assert.match(reviewJob, /\n    concurrency:\n      group: bot-review-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\b/);
 });
@@ -378,12 +379,16 @@ test('manual review rejects when a review for the PR is already queued or runnin
   });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'true');
-  assert.equal(out.author_rerun, 'false');
+  assert.equal(out.non_write_review, 'false');
 
   for (const prState of [{ draft: true }, { labels: [optOut] }, { state: 'closed' }]) {
     assert.equal((await runParse({ prState })).authorized, 'false');
   }
   assert.equal((await runParse({ assoc: 'NONE', role: 'triage', prState: { labels: [ready] } })).enter_gate, 'true');
+  const triageRerun = await runParse({ assoc: 'COLLABORATOR', role: 'triage', commenter: 'triager', author: 'dev' });
+  assert.equal(triageRerun.authorized, 'true');
+  assert.equal(triageRerun.non_write_review, 'true');
+  assert.equal(triageRerun.enter_gate, 'false');
   assert.equal((await runParse({ role: 'read', commenter: 'other' })).authorized, 'false');
   const reviews = [{ state: 'CHANGES_REQUESTED', user: { login: 'torchxpubot' }, body: '<!-- bot:review -->',
     submitted_at: '2026-12-22T00:00:00Z', commit_id: 'abc' }];
@@ -407,21 +412,21 @@ test('manual review rejects when a review for the PR is already queued or runnin
   out = await runParse({ assoc: 'CONTRIBUTOR', commenter: 'bystander', runs: [queued] });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'false');
-  assert.equal(out.author_rerun, 'false');
+  assert.equal(out.non_write_review, 'false');
 
   // External PR author can re-run plain `@torchxpubot review` while their PR is `in progress`.
   out = await runParse({ assoc: 'CONTRIBUTOR', commenter: 'dev', author: 'dev' });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'true');
-  assert.equal(out.author_rerun, 'true');
+  assert.equal(out.non_write_review, 'true');
   assert.equal(out.enter_gate, 'false');
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
-  assert.match(reviewJob, /allowed_non_write_users: \$\{\{ needs\.parse-command\.outputs\.author_rerun == 'true' && needs\.parse-command\.outputs\.actor \|\| '' \}\}/);
+  assert.match(reviewJob, /allowed_non_write_users: \$\{\{ needs\.parse-command\.outputs\.non_write_review == 'true' && needs\.parse-command\.outputs\.actor \|\| '' \}\}/);
 
   // External PR author still cannot `--skip` or trigger outside an active `in progress` gate.
   out = await runParse({ body: '@torchxpubot review --skip', assoc: 'CONTRIBUTOR' });
   assert.equal(out.authorized, 'false');
-  assert.notEqual(out.author_rerun, 'true');
+  assert.notEqual(out.non_write_review, 'true');
   for (const prState of [
     { labels: [] },
     { labels: [progress, ready] },
@@ -431,7 +436,7 @@ test('manual review rejects when a review for the PR is already queued or runnin
   ]) {
     out = await runParse({ assoc: 'CONTRIBUTOR', prState });
     assert.equal(out.authorized, 'false', JSON.stringify(prState));
-    assert.equal(out.author_rerun, 'false', JSON.stringify(prState));
+    assert.equal(out.non_write_review, 'false', JSON.stringify(prState));
   }
 });
 
