@@ -276,5 +276,48 @@ instantiate_device_type_tests(
 )
 
 
+class TestBatchNormChannelPairs(TestCase):
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize(
+        "rows,channels",
+        [(255, 36), (256, 36), (257, 37), (65537, 36), (8193, 1040)],
+    )
+    def test_channel_pairs(self, device, dtype, rows, channels):
+        # A grid of whole work-groups need not contain whole rows. Use
+        # distinct channel parameters and enough rows to revisit each pair.
+        shape = (1, channels, rows, 1)
+        x = torch.randn(shape, dtype=dtype).contiguous(
+            memory_format=torch.channels_last
+        )
+        dy = torch.randn_like(x)
+        weight = torch.randn(channels, dtype=dtype)
+        bias = torch.randn_like(weight)
+
+        def run(target, precision):
+            data, grad, w, b = (
+                t.to(device=target, dtype=precision) for t in (x, dy, weight, bias)
+            )
+            out, mean, invstd = torch.ops.aten.native_batch_norm(
+                data, w, b, None, None, True, 0.1, 1e-5
+            )
+            dx, dw, db = torch.ops.aten.native_batch_norm_backward(
+                grad, data, w, None, None, mean, invstd, True, 1e-5, [True] * 3
+            )
+            return out, dx, dw, db
+
+        expected = run("cpu", torch.float32)
+        actual = run(device, dtype)
+        for result, ref in zip(actual, expected):
+            self.assertEqual(result.dtype, dtype)
+            self.assertEqual(
+                result.cpu().float(), ref, atol=1e-3, rtol=torch.finfo(dtype).eps
+            )
+
+
+instantiate_device_type_tests(
+    TestBatchNormChannelPairs, globals(), only_for="xpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
     run_tests()
