@@ -16,6 +16,7 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 
@@ -31,11 +32,6 @@
 #include <limits>
 
 namespace at::native::xpu {
-
-// ---------------------------------------------------------------------------
-// Per-image kernel parameterized by IndexT (uint32_t uses fast IntDivider,
-// int64_t serves as the 64-bit fallback for out-of-range shapes)
-// ---------------------------------------------------------------------------
 
 template <typename T, typename IndexT>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
