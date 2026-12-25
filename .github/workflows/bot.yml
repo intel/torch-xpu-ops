@@ -673,19 +673,19 @@ jobs:
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const writePermissions = new Set(['write', 'admin']);
             const force = process.env.FORCE === 'true';
-            const maintainerRoles = new Set(['triage', 'write', 'maintain', 'admin']);
-            const roles = new Map();
-            // Fail closed: an unknown role cannot approve but still blocks on a change request.
-            const roleOf = async (username) => {
-              if (!roles.has(username)) {
-                roles.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
+            const permissions = new Map();
+            // Fail closed: an unknown permission cannot approve but still blocks on a change request.
+            const permissionOf = async (username) => {
+              if (!permissions.has(username)) {
+                permissions.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
                   owner: context.repo.owner, repo: context.repo.repo, username
                 }).then(
-                  r => r.data.role_name,
+                  r => r.data.permission,
                   e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
               }
-              return roles.get(username);
+              return permissions.get(username);
             };
             const forceMergeAllowlist = new Set();
             if (force) {
@@ -725,11 +725,11 @@ jobs:
               const changesRequested = [];
               const approvals = [];
               for (const [login, r] of latestByUser) {
-                const role = await roleOf(login);
-                if (r.state === 'CHANGES_REQUESTED' && (maintainerRoles.has(role) || role === 'unknown')) {
+                const perm = await permissionOf(login);
+                if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
                   changesRequested.push(login);
-                } else if (r.state === 'APPROVED' && maintainerRoles.has(role) && login !== 'torchxpubot') {
-                  approvals.push(login);
+                } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
+                  approvals.push(r);
                 }
               }
               if (changesRequested.length > 0) {
@@ -749,9 +749,15 @@ jobs:
             }
             if (missing.length > 0) {
               const rule = force
+<<<<<<< HEAD
+                ? 'At least 2 approvals from reviewers with write access or above, or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge.'
+                : 'At least 2 approvals from reviewers with write access or above are required to merge.';
+              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
+=======
                 ? 'At least 2 human approvals from maintainers (triage access or above), or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge (bot approvals do not count).'
                 : 'At least 2 human approvals from maintainers (triage access or above) are required to merge (bot approvals do not count).';
               errors.push(`Not enough human approvals (${missing.join(', ')}). ${rule}`);
+>>>>>>> 43662ee5 ([CI] enable torchxpubot approve/request change on PR)
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
