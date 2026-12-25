@@ -78,6 +78,14 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   const schema = JSON.parse(reviewJob.match(/--json-schema '([^']+)'/)[1]);
   assert.ok(schema.required.includes('previous_findings'));
   assert.deepEqual(schema.properties.findings.items.properties.severity.enum, ['blocking', 'non_blocking']);
+  const reviewPost = bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0];
+  assert.match(reviewPost, /review-output\/verdict\.json/);
+  assert.match(reviewPost, /group: bot-review-publish-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}/);
+  assert.match(reviewPost, /if: success\(\) && steps\.post\.outputs\.status_id != ''/);
+  assert.match(reviewPost, /--status-id \$\{\{ steps\.post\.outputs\.status_id \}\}/);
+  assert.doesNotMatch(reviewPost, /parseGate/);
+  const skill = fs.readFileSync(`${__dirname}/../../.claude/skills/pr-review/SKILL.md`, 'utf8');
+  assert.doesNotMatch(skill, /<!-- bot:findings -->/);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
@@ -335,6 +343,33 @@ test('demotion ignores torchxpubot, retries transient errors, notifies on failed
   assert.equal(warnings.length, 1);
 });
 
+test('only a verified successful publication outputs the status id for promotion', async () => {
+  const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
+    .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');
+  for (const state of ['published', 'incomplete', 'retracted', 'model_error', 'missing']) {
+    const github = client({ ...pr, head: { sha: 'abc' }, labels: [progress] });
+    github.rest.actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [] } });
+    const statuses = [], outputs = [], failures = [];
+    github.rest.repos.createCommitStatus = async s => { statuses.push(s.state); return { data: { id: 123 } }; };
+    const files = {
+      existsSync: () => state !== 'missing',
+      readFileSync: name => JSON.stringify(name.endsWith('execution.json') ? [{ subtype: 'success', total_cost_usd: 1 }] : {
+        status: state === 'model_error' ? state : 'succeeded', verdict: 'ready_for_human_review', previous_findings: [],
+      }),
+    };
+    await post(context, github, {
+      setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
+    }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
+      assert.deepEqual(args.previous_findings, []);
+      assert.equal(args.expectedDigest, 'digest');
+      return { status: state };
+    });
+    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
+    assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
+    assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
+  }
+});
+
 test('manual review rejects when a review for the PR is already queued or running', async () => {
   const runParse = async ({
     body = '@torchxpubot review', assoc = 'MEMBER', commenter = 'dev', author = 'dev',
@@ -494,12 +529,12 @@ test('review-enter-gate updates labels, dispatches dual-labeled PRs, and skips i
   }
 });
 
-test('save step preserves Stage A status and prose when Stage B fails or is skipped', () => {
+test('save step records Stage B failures in execution.json and verdict.json without raw prose', () => {
   const save = bot.split('- name: Save and sanitize review output')[1].split('run: |\n')[1].split(/\n(?= {0,8}\S)/)[0];
   const stageAText = 'VERDICT: Approve.\n\nGATE: ready_for_human_review\n\nBOT_VERDICT: approve\n';
-  for (const [stageB, outcome, expectedCost] of [
-    [[{ type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 0.1 }], 'failure', 0.5],
-    [null, 'skipped', 0.4],
+  for (const [stageB, outcome, expectedSubtype, expectedCost] of [
+    [[{ type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 0.1 }], 'failure', 'error_max_turns', 0.5],
+    [null, 'skipped', 'error', 0.4],
   ]) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-save-'));
     try {
@@ -521,9 +556,9 @@ test('save step preserves Stage A status and prose when Stage B fails or is skip
       });
       const [exec] = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/execution.json'), 'utf8'));
       const verdict = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/verdict.json'), 'utf8'));
-      assert.equal(exec.is_error, false, outcome);
-      assert.equal(exec.subtype, 'success', outcome);
-      assert.equal(exec.result, stageAText, outcome);
+      assert.equal(exec.is_error, true, outcome);
+      assert.equal(exec.subtype, expectedSubtype, outcome);
+      assert.equal(exec.result, undefined, outcome);
       assert.ok(Math.abs(exec.total_cost_usd - expectedCost) < 1e-9, outcome);
       assert.equal(verdict.status, 'model_error', outcome);
     } finally {
