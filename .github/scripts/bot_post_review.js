@@ -249,7 +249,7 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
-  header = '', jobUrl = '', previous_findings = [], expectedDigest,
+  header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '',
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -275,14 +275,64 @@ async function postReview(github, core, {
   const inGate = isInGatePR(pr, sha);
   const author = pr.user?.login || '';
   const wantEvent = inGate && author !== BOT_LOGIN ? (clean ? 'APPROVE' : 'REQUEST_CHANGES') : 'COMMENT';
+  const safeRunId = runId ? String(runId).replace(/[^A-Za-z0-9_.:-]/g, '') : '';
+  const artifactHash = safeRunId ? crypto.createHash('sha256')
+    .update(JSON.stringify({ verdict, summary, findings, previous_findings, expectedDigest: expectedDigest ?? null, inGate }))
+    .digest('hex').slice(0, 16) : '';
+  const runTag = safeRunId ? `<!-- bot:review-run:${safeRunId}:${sha}:${artifactHash} -->` : '';
 
   const current = async () => {
     const live = (await pulls.get(target)).data;
     return inGate ? isInGatePR(live, sha) : isCurrentPR(live, sha);
   };
+  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}${jobLink}`, 'incomplete');
+  if (clean && findings.some(f => f.severity === 'blocking')) {
+    return incomplete('The verdict contradicts a blocking finding.');
+  }
   const decisions = new Map(previous_findings.map(d => [d.thread_id, d]));
   const before = await fetchBotThreads(github, core, target);
-  const open = new Map((before || []).filter(t => !t.isResolved).map(t => [t.id, t]));
+  if (!before) return incomplete('Could not read review threads. Please retry.');
+
+  const parseBefore = body => {
+    const m = /^<!-- bot:review-run:[^\n]+-->\n<!-- bot:review-before:(\d+) -->(?:\n|$)/.exec(body || '');
+    return m ? Number(m[1]) : null;
+  };
+  let posted, request, fallback, withdrawBound;
+  if (runTag) {
+    const priorReviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+    const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+    const hasRunReview = r => r.user?.login === BOT_LOGIN && r.commit_id === sha &&
+      (r.body?.startsWith(`${PREFIX}${runTag}\n`) ||
+        (r.body?.startsWith(`${PREFIX}${FOLDED_PREFIX}`) && r.body.includes(`</summary>\n\n${runTag}\n`)));
+    const existingReview = priorReviews.findLast(hasRunReview);
+    if (existingReview) {
+      const active = existingReview.body.startsWith(`${PREFIX}${runTag}\n`) &&
+        (existingReview.state === 'COMMENTED' ||
+          (clean ? existingReview.state === 'APPROVED' : existingReview.state === 'CHANGES_REQUESTED'));
+      const superseded = !active ||
+        priorReviews.some(r => r.id > existingReview.id && isBotReview(r)) ||
+        comments.some(c => c.user?.login === BOT_LOGIN && (parseBefore(c.body) ?? -1) >= existingReview.id);
+      if (superseded) return { status: 'stale' };
+      posted = existingReview;
+      withdrawBound = existingReview.id;
+      const reusedEvent = existingReview.state === 'CHANGES_REQUESTED' ? 'REQUEST_CHANGES'
+        : existingReview.state === 'APPROVED' ? 'APPROVE' : 'COMMENT';
+      request = { event: reusedEvent, body: existingReview.body };
+    } else {
+      const existingComment = comments.findLast(c => c.user?.login === BOT_LOGIN && c.body?.startsWith(`${runTag}\n`));
+      if (existingComment) {
+        const beforeId = parseBefore(existingComment.body);
+        const superseded = (beforeId != null && priorReviews.some(r => r.id > beforeId && isBotReview(r))) ||
+          comments.some(c => c.id > existingComment.id && c.user?.login === BOT_LOGIN && c.body?.startsWith('<!-- bot:review-run:'));
+        if (superseded) return { status: 'stale' };
+        fallback = { data: existingComment };
+        withdrawBound = (beforeId ?? 0) + 1;
+      }
+    }
+  }
+  const reused = Boolean(posted || fallback);
+
+  const open = new Map(before.filter(t => !t.isResolved && t.reviewId !== posted?.id).map(t => [t.id, t]));
   const link = t => `https://github.com/${owner}/${repo}/pull/${pull_number}#discussion_r${t.rootCommentId}`;
   const annotated = findings.map(f => {
     const thread = open.get(f.previous_thread_id);
@@ -291,32 +341,30 @@ async function postReview(github, core, {
   });
   const settled = t => ['fixed', 'accepted_explanation', 'downgraded'].includes(decisions.get(t.id)?.resolution) &&
     !findings.some(f => f.previous_thread_id === t.id && f.severity === 'blocking');
-  const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}${jobLink}`, 'incomplete');
-  if (!before) return incomplete('Could not read review threads. Please retry.');
   const beforeDigest = threadDigest([...open.values()]);
-  if (expectedDigest !== undefined && (beforeDigest !== expectedDigest ||
-      [...decisions.keys()].some(id => !open.has(id)))) {
+  const matchesPrior = expectedDigest === undefined || (beforeDigest === expectedDigest &&
+    ![...decisions.keys()].some(id => !open.has(id)));
+  if (!reused && !matchesPrior) {
     return incomplete('Review threads changed during the run. Please retry against the latest discussion.');
   }
-  if (clean) {
-    if (findings.some(f => f.severity === 'blocking')) return incomplete('The verdict contradicts a blocking finding.');
-    const unsettled = [...open.values()].filter(t => !settled(t));
-    if (unsettled.length) return incomplete(`Could not verify resolution. Please check: ${unsettled.map(link).join(' ')}`);
-  }
-
   // An objection from anyone other than the PR author needs human resolution.
   const candidates = [...open.values()].filter(t => decisions.has(t.id));
   const canResolve = t => settled(t) && (t.replies || []).every(c =>
     c.author === BOT_LOGIN || (author && c.author === author));
-  if (clean) {
+  if (!reused && clean) {
+    const unsettled = [...open.values()].filter(t => !settled(t));
+    if (unsettled.length) return incomplete(`Could not verify resolution. Please check: ${unsettled.map(link).join(' ')}`);
     const manual = candidates.filter(t => !canResolve(t));
     if (manual.length) return incomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
   }
 
-  const bodyFor = inline => composeReviewBody({
-    owner, repo, pull_number, sha, verdict, summary, findings: annotated,
-    inline, header, jobUrl, inGate, author,
-  });
+  const bodyFor = inline => {
+    const body = composeReviewBody({
+      owner, repo, pull_number, sha, verdict, summary, findings: annotated,
+      inline, header, jobUrl, inGate, author,
+    });
+    return runTag ? `${PREFIX}${runTag}\n${body.slice(PREFIX.length)}` : body;
+  };
 
   async function retract(posted, event, postedBody, expected) {
     const reviewId = posted.id;
@@ -354,30 +402,40 @@ async function postReview(github, core, {
     return { status: 'retracted', reviewId };
   }
 
-  const base = { ...target, commit_id: sha, event: wantEvent };
-  const comments = inlineComments(annotated);
-  const fallbackBody = bodyFor(false);
-  const attempts = [{ ...base, body: fallbackBody }];
-  if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
-  if (wantEvent !== 'COMMENT') attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
-  let posted, request, fallback;
-  for (request of attempts) {
-    if (!await current()) return { status: 'stale' };
-    try {
-      posted = (await pulls.createReview(request)).data;
-      break;
-    } catch (error) {
-      if (error.status !== 422) throw error;
-      core.warning(`GitHub rejected ${request.event} review; falling back`);
+  if (!reused) {
+    const base = { ...target, commit_id: sha, event: wantEvent };
+    const comments = inlineComments(annotated);
+    const fallbackBody = bodyFor(false);
+    const attempts = [{ ...base, body: fallbackBody }];
+    if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
+    if (wantEvent !== 'COMMENT') attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
+    for (request of attempts) {
+      if (!await current()) return { status: 'stale' };
+      try {
+        posted = (await pulls.createReview(request)).data;
+        withdrawBound = posted.id;
+        break;
+      } catch (error) {
+        if (error.status !== 422) throw error;
+        core.warning(`GitHub rejected ${request.event} review; falling back`);
+      }
+    }
+    if (!posted) {
+      if (!await current()) return { status: 'stale' };
+      const reviewsNow = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      const maxReviewId = reviewsNow.reduce((m, r) => Math.max(m, r.id || 0), 0);
+      withdrawBound = maxReviewId + 1;
+      const bodyWithoutPrefix = fallbackBody.replace(PREFIX, '');
+      const fallbackText = runTag
+        ? `${runTag}\n<!-- bot:review-before:${maxReviewId} -->\n${bodyWithoutPrefix.slice(runTag.length + 1)}`
+        : bodyWithoutPrefix;
+      fallback = await github.rest.issues.createComment({
+        owner, repo, issue_number: pull_number, body: fallbackText,
+      });
     }
   }
-  if (!posted) {
-    if (!await current()) return { status: 'stale' };
-    fallback = await github.rest.issues.createComment({
-      owner, repo, issue_number: pull_number, body: fallbackBody.replace(PREFIX, ''),
-    });
-  }
   async function stale() {
+    if (reused) return { status: 'stale' };
     if (posted) return retract(posted, request.event, request.body, request.comments?.length || 0);
     if (!fallback?.data?.id) return { status: 'stale' };
     await github.rest.issues.updateComment({
@@ -406,9 +464,49 @@ async function postReview(github, core, {
   }
 
   let remaining;
+  async function finish() {
+    if (posted) {
+      try {
+        const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+        const superseded = reviews.filter(old => old.id < posted.id && isBotReview(old) &&
+          !remaining.some(t => t.reviewId === old.id) &&
+          (old.state !== 'CHANGES_REQUESTED' || request.event === 'REQUEST_CHANGES'));
+        await foldAndMinimizeReviews(github, core, target, superseded);
+      } catch (error) {
+        core.warning(`Could not clean earlier bot reviews (${error.message})`);
+      }
+    }
+    return outcome;
+  }
+
   let stage = 'PR status';
   try {
     if (!await current()) return stale();
+    if (reused && !matchesPrior) {
+      remaining = before.filter(t => !t.isResolved);
+      if (clean) {
+        if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
+        stage = 'withdrawal of earlier bot change requests';
+        const result = await withdrawBotChangeRequests(github, core, {
+          ...target, sha, olderThan: withdrawBound, requireGate: inGate,
+          reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
+        });
+        stage = 'PR status';
+        if (result.stale || !await current()) return stale();
+      } else {
+        const pendingCleanup = [...open.values()].some(t => decisions.has(t.id) && (canResolve(t) ||
+          (decisions.get(t.id).resolution !== 'unverified' && neutralize(decisions.get(t.id).reason, MAX_MESSAGE) &&
+            author && t.replies?.at(-1)?.author === author)));
+        if (pendingCleanup) return markIncomplete('Previous review cleanup did not finish.');
+      }
+      return finish();
+    }
+    if (reused && clean) {
+      const unsettled = [...open.values()].filter(t => !settled(t));
+      if (unsettled.length) return markIncomplete(`Could not verify resolution. Please check: ${unsettled.map(link).join(' ')}`);
+      const manual = candidates.filter(t => !canResolve(t));
+      if (manual.length) return markIncomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
+    }
     // Never act on a discussion that changed during publication.
     const live = await fetchBotThreads(github, core, target);
     if (!live) return markIncomplete('Could not read review threads.');
@@ -471,7 +569,7 @@ async function postReview(github, core, {
       if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
       stage = 'withdrawal of earlier bot change requests';
       const result = await withdrawBotChangeRequests(github, core, {
-        ...target, sha, olderThan: posted?.id, requireGate: inGate,
+        ...target, sha, olderThan: withdrawBound, requireGate: inGate,
         reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
       });
       stage = 'PR status';
@@ -481,18 +579,7 @@ async function postReview(github, core, {
     await markIncomplete(`Could not verify ${stage}.`).catch(e => core.warning(`Could not update incomplete review: ${e.message}`));
     throw error;
   }
-  if (posted) {
-    try {
-      const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
-      const superseded = reviews.filter(old => old.id < posted.id && isBotReview(old) &&
-        !remaining.some(t => t.reviewId === old.id) &&
-        (old.state !== 'CHANGES_REQUESTED' || request.event === 'REQUEST_CHANGES'));
-      await foldAndMinimizeReviews(github, core, target, superseded);
-    } catch (error) {
-      core.warning(`Could not clean earlier bot reviews (${error.message})`);
-    }
-  }
-  return outcome;
+  return finish();
 }
 
 postReview.withdrawBotChangeRequests = withdrawBotChangeRequests;
