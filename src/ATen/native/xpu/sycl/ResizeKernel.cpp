@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Context.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/native/ResizeCommon.h>

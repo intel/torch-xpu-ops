@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/ExpandUtils.h>
 #include <ATen/native/Cross.h>
 #include <ATen/native/DispatchStub.h>

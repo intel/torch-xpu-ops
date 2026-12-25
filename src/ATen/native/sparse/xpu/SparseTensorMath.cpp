@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/TensorOperators.h>
 #if defined(USE_ONEMKL_XPU)
 #include <ATen/native/sparse/xpu/mkl/SparseTensorMath.h>
