@@ -672,18 +672,18 @@ jobs:
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
-            const maintainerRoles = new Set(['triage', 'write', 'maintain', 'admin']);
-            const roles = new Map();
-            // Fail closed: an unknown role cannot approve but still blocks on a change request.
-            const roleOf = async (username) => {
-              if (!roles.has(username)) {
-                roles.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
+            const writePermissions = new Set(['write', 'admin']);
+            const permissions = new Map();
+            // Fail closed: an unknown permission cannot approve but still blocks on a change request.
+            const permissionOf = async (username) => {
+              if (!permissions.has(username)) {
+                permissions.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
                   owner: context.repo.owner, repo: context.repo.repo, username
                 }).then(
-                  r => r.data.role_name,
+                  r => r.data.permission,
                   e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
               }
-              return roles.get(username);
+              return permissions.get(username);
             };
             const missing = [];
             const blocked = [];
@@ -701,10 +701,10 @@ jobs:
               const changesRequested = [];
               const approvals = [];
               for (const [login, r] of latestByUser) {
-                const role = await roleOf(login);
-                if (r.state === 'CHANGES_REQUESTED' && (maintainerRoles.has(role) || role === 'unknown')) {
+                const perm = await permissionOf(login);
+                if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
                   changesRequested.push(login);
-                } else if (r.state === 'APPROVED' && maintainerRoles.has(role)) {
+                } else if (r.state === 'APPROVED' && writePermissions.has(perm)) {
                   approvals.push(r);
                 }
               }
@@ -723,7 +723,7 @@ jobs:
               errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
             }
             if (missing.length > 0) {
-              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from maintainers (triage access or above) are required to merge.`);
+              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from reviewers with write access or above are required to merge.`);
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
