@@ -484,4 +484,5 @@ postReview.withdrawBotChangeRequests = withdrawBotChangeRequests;
 postReview.fetchBotThreads = fetchBotThreads;
 postReview.threadDigest = threadDigest;
 postReview.resolveOptedOutBotThreads = resolveOptedOutBotThreads;
+postReview.foldAndMinimizeReviews = foldAndMinimizeReviews;
 module.exports = postReview;
