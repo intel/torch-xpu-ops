@@ -42,7 +42,7 @@ namespace at::native::xpu {
 // Supports both contiguous [N, CK, L] and direct permuted [N, L, CK] inputs.
 // ---------------------------------------------------------------------------
 
-template <typename T, typename IndexT>
+template <typename T, typename IndexT, bool IsPermuted>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void col2im_ff_kernel(
     const T* in_data,
@@ -65,7 +65,6 @@ void col2im_ff_kernel(
     const at::detail::IntDivider<IndexT> div_stride_w,
     const at::detail::IntDivider<IndexT> div_dilation_h,
     const at::detail::IntDivider<IndexT> div_dilation_w,
-    const bool is_permuted,
     T* out_data) {
   auto item = syclext::this_work_item::get_nd_item<1>();
   const IndexT id = static_cast<IndexT>(item.get_global_id(0));
@@ -97,8 +96,6 @@ void col2im_ff_kernel(
   const size_t num_blocks = static_cast<size_t>(output_height) * output_width;
   const T* batch_in =
       in_data + static_cast<size_t>(batch_idx) * col_channels * num_blocks;
-  const size_t ck_stride = is_permuted ? 1 : num_blocks;
-  const size_t l_stride = is_permuted ? col_channels : 1;
 
   using opmath_t = at::opmath_type<T>;
   opmath_t val = static_cast<opmath_t>(0);
@@ -111,9 +108,14 @@ void col2im_ff_kernel(
       for (IndexT w_col = w_col_start; w_col < w_col_end; ++w_col) {
         const auto wk_dm = div_dilation_w.divmod(w_im - w_col * stride_w);
         if (wk_dm.mod == static_cast<IndexT>(0)) {
-          const size_t data_col_index =
-              static_cast<size_t>(ck_h_base + wk_dm.div) * ck_stride +
-              static_cast<size_t>(l_h_base + w_col) * l_stride;
+          const size_t ck_idx = static_cast<size_t>(ck_h_base + wk_dm.div);
+          const size_t l_idx = static_cast<size_t>(l_h_base + w_col);
+          size_t data_col_index;
+          if constexpr (IsPermuted) {
+            data_col_index = l_idx * col_channels + ck_idx;
+          } else {
+            data_col_index = ck_idx * num_blocks + l_idx;
+          }
           val += static_cast<opmath_t>(batch_in[data_col_index]);
         }
       }
@@ -176,7 +178,7 @@ inline bool can_use_32bit_dividers(
   return true;
 }
 
-template <typename T, typename IndexT>
+template <typename T, typename IndexT, bool IsPermuted>
 static void launch_col2im_ff(
     const T* data_col,
     const int64_t total_threads,
@@ -193,16 +195,15 @@ static void launch_col2im_ff(
     const int64_t stride_w,
     const int64_t dilation_h,
     const int64_t dilation_w,
-    const bool is_permuted,
     T* data_im) {
   using Divider = at::detail::IntDivider<IndexT>;
-  const int64_t local_range =
-      at::xpu::getKernelMaxWorkGroupSize<col2im_ff_kernel<T, IndexT>>();
+  const int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
+      col2im_ff_kernel<T, IndexT, IsPermuted>>();
   const int64_t global_range =
       ((total_threads + local_range - 1) / local_range) * local_range;
   const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
   const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  sycl_kernel_submit<col2im_ff_kernel<T, IndexT>>(
+  sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
       ::sycl::range<1>(global_range),
       ::sycl::range<1>(local_range),
       at::xpu::getCurrentXPUStream(),
@@ -227,7 +228,6 @@ static void launch_col2im_ff(
       Divider(static_cast<IndexT>(stride_w)),
       Divider(static_cast<IndexT>(dilation_h)),
       Divider(static_cast<IndexT>(dilation_w)),
-      is_permuted,
       data_im);
 }
 
@@ -254,6 +254,46 @@ static void col2im_ff_launch(
   if (total_threads == 0) {
     return;
   }
+  auto dispatch = [&](auto idx_tag) {
+    using IndexT = decltype(idx_tag);
+    if (is_permuted) {
+      launch_col2im_ff<T, IndexT, true>(
+          data_col,
+          total_threads,
+          channels,
+          height,
+          width,
+          output_height,
+          output_width,
+          kernel_h,
+          kernel_w,
+          pad_h,
+          pad_w,
+          stride_h,
+          stride_w,
+          dilation_h,
+          dilation_w,
+          data_im);
+    } else {
+      launch_col2im_ff<T, IndexT, false>(
+          data_col,
+          total_threads,
+          channels,
+          height,
+          width,
+          output_height,
+          output_width,
+          kernel_h,
+          kernel_w,
+          pad_h,
+          pad_w,
+          stride_h,
+          stride_w,
+          dilation_h,
+          dilation_w,
+          data_im);
+    }
+  };
   if (can_use_32bit_dividers(
           batch_size,
           channels,
@@ -269,43 +309,9 @@ static void col2im_ff_launch(
           stride_w,
           dilation_h,
           dilation_w)) {
-    launch_col2im_ff<T, uint32_t>(
-        data_col,
-        total_threads,
-        channels,
-        height,
-        width,
-        output_height,
-        output_width,
-        kernel_h,
-        kernel_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        dilation_h,
-        dilation_w,
-        is_permuted,
-        data_im);
+    dispatch(uint32_t{});
   } else {
-    launch_col2im_ff<T, int64_t>(
-        data_col,
-        total_threads,
-        channels,
-        height,
-        width,
-        output_height,
-        output_width,
-        kernel_h,
-        kernel_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        dilation_h,
-        dilation_w,
-        is_permuted,
-        data_im);
+    dispatch(int64_t{});
   }
 }
 

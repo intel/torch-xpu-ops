@@ -39,6 +39,7 @@ class TestCol2Im(TestCase):
         padding=(0, 0),
         stride=(1, 1),
         device="xpu",
+        x_xpu=None,
     ):
         ref = F.fold(
             x_cpu.float(),
@@ -49,7 +50,7 @@ class TestCol2Im(TestCase):
             stride=stride,
         ).to(x_cpu.dtype)
         out = F.fold(
-            x_cpu.to(device),
+            x_cpu.to(device) if x_xpu is None else x_xpu,
             output_size=output_size,
             kernel_size=kernel_size,
             dilation=dilation,
@@ -140,6 +141,59 @@ class TestCol2Im(TestCase):
                 x = torch.randn((n, ck, length), dtype=dtype)
             self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_permuted_inputs(self, device, dtype):
+        # 2-D transposed, not aliased (covers unsqueeze(0) + batch_size == 1)
+        osz_2d, k_2d, d_2d, p_2d, s_2d = (6, 7), (2, 3), (1, 1), (1, 0), (1, 1)
+        len_2d = _num_blocks(osz_2d, k_2d, d_2d, p_2d, s_2d)
+        x_2d_perm = torch.randn((len_2d, 24), dtype=dtype).t()
+        self._assert_col2im_matches_cpu(
+            x_2d_perm, osz_2d, k_2d, d_2d, p_2d, s_2d, device=device
+        )
+
+        # 3-D [N, L, CK].transpose(1, 2) with N > 1, with and without padding/stride
+        configs_3d = [
+            (3, 8, (12, 12), (3, 3), (1, 1), (0, 0), (1, 1)),  # no pad, stride=1
+            (3, 8, (14, 14), (3, 3), (1, 1), (1, 1), (2, 2)),  # pad + stride > 1
+            (4, 12, (16, 16), (4, 4), (1, 1), (0, 0), (4, 4)),  # no pad, stride=4
+        ]
+        for n, c, osz, k, d, p, s in configs_3d:
+            length = _num_blocks(osz, k, d, p, s)
+            ck = c * k[0] * k[1]
+            x = torch.randn((n, length, ck), dtype=dtype).transpose(1, 2)
+            self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
+
+        # Permuted input with dilation > 1 (both 3-D N > 1 and 2-D)
+        osz_dil, k_dil, d_dil, p_dil, s_dil = (9, 11), (3, 5), (2, 1), (2, 3), (1, 2)
+        dil_len = _num_blocks(osz_dil, k_dil, d_dil, p_dil, s_dil)
+        x_dil_3d = torch.randn((3, dil_len, 45), dtype=dtype).transpose(1, 2)
+        self._assert_col2im_matches_cpu(
+            x_dil_3d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
+        )
+        x_dil_2d = torch.randn((dil_len, 45), dtype=dtype).t()
+        self._assert_col2im_matches_cpu(
+            x_dil_2d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
+        )
+
+        # Non-contiguous view that is not the exact permuted layout (batch-sliced
+        # x[::2] breaks stride(0) == CK * L): must fall back to .contiguous()
+        osz_nc, k_nc, d_nc, p_nc, s_nc = (12, 12), (3, 3), (1, 1), (1, 1), (2, 2)
+        len_nc = _num_blocks(osz_nc, k_nc, d_nc, p_nc, s_nc)
+        x_full_cpu = torch.randn((4, len_nc, 72), dtype=dtype)
+        x_sliced_cpu = x_full_cpu.transpose(1, 2)[::2]
+        x_sliced_xpu = x_full_cpu.to(device).transpose(1, 2)[::2]
+        self.assertEqual(x_sliced_xpu.stride(), x_sliced_cpu.stride())
+        self._assert_col2im_matches_cpu(
+            x_sliced_cpu,
+            osz_nc,
+            k_nc,
+            d_nc,
+            p_nc,
+            s_nc,
+            device=device,
+            x_xpu=x_sliced_xpu,
+        )
+
     @dtypes(torch.float16, torch.bfloat16)
     def test_col2im_fast_path_1d_permuted(self, device, dtype):
         # 1-D permuted unit-stride folds (KH in {3, 5, 7, 9}), exercising
@@ -168,14 +222,14 @@ class TestCol2Im(TestCase):
             x_view, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
 
-        # 64-bit stride parameter must fall back to 64-bit per-image kernel
+        # 64-bit stride parameter must use the IndexT=int64_t path
         # (no uint32 truncation/div0)
         x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
         self._assert_col2im_matches_cpu(
             x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32), device=device
         )
 
-        # Dilation > 1, 2-D input, and float64 fallbacks
+        # Dilation > 1, 2-D input, and float64 coverage
         dil_len = _num_blocks((9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
         x_dil = torch.randn((2, 45, dil_len), dtype=torch.float32)
         self._assert_col2im_matches_cpu(
