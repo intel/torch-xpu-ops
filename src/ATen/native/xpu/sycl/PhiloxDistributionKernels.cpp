@@ -451,8 +451,10 @@ Tensor& _philox_uniform_tensor_xpu_(
   auto hi = at::native::philox_prepare_bound(
                 "_philox_uniform_", "high", high, self, self.scalar_type())
                 .expand(self.sizes());
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      kHalf, kBFloat16, self.scalar_type(), "_philox_uniform_", [&] {
+  AT_DISPATCH_V2(
+      self.scalar_type(),
+      "_philox_uniform_",
+      AT_WRAP([&] {
         const scalar_t* lo_ptr = lo.const_data_ptr<scalar_t>();
         const scalar_t* hi_ptr = hi.const_data_ptr<scalar_t>();
         const auto index_type =
@@ -469,7 +471,10 @@ Tensor& _philox_uniform_tensor_xpu_(
               PhiloxUniformTensorParam<scalar_t, calc_index_t>(
                   lo_ptr, hi_ptr, calc));
         });
-      });
+      }),
+      AT_EXPAND(AT_FLOATING_TYPES),
+      kHalf,
+      kBFloat16);
   return self;
 }
 
