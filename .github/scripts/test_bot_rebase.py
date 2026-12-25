@@ -106,3 +106,13 @@ def test_rebase_branch_conflict_is_aborted(rebase_branch):
         rebase(("b.txt", "b = 2\n"))
     assert git(origin, "log", "--format=%s", "feature").split("\n") == ["PR 7", "base"]
     assert git(origin.parent / "repo", "status", "--porcelain") == ""
+
+
+def test_rebase_comments_do_not_self_trigger(rebase_branch, monkeypatch):
+    comments = []
+    monkeypatch.setenv("GH_RUN_URL", "https://github.com/intel/torch-xpu-ops/actions/runs/1")
+    monkeypatch.setattr(br, "comment", lambda repo, number, body: comments.append(body))
+    monkeypatch.setattr(br, "rebase_branch", lambda p: [])
+    br.rebase("intel/torch-xpu-ops", pr(7))
+    assert comments
+    assert not any(body.startswith("@torchxpubot") for body in comments)

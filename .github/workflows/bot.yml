@@ -526,7 +526,7 @@ jobs:
             | Command | Description |
             |---------|-------------|
             | \`@torchxpubot merge\` | Land PR on its base branch (requires 2 approvals + CI pass) and close it with the \`Merged\` label; on a ghstack PR, also lands the open PRs below it |
-            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
+            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI checks except \`preci-lint-check\` and \`pr-sanity-checks\`) |
             | \`@torchxpubot revert -m "reason"\` | Revert this PR on the branch it landed on and reopen it, with the merged PRs stacked above it for ghstack |
             | \`@torchxpubot rebase\` | Rebase onto latest main; on a ghstack PR, also rebases the open PRs below it and resubmits them with ghstack |
             | \`@torchxpubot lint\` | Auto-fix lint errors and push; on a ghstack PR, also fixes the open PRs below it and resubmits them with ghstack |
@@ -736,16 +736,19 @@ jobs:
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
+      # Even with `-f`, `preci-lint-check` and `pr-sanity-checks` must pass.
       - name: Check CI Status
-        if: needs.parse-command.outputs.force != 'true'
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
+          FORCE: ${{ needs.parse-command.outputs.force }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const force = process.env.FORCE === 'true';
+            const requiredOnForce = ['preci-lint-check', 'pr-sanity-checks'];
             const acceptable = new Set(['success', 'skipped', 'neutral']);
             const pending = [];
             const failedChecks = [];
@@ -756,7 +759,7 @@ jobs:
                 github.rest.checks.listForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 }),
-                github.rest.repos.getCombinedStatusForRef({
+                force ? Promise.resolve(null) : github.rest.repos.getCombinedStatusForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 })
               ]);
@@ -767,13 +770,22 @@ jobs:
                   latestByName.set(c.name, c);
                 }
               }
-              for (const c of latestByName.values()) {
-                if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
-                else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
-              }
-              // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-              for (const s of statuses.data.statuses) {
-                if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
+              if (force) {
+                for (const name of requiredOnForce) {
+                  const c = latestByName.get(name);
+                  if (!c) failedChecks.push(`${tag}${name}: missing`);
+                  else if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+                }
+              } else {
+                for (const c of latestByName.values()) {
+                  if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+                }
+                // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+                for (const s of statuses.data.statuses) {
+                  if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
+                }
               }
             }
             if (pending.length > 0) {
@@ -790,9 +802,12 @@ jobs:
                 failedChecks.length > 0 ? `Failed checks: ${failedChecks.join(', ')}` : '',
                 failedStatuses.length > 0 ? `Failed statuses: ${failedStatuses.join(', ')}` : ''
               ].filter(Boolean).join('\n');
+              const body = force
+                ? `Force merge requires \`preci-lint-check\` and \`pr-sanity-checks\` to pass.\n${msg}`
+                : `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`;
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`
+                body
               });
               core.setFailed('CI checks failed.');
             }
@@ -1298,9 +1313,12 @@ jobs:
           fi
           node .github/scripts/bot_review_verdict.js --sanitize /tmp/pr-files.json /tmp/stage-b-structured.json review-output/verdict.json "$STAGE_OUTCOME" /tmp/stage-a-review.md
           node .github/scripts/bot_review_verdict.js --merge-exec /tmp/stage-a-execution.json "$STAGE_B_EXEC" review-output/execution.json
-          # Keep Stage A prose in execution.json until review-post switches to verdict.json.
-          if [ -s /tmp/stage-a-review.md ] && [ "$(jq length review-output/execution.json)" -gt 0 ]; then
-            jq --rawfile r /tmp/stage-a-review.md '.[0].result = $r' review-output/execution.json > /tmp/exec-with-result.json
+          # Keep Stage A prose and status in execution.json until review-post switches to verdict.json.
+          if [ -s /tmp/stage-a-review.md ] && [ -f /tmp/stage-a-execution.json ] && [ "$(jq length review-output/execution.json)" -gt 0 ]; then
+            jq --slurpfile a /tmp/stage-a-execution.json --rawfile r /tmp/stage-a-review.md '
+              ($a[0] | map(select(type == "object" and .type == "result")) | last) as $res |
+              .[0] += { result: $r, is_error: (if $res then ($res.is_error // false) else true end), subtype: ($res.subtype // "error") }
+            ' review-output/execution.json > /tmp/exec-with-result.json
             mv /tmp/exec-with-result.json review-output/execution.json
           fi
           for out in review-output/execution.json review-output/verdict.json; do
@@ -1399,7 +1417,7 @@ jobs:
               ? '**Bot review: did not finish.** No `VERDICT:` / `GATE:` lines could be read from the output below, so it does not count as a review. Comment `@torchxpubot review` to re-run it.\n\n'
               : !ready
               ? `**Bot review: blocking issues found.** @${pr.user.login}, fix them and push; the review re-runs while the PR is \`in progress\`.\n` +
-                `If, after careful consideration, you are confident a finding is wrong, comment \`@torchxpubot dispute <reason>\` with a concrete technical reason: the findings stop blocking, the PR can move to \`ready for review\`, and reviewers judge your reason.\n\n`
+                `If a finding is wrong, reply on the inline thread explaining why, then comment \`@torchxpubot review\` to re-evaluate without pushing.\n\n`
               : !inGate
               ? '**Bot review: no blocking issues.** This PR is not `in progress` in the bot review gate, so labels are unchanged.\n\n'
               : pr.head.sha !== sha
@@ -1820,6 +1838,31 @@ jobs:
           # burning a 300min job on a box where every reproduce/verify fails.
           python -c "import torch; print('torch', torch.__version__); assert torch.xpu.is_available(), 'torch.xpu.is_available() is False -- no working XPU runtime in this container'"
 
+      - name: Install PyTorch build and test dependencies
+        run: |
+          req_dir="$(mktemp -d)"
+          trap 'rm -rf "$req_dir"' EXIT
+          # The agent checks out PyTorch later; fetch upstream requirements directly
+          # (requirements.txt includes -r requirements-build.txt).
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements-build.txt \
+            -o "$req_dir/requirements-build.txt"
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements.txt \
+            -o "$req_dir/requirements.txt"
+          uv pip install --python "$VENV_ROOT/bin/python" \
+            -r "$req_dir/requirements.txt" \
+            pytest pytest-timeout pytest-xdist pytest-rerunfailures unittest-xml-reporting
+          cmake --version
+          ninja --version
+          lintrunner --version
+          python - <<'PY'
+          import os, sys
+          assert os.path.samefile(sys.prefix, os.environ["VENV_ROOT"]), sys.executable
+          import scikit_build_core, yaml, ninja, expecttest, pytest, hypothesis, psutil, optree
+          import pytest_timeout, xdist, pytest_rerunfailures
+          from xmlrunner import XMLTestRunner
+          from torch.testing._internal.common_utils import run_tests
+          PY
+
       - name: Run AI fix
         id: ai-fix
         # Leave room in the 300-minute job for export, redaction and uploads.
@@ -1845,6 +1888,7 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
+            Use the prepared $VENV_ROOT for reproduction, builds and tests. Do not create a second venv.
 
             Independent fix review: ${{ needs.parse-command.outputs.fix_review }}.
             When true, follow Stage 5 independent review before reporting any

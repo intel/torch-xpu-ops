@@ -6,11 +6,13 @@ on:
     branches:
       - main
       - release/*
+      - gh/*/*/base
   pull_request:
     types: [opened, synchronize]
     branches:
       - main
       - release/*
+      - gh/*/*/base
     paths:
       - '.github/workflows/auto_label.yml'
       - '.claude/skills/auto-label/**'

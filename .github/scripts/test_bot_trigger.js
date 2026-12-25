@@ -2,7 +2,9 @@
 // Licensed under the Apache License, Version 2.0
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
@@ -443,6 +445,7 @@ test('manual review rejects when a review for the PR is already queued or runnin
 
 test('dispute command is removed and directs authors to inline replies plus re-review', async () => {
   assert.doesNotMatch(bot, /\n  dispute:\n/);
+  assert.doesNotMatch(bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0], /@torchxpubot dispute/);
   const outputs = {};
   await parse({
     repo, eventName: 'issue_comment',
@@ -453,4 +456,72 @@ test('dispute command is removed and directs authors to inline replies plus re-r
   }, client(pr), { setOutput: (k, v) => { outputs[k] = v; } });
   assert.equal(outputs.command, 'invalid');
   assert.match(outputs.invalid_reason, /@torchxpubot review/);
+});
+
+test('review-enter-gate updates labels, dispatches dual-labeled PRs, and skips ineligible PRs', async () => {
+  const enterGate = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42'), '\n  review-enter-gate:');
+  const runEnter = async change => {
+    const github = client({ ...pr, ...change });
+    github.rest.issues.createComment = async ({ body }) => github.writes.push(['comment', body]);
+    await enterGate(context, github);
+    return github.writes;
+  };
+  const fromNone = await runEnter({ labels: [] });
+  assert.deepEqual(fromNone[0], ['add', ['in progress']]);
+  assert.equal(fromNone.length, 2);
+  assert.equal(fromNone[1][0], 'comment');
+  assert.match(fromNone[1][1], /@torchxpubot review/);
+
+  const fromReady = await runEnter({ labels: [ready] });
+  assert.deepEqual(fromReady.slice(0, 2), [['remove', 'ready for review'], ['add', ['in progress']]]);
+  assert.equal(fromReady.length, 3);
+  assert.equal(fromReady[2][0], 'comment');
+
+  const dual = await runEnter({ labels: [progress, ready] });
+  assert.deepEqual(dual, [
+    ['remove', 'ready for review'],
+    ['dispatch', { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } }],
+  ]);
+
+  for (const change of [{ labels: [progress] }, { state: 'closed' }, { draft: true }, { labels: [optOut] }]) {
+    assert.deepEqual(await runEnter(change), [], JSON.stringify(change));
+  }
+});
+
+test('save step preserves Stage A status and prose when Stage B fails or is skipped', () => {
+  const save = bot.split('- name: Save and sanitize review output')[1].split('run: |\n')[1].split(/\n(?= {0,8}\S)/)[0];
+  const stageAText = 'VERDICT: Approve.\n\nGATE: ready_for_human_review\n\nBOT_VERDICT: approve\n';
+  for (const [stageB, outcome, expectedCost] of [
+    [[{ type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 0.1 }], 'failure', 0.5],
+    [null, 'skipped', 0.4],
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-save-'));
+    try {
+      const tmp = path.join(dir, 'tmp');
+      fs.mkdirSync(tmp);
+      fs.writeFileSync(path.join(tmp, 'pr-files.json'), '[]');
+      fs.writeFileSync(path.join(tmp, 'stage-a-review.md'), stageAText);
+      fs.writeFileSync(path.join(tmp, 'stage-a-execution.json'), JSON.stringify([
+        { type: 'result', subtype: 'success', is_error: false, result: stageAText, total_cost_usd: 0.4 },
+      ]));
+      const stageBPath = stageB ? path.join(tmp, 'stage-b-execution.json') : '';
+      if (stageB) fs.writeFileSync(stageBPath, JSON.stringify(stageB));
+      const script = save
+        .replaceAll('/tmp/', `${tmp}/`)
+        .replaceAll('.github/scripts/bot_review_verdict.js', path.join(workspace, '.github/scripts/bot_review_verdict.js'));
+      execFileSync('bash', ['-c', script], {
+        cwd: dir,
+        env: { ...process.env, STAGE_B_EXEC: stageBPath, STRUCTURED_OUTPUT: '', STAGE_OUTCOME: outcome, SECRETS: '' },
+      });
+      const [exec] = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/execution.json'), 'utf8'));
+      const verdict = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/verdict.json'), 'utf8'));
+      assert.equal(exec.is_error, false, outcome);
+      assert.equal(exec.subtype, 'success', outcome);
+      assert.equal(exec.result, stageAText, outcome);
+      assert.ok(Math.abs(exec.total_cost_usd - expectedCost) < 1e-9, outcome);
+      assert.equal(verdict.status, 'model_error', outcome);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
