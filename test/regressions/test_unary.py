@@ -164,6 +164,36 @@ class TestSimpleUnary(TestCase):
                 self.assertEqual(result[:numel], -x)
                 self.assertEqual(result[numel].item(), 1.0)
 
+    def test_exp_neg_pitched_pairs(self):
+        # An odd pitch alternates the alignment of successive rows.
+        for op in (torch.exp, torch.neg):
+            for rows, pitch, offset in ((511, 84, 1), (512, 85, 0), (513, 85, 1)):
+                with self.subTest(op=op.__name__, rows=rows, pitch=pitch):
+                    x = torch.randn(rows, pitch, device="xpu", dtype=torch.half)
+                    view = x[:, offset : offset + 2]
+                    expected = op(view.contiguous())
+                    self.assertEqual(op(view), expected)
+                    out = x.new_full((2 * rows + 2,), -7)
+                    op(view, out=out[1:-1].view_as(view))
+                    self.assertEqual(out[1:-1].view_as(view), expected)
+                    self.assertEqual(out[0].item(), -7)
+                    self.assertEqual(out[-1].item(), -7)
+
+    def test_exp_neg_dense_spans(self):
+        # Cover the 64 MiB threshold, a partial pack and a partial group.
+        for dtype in (torch.half, torch.bfloat16):
+            for op in (torch.exp, torch.neg):
+                for extra in (-8, 0, 4, 8):
+                    with self.subTest(dtype=dtype, op=op.__name__, extra=extra):
+                        n = (1 << 25) + extra
+                        x = torch.randn(n, dtype=dtype, device="xpu")
+                        out = x.new_full((n + 1,), -7)
+                        op(x, out=out[:n])
+                        self.assertEqual(out[-1].item(), -7)
+                        # Smaller chunks use the existing elementwise launcher.
+                        for src, dst in zip(x.chunk(4), out[:n].chunk(4)):
+                            self.assertEqual(dst, op(src))
+
     @Dtypes(floating_and_complex_types)
     def test_reciprocal_out(self, dtype):
         self._test_unary_out_ops("reciprocal", dtype)
