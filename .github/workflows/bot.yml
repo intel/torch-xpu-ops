@@ -723,7 +723,7 @@ jobs:
               errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
             }
             if (missing.length > 0) {
-              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from reviewers with write access or above are required to merge.`);
+              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from human reviewers with write access or above are required to merge.`);
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
