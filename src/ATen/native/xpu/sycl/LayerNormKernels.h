@@ -16,6 +16,17 @@ namespace at {
 namespace native {
 namespace xpu {
 
+TORCH_XPU_API bool try_cached_layer_norm(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias,
+    int64_t M,
+    int64_t N,
+    double eps,
+    Tensor& y,
+    Tensor& mean,
+    Tensor& rstd);
+
 TORCH_XPU_API void layer_norm_kernel(
     const Tensor& X,
     const Tensor& gamma,
