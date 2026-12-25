@@ -1835,6 +1835,31 @@ jobs:
           # burning a 300min job on a box where every reproduce/verify fails.
           python -c "import torch; print('torch', torch.__version__); assert torch.xpu.is_available(), 'torch.xpu.is_available() is False -- no working XPU runtime in this container'"
 
+      - name: Install PyTorch build and test dependencies
+        run: |
+          req_dir="$(mktemp -d)"
+          trap 'rm -rf "$req_dir"' EXIT
+          # The agent checks out PyTorch later; fetch upstream requirements directly
+          # (requirements.txt includes -r requirements-build.txt).
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements-build.txt \
+            -o "$req_dir/requirements-build.txt"
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements.txt \
+            -o "$req_dir/requirements.txt"
+          uv pip install --python "$VENV_ROOT/bin/python" \
+            -r "$req_dir/requirements.txt" \
+            pytest pytest-timeout pytest-xdist pytest-rerunfailures unittest-xml-reporting
+          cmake --version
+          ninja --version
+          lintrunner --version
+          python - <<'PY'
+          import os, sys
+          assert os.path.samefile(sys.prefix, os.environ["VENV_ROOT"]), sys.executable
+          import scikit_build_core, yaml, ninja, expecttest, pytest, hypothesis, psutil, optree
+          import pytest_timeout, xdist, pytest_rerunfailures
+          from xmlrunner import XMLTestRunner
+          from torch.testing._internal.common_utils import run_tests
+          PY
+
       - name: Run AI fix
         id: ai-fix
         # Leave room in the 300-minute job for export, redaction and uploads.
@@ -1860,6 +1885,7 @@ jobs:
             Use the /issue-handler skill in pipeline mode to fix issue
             #${{ needs.parse-command.outputs.issue_number }} in ${{ github.repository }}.
             The repository checkout is at ${{ github.workspace }}.
+            Use the prepared $VENV_ROOT for reproduction, builds and tests. Do not create a second venv.
 
             Independent fix review: ${{ needs.parse-command.outputs.fix_review }}.
             When true, follow Stage 5 independent review before reporting any
