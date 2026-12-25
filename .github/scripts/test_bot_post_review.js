@@ -114,13 +114,13 @@ function makeThread({
 
 async function publish(findings = [], {
   verdict = 'changes_requested', summaryText = summary,
-  errors = [], head = sha, labels = inProgress, draft = false,
+  errors = [], head = sha, labels = inProgress, draft = false, author = 'author',
   reviews = [], live = [], foldError, dismissErrors = {}, stickyDismiss = new Set(),
   threads = [], restComments = [], graphqlErrors = [], restCommentsError = false, threadsAfterPublish, repliesAfterPublish,
   previous_findings = [], stickyResolve = [], stickyUnresolve = [], run = postReview, expectedDigest, replyError, calls = [], jobUrl,
   afterReply, duringResolve,
 } = {}) {
-  const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: 'author' } };
+  const pr = { state: 'open', draft, head: { sha: head }, labels, user: { login: author } };
   const reviewList = reviews.map(r => ({ ...r }));
   let currentPr = { ...pr };
   const github = {
@@ -181,7 +181,7 @@ async function publish(findings = [], {
           if (status) throw Object.assign(new Error(`HTTP ${status}`), { status });
           const created = {
             id: 10, node_id: 'PRR_new', user: { login: 'torchxpubot' },
-            state: request.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+            state: request.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : request.event === 'APPROVE' ? 'APPROVED' : 'COMMENTED',
             commit_id: request.commit_id, body: request.body,
           };
           reviewList.push(created);
@@ -344,7 +344,7 @@ test('foldAndMinimizeReviews folds once, defuses commands, minimizes, and warns 
   assert.equal(warnings.length, 2);
 });
 
-test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMMENT; body has no duplicate prose', async () => {
+test('in-gate reviews use REQUEST_CHANGES/APPROVE; non-gate and bot-authored PRs use COMMENT; body has no duplicate prose', async () => {
   const { calls: [req] } = await publish([finding, { path: 'old.cpp', line: 2, severity: 'non_blocking', removed: true, message: 'Cleanup.' }]);
   assert.equal(req.event, 'REQUEST_CHANGES');
   assert.equal(req.commit_id, sha);
@@ -371,13 +371,21 @@ test('blocking review in gate uses REQUEST_CHANGES; non-gate and clean use COMME
   assert.equal(overflow.comments, undefined);
   assert.match(overflow.body, /#L11[\s\S]*Use int64/);
 
-  for (const opts of [{ labels: [] }, { draft: true }, { labels: [...inProgress, { name: 'ready for review' }] }]) {
+  for (const opts of [{ labels: [] }, { draft: true }, { labels: [...inProgress, { name: 'ready for review' }] }, { author: 'torchxpubot' }]) {
     const { calls: [review] } = await publish([finding], opts);
     assert.equal(review.event, 'COMMENT');
   }
   const { calls: [clean] } = await publish([], { verdict: 'ready_for_human_review', summaryText: cleanSummary });
-  assert.equal(clean.event, 'COMMENT');
+  assert.equal(clean.event, 'APPROVE');
   assert.equal(clean.comments, undefined);
+  const { calls: [botOwnedClean] } = await publish([], {
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, author: 'torchxpubot',
+  });
+  assert.equal(botOwnedClean.event, 'COMMENT');
+  const { calls: cleanFallback } = await publish([], {
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: [422],
+  });
+  assert.deepEqual(cleanFallback.map(c => c.event), ['APPROVE', 'COMMENT']);
 });
 
 test('suggestions alone never create threads and keep code fences inside the fold', async () => {
@@ -488,7 +496,7 @@ test('edited or replaced replies invalidate decisions before and during publicat
         reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
       });
       assert.equal(outcome.status, 'incomplete');
-      assert.deepEqual(calls.map(c => c.op || c.event || 'issue'), during ? ['COMMENT', 'fold'] : ['issue']);
+      assert.deepEqual(calls.map(c => c.op || c.event || 'issue'), during ? ['APPROVE', 'dismiss', 'fold'] : ['issue']);
       assert.match(calls.at(-1).body, /incomplete/);
     }
   }
@@ -607,7 +615,7 @@ test('clean publication fails closed for missing decisions, unverified state and
 test('failed cleanup corrects the published clean review or fallback before returning or throwing', async () => {
   const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/42';
   for (const fallback of [false, true]) {
-    const beforePost = fallback ? [{}, {}] : [{}];
+    const beforePost = fallback ? [{}, {}, {}] : [{}];
     const offline = new Error('GET 503');
     const discussion = { threads: [makeThread({ commentCount: 2 })],
       restComments: [{ in_reply_to_id: 101, user: { login: 'author' } }] };
@@ -623,7 +631,7 @@ test('failed cleanup corrects the published clean review or fallback before retu
     ]) {
       const calls = [];
       const result = publish([], {
-        verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: fallback ? [422] : [],
+        verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: fallback ? [422, 422] : [],
         threads: [makeThread()], previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
         reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
         calls, jobUrl, ...options,
@@ -641,7 +649,7 @@ test('failed cleanup corrects the published clean review or fallback before retu
 });
 
 test('failed reply marks the clean review or fallback incomplete without clearing blockers', async () => {
-  for (const errors of [[], [422]]) {
+  for (const errors of [[], [422, 422]]) {
     const fallback = errors.length > 0;
     const thread = makeThread({ commentCount: 2 });
     const { calls, outcome, reviewList, warnings } = await publish([], {
@@ -663,7 +671,7 @@ test('failed reply marks the clean review or fallback incomplete without clearin
 
 test('fallback also replies to accepted explanations, resolves settled threads and verifies withdrawal', async () => {
   const { calls, outcome } = await publish([], {
-    verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: [422],
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: [422, 422],
     reviews: [{ id: 1, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: oldReviewBody }],
     threads: [makeThread({ commentCount: 2 }), makeThread({ id: 'T2', rootId: 201 })],
     restComments: [{ in_reply_to_id: 101, user: { login: 'author' } }],
@@ -708,8 +716,9 @@ test('clean in-gate review keeps earlier change request if PR becomes draft or l
         reviews: [oldBot], live: [...prefix, afterChange],
       });
       assert.equal(outcome.status, 'retracted');
-      assert.equal(calls.some(c => c.op === 'dismiss'), false);
+      assert.deepEqual(calls.filter(c => c.op === 'dismiss').map(c => c.review_id), [10]);
       assert.equal(reviewList[0].state, 'CHANGES_REQUESTED');
+      assert.equal(reviewList[1].state, 'DISMISSED');
     }
   }
   const nonGate = await publish([], {
@@ -722,7 +731,7 @@ test('clean in-gate review keeps earlier change request if PR becomes draft or l
 test('retract a stale fallback comment and fail if stale request withdrawal is not verified', async () => {
   const changed = { head: { sha: 'b'.repeat(40) } };
   const { calls, outcome } = await publish([], {
-    verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: [422], live: [{}, {}, changed],
+    verdict: 'ready_for_human_review', summaryText: cleanSummary, errors: [422, 422], live: [{}, {}, {}, changed],
   });
   assert.equal(outcome.status, 'retracted');
   assert.equal(calls.at(-1).comment_id, 700);
@@ -783,7 +792,7 @@ function makeRetryHarness({
           const id = state.nextReviewId++;
           const created = {
             id, node_id: `PRR_${id}`, user: { login: 'torchxpubot' },
-            state: req.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+            state: req.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : req.event === 'APPROVE' ? 'APPROVED' : 'COMMENTED',
             commit_id: req.commit_id, body: req.body,
           };
           state.reviews.push(created);
@@ -850,17 +859,17 @@ test('retrying the same runId reuses clean, inline blocking, body-only, and fall
     expectedDigest: cleanDigest, runId: '101',
   };
   const c1 = await cleanH.run(cleanArgs);
-  assert.deepEqual(c1, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.deepEqual(c1, { status: 'published', reviewId: 10, event: 'APPROVE' });
   const writesBeforeRetry = cleanH.state.calls.length;
   const c2 = await cleanH.run(cleanArgs);
-  assert.deepEqual(c2, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.deepEqual(c2, { status: 'published', reviewId: 10, event: 'APPROVE' });
   assert.equal(cleanH.state.calls.length, writesBeforeRetry);
   // A fresh intentional same-SHA review (different runId) still publishes normally.
   const fresh = await cleanH.run({
     verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
     previous_findings: [], expectedDigest: postReview.threadDigest([]), runId: '102',
   });
-  assert.deepEqual(fresh, { status: 'published', reviewId: 11, event: 'COMMENT' });
+  assert.deepEqual(fresh, { status: 'published', reviewId: 11, event: 'APPROVE' });
 
   // 2. Inline blocking review with a settled old thread and a new inline thread.
   const settledOld = makeThread({ id: 'T_OLD', rootId: 200, reviewId: 2, commentCount: 2 });
@@ -915,7 +924,7 @@ test('retrying the same runId reuses clean, inline blocking, body-only, and fall
     verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
     expectedDigest: postReview.threadDigest([]), runId: '601',
   });
-  assert.deepEqual(r2, { status: 'published', reviewId: 11, event: 'COMMENT' });
+  assert.deepEqual(r2, { status: 'published', reviewId: 11, event: 'APPROVE' });
   assert.equal(rerunH.state.reviews[0].state, 'DISMISSED');
   // Reverse: clean then changes_requested under the same runId must publish the new blocking review.
   const r3 = await rerunH.run({
@@ -940,16 +949,17 @@ test('retrying a reused clean review verifies cleanup and fails closed on reopen
     verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
     expectedDigest: postReview.threadDigest([]), runId: '501',
   });
-  assert.deepEqual(res, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.deepEqual(res, { status: 'published', reviewId: 10, event: 'APPROVE' });
   assert.equal(partialH.state.reviews[0].state, 'DISMISSED');
   assert.equal(partialH.state.calls.filter(c => c.op === 'createReview').length, 0);
 
-  // If dismissal does not stick, retry marks the existing clean review incomplete and throws.
+  // If dismissal does not stick, retry dismisses and marks the existing clean review incomplete and throws.
   const stuckH = makeRetryHarness({ reviews: [oldBot, existingClean], stickyDismiss: new Set([1]) });
   await assert.rejects(stuckH.run({
     verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
     expectedDigest: postReview.threadDigest([]), runId: '501',
   }), /Could not confirm withdrawal/);
+  assert.equal(stuckH.state.reviews[1].state, 'DISMISSED');
   assert.match(stuckH.state.reviews[1].body, /incomplete/i);
 
   // If a prior thread was reopened before retry, fail closed without posting a duplicate review.
@@ -1003,9 +1013,9 @@ test('delayed retry of a superseded clean review or fallback comment returns sta
     expectedDigest: emptyDigest, runId: 'run-B',
   };
 
-  // 1. Run A posts clean COMMENT, Run B posts body-only REQUEST_CHANGES and folds A; retrying A must return stale.
+  // 1. Run A posts clean APPROVE, Run B posts body-only REQUEST_CHANGES and folds A; retrying A must return stale.
   const foldedH = makeRetryHarness();
-  assert.deepEqual(await foldedH.run(cleanA), { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.deepEqual(await foldedH.run(cleanA), { status: 'published', reviewId: 10, event: 'APPROVE' });
   foldedH.github.rest.pulls.createReview = ((orig) => {
     let failOnce = true;
     return async req => {
@@ -1033,7 +1043,7 @@ test('delayed retry of a superseded clean review or fallback comment returns sta
 
   // 3. Clean fallback comment followed by a newer body-only REQUEST_CHANGES: retry returns stale and spares newer request.
   const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
-  const fbH = makeRetryHarness({ reviews: [oldBot], errors: [422] });
+  const fbH = makeRetryHarness({ reviews: [oldBot], errors: [422, 422] });
   assert.deepEqual(await fbH.run(cleanA), { status: 'comment' });
   assert.equal(fbH.state.reviews[0].state, 'DISMISSED');
   assert.match(fbH.state.issueComments[0].body, /<!-- bot:review-before:1 -->/);

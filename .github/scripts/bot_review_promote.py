@@ -56,12 +56,15 @@ def reviewers_to_request(body, reviews, author):
     return out
 
 
+LEGACY_BOT_REVIEW_RE = re.compile(r"^(?:> Replying to [^\n]+\n\n)?\*\*Bot review:")
+
+
 def has_standing_bot_change_request(reviews):
     """Whether any automated bot review still stands as CHANGES_REQUESTED."""
     return any(
         (r.get("user") or {}).get("login") in BOT_LOGINS
         and r.get("state") == "CHANGES_REQUESTED"
-        and "<!-- bot:review -->" in (r.get("body") or "")
+        and ("<!-- bot:review -->" in (r.get("body") or "") or LEGACY_BOT_REVIEW_RE.match(r.get("body") or ""))
         for r in reviews
     )
 
