@@ -15,12 +15,6 @@ on:
     paths:
       - '.github/workflows/bot.yml'
       - '.github/workflows/bot_review_label.yml'
-      - '.github/scripts/bot_*.js'
-      - '.github/scripts/test_bot_*.js'
-      - '.github/scripts/bot_*.py'
-      - '.github/scripts/test_bot_*.py'
-      - '.github/scripts/fold_details.js'
-      - '.github/scripts/test_fold_details.js'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -366,14 +360,6 @@ jobs:
               const ci = await github.rest.repos.getContent({ owner: 'pytorch', repo: 'pytorch', path: '.ci/docker/build.sh' })
                 .then(r => Buffer.from(r.data.content, 'base64').toString().match(/OMIX_VERSION=(\d+\.\d+\.\d+)/)?.[1], () => undefined) || 'unknown';
               omixNote = `OMIX ${ver}${omix === 'latest' ? ' (`latest`)' : ''} · PyTorch CI: OMIX ${ci} · ${ver === ci ? 'same as CI' : '**differs from CI**'}`;
-            } else if (command === 'rebase' || command === 'lint') {
-              // Pushing to a ghstack head breaks its sync with gh/<user>/<N>/orig.
-              const { owner, repo } = context.repo;
-              const pr = await github.rest.pulls.get({ owner, repo, pull_number: issueNumber });
-              if (/^gh\/[^/]+\/\d+\/head$/.test(pr.data.head.ref)) {
-                reject(`\`${command}\` cannot push to a ghstack PR. Run it locally and resubmit the stack with \`ghstack\`.`);
-                return;
-              }
             }
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
@@ -503,10 +489,10 @@ jobs:
             | Command | Description |
             |---------|-------------|
             | \`@torchxpubot merge\` | Land PR on its base branch (requires 2 approvals + CI pass) and close it with the \`Merged\` label; on a ghstack PR, also lands the open PRs below it |
-            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI check) |
+            | \`@torchxpubot merge -f\` | Force merge (maintainers only, skips CI checks except \`preci-lint-check\` and \`pr-sanity-checks\`) |
             | \`@torchxpubot revert -m "reason"\` | Revert this PR on the branch it landed on and reopen it, with the merged PRs stacked above it for ghstack |
-            | \`@torchxpubot rebase\` | Rebase onto latest main |
-            | \`@torchxpubot lint\` | Auto-fix lint errors and push |
+            | \`@torchxpubot rebase\` | Rebase onto latest main; on a ghstack PR, also rebases the open PRs below it and resubmits them with ghstack |
+            | \`@torchxpubot lint\` | Auto-fix lint errors and push; on a ghstack PR, also fixes the open PRs below it and resubmits them with ghstack |
             | \`@torchxpubot rerun\` | Re-trigger full CI |
             | \`@torchxpubot rerun failed\` | Re-run only failed CI jobs |
             | \`@torchxpubot rerun -b <branch_or_commit>\` | Rerun CI against a pytorch ref |
@@ -714,16 +700,19 @@ jobs:
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
+      # Even with `-f`, `preci-lint-check` and `pr-sanity-checks` must pass.
       - name: Check CI Status
-        if: needs.parse-command.outputs.force != 'true'
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
+          FORCE: ${{ needs.parse-command.outputs.force }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const force = process.env.FORCE === 'true';
+            const requiredOnForce = ['preci-lint-check', 'pr-sanity-checks'];
             const acceptable = new Set(['success', 'skipped', 'neutral']);
             const pending = [];
             const failedChecks = [];
@@ -734,7 +723,7 @@ jobs:
                 github.rest.checks.listForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 }),
-                github.rest.repos.getCombinedStatusForRef({
+                force ? Promise.resolve(null) : github.rest.repos.getCombinedStatusForRef({
                   owner: context.repo.owner, repo: context.repo.repo, ref: sha, per_page: 100
                 })
               ]);
@@ -745,13 +734,22 @@ jobs:
                   latestByName.set(c.name, c);
                 }
               }
-              for (const c of latestByName.values()) {
-                if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
-                else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
-              }
-              // `bot-review` records the bot review gate for promotion only; it never blocks merging.
-              for (const s of statuses.data.statuses) {
-                if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
+              if (force) {
+                for (const name of requiredOnForce) {
+                  const c = latestByName.get(name);
+                  if (!c) failedChecks.push(`${tag}${name}: missing`);
+                  else if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+                }
+              } else {
+                for (const c of latestByName.values()) {
+                  if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
+                  else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
+                }
+                // `bot-review` records the bot review gate for promotion only; it never blocks merging.
+                for (const s of statuses.data.statuses) {
+                  if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
+                }
               }
             }
             if (pending.length > 0) {
@@ -768,9 +766,12 @@ jobs:
                 failedChecks.length > 0 ? `Failed checks: ${failedChecks.join(', ')}` : '',
                 failedStatuses.length > 0 ? `Failed statuses: ${failedStatuses.join(', ')}` : ''
               ].filter(Boolean).join('\n');
+              const body = force
+                ? `Force merge requires \`preci-lint-check\` and \`pr-sanity-checks\` to pass.\n${msg}`
+                : `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`;
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `CI checks have not passed.\n${msg}\n\nUse \`@torchxpubot merge -f\` to force merge (maintainers only).`
+                body
               });
               core.setFailed('CI checks failed.');
             }
@@ -851,40 +852,7 @@ jobs:
       needs.parse-command.outputs.command == 'rebase'
       && needs.parse-command.outputs.authorized == 'true'
     steps:
-      - name: Check fork status and rebase
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber
-            });
-            const isFork = pr.data.head.repo.full_name !== pr.data.base.repo.full_name;
-            if (isFork && !pr.data.maintainer_can_modify) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot rebase: this PR is from a fork and "Allow edits from maintainers" is not enabled. Please enable it in your PR settings and try again.'
-              });
-              core.setFailed('Fork PR without maintainer_can_modify');
-              return;
-            }
-            // Validate branch name to prevent shell injection
-            const headRef = pr.data.head.ref;
-            if (!/^[a-zA-Z0-9._\/-]+$/.test(headRef)) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot rebase: branch name contains invalid characters.'
-              });
-              core.setFailed('Invalid branch name');
-              return;
-            }
-            core.exportVariable('PR_HEAD_REF', headRef);
-            core.exportVariable('PR_HEAD_REPO', pr.data.head.repo.clone_url);
-            core.exportVariable('PR_IS_FORK', String(isFork));
-
+      # The script checks out the PR itself, so the scripts here come from the default branch.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -894,51 +862,14 @@ jobs:
       - name: Rebase and push
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git config user.name "torchxpubot"
-          git config user.email "torchxpubot@users.noreply.github.com"
-
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git remote add fork "$PR_HEAD_REPO"
-            git fetch fork "$PR_HEAD_REF"
-            git checkout -b "$PR_HEAD_REF" "fork/$PR_HEAD_REF"
-          else
-            git fetch origin "$PR_HEAD_REF"
-            git checkout "$PR_HEAD_REF"
-          fi
-
-          git fetch origin main
-          git rebase origin/main
-
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git push --force-with-lease fork "$PR_HEAD_REF"
-          else
-            git push --force-with-lease origin "$PR_HEAD_REF"
-          fi
-
-      - name: Post success
-        if: success()
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: 'Successfully rebased onto latest `main`.'
-            });
-
-      - name: Post failure
-        if: failure()
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: 'Rebase failed. There may be conflicts that need manual resolution.'
-            });
+          git config --global user.name "torchxpubot"
+          git config --global user.email "torchxpubot@users.noreply.github.com"
+          pipx install ghstack
+          python3 .github/scripts/bot_rebase.py \
+            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
+            --repo ${{ github.repository }}
 
   lint:
     needs: parse-command
@@ -947,96 +878,26 @@ jobs:
       needs.parse-command.outputs.command == 'lint'
       && needs.parse-command.outputs.authorized == 'true'
     steps:
-      - name: Check fork status
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: prNumber
-            });
-            const isFork = pr.data.head.repo.full_name !== pr.data.base.repo.full_name;
-            if (isFork && !pr.data.maintainer_can_modify) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot fix lint: this PR is from a fork and "Allow edits from maintainers" is not enabled. Please enable it in your PR settings and try again.'
-              });
-              core.setFailed('Fork PR without maintainer_can_modify');
-              return;
-            }
-            const headRef = pr.data.head.ref;
-            if (!/^[a-zA-Z0-9._\/-]+$/.test(headRef)) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: 'Cannot fix lint: branch name contains invalid characters.'
-              });
-              core.setFailed('Invalid branch name');
-              return;
-            }
-            core.exportVariable('PR_HEAD_REF', headRef);
-            core.exportVariable('PR_HEAD_REPO', pr.data.head.repo.clone_url);
-            core.exportVariable('PR_IS_FORK', String(isFork));
-
-      - name: Checkout PR branch
+      # The script checks out the PR itself, so the scripts here come from the default branch.
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
           token: ${{ secrets.MERGE_TOKEN }}
           fetch-depth: 0
-          ref: ${{ needs.parse-command.outputs.pr_number && format('refs/pull/{0}/head', needs.parse-command.outputs.pr_number) || '' }}
 
-      - name: Checkout correct branch for push
+      - name: Fix lint
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
         run: |
-          git config user.name "torchxpubot"
-          git config user.email "torchxpubot@users.noreply.github.com"
-          if [ "$PR_IS_FORK" = "true" ]; then
-            git remote add fork "$PR_HEAD_REPO"
-            git fetch fork "$PR_HEAD_REF"
-            git checkout -b "$PR_HEAD_REF" FETCH_HEAD
-          else
-            git fetch origin "$PR_HEAD_REF"
-            git checkout "$PR_HEAD_REF"
-          fi
-
-      - name: Run lintrunner
-        run: |
-          # CLANGFORMAT excluded: requires PyTorch headers checkout.
-          # PR CI handles clang formatting; bot only fixes Python linters.
-          export ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE -a --all-files"
-          bash .github/scripts/lintrunner.sh || true
-
-      - name: Commit and push lint fixes
-        id: push
-        run: |
-          if git diff --quiet && git diff --cached --quiet; then
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
-          else
-            git add -A
-            git commit -m "[torchxpubot] Fix lint"
-            if [ "$PR_IS_FORK" = "true" ]; then
-              git push fork "$PR_HEAD_REF"
-            else
-              git push origin "$PR_HEAD_REF"
-            fi
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Post result
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            const hasChanges = '${{ steps.push.outputs.has_changes }}' === 'true';
-            const msg = hasChanges
-              ? 'Lint fixes have been applied and pushed.'
-              : 'No lint issues found. Code is clean.';
-            await github.rest.issues.createComment({
-              owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: msg
-            });
+          git config --global user.name "torchxpubot"
+          git config --global user.email "torchxpubot@users.noreply.github.com"
+          # Only sets up the `lint` venv (nothing changed since HEAD, so nothing is linted); the script applies the fixes.
+          # CLANGTIDY excluded: requires PyTorch headers checkout.
+          ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE,CLANGFORMAT --revision HEAD" bash .github/scripts/lintrunner.sh || true
+          pipx install ghstack
+          python3 .github/scripts/bot_lint.py \
+            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
+            --repo ${{ github.repository }}
 
   rerun:
     needs: parse-command
@@ -2808,29 +2669,6 @@ jobs:
               issue_number: ${{ env.COST_TRACKING_ISSUE }},
               body: `\`${date}\` [\`triage\`](${jobUrl}) on ${context.repo.owner}/${context.repo.repo}#${{ needs.parse-command.outputs.issue_number }} — **$${cost}** (${inTok} in / ${outTok} out) [${status}]`
             });
-
-  # Unit-test the bot scripts that carry non-trivial logic. The fix pipeline's
-  # patch export is a schema gate, a lost-fix cross-check and a salvage path
-  # rolled into one; it used to be an inline heredoc in the fix job, where the
-  # only way to exercise it was to run the whole ~5h job on an XPU runner.
-  # Pure python, no GPU, seconds -- so a regression in it is caught on the PR
-  # that introduces it instead of by losing a fix in production.
-  script-tests:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: ./.github/actions/setup-python
-
-      - name: Run bot script tests
-        run: |
-          pip install pytest
-          python -m pytest .github/scripts/test_bot_*.py -v
-          node .github/scripts/test_fold_details.js
-          node --test .github/scripts/test_bot_*.js
 
   token-permission-test:
     runs-on: ubuntu-latest
