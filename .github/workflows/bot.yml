@@ -867,6 +867,8 @@ jobs:
           git config --global user.name "torchxpubot"
           git config --global user.email "torchxpubot@users.noreply.github.com"
           pipx install ghstack
+          export PATH="$PATH:${PIPX_BIN_DIR:-$HOME/.local/bin}"
+          ghstack --version
           python3 .github/scripts/bot_rebase.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }}
@@ -895,6 +897,8 @@ jobs:
           # CLANGTIDY excluded: requires PyTorch headers checkout.
           ADDITIONAL_LINTRUNNER_ARGS="--take RUFF,PYFMT,NEWLINE,CLANGFORMAT --revision HEAD" bash .github/scripts/lintrunner.sh || true
           pipx install ghstack
+          export PATH="$PATH:${PIPX_BIN_DIR:-$HOME/.local/bin}"
+          ghstack --version
           python3 .github/scripts/bot_lint.py \
             --pr-number ${{ needs.parse-command.outputs.pr_number }} \
             --repo ${{ github.repository }}
