@@ -16,7 +16,7 @@
 # allocated from the input shape, and the kernel read grad_output out of bounds
 # -> SIGSEGV.  The fix mirrors the 3d backward channel check (and the CPU/CUDA
 # fix in pytorch/pytorch#189463) into the 2d XPU backward, raising a clear
-# "gradOutput channel unexpected" error instead.  See intel/torch-xpu-ops#4754.
+# "grad_output channel unexpected" error instead.  See intel/torch-xpu-ops#4754.
 import torch
 from torch.testing._internal.common_utils import TestCase
 
@@ -28,7 +28,7 @@ class TestReplicationPadChannelMismatch(TestCase):
         # channel dim of grad_output (0) does not match input's (2).
         grad_output = torch.ones(2, 0, 6, 8, device=xpu_device)
         inp = torch.ones(2, 2, 4, 4, device=xpu_device)
-        with self.assertRaisesRegex(RuntimeError, "gradOutput channel unexpected"):
+        with self.assertRaisesRegex(RuntimeError, "grad_output channel unexpected"):
             torch.ops.aten.replication_pad2d_backward(grad_output, inp, [2, 2, 1, 1])
 
     def test_replication_pad2d_backward_valid_xpu(self):
