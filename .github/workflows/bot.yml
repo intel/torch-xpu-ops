@@ -674,7 +674,19 @@ jobs:
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
             const force = process.env.FORCE === 'true';
-            const trustedReviewers = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const maintainerRoles = new Set(['triage', 'write', 'maintain', 'admin']);
+            const roles = new Map();
+            // Fail closed: an unknown role cannot approve but still blocks on a change request.
+            const roleOf = async (username) => {
+              if (!roles.has(username)) {
+                roles.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner, repo: context.repo.repo, username
+                }).then(
+                  r => r.data.role_name,
+                  e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
+              }
+              return roles.get(username);
+            };
             const forceMergeAllowlist = new Set();
             if (force) {
               try {
@@ -708,23 +720,26 @@ jobs:
               const latestByUser = new Map();
               for (const r of reviews) {
                 if (r.state === 'COMMENTED' || r.state === 'PENDING' || !r.user?.login) continue;
-                if (!trustedReviewers.has(r.author_association)) continue;
                 latestByUser.set(r.user.login, r);
               }
-              const changesRequested = [...latestByUser.values()]
-                .filter(r => r.state === 'CHANGES_REQUESTED')
-                .map(r => r.user.login);
+              const changesRequested = [];
+              const approvals = [];
+              for (const [login, r] of latestByUser) {
+                const role = await roleOf(login);
+                if (r.state === 'CHANGES_REQUESTED' && (maintainerRoles.has(role) || role === 'unknown')) {
+                  changesRequested.push(login);
+                } else if (r.state === 'APPROVED' && maintainerRoles.has(role) && login !== 'torchxpubot') {
+                  approvals.push(login);
+                }
+              }
               if (changesRequested.length > 0) {
                 const who = changesRequested.map(u => `@${u}`).join(', ');
                 blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
               }
-              const approvers = [...latestByUser.values()]
-                .filter(r => r.state === 'APPROVED' && r.user.login !== 'torchxpubot')
-                .map(r => r.user.login);
-              approvedBy[n] = approvers;
-              const hasForceApprover = force && approvers.some(u => forceMergeAllowlist.has(u));
-              if (approvers.length < 2 && !hasForceApprover) {
-                missing.push(stack.length > 1 ? `#${n}: ${approvers.length}/2` : `${approvers.length}/2`);
+              approvedBy[n] = approvals;
+              const hasForceApprover = force && approvals.some(u => forceMergeAllowlist.has(u));
+              if (approvals.length < 2 && !hasForceApprover) {
+                missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
               }
             }
             core.setOutput('approved_by', JSON.stringify(approvedBy));
@@ -734,8 +749,8 @@ jobs:
             }
             if (missing.length > 0) {
               const rule = force
-                ? 'At least 2 human approvals (or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`) are required to merge (bot approvals do not count).'
-                : 'At least 2 human approvals are required to merge (bot approvals do not count).';
+                ? 'At least 2 human approvals from maintainers (triage access or above), or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge (bot approvals do not count).'
+                : 'At least 2 human approvals from maintainers (triage access or above) are required to merge (bot approvals do not count).';
               errors.push(`Not enough human approvals (${missing.join(', ')}). ${rule}`);
             }
             if (errors.length > 0) {
