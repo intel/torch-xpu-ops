@@ -252,6 +252,7 @@ code = 'SYCL_FREE_FUNCTION'
 include_patterns = [
     'src/**/*.cpp',
     'src/**/*.h',
+    'src/**/*.hpp',
 ]
 exclude_patterns = [
     # Legacy functor kernels pending migration; do not add new entries.

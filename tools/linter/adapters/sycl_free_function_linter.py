@@ -25,7 +25,10 @@ LINTER_CODE = "SYCL_FREE_FUNCTION"
 # A kernel entry point takes the work item as its only parameter, which
 # distinguishes it from device-side helper functors that take the item
 # alongside other arguments.
-SYCL_ITEM = r"(?:const\s+)?sycl::(?:nd_)?item\s*<[^<>()]*>\s*&{0,2}\s*\w+"
+SYCL_ITEM = (
+    r"(?:const\s+)?(?:::)?sycl::(?:nd_item|item|id)\s*<[^<>()]*>"
+    r"\s*(?:const\s*)?&{0,2}\s*\w*"
+)
 PATTERN = re.compile(
     r"__SYCL_KER_CONFIG_CONVENTION__"
     rf"|operator\s*\(\s*\)\s*\(\s*{SYCL_ITEM}\s*\)"
