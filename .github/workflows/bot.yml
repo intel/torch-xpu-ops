@@ -83,6 +83,7 @@ jobs:
       authorized: ${{ steps.parse.outputs.authorized }}
       enter_gate: ${{ steps.parse.outputs.enter_gate }}
       skip_review: ${{ steps.parse.outputs.skip_review }}
+      merge_head_sha: ${{ steps.parse.outputs.merge_head_sha }}
     steps:
       - name: Checkout CI config
         uses: actions/checkout@v7
@@ -221,8 +222,16 @@ jobs:
             let fixRunner = '';
             let fixImage = '';
             let omixNote = '';
+            let mergeHeadSha = '';
 
             if (command === 'merge') {
+              if (isPR && prNumber) {
+                // Record the head when this step runs, as close to comment time as the
+                // workflow can get; the REST timeline cannot tell when a commit was
+                // pushed (committed events have no usable timestamps). The remaining
+                // lag from the concurrency queue is documented in the merge job.
+                mergeHeadSha = (await github.rest.pulls.get({ ...context.repo, pull_number: Number(prNumber) })).data.head.sha;
+              }
               if (args.includes('-f')) {
                 force = 'true';
                 if (!maintainerOnly.includes(assoc)) {
@@ -406,6 +415,7 @@ jobs:
             core.setOutput('fix_runner', fixRunner);
             core.setOutput('fix_image', fixImage);
             core.setOutput('omix_note', omixNote);
+            core.setOutput('merge_head_sha', mergeHeadSha);
             core.setOutput('authorized', String(authorized));
             // `@torchxpubot review` on an open PR with no gate label enters the gate
             // (adds `in progress`) instead of running a one-off review.
@@ -585,26 +595,15 @@ jobs:
             if (!isGhstack) {
               // Like pytorchbot, land only the head the merge command was posted against. It skips
               // this for ghstack PRs, as pushing gh/* branches already needs write access.
-              let headAtComment = null;
-              let found = false;
-              const timeline = github.paginate.iterator(github.rest.issues.listEventsForTimeline,
-                { owner, repo, issue_number: prNumber, per_page: 100 });
-              for await (const { data } of timeline) {
-                for (const ev of data) {
-                  if (ev.event === 'committed') headAtComment = ev.sha;
-                  else if (ev.event === 'head_ref_force_pushed') headAtComment = ev.commit_id;
-                  else if (ev.event === 'commented' && ev.id === context.payload.comment.id) {
-                    found = true;
-                    break;
-                  }
-                }
-                if (found) break;
-              }
-              if (!found) {
-                return fail('Cannot find the merge command in the PR timeline. Please rerun the merge command.');
+              // The SHA was recorded by parse-command when it ran, which the concurrency queue can
+              // delay past comment time, so a push during that wait can land; the REST timeline
+              // alternative could not even tell when a commit was pushed.
+              const headAtComment = '${{ needs.parse-command.outputs.merge_head_sha }}';
+              if (!headAtComment) {
+                return fail('Cannot determine the PR head at comment time. Please rerun the merge command.');
               }
               if (headAtComment !== pr.data.head.sha) {
-                return fail(`Commit ${headAtComment} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha}. Please rerun the merge command to merge the latest commit.`);
+                return fail(`Commit ${headAtComment.slice(0, 7)} was HEAD when the merge command was posted, but now the latest commit on the PR is ${pr.data.head.sha.slice(0, 7)}. Please rerun the merge command to merge the latest commit.`);
               }
               core.setOutput('stack', JSON.stringify([[prNumber, pr.data.head.sha]]));
               return;
@@ -667,12 +666,53 @@ jobs:
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
+          FORCE: ${{ needs.parse-command.outputs.force }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const writePermissions = new Set(['write', 'admin']);
+            const force = process.env.FORCE === 'true';
+            const actor = process.env.ACTOR;
+            const permissions = new Map();
+            // Fail closed: an unknown permission cannot approve but still blocks on a change request.
+            const permissionOf = async (username) => {
+              if (!permissions.has(username)) {
+                permissions.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner, repo: context.repo.repo, username
+                }).then(
+                  r => r.data.permission,
+                  e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
+              }
+              return permissions.get(username);
+            };
+            const forceMergeAllowlist = new Set();
+            if (force) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  path: '.github/merge_rules.yaml',
+                  ref: context.payload.repository.default_branch,
+                });
+                const text = Buffer.from(data.content, 'base64').toString('utf8');
+                let inList = false;
+                for (const line of text.split('\n')) {
+                  const s = line.split('#', 1)[0].trim();
+                  if (!s) continue;
+                  if (s === 'force_merge_allowlist:') inList = true;
+                  else if (inList && s.startsWith('- ')) forceMergeAllowlist.add(s.slice(2).trim());
+                  else if (inList) break;
+                }
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            const canSingleForceMerge = force && forceMergeAllowlist.has(actor);
             const missing = [];
+            const blocked = [];
             const approvedBy = {};
             for (const [n] of stack) {
               const reviews = await github.paginate(
@@ -681,22 +721,46 @@ jobs:
               );
               const latestByUser = new Map();
               for (const r of reviews) {
-                if (r.state === 'COMMENTED') continue;
+                if (r.state === 'COMMENTED' || r.state === 'PENDING' || !r.user?.login) continue;
                 latestByUser.set(r.user.login, r);
               }
-              const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
-              approvedBy[n] = approvals.map(r => r.user.login);
-              if (approvals.length < 2) {
+              const changesRequested = [];
+              const approvals = [];
+              for (const [login, r] of latestByUser) {
+                const perm = await permissionOf(login);
+                if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
+                  changesRequested.push(login);
+                } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
+                  approvals.push(login);
+                }
+              }
+              if (changesRequested.length > 0) {
+                const who = changesRequested.map(u => `@${u}`).join(', ');
+                blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
+              }
+              approvedBy[n] = approvals;
+              const hasForceApprover = canSingleForceMerge && approvals.some(u => forceMergeAllowlist.has(u));
+              if (approvals.length < 2 && !hasForceApprover) {
                 missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
               }
             }
             core.setOutput('approved_by', JSON.stringify(approvedBy));
+            const errors = [];
+            if (blocked.length > 0) {
+              errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
+            }
             if (missing.length > 0) {
+              const rule = force
+                ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
+                : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
+              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
+            }
+            if (errors.length > 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`
+                body: errors.join('\n')
               });
-              core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
+              core.setFailed(errors.join(' '));
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
@@ -1070,6 +1134,22 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = ${{ needs.parse-command.outputs.pr_number }};
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['no automated review'] });
+            try {
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                { owner, repo, pull_number: issue_number }
+              );
+              for (const r of reviews) {
+                if (r.user?.login === 'torchxpubot' && r.state === 'CHANGES_REQUESTED') {
+                  await github.rest.pulls.dismissReview({
+                    owner, repo, pull_number: issue_number, review_id: r.id,
+                    message: 'Bot review skipped via @torchxpubot review --skip.'
+                  });
+                }
+              }
+            } catch (error) {
+              core.warning(`dismissReview failed: ${error.message}`);
+            }
             await github.rest.issues.createComment({ owner, repo, issue_number, body:
               'Added `no automated review`: this PR skips the bot review and goes straight to `ready for review` ' +
               '(once it is no longer a draft). Reviewers come from the `Reviewers: @alice @bob` line in the PR description. ' +
@@ -1110,6 +1190,22 @@ jobs:
               target_url: context.payload.comment.html_url,
               description: review.description.replace('Blocking issues found', 'Author disputed findings')
             });
+            try {
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                { owner, repo, pull_number: issue_number }
+              );
+              for (const r of reviews) {
+                if (r.user?.login === 'torchxpubot' && r.state === 'CHANGES_REQUESTED') {
+                  await github.rest.pulls.dismissReview({
+                    owner, repo, pull_number: issue_number, review_id: r.id,
+                    message: 'Author disputed bot review findings.'
+                  });
+                }
+              }
+            } catch (error) {
+              core.warning(`dismissReview failed: ${error.message}`);
+            }
             await reply(`The blocking findings of the bot review on ${sha.slice(0, 7)} no longer block \`ready for review\`. ` +
               'The bot did not judge the reason; the reviewers are asked to. A new push is reviewed again.');
             core.setOutput('disputed', 'true');
@@ -1306,12 +1402,30 @@ jobs:
               ? `**Bot review: no blocking issues** in ${sha.slice(0, 7)}, but new commits were pushed since; they are reviewed next.\n\n`
               : '**Bot review: no blocking issues.** The PR moves to `ready for review`; reviewers check CI.\n\n';
             const footer = `\n\n---\n_Generated by [\`review\` job](${jobUrl})._`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: ${{ needs.parse-command.outputs.pr_number }},
-              body: header + banner + foldDetails(result.result, core.warning) + footer
-            });
+            const body = header + banner + foldDetails(result.result, core.warning) + footer;
+            // A verdict on a superseded commit must not approve or block the new head.
+            const fresh = pr.head.sha === sha;
+            const canSubmitVerdict = inGate && fresh && pr.user?.login !== 'torchxpubot';
+            const event = !canSubmitVerdict || !gate
+              ? 'COMMENT'
+              : ready
+              ? 'APPROVE'
+              : 'REQUEST_CHANGES';
+            const reviewParams = {
+              owner,
+              repo,
+              pull_number: issue_number,
+              body,
+              event,
+              ...(/^[0-9a-f]{40}$/.test(sha) && fresh ? { commit_id: sha } : {}),
+            };
+            try {
+              await github.rest.pulls.createReview(reviewParams);
+            } catch (error) {
+              if (event === 'COMMENT') throw error;
+              core.warning(`createReview(${event}) failed (${error.message}); falling back to COMMENT`);
+              await github.rest.pulls.createReview({ ...reviewParams, event: 'COMMENT' });
+            }
             if (!gate) core.setFailed('The review output has no readable VERDICT/GATE lines.');
 
       - name: Promote to ready for review
