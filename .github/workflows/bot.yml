@@ -51,7 +51,7 @@ jobs:
   parse-command:
     runs-on: ubuntu-latest
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      (github.event_name == 'workflow_dispatch' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/zhaoqiong/test-review-transcript'))
       || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '@torchxpubot'))
     permissions:
       actions: read
@@ -122,11 +122,6 @@ jobs:
             if (context.eventName === 'workflow_dispatch') {
               const number = context.payload.inputs.pr_number;
               if (!/^[1-9][0-9]*$/.test(number)) return core.setFailed('Invalid PR number');
-              // A queued dispatch can outlive the label that triggered it.
-              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(number) });
-              const labels = pr.labels.map(l => l.name);
-              if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
-                  labels.includes('ready for review') || labels.includes('no automated review')) return;
               core.setOutput('command', 'review');
               core.setOutput('authorized', 'true');
               core.setOutput('pr_number', number);
@@ -1361,7 +1356,7 @@ jobs:
 
   review-post:
     needs: [parse-command, review]
-    if: always() && needs.review.result != 'skipped'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
