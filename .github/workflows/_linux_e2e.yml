@@ -83,6 +83,7 @@ jobs:
         - /opt/xpu-test/_dataset:/opt/_dataset/:rw
         - /etc/hostname:/host/etc/hostname:ro
         - /etc/os-release:/host/etc/os-release:ro
+        - /home/jenkins/compiler_2026.3.1:/home/jenkins/compiler_2026.3.1:ro
       options: ${{ inputs.container_options }}
       env:
         MODEL_ONLY_NAME: ${{ inputs.model }}
