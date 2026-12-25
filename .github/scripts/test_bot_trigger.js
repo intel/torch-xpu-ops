@@ -411,7 +411,7 @@ test('retrying review-post after a failed status write reuses the review and emi
     }),
   };
   const outputs = [];
-  const env = { env: { REVIEW_SHA: sha, THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
+  const env = { env: { REVIEW_SHA: sha, STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
   const loader = name => name === 'fs' ? files : require(name);
   const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {} };
   await assert.rejects(post({ ...context, runId: 9001 }, github, core, env, loader), { status: 500 });
@@ -421,6 +421,9 @@ test('retrying review-post after a failed status write reuses the review and emi
   await post({ ...context, runId: 9001 }, github, core, env, loader);
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, [['status_id', 777]]);
+  // "Re-run all jobs" keeps runId but produces a new STARTED_AT: must publish fresh.
+  await post({ ...context, runId: 9001 }, github, core, { env: { ...env.env, STARTED_AT: '2026-12-25T07:10:00Z' } }, loader);
+  assert.equal(created.length, 2);
 });
 
 test('manual review rejects when a review for the PR is already queued or running', async () => {

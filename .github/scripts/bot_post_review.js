@@ -272,7 +272,10 @@ async function postReview(github, core, {
   const wantRequest = verdict === 'changes_requested' && inGate;
   const author = pr.user?.login || '';
   const safeRunId = runId ? String(runId).replace(/[^A-Za-z0-9_.:-]/g, '') : '';
-  const runTag = safeRunId ? `<!-- bot:review-run:${safeRunId}:${sha} -->` : '';
+  const artifactHash = safeRunId ? crypto.createHash('sha256')
+    .update(JSON.stringify({ verdict, summary, findings, previous_findings, expectedDigest: expectedDigest ?? null, inGate }))
+    .digest('hex').slice(0, 16) : '';
+  const runTag = safeRunId ? `<!-- bot:review-run:${safeRunId}:${sha}:${artifactHash} -->` : '';
 
   const current = async () => {
     const live = (await pulls.get(target)).data;
@@ -290,7 +293,8 @@ async function postReview(github, core, {
   if (runTag) {
     const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
     const existingReview = reviews.findLast(r => r.user?.login === BOT_LOGIN && r.commit_id === sha &&
-      (r.state === 'CHANGES_REQUESTED' || r.state === 'COMMENTED') && r.body?.startsWith(`${PREFIX}${runTag}\n`));
+      (r.state === 'COMMENTED' || (!clean && r.state === 'CHANGES_REQUESTED')) &&
+      r.body?.startsWith(`${PREFIX}${runTag}\n`));
     if (existingReview) {
       posted = existingReview;
       request = { event: existingReview.state === 'CHANGES_REQUESTED' ? 'REQUEST_CHANGES' : 'COMMENT', body: existingReview.body };

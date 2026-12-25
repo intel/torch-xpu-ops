@@ -903,14 +903,35 @@ test('retrying the same runId reuses clean, inline blocking, body-only, and fall
   assert.deepEqual(await fbH.run(fbArgs), { status: 'comment' });
   assert.equal(fbH.state.calls.length, fbWrites);
   assert.equal(fbH.state.issueComments.length, 1);
+
+  // 5. "Re-run all jobs" keeps the same runId but produces a different verdict: must not reuse.
+  const rerunH = makeRetryHarness({ errors: [422] });
+  const r1 = await rerunH.run({
+    verdict: 'changes_requested', summary, findings: [finding],
+    expectedDigest: postReview.threadDigest([]), runId: '601',
+  });
+  assert.deepEqual(r1, { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  const r2 = await rerunH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: postReview.threadDigest([]), runId: '601',
+  });
+  assert.deepEqual(r2, { status: 'published', reviewId: 11, event: 'COMMENT' });
+  assert.equal(rerunH.state.reviews[0].state, 'DISMISSED');
+  // Reverse: clean then changes_requested under the same runId must publish the new blocking review.
+  const r3 = await rerunH.run({
+    verdict: 'changes_requested', summary: 'Found a new blocker.', findings: [finding],
+    expectedDigest: postReview.threadDigest([]), runId: '601',
+  });
+  assert.deepEqual(r3, { status: 'published', reviewId: 12, event: 'REQUEST_CHANGES' });
 });
 
 test('retrying a reused clean review verifies cleanup and fails closed on reopened threads or stuck requests', async () => {
-  const runTag = `<!-- bot:review-run:501:${sha} -->`;
-  const existingClean = {
-    id: 10, node_id: 'PRR_10', user: { login: 'torchxpubot' }, state: 'COMMENTED',
-    commit_id: sha, body: `<!-- bot:review -->\n${runTag}\nclean`,
-  };
+  const cleanProbe = makeRetryHarness();
+  await cleanProbe.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: postReview.threadDigest([]), runId: '501',
+  });
+  const existingClean = { ...cleanProbe.state.reviews[0], id: 10, node_id: 'PRR_10' };
   const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
 
   // Existing clean review alone is not proof of cleanup: retry still dismisses old bot change request.
@@ -934,11 +955,26 @@ test('retrying a reused clean review verifies cleanup and fails closed on reopen
   // If a prior thread was reopened before retry, fail closed without posting a duplicate review.
   const reopened = makeThread({ id: 'T1', rootId: 100, reviewId: 1, commentCount: 2 });
   const humanReply = [{ id: 102, in_reply_to_id: 100, user: { login: 'reviewer' }, body: 'Still broken', updated_at: 'v2' }];
-  const reopenH = makeRetryHarness({ reviews: [oldBot, existingClean], threads: [reopened], restComments: humanReply });
+  const reopenProbe = makeRetryHarness({
+    threads: [makeThread({ id: 'T1', rootId: 100, reviewId: 1 })],
+  });
+  await reopenProbe.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
+    expectedDigest: postReview.threadDigest(await postReview.fetchBotThreads(reopenProbe.github, { warning() {} }, {
+      owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42,
+    })),
+    runId: '502',
+  });
+  const reopenDigest = postReview.threadDigest(await postReview.fetchBotThreads(makeRetryHarness({
+    threads: [makeThread({ id: 'T1', rootId: 100, reviewId: 1 })],
+  }).github, { warning() {} }, { owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42 }));
+  const reopenClean = { ...reopenProbe.state.reviews[0], id: 10, node_id: 'PRR_10' };
+  const reopenH = makeRetryHarness({ reviews: [oldBot, reopenClean], threads: [reopened], restComments: humanReply });
   const out = await reopenH.run({
     verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
     previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
-    expectedDigest: 'stale-digest', runId: '501',
+    expectedDigest: reopenDigest, runId: '502',
   });
   assert.equal(out.status, 'incomplete');
   assert.match(reopenH.state.reviews[1].body, /incomplete/i);
