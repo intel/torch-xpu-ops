@@ -1284,13 +1284,16 @@ inline void gpu_reduce_kernel(
   using arg_t = typename traits::template arg<0>::type;
 
   // at::Half/at::ComplexHalf overflows easily as it's range is very small.
-  // So when scalar_t and out_scalar_t are at::Half/at::ComplexHalf, we
+  // So when scalar_t and out_scalar_t are at::Half/at::ComplexHalf
+  // or scalar_t is ComplexHalf and out_scalar_t is Half (norm of complex32), we
   // set can_accumulate_in_output to False.
   static constexpr bool is_inp_out_type_half_or_chalf =
       (std::is_same_v<at::Half, scalar_t> &&
        std::is_same_v<at::Half, out_scalar_t>) ||
       (std::is_same_v<c10::complex<Half>, scalar_t> &&
-       std::is_same_v<c10::complex<Half>, out_scalar_t>);
+       std::is_same_v<c10::complex<Half>, out_scalar_t>) ||
+      (std::is_same_v<c10::complex<Half>, scalar_t> &&
+       std::is_same_v<at::Half, out_scalar_t>);
   // at::BFloat16 has lower precision and can lead to rounding errors.
   // So when scalar_t and out_scalar_t are at::BFloat16, we
   // set can_accumulate_in_output to False.
