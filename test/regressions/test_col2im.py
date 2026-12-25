@@ -10,11 +10,14 @@
 
 import torch
 import torch.nn.functional as F
+from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    tol,
+    toleranceOverride,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
 
 def _num_blocks(output_size, kernel_size, dilation, padding, stride):
@@ -38,8 +41,11 @@ class TestCol2Im(TestCase):
         stride=(1, 1),
         device="xpu",
     ):
+        ref_input = (
+            x_cpu.float() if x_cpu.dtype in (torch.float16, torch.bfloat16) else x_cpu
+        )
         ref = F.fold(
-            x_cpu.float(),
+            ref_input,
             output_size=output_size,
             kernel_size=kernel_size,
             dilation=dilation,
@@ -55,17 +61,19 @@ class TestCol2Im(TestCase):
             stride=stride,
         )
         torch.xpu.synchronize()
-        if x_cpu.dtype == torch.bfloat16:
-            atol, rtol = 2e-1, 5e-2
-        elif x_cpu.dtype == torch.float16:
-            atol, rtol = 2e-2, 1e-2
-        else:
-            atol, rtol = 1e-5, 1e-5
-        self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
+        self.assertEqual(out.cpu(), ref)
 
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    def test_col2im_32bit_dividers(self, device, dtype):
-        configs = [
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    @parametrize(
+        "n,c,layout,osz,k,d,p,s",
+        [
             (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
             (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),
             (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
@@ -75,38 +83,73 @@ class TestCol2Im(TestCase):
             (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
             (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
             (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
-        ]
-        for n, c, layout, osz, k, d, p, s in configs:
-            length = _num_blocks(osz, k, d, p, s)
-            ck = c * k[0] * k[1]
-            if layout == "permuted":
-                x = torch.randn((n, length, ck), dtype=dtype).transpose(1, 2)
-            else:
-                x = torch.randn((n, ck, length), dtype=dtype)
-            self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
+        ],
+    )
+    def test_col2im_32bit_dividers(self, device, dtype, n, c, layout, osz, k, d, p, s):
+        length = _num_blocks(osz, k, d, p, s)
+        ck = c * k[0] * k[1]
+        if layout == "permuted":
+            x = make_tensor((n, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
+        else:
+            x = make_tensor((n, ck, length), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=1e-2, rtol=1e-3),
+            torch.bfloat16: tol(atol=5e-2, rtol=1e-2),
+        }
+    )
+    def test_col2im_acc_type_precision(self, device, dtype):
+        # 9x9 kernel with stride=1 sums up to 81 overlapping terms per output
+        # pixel; accumulating in T instead of acc_type_device<T, kXPU> (float)
+        # drifts well beyond the tight tolerances above.
+        osz, k, d, p, s = (16, 16), (9, 9), (1, 1), (4, 4), (1, 1)
+        length = _num_blocks(osz, k, d, p, s)
+        x = make_tensor(
+            (2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu", low=0.5, high=1.0
+        )
+        self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
 
     def test_col2im_safety_guards_and_fallbacks(self, device):
-        # 64-bit stride parameter must fall back to 64-bit per-image kernel
-        # (no uint32 truncation/div0)
-        x_64 = torch.randn((1, 1, 4), dtype=torch.float32)
+        # 64-bit stride parameter must fall back to IndexT=int64_t path
+        # (no uint32 truncation/div0); also verify float16 accumulation on the
+        # int64_t path with 17 overlapping terms along H.
+        x_64 = make_tensor((1, 1, 4), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
             x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32), device=device
         )
 
-        # Dilation > 1, 2-D input, and float64 fallbacks
+        osz_64h, k_64h, d_64h, p_64h, s_64h = (
+            (32, 4),
+            (17, 1),
+            (1, 1),
+            (8, 0),
+            (1, 1 << 32),
+        )
+        len_64h = _num_blocks(osz_64h, k_64h, d_64h, p_64h, s_64h)
+        x_64_half = make_tensor(
+            (1, 2 * 17, len_64h), dtype=torch.float16, device="cpu", low=0.5, high=1.0
+        )
+        self._assert_col2im_matches_cpu(
+            x_64_half, osz_64h, k_64h, d_64h, p_64h, s_64h, device=device
+        )
+
+        # Dilation > 1, 2-D input, and float64 coverage
         dil_len = _num_blocks((9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
-        x_dil = torch.randn((2, 45, dil_len), dtype=torch.float32)
+        x_dil = make_tensor((2, 45, dil_len), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
             x_dil, (9, 11), (3, 5), (2, 1), (2, 3), (1, 2), device=device
         )
 
         len_2d = _num_blocks((6, 7), (2, 3), (1, 1), (1, 0), (1, 1))
-        x_2d = torch.randn((24, len_2d), dtype=torch.float16)
+        x_2d = make_tensor((24, len_2d), dtype=torch.float16, device="cpu")
         self._assert_col2im_matches_cpu(
             x_2d, (6, 7), (2, 3), (1, 1), (1, 0), (1, 1), device=device
         )
 
-        x_f64 = torch.randn((2, 18, 16), dtype=torch.float64)
+        x_f64 = make_tensor((2, 18, 16), dtype=torch.float64, device="cpu")
         self._assert_col2im_matches_cpu(
             x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
