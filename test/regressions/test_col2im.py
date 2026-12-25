@@ -8,6 +8,8 @@
 
 # Owner(s): ["module: intel"]
 
+import concurrent.futures
+
 import torch
 import torch.nn.functional as F
 from torch.testing import make_tensor
@@ -277,6 +279,17 @@ class TestCol2Im(TestCase):
             x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
 
+        # Regression: bounded_candidates must cap at top_mult (aligned to ch_quantum),
+        # never an unaligned limit (3412 channels -> 1706 unaligned vs 1704 aligned).
+        x_unaligned_lim = (
+            torch.arange(1 * 3 * 3412, dtype=torch.float32)
+            .reshape(1, 3, 3412)
+            .transpose(1, 2)
+        )
+        self._assert_col2im_matches_cpu(
+            x_unaligned_lim, (4, 3), (1, 1), (1, 1), (0, 0), (4, 1), device=device
+        )
+
         # Regression: aliased contiguous out=self whose output grows on
         # resize_() must snapshot input storage before resize_() reallocates
         # (fails on base without clone() because batch 0 output overwrites
@@ -335,6 +348,59 @@ class TestCol2Im(TestCase):
         self.assertEqual(out_ovf[0, 0, 24576, 0].item(), 4.0)
         self.assertEqual(out_ovf.sum().item(), 10.0)
         del out_ovf
+
+    def test_col2im_bounded_planner_and_thread_safety(self, device):
+        # Large C x OH permuted shape that previously triggered 4M+ planner checks
+        x_plan = torch.randn((1, 256, 8192), dtype=torch.float32).transpose(1, 2)
+        out = F.fold(x_plan.to(device), output_size=(256, 1), kernel_size=(1, 1))
+        torch.xpu.synchronize()
+        self.assertEqual(out.cpu(), x_plan.view(1, 8192, 256, 1))
+
+        # Concurrent Python threads calling fold across distinct shapes (thread-safe cache)
+        def worker(c):
+            x = torch.randn((2, 9 * c, 16), dtype=torch.float16, device=device)
+            y = F.fold(x, output_size=(8, 8), kernel_size=(3, 3), padding=1, stride=2)
+            torch.xpu.synchronize()
+            return y.shape
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(worker, c) for c in (8, 12, 16, 20, 24, 28, 32, 36)]
+            for fut, c in zip(futs, (8, 12, 16, 20, 24, 28, 32, 36)):
+                self.assertEqual(fut.result(), torch.Size([2, c, 8, 8]))
+
+    def test_col2im_fast_path_dispatched(self, device):
+        # Verify the tiled fast-path kernel actually runs for each cover class
+        # rather than silently falling back to col2im_ff_kernel.
+        cover_configs = [
+            ("(1,1)", 4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
+            ("(2,2)", 4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
+            ("(9,1)", 2, 16, "permuted", (72, 1), (9, 1), (1, 1), (4, 0), (1, 1)),
+            ("(4,4)", 2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
+        ]
+        for label, n, c, layout, osz, k, d, p, s in cover_configs:
+            length = _num_blocks(osz, k, d, p, s)
+            ck = c * k[0] * k[1]
+            if layout == "permuted":
+                x = torch.randn(
+                    (n, length, ck), dtype=torch.bfloat16, device=device
+                ).transpose(1, 2)
+            else:
+                x = torch.randn((n, ck, length), dtype=torch.bfloat16, device=device)
+            # Warm up once before profiling.
+            F.fold(x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s)
+            torch.xpu.synchronize()
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU]
+            ) as prof:
+                F.fold(
+                    x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s
+                )
+                torch.xpu.synchronize()
+            kernel_names = [evt.key for evt in prof.key_averages()]
+            self.assertTrue(
+                any("col2im_tiled_kernel_impl" in name for name in kernel_names),
+                f"Expected col2im_tiled_kernel_impl for cover class {label}, got {kernel_names}",
+            )
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
