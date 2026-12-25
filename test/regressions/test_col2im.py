@@ -40,6 +40,7 @@ class TestCol2Im(TestCase):
         padding=(0, 0),
         stride=(1, 1),
         device="xpu",
+        x_xpu=None,
     ):
         ref_input = (
             x_cpu.float() if x_cpu.dtype in (torch.float16, torch.bfloat16) else x_cpu
@@ -53,7 +54,7 @@ class TestCol2Im(TestCase):
             stride=stride,
         ).to(x_cpu.dtype)
         out = F.fold(
-            x_cpu.to(device),
+            x_cpu.to(device) if x_xpu is None else x_xpu,
             output_size=output_size,
             kernel_size=kernel_size,
             dilation=dilation,
@@ -112,8 +113,70 @@ class TestCol2Im(TestCase):
         )
         self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_permuted_inputs(self, device, dtype):
+        # 2-D transposed, not aliased (covers unsqueeze(0) + batch_size == 1)
+        osz_2d, k_2d, d_2d, p_2d, s_2d = (6, 7), (2, 3), (1, 1), (1, 0), (1, 1)
+        len_2d = _num_blocks(osz_2d, k_2d, d_2d, p_2d, s_2d)
+        x_2d_perm = make_tensor((len_2d, 24), dtype=dtype, device="cpu").t()
+        self._assert_col2im_matches_cpu(
+            x_2d_perm, osz_2d, k_2d, d_2d, p_2d, s_2d, device=device
+        )
+
+        # 3-D [N, L, CK].transpose(1, 2) with N > 1, with and without padding/stride
+        configs_3d = [
+            (3, 8, (12, 12), (3, 3), (1, 1), (0, 0), (1, 1)),  # no pad, stride=1
+            (3, 8, (14, 14), (3, 3), (1, 1), (1, 1), (2, 2)),  # pad + stride > 1
+            (4, 12, (16, 16), (4, 4), (1, 1), (0, 0), (4, 4)),  # no pad, stride=4
+        ]
+        for n, c, osz, k, d, p, s in configs_3d:
+            length = _num_blocks(osz, k, d, p, s)
+            ck = c * k[0] * k[1]
+            x = make_tensor((n, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
+            self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
+
+        # Permuted input with dilation > 1 (both 3-D N > 1 and 2-D)
+        osz_dil, k_dil, d_dil, p_dil, s_dil = (9, 11), (3, 5), (2, 1), (2, 3), (1, 2)
+        dil_len = _num_blocks(osz_dil, k_dil, d_dil, p_dil, s_dil)
+        x_dil_3d = make_tensor((3, dil_len, 45), dtype=dtype, device="cpu").transpose(
+            1, 2
+        )
+        self._assert_col2im_matches_cpu(
+            x_dil_3d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
+        )
+        x_dil_2d = make_tensor((dil_len, 45), dtype=dtype, device="cpu").t()
+        self._assert_col2im_matches_cpu(
+            x_dil_2d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
+        )
+
+        # Non-contiguous view that is not the exact permuted layout (batch-sliced
+        # x[::2] breaks stride(0) == CK * L): must fall back to .contiguous()
+        osz_nc, k_nc, d_nc, p_nc, s_nc = (12, 12), (3, 3), (1, 1), (1, 1), (2, 2)
+        len_nc = _num_blocks(osz_nc, k_nc, d_nc, p_nc, s_nc)
+        x_full_cpu = make_tensor((4, len_nc, 72), dtype=dtype, device="cpu")
+        x_sliced_cpu = x_full_cpu.transpose(1, 2)[::2]
+        x_sliced_xpu = x_full_cpu.to(device).transpose(1, 2)[::2]
+        self.assertEqual(x_sliced_xpu.stride(), x_sliced_cpu.stride())
+        self._assert_col2im_matches_cpu(
+            x_sliced_cpu,
+            osz_nc,
+            k_nc,
+            d_nc,
+            p_nc,
+            s_nc,
+            device=device,
+            x_xpu=x_sliced_xpu,
+        )
+
     def test_col2im_safety_guards_and_fallbacks(self, device):
-        # 64-bit stride parameter must fall back to IndexT=int64_t path
+        # 64-bit stride parameter must use the IndexT=int64_t path
         # (no uint32 truncation/div0); also verify float16 accumulation on the
         # int64_t path with 17 overlapping terms along H.
         x_64 = make_tensor((1, 1, 4), dtype=torch.float32, device="cpu")
