@@ -38,6 +38,47 @@ def _make_noncontiguous_1d(size, device, dtype=torch.float32):
     return torch.empty(size * 2, device=device, dtype=dtype)[::2]
 
 
+class TestBatchNormChannelsLastBackward(TestCase):
+    @dtypes(torch.bfloat16)
+    @parametrize(
+        "channels,rows,offset",
+        [(18, 1025, 0), (256, 4096, 0), (18, 1025, 1), (17, 1025, 0), (256, 4097, 0)],
+    )
+    def test_backward_channels_last_reduction(
+        self, device, dtype, channels, rows, offset
+    ):
+        def sample():
+            data = torch.testing.make_tensor(
+                (channels * rows + offset,), dtype=dtype, device=device, low=-1, high=1
+            )
+            return data[offset:].view(1, 1, rows, channels).permute(0, 3, 1, 2)
+
+        x, dy = sample(), sample()
+        weight = torch.testing.make_tensor(
+            (channels,), dtype=dtype, device=device, low=-1, high=1
+        )
+        eps = 1e-5
+        var, mean = torch.var_mean(x.float(), (0, 2, 3), correction=0)
+        invstd = (var + eps).rsqrt()
+        grads = torch.ops.aten.native_batch_norm_backward.default(
+            dy, x, weight, None, None, mean, invstd, True, eps, [True, True, True]
+        )
+        ref = x.cpu().double().requires_grad_()
+        scale = weight.cpu().double().requires_grad_()
+        bias = torch.zeros_like(scale, requires_grad=True)
+        out = torch.nn.functional.batch_norm(
+            ref, None, None, scale, bias, True, eps=eps
+        )
+        expected = torch.autograd.grad(out, (ref, scale, bias), dy.cpu().double())
+        for actual, reference in zip(grads, expected):
+            self.assertEqual(actual.cpu(), reference.to(dtype), atol=0.002, rtol=0.008)
+
+
+instantiate_device_type_tests(
+    TestBatchNormChannelsLastBackward, globals(), only_for="xpu", allow_xpu=True
+)
+
+
 class TestBatchNormContiguous(TestCase):
     # ------------------------------------------------------------------
     # Core regression: non-contiguous save_mean / save_invstd on the
