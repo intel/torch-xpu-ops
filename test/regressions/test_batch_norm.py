@@ -276,5 +276,41 @@ instantiate_device_type_tests(
 )
 
 
+class TestBatchNormChannelsLastForward(TestCase):
+    @dtypes(torch.bfloat16)
+    @parametrize(
+        "rows,channels",
+        [(1023, 17), (1024, 17), (1025, 17), (4097, 432), (8193, 256), (16385, 72)],
+    )
+    def test_training_channels_last_statistics(self, device, dtype, rows, channels):
+        x = torch.testing.make_tensor(
+            (1, channels, 1, rows), device=device, dtype=dtype
+        )
+        x = x.contiguous(memory_format=torch.channels_last)
+        x[:, 0] = 3
+        x[:, 1] += 128
+        running_mean = torch.zeros(channels, device=device, dtype=dtype)
+        running_var = torch.ones_like(running_mean)
+        eps = 1e-3
+        out, mean, invstd = torch.ops.aten.native_batch_norm.default(
+            x, None, None, running_mean, running_var, True, 0.25, eps
+        )
+        ref = x.cpu().double()
+        var, expected_mean = torch.var_mean(ref, (0, 2, 3), correction=0)
+        expected_invstd = (var + eps).rsqrt()
+        expected_out = (ref - expected_mean[:, None, None]) * expected_invstd[
+            :, None, None
+        ]
+        self.assertEqual(out.stride(), x.stride())
+        self.assertEqual(mean.cpu(), expected_mean.float(), atol=2e-5, rtol=2e-5)
+        self.assertEqual(invstd.cpu(), expected_invstd.float(), atol=2e-5, rtol=2e-5)
+        self.assertEqual(out.cpu(), expected_out.to(dtype), atol=0.016, rtol=0.008)
+
+
+instantiate_device_type_tests(
+    TestBatchNormChannelsLastForward, globals(), only_for="xpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
     run_tests()
