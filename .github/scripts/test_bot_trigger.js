@@ -437,6 +437,7 @@ test('manual review rejects when a review for the PR is already queued or runnin
 
 test('dispute command is removed and directs authors to inline replies plus re-review', async () => {
   assert.doesNotMatch(bot, /\n  dispute:\n/);
+  assert.doesNotMatch(bot.split('\n  review-post:\n')[1].split('\n  ut-check:\n')[0], /@torchxpubot dispute/);
   const outputs = {};
   await parse({
     repo, eventName: 'issue_comment',
@@ -447,4 +448,34 @@ test('dispute command is removed and directs authors to inline replies plus re-r
   }, client(pr), { setOutput: (k, v) => { outputs[k] = v; } });
   assert.equal(outputs.command, 'invalid');
   assert.match(outputs.invalid_reason, /@torchxpubot review/);
+});
+
+test('review-enter-gate updates labels, dispatches dual-labeled PRs, and skips ineligible PRs', async () => {
+  const enterGate = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42'), '\n  review-enter-gate:');
+  const runEnter = async change => {
+    const github = client({ ...pr, ...change });
+    github.rest.issues.createComment = async ({ body }) => github.writes.push(['comment', body]);
+    await enterGate(context, github);
+    return github.writes;
+  };
+  const fromNone = await runEnter({ labels: [] });
+  assert.deepEqual(fromNone[0], ['add', ['in progress']]);
+  assert.equal(fromNone.length, 2);
+  assert.equal(fromNone[1][0], 'comment');
+  assert.match(fromNone[1][1], /@torchxpubot review/);
+
+  const fromReady = await runEnter({ labels: [ready] });
+  assert.deepEqual(fromReady.slice(0, 2), [['remove', 'ready for review'], ['add', ['in progress']]]);
+  assert.equal(fromReady.length, 3);
+  assert.equal(fromReady[2][0], 'comment');
+
+  const dual = await runEnter({ labels: [progress, ready] });
+  assert.deepEqual(dual, [
+    ['remove', 'ready for review'],
+    ['dispatch', { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } }],
+  ]);
+
+  for (const change of [{ labels: [progress] }, { state: 'closed' }, { draft: true }, { labels: [optOut] }]) {
+    assert.deepEqual(await runEnter(change), [], JSON.stringify(change));
+  }
 });
