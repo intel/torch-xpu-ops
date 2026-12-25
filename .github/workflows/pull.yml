@@ -272,6 +272,54 @@ jobs:
             echo "e2e_test_type=${e2e_test_type}"
           } | tee -a "$GITHUB_OUTPUT"
 
+  pr-sanity-checks:
+    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout torch-xpu-ops
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: PR size check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        # Run the base's copy so a PR cannot raise its own limits; the PR that adds the script has no base copy.
+        run: |
+          script="${RUNNER_TEMP}/check_pr_sanity.py"
+          git show "${BASE}:.github/scripts/check_pr_sanity.py" > "${script}" 2>/dev/null || cp .github/scripts/check_pr_sanity.py "${script}"
+          python3 "${script}" --base "${BASE}" --head "${HEAD}" --repo "${GITHUB_REPOSITORY}" --pr-number "${PR_NUMBER}"
+
+  # Unit-test the CI and bot scripts under .github/scripts/: pure python / node, no GPU.
+  script-tests:
+    if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: dorny/paths-filter@v4
+        id: changed
+        with:
+          filters: |
+            scripts:
+              - '.github/scripts/**'
+              - '.github/workflows/pull.yml'
+      - name: Checkout repository
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        uses: actions/checkout@v7
+      - name: Setup Python
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        uses: ./.github/actions/setup-python
+      - name: Run script tests
+        if: ${{ steps.changed.outputs.scripts == 'true' }}
+        run: |
+          pip install pytest
+          python -m pytest .github/scripts/test_*.py -v
+          node .github/scripts/test_fold_details.js
+          node --test .github/scripts/test_bot_*.js
+
   conditions-filter-win:
     if: ${{ github.repository_owner == 'intel' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04

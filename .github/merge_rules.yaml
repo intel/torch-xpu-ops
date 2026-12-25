@@ -1,0 +1,7 @@
+# Maintainers authorized to skip `pr-sanity-checks` via the `skip-pr-sanity-checks` label.
+skip_pr_sanity_checks_allowlist:
+  - EikanWang
+  - gujinghui
+  - guangyey
+  - etaf
+  - chuanqi129
