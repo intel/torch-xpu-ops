@@ -8,12 +8,16 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/NumericUtils.h>
 #include <ATen/OpMathType.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/TensorIterator.h>
+#include <ATen/ops/nan_to_num_native.h>
+#include <ATen/xpu/EmptyTensor.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/complex.h>
 
@@ -238,6 +242,35 @@ struct NanToNumFunctor {
   scalar_t pos_inf_replacement_;
   scalar_t neg_inf_replacement_;
 };
+
+Tensor nan_to_num_xpu(
+    const Tensor& self,
+    std::optional<double> nan,
+    std::optional<double> posinf,
+    std::optional<double> neginf) {
+  const auto n = self.numel();
+  if (nan || posinf || neginf || self.scalar_type() != kHalf ||
+      !self.is_non_overlapping_and_dense() || self.is_neg() || n == 0 ||
+      n > std::numeric_limits<int32_t>::max()) {
+    return at::native::nan_to_num(self, nan, posinf, neginf);
+  }
+
+  // Fresh output with identical dense strides. The same linear offset
+  // addresses corresponding elements even for a dense permutation.
+  const c10::DeviceGuard guard(self.device());
+  Tensor result(at::detail::empty_strided_xpu(
+      self.sizes(), self.strides(), kHalf, self.device()));
+  at::detail::Array<char*, 2> data;
+  data[0] = static_cast<char*>(result.data_ptr());
+  data[1] = static_cast<char*>(self.data_ptr());
+  NanToNumFunctor<Half> f(
+      Half(0.f),
+      std::numeric_limits<Half>::max(),
+      std::numeric_limits<Half>::lowest());
+  const auto width = memory::can_vectorize_up_to<decltype(f)>(data);
+  launch_vectorized_kernel(n, f, data, TrivialOffsetCalculator<1>{}, width);
+  return result;
+}
 
 void nan_to_num_kernel(
     TensorIteratorBase& iter,
