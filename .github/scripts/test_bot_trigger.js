@@ -2,7 +2,10 @@
 // Licensed under the Apache License, Version 2.0
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 
 const gate = fs.readFileSync(`${__dirname}/../workflows/bot_review_label.yml`, 'utf8');
@@ -244,4 +247,106 @@ test('manual review rejects when a review for the PR is already queued or runnin
   out = await runParse({ assoc: 'CONTRIBUTOR', runs: [queued] });
   assert.equal(out.command, 'review');
   assert.equal(out.authorized, 'false');
+});
+
+test('review job enables thinking summaries and saves redacted full session transcripts', () => {
+  const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
+  const settings = JSON.parse(reviewJob.match(/settings:\s*'([^']+)'/)[1]);
+  assert.equal(settings.alwaysThinkingEnabled, true);
+  assert.equal(settings.showThinkingSummaries, true);
+  assert.match(reviewJob, /- name: Upload review transcript[\s\S]*?if: always\(\) && steps\.save-transcript\.outcome == 'success'[\s\S]*?name: review-pr-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}-transcript/);
+
+  const script = reviewJob
+    .split('- name: Save review transcript')[1]
+    .split('run: |\n')[1]
+    .split(/\n(?= {0,8}\S)/)[0];
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-review-transcript-'));
+  try {
+    const home = path.join(dir, 'home');
+    const runnerTemp = path.join(dir, 'temp');
+    const promptDir = path.join(runnerTemp, 'claude-prompts');
+    const outDir = path.join(runnerTemp, 'review-transcript');
+    const proj = path.join(home, '.claude', 'projects', '-work-repo');
+    const subDir = path.join(proj, 'sess-1', 'subagents');
+    const toolDir = path.join(proj, 'sess-1', 'tool-results');
+    fs.mkdirSync(promptDir, { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(toolDir, { recursive: true });
+
+    const awsTok = 'ABSK+raw/token$1.secret=';
+    const ghTok = 'ghs_testToken12345';
+    const ghB64 = Buffer.from(`x-access-token:${ghTok}`).toString('base64');
+
+    fs.writeFileSync(path.join(promptDir, 'claude-prompt.txt'), `Use /pr-review with ${awsTok}\n`);
+    fs.writeFileSync(path.join(dir, 'outside.txt'), 'secret-outside');
+    fs.symlinkSync(path.join(dir, 'outside.txt'), path.join(promptDir, 'leak.txt'));
+    fs.symlinkSync(path.join(dir, 'outside.txt'), path.join(proj, 'leak.jsonl'));
+
+    const execPayload = [
+      { type: 'system', subtype: 'init', session_id: 'sess-1' },
+      { type: 'assistant', message: { content: [{ type: 'thinking', thinking: `Checking checklist; header ${ghB64}` }] } },
+      { type: 'result', subtype: 'success', is_error: false, result: `VERDICT: Needs checklist fix (${awsTok}).\nGATE: changes_requested` },
+    ];
+    fs.writeFileSync(path.join(runnerTemp, 'claude-execution-output.json'), JSON.stringify(execPayload));
+    fs.writeFileSync(path.join(proj, 'sess-1.jsonl'), `{"prompt":"${awsTok}"}\n`);
+    fs.writeFileSync(path.join(subDir, 'agent-1.jsonl'), `{"thinking":"subagent ${ghB64}"}\n`);
+    fs.writeFileSync(path.join(toolDir, 'tool-1.txt'), `diff output ${ghTok}\n`);
+
+    // Empty TRANSCRIPT falls back to RUNNER_TEMP/claude-execution-output.json.
+    execFileSync('bash', ['-c', script], {
+      env: { ...process.env, HOME: home, RUNNER_TEMP: runnerTemp, OUT: outDir, TRANSCRIPT: '', PROMPT_DIR: promptDir, SECRETS: `${awsTok}\n${ghTok}\n` },
+    });
+
+    const promptOut = fs.readFileSync(path.join(outDir, 'claude-prompt.txt'), 'utf8');
+    const execOut = fs.readFileSync(path.join(outDir, 'claude-execution-output.json'), 'utf8');
+    const conclOut = fs.readFileSync(path.join(outDir, 'conclusion.md'), 'utf8');
+    const sessOut = fs.readFileSync(path.join(outDir, 'sessions', '-work-repo', 'sess-1.jsonl'), 'utf8');
+    const subOut = fs.readFileSync(path.join(outDir, 'sessions', '-work-repo', 'sess-1', 'subagents', 'agent-1.jsonl'), 'utf8');
+    const toolOut = fs.readFileSync(path.join(outDir, 'sessions', '-work-repo', 'sess-1', 'tool-results', 'tool-1.txt'), 'utf8');
+
+    for (const text of [promptOut, execOut, conclOut, sessOut, subOut, toolOut]) {
+      assert.ok(!text.includes(awsTok), 'raw aws secret leaked');
+      assert.ok(!text.includes(ghTok), 'raw gh secret leaked');
+      assert.ok(!text.includes(ghB64), 'base64 gh secret leaked');
+    }
+    assert.match(promptOut, /Use \/pr-review with \*\*\*REDACTED\*\*\*/);
+    assert.match(execOut, /Checking checklist; header \*\*\*REDACTED\*\*\*/);
+    assert.match(conclOut, /VERDICT: Needs checklist fix \(\*\*\*REDACTED\*\*\*\)\./);
+    assert.match(subOut, /subagent \*\*\*REDACTED\*\*\*/);
+    assert.match(toolOut, /diff output \*\*\*REDACTED\*\*\*/);
+    assert.ok(!fs.existsSync(path.join(outDir, 'leak.txt')), 'prompt symlink must be ignored');
+    assert.ok(!fs.existsSync(path.join(outDir, 'sessions', '-work-repo', 'leak.jsonl')), 'session symlink must be ignored');
+
+    // Missing perl fails closed so upload-artifact is skipped.
+    const noPerlBin = path.join(dir, 'noperl');
+    fs.mkdirSync(noPerlBin);
+    const bashPath = execFileSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
+    for (const cmd of ['rm', 'mkdir', 'find', 'cp', 'basename', 'dirname', 'jq']) {
+      const resolved = execFileSync('bash', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).trim();
+      fs.symlinkSync(resolved, path.join(noPerlBin, cmd));
+    }
+    assert.throws(() => execFileSync(bashPath, ['-c', script], {
+      env: { PATH: noPerlBin, HOME: home, RUNNER_TEMP: runnerTemp, OUT: outDir, TRANSCRIPT: '', PROMPT_DIR: promptDir, SECRETS: `${awsTok}\n` },
+      stdio: 'pipe',
+      encoding: 'utf8',
+    }), err => {
+      assert.equal(err.status, 1);
+      assert.match(String(err.stderr), /perl missing; refusing to publish unredacted artifacts/);
+      return true;
+    });
+
+    // Empty run (no prompt/execution/session files) exits cleanly without creating an empty dir.
+    const emptyHome = path.join(dir, 'empty-home');
+    const emptyTemp = path.join(dir, 'empty-temp');
+    const emptyOut = path.join(emptyTemp, 'review-transcript');
+    fs.mkdirSync(emptyHome);
+    fs.mkdirSync(emptyTemp);
+    execFileSync('bash', ['-c', script], {
+      env: { ...process.env, HOME: emptyHome, RUNNER_TEMP: emptyTemp, OUT: emptyOut, TRANSCRIPT: '', PROMPT_DIR: path.join(emptyTemp, 'claude-prompts'), SECRETS: '' },
+    });
+    assert.ok(!fs.existsSync(emptyOut));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
