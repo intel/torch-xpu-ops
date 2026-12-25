@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
@@ -23,8 +25,10 @@
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/native/xpu/sycl/ResizeKernel.h>
 #include <ATen/native/xpu/sycl/WelfordNorm.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/from_blob.h>
+#include <ATen/ops/scalar_tensor.h>
 #include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
@@ -2247,6 +2251,92 @@ void batch_norm_backward_reduce_channels_last_kernel(
   }
 }
 
+using BFloat16Pair = memory::aligned_vector<at::BFloat16, 2>;
+
+// Each tile covers PairsPerGroup adjacent channel pairs and RowGroups *
+// RowsPerItem rows.
+template <int PairsPerGroup, int RowGroups, int RowsPerItem>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_backward_partial(
+    const BFloat16Pair* RESTRICT input,
+    const BFloat16Pair* RESTRICT grad_output,
+    const float* mean,
+    sycl::float4* RESTRICT partial,
+    int pairs,
+    int rows,
+    int blocks) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int local_id = item.get_local_id(0);
+  int pair_index =
+      item.get_group(0) / blocks * PairsPerGroup + local_id % PairsPerGroup;
+  int block_index = item.get_group(0) % blocks;
+  int first = block_index * RowGroups * RowsPerItem + local_id / PairsPerGroup;
+  // The first two entries hold sum(grad_output), the last two hold
+  // sum(grad_output * (input - mean)).
+  sycl::float4 sum(0.f);
+  if (pair_index < pairs) {
+    using acc_t = at::acc_type_device<BFloat16, kXPU>;
+    acc_t m0 = mean[2 * pair_index], m1 = mean[2 * pair_index + 1];
+#pragma unroll
+    for (int j = 0; j < RowsPerItem; ++j) {
+      int row = first + j * RowGroups;
+      if (row < rows) {
+        auto values = input[row * pairs + pair_index];
+        auto gradients = grad_output[row * pairs + pair_index];
+        const acc_t grad0 = gradients[0], grad1 = gradients[1];
+        sum += sycl::float4(
+            grad0,
+            grad1,
+            grad0 * (float(values[0]) - m0),
+            grad1 * (float(values[1]) - m1));
+      }
+    }
+  }
+  if constexpr (RowGroups > 1) {
+    auto scratch =
+        static_cast<sycl::float4*>(syclexp::get_work_group_scratch_memory());
+    scratch[local_id] = sum;
+    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+    if (local_id >= PairsPerGroup)
+      return;
+#pragma unroll
+    for (int j = 1; j < RowGroups; ++j)
+      sum += scratch[local_id + j * PairsPerGroup];
+  }
+  if (pair_index < pairs)
+    partial[pair_index * blocks + block_index] = sum;
+}
+
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_backward_finish(
+    const sycl::float4* RESTRICT partial,
+    const float* invstd,
+    float* sum_dy,
+    float* sum_dy_xmu,
+    at::BFloat16* grad_weight,
+    at::BFloat16* grad_bias,
+    int blocks) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int pair_index = item.get_group(0);
+  sycl::float4 sum(0.f);
+  for (int j = item.get_local_id(0); j < blocks; j += item.get_local_range(0))
+    sum += partial[pair_index * blocks + j];
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    float grad_sum = sycl::reduce_over_group(
+        item.get_group(), float(sum[k]), sycl::plus<float>());
+    float centered_sum = sycl::reduce_over_group(
+        item.get_group(), float(sum[k + 2]), sycl::plus<float>());
+    if (item.get_local_id(0) == 0) {
+      int channel = 2 * pair_index + k;
+      sum_dy[channel] = grad_sum;
+      sum_dy_xmu[channel] = centered_sum;
+      grad_weight[channel] = at::BFloat16(centered_sum * invstd[channel]);
+      grad_bias[channel] = at::BFloat16(grad_sum);
+    }
+  }
+}
+
 std::tuple<Tensor, Tensor, Tensor, Tensor>
 batch_norm_backward_reduce_channels_last_template(
     const at::Tensor& grad_output,
@@ -2290,6 +2380,63 @@ batch_norm_backward_reduce_channels_last_template(
   const int64_t grad_size = has_weight ? stride : 0;
   at::Tensor grad_weight = at::empty({grad_size}, grad_opts);
   at::Tensor grad_bias = at::empty({grad_size}, grad_opts);
+
+  // Bound temporary storage and use the existing aligned-pair checks.
+  constexpr int max_channels = 256;
+  constexpr int max_elements = 1024 * 1024;
+  // Each group reduces a 64-row tile for 16 channel pairs using 2 KiB of shared
+  // local memory.
+  constexpr int pairs_per_group = 16, row_groups = 8, rows_per_item = 8,
+                group_size = pairs_per_group * row_groups;
+  constexpr auto partial_kernel =
+      batch_norm_backward_partial<pairs_per_group, row_groups, rows_per_item>;
+  constexpr auto finish_kernel = batch_norm_backward_finish;
+  if (use_vec2 && input.scalar_type() == kBFloat16 &&
+      grad_output.scalar_type() == kBFloat16 && weight.defined() &&
+      weight.scalar_type() == kBFloat16 && mean.scalar_type() == kFloat &&
+      inv_std.scalar_type() == kFloat && input_g && weight_g && bias_g &&
+      reduction_size > 0 && stride <= max_channels &&
+      input.numel() <= max_elements && input.sizes() == grad_output.sizes() &&
+      mean.numel() == stride && inv_std.numel() == stride &&
+      weight.numel() == stride &&
+      at::xpu::getKernelMaxWorkGroupSize<partial_kernel>() >= group_size &&
+      at::xpu::getKernelMaxWorkGroupSize<finish_kernel>() >= group_size &&
+      at::xpu::getDeviceLocalMemSize() >= group_size * sizeof(sycl::float4)) {
+    int pairs = stride / 2;
+    int blocks = at::ceil_div(int(reduction_size), row_groups * rows_per_item);
+    auto workspace = at::empty({pairs, blocks, 4}, mean.options());
+    auto partials =
+        reinterpret_cast<sycl::float4*>(workspace.mutable_data_ptr<float>());
+    sycl_kernel_submit<partial_kernel, 1>(
+        sycl::range<1>(
+            at::ceil_div(pairs, pairs_per_group) * blocks * pairs_per_group *
+            row_groups),
+        sycl::range<1>(pairs_per_group * row_groups),
+        getCurrentXPUStream(),
+        group_size * sizeof(sycl::float4),
+        reinterpret_cast<const BFloat16Pair*>(
+            input.const_data_ptr<at::BFloat16>()),
+        reinterpret_cast<const BFloat16Pair*>(
+            grad_output.const_data_ptr<at::BFloat16>()),
+        mean.const_data_ptr<float>(),
+        partials,
+        pairs,
+        int(reduction_size),
+        blocks);
+    sycl_kernel_submit<finish_kernel, 1>(
+        sycl::range<1>(pairs * group_size),
+        sycl::range<1>(group_size),
+        getCurrentXPUStream(),
+        0,
+        partials,
+        inv_std.const_data_ptr<float>(),
+        sumn_dy.mutable_data_ptr<float>(),
+        sum_dy_xmu.mutable_data_ptr<float>(),
+        grad_weight.mutable_data_ptr<at::BFloat16>(),
+        grad_bias.mutable_data_ptr<at::BFloat16>(),
+        blocks);
+    return std::make_tuple(sumn_dy, sum_dy_xmu, grad_weight, grad_bias);
+  }
 
   auto config = get_adaptive_launch_config(
       max_wg_size,
