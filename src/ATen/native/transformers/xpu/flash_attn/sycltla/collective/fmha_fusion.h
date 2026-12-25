@@ -52,7 +52,7 @@ template <>
 struct is_integral<sycltla::fmha::collective::VariableLength> : true_type {};
 
 CUTE_HOST_DEVICE
-inline void print(sycltla::fmha::collective::VariableLength a) {
+void print(sycltla::fmha::collective::VariableLength a) {
   printf("Varlen<%d, %p>", a.max_length, a.cumulative_length);
 }
 
