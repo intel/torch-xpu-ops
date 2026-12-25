@@ -668,6 +668,7 @@ jobs:
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
           FORCE: ${{ needs.parse-command.outputs.force }}
+          ACTOR: ${{ needs.parse-command.outputs.actor }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
@@ -675,6 +676,7 @@ jobs:
             const stack = JSON.parse(process.env.STACK);
             const writePermissions = new Set(['write', 'admin']);
             const force = process.env.FORCE === 'true';
+            const actor = process.env.ACTOR;
             const permissions = new Map();
             // Fail closed: an unknown permission cannot approve but still blocks on a change request.
             const permissionOf = async (username) => {
@@ -709,6 +711,7 @@ jobs:
                 if (error.status !== 404) throw error;
               }
             }
+            const canSingleForceMerge = force && forceMergeAllowlist.has(actor);
             const missing = [];
             const blocked = [];
             const approvedBy = {};
@@ -729,7 +732,7 @@ jobs:
                 if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
                   changesRequested.push(login);
                 } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
-                  approvals.push(r);
+                  approvals.push(login);
                 }
               }
               if (changesRequested.length > 0) {
@@ -737,7 +740,7 @@ jobs:
                 blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
               }
               approvedBy[n] = approvals;
-              const hasForceApprover = force && approvals.some(u => forceMergeAllowlist.has(u));
+              const hasForceApprover = canSingleForceMerge && approvals.some(u => forceMergeAllowlist.has(u));
               if (approvals.length < 2 && !hasForceApprover) {
                 missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
               }
@@ -750,8 +753,17 @@ jobs:
             if (missing.length > 0) {
               const rule = force
 <<<<<<< HEAD
+                ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
+                : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
+=======
+<<<<<<< HEAD
+                ? 'At least 2 approvals from reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
+=======
+<<<<<<< HEAD
                 ? 'At least 2 approvals from reviewers with write access or above, or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge.'
+>>>>>>> ed3d6394 ([CI] enable torchxpubot approve/request change on PR)
                 : 'At least 2 approvals from reviewers with write access or above are required to merge.';
+>>>>>>> b8c325c0 ([CI] enable torchxpubot approve/request change on PR)
               errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
 =======
                 ? 'At least 2 human approvals from maintainers (triage access or above), or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`, are required to merge (bot approvals do not count).'
