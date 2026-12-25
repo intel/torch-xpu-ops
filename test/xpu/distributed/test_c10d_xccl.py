@@ -2192,7 +2192,7 @@ class _SymmetricMemoryTestMixin:
     symm_mem_backend = "XPU"
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:
         return "xccl"
 
     @classmethod
