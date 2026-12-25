@@ -71,6 +71,13 @@ test('ready events enter the gate and dispatch on a separate review queue', () =
   assert.match(parsePerms, /\n      statuses: read\b/);
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
   assert.match(reviewJob, /\n    concurrency:\n      group: bot-review-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}\n      cancel-in-progress: false\b/);
+  assert.match(reviewJob, /bot_review_verdict\.js --prep-diff/);
+  assert.match(reviewJob, /bot_review_verdict\.js --sanitize .*review-output\/verdict\.json .*\/tmp\/stage-a-review\.md/);
+  assert.match(reviewJob, /bot_review_verdict\.js --merge-exec/);
+  assert.equal((reviewJob.match(/allowed_non_write_users: \$\{\{ needs\.parse-command\.outputs\.non_write_review == 'true' && needs\.parse-command\.outputs\.actor \|\| '' \}\}/g) || []).length, 2);
+  const schema = JSON.parse(reviewJob.match(/--json-schema '([^']+)'/)[1]);
+  assert.ok(schema.required.includes('previous_findings'));
+  assert.deepEqual(schema.properties.findings.items.properties.severity.enum, ['blocking', 'non_blocking']);
 });
 
 test('ready for review blocks all automatic triggers in the event snapshot', () => {
@@ -587,5 +594,43 @@ test('review job enables thinking summaries and saves redacted full session tran
     assert.ok(!fs.existsSync(emptyOut));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('save step preserves Stage A status and prose when Stage B fails or is skipped', () => {
+  const save = bot.split('- name: Save and sanitize review output')[1].split('run: |\n')[1].split(/\n(?= {0,8}\S)/)[0];
+  const stageAText = 'VERDICT: Approve.\n\nGATE: ready_for_human_review\n\nBOT_VERDICT: approve\n';
+  for (const [stageB, outcome, expectedCost] of [
+    [[{ type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 0.1 }], 'failure', 0.5],
+    [null, 'skipped', 0.4],
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-save-'));
+    try {
+      const tmp = path.join(dir, 'tmp');
+      fs.mkdirSync(tmp);
+      fs.writeFileSync(path.join(tmp, 'pr-files.json'), '[]');
+      fs.writeFileSync(path.join(tmp, 'stage-a-review.md'), stageAText);
+      fs.writeFileSync(path.join(tmp, 'stage-a-execution.json'), JSON.stringify([
+        { type: 'result', subtype: 'success', is_error: false, result: stageAText, total_cost_usd: 0.4 },
+      ]));
+      const stageBPath = stageB ? path.join(tmp, 'stage-b-execution.json') : '';
+      if (stageB) fs.writeFileSync(stageBPath, JSON.stringify(stageB));
+      const script = save
+        .replaceAll('/tmp/', `${tmp}/`)
+        .replaceAll('.github/scripts/bot_review_verdict.js', path.join(workspace, '.github/scripts/bot_review_verdict.js'));
+      execFileSync('bash', ['-c', script], {
+        cwd: dir,
+        env: { ...process.env, STAGE_B_EXEC: stageBPath, STRUCTURED_OUTPUT: '', STAGE_OUTCOME: outcome, SECRETS: '' },
+      });
+      const [exec] = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/execution.json'), 'utf8'));
+      const verdict = JSON.parse(fs.readFileSync(path.join(dir, 'review-output/verdict.json'), 'utf8'));
+      assert.equal(exec.is_error, false, outcome);
+      assert.equal(exec.subtype, 'success', outcome);
+      assert.equal(exec.result, stageAText, outcome);
+      assert.ok(Math.abs(exec.total_cost_usd - expectedCost) < 1e-9, outcome);
+      assert.equal(verdict.status, 'model_error', outcome);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
