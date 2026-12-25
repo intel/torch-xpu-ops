@@ -16,6 +16,7 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 
@@ -34,12 +35,6 @@
 #include <numeric>
 
 namespace at::native::xpu {
-
-// ---------------------------------------------------------------------------
-// Batched fallback/general kernel parameterized by IndexT (uint32_t uses fast
-// IntDivider, int64_t serves as the 64-bit fallback for out-of-range shapes).
-// Supports both contiguous [N, CK, L] and direct permuted [N, L, CK] inputs.
-// ---------------------------------------------------------------------------
 
 template <typename T, typename IndexT, bool IsPermuted>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
@@ -304,11 +299,6 @@ static void col2im_ff_launch(
     dispatch(int64_t{});
   }
 }
-
-// ---------------------------------------------------------------------------
-// Fast path: single-launch Shared Local Memory (SLM)-staged tiles with
-// 16-byte aligned output stores
-// ---------------------------------------------------------------------------
 
 namespace col2im_detail {
 
@@ -1482,10 +1472,6 @@ bool try_col2im_fast_path(
 }
 
 } // namespace
-
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
 
 void col2im_kernel(
     Tensor& output,
