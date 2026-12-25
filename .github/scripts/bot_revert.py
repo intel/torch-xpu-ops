@@ -27,7 +27,6 @@ from bot_merge import (
     PUSH_ATTEMPTS,
     RE_PULL_REQUEST_RESOLVED,
     REPO_RE,
-    add_numbered_label,
     comment,
     get_landed_sha,
     get_pr,
@@ -131,7 +130,7 @@ def notify_reverted(repo, original_pr, shas_and_prs, revert_msg, note=""):
                 f"#{original_pr['number']}."
             )
         comment(repo, pr["number"], body)
-        add_numbered_label(repo, pr, "Reverted")
+        run(f"gh api repos/{repo}/issues/{pr['number']}/labels -f labels[]=Reverted")
         run(f"gh api repos/{repo}/commits/{sha}/comments -f body={shlex.quote(revert_msg.strip())}")
         # GitHub cannot reopen a PR merged through it.
         if pr["state"] == "CLOSED":
