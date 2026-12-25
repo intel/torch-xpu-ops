@@ -83,7 +83,7 @@ def rebase(repo, pr):
     comment(
         repo,
         number,
-        f"`@torchxpubot` started a rebase job onto [{onto}](https://github.com/{repo}/commit/{sha}). "
+        f"Started a rebase job onto [{onto}](https://github.com/{repo}/commit/{sha}). "
         f"Check the current status [here]({run_url})",
     )
     if pr["state"] != "OPEN":
