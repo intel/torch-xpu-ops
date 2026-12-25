@@ -991,3 +991,96 @@ test('retrying a reused clean review verifies cleanup and fails closed on reopen
   assert.equal(staleOut.status, 'stale');
   assert.equal(staleH.state.calls.filter(c => c.op === 'createReview').length, 0);
 });
+
+test('delayed retry of a superseded clean review or fallback comment returns stale without dismissing newer blockers', async () => {
+  const emptyDigest = postReview.threadDigest([]);
+  const cleanA = {
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: emptyDigest, runId: 'run-A',
+  };
+  const blockingB = {
+    verdict: 'changes_requested', summary, findings: [finding],
+    expectedDigest: emptyDigest, runId: 'run-B',
+  };
+
+  // 1. Run A posts clean COMMENT, Run B posts body-only REQUEST_CHANGES and folds A; retrying A must return stale.
+  const foldedH = makeRetryHarness();
+  assert.deepEqual(await foldedH.run(cleanA), { status: 'published', reviewId: 10, event: 'COMMENT' });
+  foldedH.github.rest.pulls.createReview = ((orig) => {
+    let failOnce = true;
+    return async req => {
+      if (failOnce) { failOnce = false; throw Object.assign(new Error('HTTP 422'), { status: 422 }); }
+      return orig(req);
+    };
+  })(foldedH.github.rest.pulls.createReview);
+  assert.deepEqual(await foldedH.run(blockingB), { status: 'published', reviewId: 11, event: 'REQUEST_CHANGES' });
+  assert.match(foldedH.state.reviews[0].body, /Outdated automated review/);
+  const callsBeforeRetryA = foldedH.state.calls.length;
+  assert.deepEqual(await foldedH.run(cleanA), { status: 'stale' });
+  assert.equal(foldedH.state.calls.length, callsBeforeRetryA);
+  assert.equal(foldedH.state.reviews[1].state, 'CHANGES_REQUESTED');
+
+  // 2. Even if folding Run A failed, a newer bot review (id 11 > 10) still marks Run A superseded.
+  const unfoldedH = makeRetryHarness({
+    reviews: [
+      { ...foldedH.state.reviews[0], body: foldedH.state.reviews[0].body.replace(/<details>[\s\S]*?<\/summary>\n\n/, '').replace(/\n\n<\/details>$/, '') },
+      { ...foldedH.state.reviews[1], state: 'CHANGES_REQUESTED' },
+    ],
+  });
+  assert.deepEqual(await unfoldedH.run(cleanA), { status: 'stale' });
+  assert.equal(unfoldedH.state.calls.length, 0);
+  assert.equal(unfoldedH.state.reviews[1].state, 'CHANGES_REQUESTED');
+
+  // 3. Clean fallback comment followed by a newer body-only REQUEST_CHANGES: retry returns stale and spares newer request.
+  const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  const fbH = makeRetryHarness({ reviews: [oldBot], errors: [422] });
+  assert.deepEqual(await fbH.run(cleanA), { status: 'comment' });
+  assert.equal(fbH.state.reviews[0].state, 'DISMISSED');
+  assert.match(fbH.state.issueComments[0].body, /<!-- bot:review-before:1 -->/);
+  // Run B publishes body-only REQUEST_CHANGES (id 10) on the same SHA.
+  fbH.github.rest.pulls.createReview = ((orig) => {
+    let failOnce = true;
+    return async req => {
+      if (failOnce) { failOnce = false; throw Object.assign(new Error('HTTP 422'), { status: 422 }); }
+      return orig(req);
+    };
+  })(fbH.github.rest.pulls.createReview);
+  assert.deepEqual(await fbH.run(blockingB), { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  const fbCallsBefore = fbH.state.calls.length;
+  assert.deepEqual(await fbH.run(cleanA), { status: 'stale' });
+  assert.equal(fbH.state.calls.length, fbCallsBefore);
+  assert.equal(fbH.state.reviews[1].state, 'CHANGES_REQUESTED');
+
+  // 4. Mid-retry race on clean fallback: even if a newer REQUEST_CHANGES arrives after initial lookup,
+  // withdrawBound (maxReviewId + 1 = 2) still dismisses older id 1 while sparing newer id 10.
+  const raceH = makeRetryHarness({
+    reviews: [{ ...oldBot, state: 'CHANGES_REQUESTED' }],
+    issueComments: [{ ...fbH.state.issueComments[0] }],
+  });
+  let listCount = 0;
+  const origList = raceH.github.rest.pulls.listReviews;
+  raceH.github.rest.pulls.listReviews = async () => {
+    listCount++;
+    if (listCount === 2) {
+      raceH.state.reviews.push({
+        id: 10, node_id: 'PRR_10', user: { login: 'torchxpubot' },
+        state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody,
+      });
+    }
+    return origList();
+  };
+  assert.deepEqual(await raceH.run(cleanA), { status: 'comment' });
+  assert.equal(raceH.state.reviews.find(r => r.id === 1).state, 'DISMISSED');
+  assert.equal(raceH.state.reviews.find(r => r.id === 10).state, 'CHANGES_REQUESTED');
+
+  // 5. Newer fallback comment also supersedes an earlier review or fallback comment.
+  const fbSupH = makeRetryHarness({ errors: [422, 422, 422] });
+  assert.deepEqual(await fbSupH.run(blockingB), { status: 'comment' });
+  const revSupH = makeRetryHarness({
+    reviews: [{ id: 10, node_id: 'PRR_10', user: { login: 'torchxpubot' }, state: 'COMMENTED', commit_id: sha,
+      body: unfoldedH.state.reviews[0].body }],
+    issueComments: [{ id: 701, user: { login: 'torchxpubot' },
+      body: fbSupH.state.issueComments[0].body.replace('<!-- bot:review-before:0 -->', '<!-- bot:review-before:10 -->') }],
+  });
+  assert.deepEqual(await revSupH.run(cleanA), { status: 'stale' });
+});

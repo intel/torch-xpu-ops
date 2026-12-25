@@ -289,19 +289,38 @@ async function postReview(github, core, {
   const before = await fetchBotThreads(github, core, target);
   if (!before) return incomplete('Could not read review threads. Please retry.');
 
-  let posted, request, fallback;
+  const parseBefore = body => {
+    const m = /^<!-- bot:review-run:[^\n]+-->\n<!-- bot:review-before:(\d+) -->(?:\n|$)/.exec(body || '');
+    return m ? Number(m[1]) : null;
+  };
+  let posted, request, fallback, withdrawBound;
   if (runTag) {
-    const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
-    const existingReview = reviews.findLast(r => r.user?.login === BOT_LOGIN && r.commit_id === sha &&
-      (r.state === 'COMMENTED' || (!clean && r.state === 'CHANGES_REQUESTED')) &&
-      r.body?.startsWith(`${PREFIX}${runTag}\n`));
+    const priorReviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+    const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+    const hasRunReview = r => r.user?.login === BOT_LOGIN && r.commit_id === sha &&
+      (r.body?.startsWith(`${PREFIX}${runTag}\n`) ||
+        (r.body?.startsWith(`${PREFIX}${FOLDED_PREFIX}`) && r.body.includes(`</summary>\n\n${runTag}\n`)));
+    const existingReview = priorReviews.findLast(hasRunReview);
     if (existingReview) {
+      const active = existingReview.body.startsWith(`${PREFIX}${runTag}\n`) &&
+        (existingReview.state === 'COMMENTED' || (!clean && existingReview.state === 'CHANGES_REQUESTED'));
+      const superseded = !active ||
+        priorReviews.some(r => r.id > existingReview.id && isBotReview(r)) ||
+        comments.some(c => c.user?.login === BOT_LOGIN && (parseBefore(c.body) ?? -1) >= existingReview.id);
+      if (superseded) return { status: 'stale' };
       posted = existingReview;
+      withdrawBound = existingReview.id;
       request = { event: existingReview.state === 'CHANGES_REQUESTED' ? 'REQUEST_CHANGES' : 'COMMENT', body: existingReview.body };
     } else {
-      const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
       const existingComment = comments.findLast(c => c.user?.login === BOT_LOGIN && c.body?.startsWith(`${runTag}\n`));
-      if (existingComment) fallback = { data: existingComment };
+      if (existingComment) {
+        const beforeId = parseBefore(existingComment.body);
+        const superseded = (beforeId != null && priorReviews.some(r => r.id > beforeId && isBotReview(r))) ||
+          comments.some(c => c.id > existingComment.id && c.user?.login === BOT_LOGIN && c.body?.startsWith('<!-- bot:review-run:'));
+        if (superseded) return { status: 'stale' };
+        fallback = { data: existingComment };
+        withdrawBound = (beforeId ?? 0) + 1;
+      }
     }
   }
   const reused = Boolean(posted || fallback);
@@ -384,6 +403,7 @@ async function postReview(github, core, {
       if (!await current()) return { status: 'stale' };
       try {
         posted = (await pulls.createReview(request)).data;
+        withdrawBound = posted.id;
         break;
       } catch (error) {
         if (error.status !== 422) throw error;
@@ -392,8 +412,15 @@ async function postReview(github, core, {
     }
     if (!posted) {
       if (!await current()) return { status: 'stale' };
+      const reviewsNow = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
+      const maxReviewId = reviewsNow.reduce((m, r) => Math.max(m, r.id || 0), 0);
+      withdrawBound = maxReviewId + 1;
+      const bodyWithoutPrefix = fallbackBody.replace(PREFIX, '');
+      const fallbackText = runTag
+        ? `${runTag}\n<!-- bot:review-before:${maxReviewId} -->\n${bodyWithoutPrefix.slice(runTag.length + 1)}`
+        : bodyWithoutPrefix;
       fallback = await github.rest.issues.createComment({
-        owner, repo, issue_number: pull_number, body: fallbackBody.replace(PREFIX, ''),
+        owner, repo, issue_number: pull_number, body: fallbackText,
       });
     }
   }
@@ -443,7 +470,7 @@ async function postReview(github, core, {
         if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
         stage = 'withdrawal of earlier bot change requests';
         const result = await withdrawBotChangeRequests(github, core, {
-          ...target, sha, olderThan: posted?.id, requireGate: inGate,
+          ...target, sha, olderThan: withdrawBound, requireGate: inGate,
           reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
         });
         stage = 'PR status';
@@ -524,7 +551,7 @@ async function postReview(github, core, {
       if (remaining.length) return markIncomplete('Bot review threads remain unresolved.');
       stage = 'withdrawal of earlier bot change requests';
       const result = await withdrawBotChangeRequests(github, core, {
-        ...target, sha, olderThan: posted?.id, requireGate: inGate,
+        ...target, sha, olderThan: withdrawBound, requireGate: inGate,
         reason: `Withdrawn: automated review of ${sha.slice(0, 12)} found no blocking issues.`,
       });
       stage = 'PR status';
