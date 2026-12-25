@@ -78,7 +78,7 @@ lands atomically.
    fails the merge. Each remaining PR must be a ghstack PR whose `head` and
    `orig` trees match and whose `base` matches the `head` of the PR below it.
 4. Every PR to land has no unresolved change requests and at least **2** human
-   approvals from authorized reviewers (`OWNER`, `MEMBER`, or `COLLABORATOR`),
+   approvals from maintainers (triage access or above),
    counting each reviewer's latest non-comment review; with `-f` (for urgent
    cases), **1** approval from a maintainer in `force_merge_allowlist`
    (`.github/merge_rules.yaml`) suffices, though unresolved change requests
