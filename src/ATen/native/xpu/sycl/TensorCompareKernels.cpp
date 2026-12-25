@@ -177,8 +177,9 @@ void isin_kernel(
   std::vector<int64_t> bc_shape(elements.dim(), 1);
   bc_shape.push_back(-1);
   out.copy_(
-      invert ? elements.unsqueeze(-1).ne(test_elements.view(bc_shape)).all(-1)
-             : elements.unsqueeze(-1).eq(test_elements.view(bc_shape)).any(-1));
+      invert
+          ? elements.unsqueeze(-1).ne(test_elements.reshape(bc_shape)).all(-1)
+          : elements.unsqueeze(-1).eq(test_elements.reshape(bc_shape)).any(-1));
 }
 
 struct Msg {
