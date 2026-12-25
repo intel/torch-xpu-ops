@@ -186,3 +186,31 @@ def test_source_fetch_failure_falls_back_to_diff():
         "test_cat.TestFoo::test_cat": "passed",
         "test_cat::test_cat_array": "passed",
     }
+
+
+def report_for(failures):
+    return u.build_report({
+        "pr_number": 1,
+        "failures": failures,
+        "new_tests": [],
+        "new_tests_summary": {"passed": [], "failed": [], "skipped": [], "not_run": []},
+        "changed_files": {"operator_source": [], "test_files": [], "skip_lists": []},
+        "verdict": "Likely safe to merge",
+        "verdict_reason": "",
+    })
+
+
+def test_report_rows_are_what_ut_disable_reads():
+    import bot_ut_disable as d
+
+    failures = [
+        {"class": f"{MOD}.TestA", "test": f"test_{i}", "category": "op_ut",
+         "status": "failed", "relevance": "Unrelated"}
+        for i in range(u.MAX_FAILURE_ROWS + 5)
+    ]
+    failures[0]["relevance"] = "Possibly related"
+    found = set(d.UNRELATED_ROW.findall(report_for(failures)))
+    assert f"{MOD}.TestA::test_0" not in found
+    assert f"{MOD}.TestA::test_1" in found
+    assert len(found) == u.MAX_FAILURE_ROWS - 1
+
