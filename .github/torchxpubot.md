@@ -78,8 +78,8 @@ lands atomically.
    fails the merge. Each remaining PR must be a ghstack PR whose `head` and
    `orig` trees match and whose `base` matches the `head` of the PR below it.
 4. Every PR to land has no unresolved change requests and at least **2** human
-   approvals from maintainers (triage access or above),
-   counting each reviewer's latest non-comment review.
+   approvals from reviewers with write access or above, counting each reviewer's
+   latest non-comment review.
 5. All checks and statuses on the head of every PR to land must have completed
    and passed (`bot-review` is ignored); with `-f`, only `preci-lint-check` and
    `pr-sanity-checks` are required. If any required check is still running, the
