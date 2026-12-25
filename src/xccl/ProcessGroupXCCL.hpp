@@ -511,12 +511,32 @@ class TORCH_API ProcessGroupXCCL : public Backend {
 
   void enableCollectivesTiming() override;
 
+  // XCCL has no watchdog or hook thread, so a completed work's hook runs late,
+  // on the thread that next enqueues work on this PG or calls
+  // waitForPendingWorks() or shutdown(), possibly while that caller holds its
+  // own locks and concurrently with hooks run by other threads. DDP issues its
+  // backward all-reduces under the reducer lock, so a hook must not call into
+  // DDP, e.g. _get_ddp_logging_data(). Each call runs the hooks it collects in
+  // enqueue order. Works enqueued during XPU graph capture, and their replays,
+  // get no hook. Hooks must not issue work on this PG or wait for its pending
+  // works. A hook that throws is logged and does not affect the PG. Hooks not
+  // yet run are dropped if the PG is destroyed without destroy_process_group().
+  // WorkInfo::timeFinished is when the work was collected, not when it
+  // finished on the device; use activeDuration for the device-side duration.
+  void registerOnCompletionHook(
+      std::function<void(std::shared_ptr<WorkInfo>)>&& hook) override;
+
   // Blocks until the last work enqueued on each stream this PG has used
   // completes, then retires the finished flight recorder entries, unless a
-  // dump is reading; the next sweep retires them then. Callers must stop
-  // submitting work to this PG first. Works enqueued during XPU graph capture,
-  // and their replays, are not waited for.
+  // dump is reading; the next sweep retires them then. Runs the hooks of all
+  // completed works and waits for hooks other threads are running. Callers
+  // must stop submitting work to this PG first. Works enqueued during XPU
+  // graph capture, and their replays, are not waited for.
   void waitForPendingWorks() override;
+
+  // Runs the remaining hooks, as destroy_process_group() drains only the
+  // group it is given and just shuts down the others.
+  void shutdown() override;
 
   std::string createLogPrefix() const;
 
@@ -541,6 +561,8 @@ class TORCH_API ProcessGroupXCCL : public Backend {
   void enqueuePendingWork(
       const c10::intrusive_ptr<WorkXCCL>& work,
       const at::xpu::XPUStream& stream);
+
+  void runCompletionHooks(const std::vector<std::shared_ptr<WorkInfo>>& infos);
 
   std::unordered_map<std::string, at::xpu::XPUStream> xcclStreamsMap_;
   std::unordered_map<std::string, at::xpu::XPUEvent> xcclEventsMap_;
