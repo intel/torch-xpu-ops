@@ -27,6 +27,11 @@ import traceback
 from pathlib import Path
 from urllib.parse import quote
 
+# Ties a posted report to the CI run it analyzed; bot_ut_disable.py reads it.
+UT_CHECK_MARKER = "<!-- ut-check:run={run_id} -->"
+# ut-disable only mutes failures that appear as rows, so list (nearly) all of them.
+MAX_FAILURE_ROWS = 200
+
 
 def run(cmd, check=True):
     result = subprocess.run(
@@ -531,12 +536,12 @@ def build_report(data):
         )
         lines.append("| Test | Category | Status | Related to PR? |")
         lines.append("|------|----------|--------|----------------|")
-        for f in failures[:20]:
+        for f in failures[:MAX_FAILURE_ROWS]:
             lines.append(
                 f"| `{f['class']}::{f['test']}` | {f['category']} "
                 f"| {f['status']} | {f.get('relevance', 'Unrelated')} |"
             )
-        note = _truncate_note(len(failures), 20, "failure(s)")
+        note = _truncate_note(len(failures), MAX_FAILURE_ROWS, "failure(s)")
         if note:
             lines.append(note)
         lines.append("")
@@ -713,12 +718,13 @@ def main():
         if github_output:
             with open(github_output, "a") as f:
                 f.write("has_data=true\n")
+                f.write(f"run_id={data['run_id']}\n")
         if data["failures"]:
             print(f"::warning::{len(data['failures'])} new UT failure(s) detected")
         return
 
     # Deterministic report (default and --deterministic behave the same).
-    report = build_report(data)
+    report = build_report(data) + "\n" + UT_CHECK_MARKER.format(run_id=data["run_id"])
     post_comment(args.repo, args.pr_number, report)
     print(f"UT check report posted to PR #{args.pr_number}")
     if data["failures"]:
