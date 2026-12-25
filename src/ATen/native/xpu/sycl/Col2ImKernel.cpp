@@ -309,6 +309,7 @@ constexpr int kSubgroupSize = 32;
 constexpr int kVecBytes = 16;
 constexpr int kVecShift = 4;
 constexpr uint32_t kVecAlignMask = kVecBytes - 1;
+constexpr int kCacheLineBytes = 64;
 // Sentinel offset for out-of-bounds window entries; clamped to zero slot.
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
@@ -657,8 +658,17 @@ inline TilePlan make_simple_tile_plan(
     if (unit_ch_bytes <= 0) {
       return plan;
     }
-    ch_tile = static_cast<int>(std::max<int64_t>(
+    // Align contiguous channel tiles to whole 64-byte output cache lines to
+    // avoid cross-work-group partial cache-line write amplification.
+    const int ch_quantum = static_cast<int>(
+        kCacheLineBytes /
+        std::gcd<int64_t>(
+            kCacheLineBytes,
+            static_cast<int64_t>(out_height) * out_width * elem_bytes));
+    const int max_ch = static_cast<int>(std::max<int64_t>(
         1, std::min<int64_t>(channels, tile_budget / unit_ch_bytes)));
+    ch_tile =
+        max_ch >= ch_quantum ? (max_ch / ch_quantum) * ch_quantum : max_ch;
   } else {
     const int ch_quantum = static_cast<int>(
         kVecBytes /

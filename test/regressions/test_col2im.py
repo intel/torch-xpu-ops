@@ -312,6 +312,30 @@ class TestCol2Im(TestCase):
             torch.xpu.synchronize()
             self.assertEqual(x_alias_xpu.cpu(), ref_alias, atol=0, rtol=0)
 
+    def test_col2im_int32_quantum_overflow_fallback(self, device):
+        # Regression: out_height * out_width * elem_bytes == 2^31 must not overflow
+        # signed 32-bit int in ch_quantum before SLM budget falls back cleanly.
+        free_bytes, _ = torch.xpu.mem_get_info()
+        if free_bytes < 3 * (1 << 30):
+            self.skipTest("Insufficient XPU memory for 3 GiB overflow fallback test")
+        x_ovf = torch.tensor(
+            [[[1.0, 2.0, 3.0, 4.0]]], dtype=torch.float32, device=device
+        )
+        out_ovf = F.fold(
+            x_ovf,
+            output_size=(32768, 16384),
+            kernel_size=(1, 1),
+            stride=(8192, 16384),
+        )
+        torch.xpu.synchronize()
+        self.assertEqual(out_ovf.shape, torch.Size([1, 1, 32768, 16384]))
+        self.assertEqual(out_ovf[0, 0, 0, 0].item(), 1.0)
+        self.assertEqual(out_ovf[0, 0, 8192, 0].item(), 2.0)
+        self.assertEqual(out_ovf[0, 0, 16384, 0].item(), 3.0)
+        self.assertEqual(out_ovf[0, 0, 24576, 0].item(), 4.0)
+        self.assertEqual(out_ovf.sum().item(), 10.0)
+        del out_ovf
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
