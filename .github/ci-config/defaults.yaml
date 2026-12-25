@@ -17,10 +17,11 @@ image:
 container:
   # docker options of the Linux GPU test containers: Intel GPUs through CDI, host IPC for
   # DataLoader workers / pinned memory / oneCCL IPC handles, ptrace for debuggers, and the
-  # runner's GPU partition (ZE_AFFINITY_MASK, NUM_GPUS) passed through
-  container_options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS
+  # runner's GPU partition (ZE_AFFINITY_MASK, NUM_GPUS) passed through; core dumps are off since
+  # crashing test workers otherwise write multi-GB core.<pid> files into the reused workspace
+  container_options: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --ulimit core=0 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS
   # the same, plus write access to host device sysfs for jobs that pin the GPU frequency (freq-fixed.sh)
-  container_options_sysfs: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS --security-opt apparmor=unconfined -v /sys/devices:/sys/devices:rw
+  container_options_sysfs: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --ulimit core=0 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS --security-opt apparmor=unconfined -v /sys/devices:/sys/devices:rw
 
 ut:
   # op UT total per platform

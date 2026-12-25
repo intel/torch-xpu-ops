@@ -1,0 +1,47 @@
+name: Checkout cached
+description: Check out a GitHub repository at an exact ref, reusing the tree left by earlier jobs in the persistent workspace
+
+inputs:
+  repository:
+    required: true
+    description: GitHub repository (owner/name)
+  ref:
+    required: true
+    description: Branch, tag or full commit SHA. A full SHA is verified after checkout
+  path:
+    required: true
+    description: Checkout path relative to the workspace
+  max-history:
+    default: '5'
+    description: Commits of history kept in the reused .git before it is cut at HEAD
+
+runs:
+  using: composite
+  steps:
+    # Reusing the tree only fetches the new commit; checkout resets it and
+    # cleans every untracked or ignored file, so the result is pristine.
+    - name: Checkout ${{ inputs.repository }}
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.ref }}
+        path: ${{ inputs.path }}
+        persist-credentials: false
+    - name: Verify ${{ inputs.repository }} source
+      shell: bash -xe {0}
+      env:
+        SRC_DIR: ${{ inputs.path }}
+        EXPECTED_REF: ${{ inputs.ref }}
+        MAX_HISTORY: ${{ inputs.max-history }}
+        GIT_TIDY: ${{ github.action_path }}/../../scripts/git_tidy.py
+      run: |
+        # actions/checkout trusts the tree only for its own steps; later git calls
+        # may run as another user than the one owning the reused tree.
+        git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' \
+          || git config --global --add safe.directory '*'
+        if [[ "${EXPECTED_REF}" =~ ^[0-9a-f]{40}$ ]];then
+          test "$(git -C "${SRC_DIR}" rev-parse HEAD)" = "${EXPECTED_REF}"
+        fi
+        test -z "$(git -C "${SRC_DIR}" status --porcelain --ignored --ignore-submodules=all)"
+        git -C "${SRC_DIR}" show -s
+        python3 "${GIT_TIDY}" "${SRC_DIR}" --max-history "${MAX_HISTORY}"

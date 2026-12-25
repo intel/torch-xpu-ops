@@ -21,6 +21,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # Callers check out the workspace root with `clean: false` so that the
+    # source trees below survive between jobs; everything else goes here.
+    - name: Clean workspace
+      shell: bash -xe {0}
+      run: |
+        git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' \
+          || git config --global --add safe.directory '*'
+        git clean -ffdxq -e /torch-xpu-ops -e /pytorch -e /benchmark -e /pt2e-accuracy -e /pt2e-performance
     - name: Setup CI config and gcc
       uses: ./.github/actions/ci-config
       with:
@@ -47,6 +55,11 @@ runs:
       uses: actions/checkout@v7
       with:
         path: torch-xpu-ops
+    - name: Tidy torch-xpu-ops checkouts
+      shell: bash -xe {0}
+      run: |
+        python .github/scripts/git_tidy.py .
+        python .github/scripts/git_tidy.py torch-xpu-ops
     - name: Download dpclang
       if: ${{ inputs.category == 'dpclang' }}
       uses: actions/download-artifact@v8
@@ -71,7 +84,8 @@ runs:
       uses: actions/download-artifact@v8
       with:
         pattern: ${{ inputs.category != '' && format('Torch-XPU-Wheel-*-{0}', inputs.category) || 'Torch-XPU-Wheel-*' }}
-    - name: Prepare Stock Pytorch
+    - name: Install Pytorch
+      id: torch
       shell: bash -xe {0}
       run: |
         # install pytorch
@@ -86,19 +100,30 @@ runs:
           uv pip install --force-reinstall $(find ${latest_dir} -name "*.whl")
         fi
         TORCH_COMMIT_ID=$(python -c 'import torch; print(torch.version.git_version)')
+        PYTORCH_REPO="https://github.com/pytorch/pytorch.git"
         if [[ "${{ inputs.pytorch }}" == *"https://"* ]];then
           PYTORCH_REPO="$(echo ${{ inputs.pytorch }} |sed 's/@.*//')"
-        else
-          PYTORCH_REPO="https://github.com/pytorch/pytorch.git"
         fi
-        git clone ${PYTORCH_REPO} pytorch
-        cd pytorch
-        git checkout ${TORCH_COMMIT_ID}
-        # apply extra PRs for stock pytorch
-        uv pip install requests
-        python ../torch-xpu-ops/.github/scripts/apply_torch_pr.py
-        git status && git diff && git show -s
-        echo "TORCH_COMMIT_ID=${TORCH_COMMIT_ID}" >> ${GITHUB_ENV}
+        if [[ "${PYTORCH_REPO}" == https://github.com/* ]];then
+          PYTORCH_REPO="${PYTORCH_REPO#https://github.com/}"
+          echo "repo=${PYTORCH_REPO%.git}" >> "${GITHUB_OUTPUT}"
+        else
+          # actions/checkout only serves GitHub
+          rm -rf pytorch
+          git clone "${PYTORCH_REPO}" pytorch
+          git -C pytorch checkout "${TORCH_COMMIT_ID}"
+          test "$(git -C pytorch rev-parse HEAD)" = "${TORCH_COMMIT_ID}"
+        fi
+        echo "commit=${TORCH_COMMIT_ID}" >> "${GITHUB_OUTPUT}"
+        echo "TORCH_COMMIT_ID=${TORCH_COMMIT_ID}" >> "${GITHUB_ENV}"
+    # the source tree must match the installed wheel
+    - name: Checkout Pytorch
+      if: ${{ steps.torch.outputs.repo != '' }}
+      uses: ./.github/actions/checkout-cached
+      with:
+        repository: ${{ steps.torch.outputs.repo }}
+        ref: ${{ steps.torch.outputs.commit }}
+        path: pytorch
     - name: Prepare Torch-xpu-ops
       shell: bash -xe {0}
       run: |
@@ -124,6 +149,32 @@ runs:
           --repo "${TORCH_XPU_OPS_REPO}" \
           --ref "${TORCH_XPU_OPS_COMMIT}" \
           --prefer-wheel "${SOURCE_ARG[@]}"
+    - name: Resolve Torchbench pin
+      if: ${{ contains(inputs.suite, 'torchbench') }}
+      id: torchbench
+      shell: bash -xe {0}
+      run: echo "commit=$(cat pytorch/.ci/docker/ci_commit_pins/torchbench.txt)" >> "${GITHUB_OUTPUT}"
+    - name: Checkout Torchbench
+      if: ${{ contains(inputs.suite, 'torchbench') }}
+      uses: ./.github/actions/checkout-cached
+      with:
+        repository: pytorch/benchmark
+        ref: ${{ steps.torchbench.outputs.commit }}
+        path: benchmark
+    - name: Checkout PT2E accuracy tools
+      if: ${{ contains(inputs.suite, 'pt2e') && !contains(inputs.suite, 'torchbench') }}
+      uses: ./.github/actions/checkout-cached
+      with:
+        repository: chuanqi129/inductor-tools
+        ref: main
+        path: pt2e-accuracy
+    - name: Checkout PT2E benchmark
+      if: ${{ contains(inputs.suite, 'pt2e') && !contains(inputs.suite, 'torchbench') }}
+      uses: ./.github/actions/checkout-cached
+      with:
+        repository: zxd1997066/benchmark
+        ref: yifeng/pt2e_xpu
+        path: pt2e-performance
     - name: Install E2E Requirements
       shell: bash -xe {0}
       run: |
@@ -149,12 +200,7 @@ runs:
             's/^(\s*)@torch\.jit\.script\s*$/\1@getattr(torch.jit, "script", lambda f: f)/'
         fi
         if [[ "${{ inputs.suite }}" == *"torchbench"* ]];then
-          TORCHBENCH_COMMIT_ID="$(cat .ci/docker/ci_commit_pins/torchbench.txt)"
-          cd ../
-          rm -rf ./benchmark
-          git clone https://github.com/pytorch/benchmark benchmark
-          cd benchmark
-          git checkout ${TORCHBENCH_COMMIT_ID}
+          cd ../benchmark
           # newer PyTorch drops torch.jit.interface and torch.jit.script; fall back to a no-op decorator
           grep -rlE '^\s*@torch\.jit\.(interface|script)\s*$' torchbenchmark | xargs -r sed -i -E \
             's/^(\s*)@torch\.jit\.(interface|script)\s*$/\1@getattr(torch.jit, "\2", lambda f: f)/'
@@ -175,12 +221,16 @@ runs:
           uv pip install -U "pip" "setuptools<81" "wheel"
           # Follow with standard installation path
           uv pip install -r requirements.txt
+          # model data downloaded by earlier jobs is linked in, new downloads are kept for later ones
+          TORCHBENCH_CACHE="${{ github.workspace }}/torch-xpu-ops/.github/scripts/torchbench_cache.py"
+          python "${TORCHBENCH_CACHE}" restore --root .
           if [ "${{ github.event_name }}" == "pull_request" ];then
             models=$(python -c "import yaml; cfg=yaml.safe_load(open('${{ github.workspace }}/torch-xpu-ops/.ci/benchmarks/p0/config.yaml')); print(' '.join(dict.fromkeys(m for mode in ('inference', 'training') for m in (cfg['models']['torchbench'].get(mode) or []))))")
             python install.py ${models}
           else
             python install.py --continue_on_fail $(echo "${MODEL_ONLY_NAME}" |sed 's/,/ /g')
           fi
+          python "${TORCHBENCH_CACHE}" store --root .
           # newer PyTorch drops torch.jit.script; patch module-level uses in torchbench model deps
           mapfile -t JIT_PATCH_DIRS < <(python -c 'import importlib.util, os, pathlib; os.chdir("/tmp"); [print(pathlib.Path(s.origin).parent) for p in ("detectron2", "fvcore", "effdet", "diffusers") if (s := importlib.util.find_spec(p)) and s.origin]')
           if [ "${#JIT_PATCH_DIRS[@]}" -gt 0 ];then
@@ -197,12 +247,7 @@ runs:
           uv pip install git+https://github.com/nocoding03/gym@fix-np
           cd ../pytorch
         elif [[ "${{ inputs.suite }}" == *"pt2e"* ]];then
-          cd ../
-          rm -rf ./pt2e-performance ./pt2e-accuracy
-          git clone -b main https://github.com/chuanqi129/inductor-tools pt2e-accuracy
-          git clone -b yifeng/pt2e_xpu https://github.com/zxd1997066/benchmark pt2e-performance
-          cd pt2e-performance
-          TORCHBENCH_COMMIT_ID="$(git rev-parse --short  HEAD)"
+          cd ../pt2e-performance
           sed -i 's/^ *pynvml.*//' requirements.txt
           uv pip install -r requirements.txt
           # python install.py --continue_on_fail
