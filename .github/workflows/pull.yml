@@ -315,7 +315,7 @@ jobs:
       - name: Run script tests
         if: ${{ steps.changed.outputs.scripts == 'true' }}
         run: |
-          pip install pytest
+          pip install pytest pyyaml
           python -m pytest .github/scripts/test_*.py -v
           node .github/scripts/test_fold_details.js
           node --test .github/scripts/test_bot_*.js

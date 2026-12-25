@@ -161,12 +161,15 @@ restarts at 0001 in every directory).
 ## Stage 0 — Re-run gate (first-run vs re-run)
 
 **Pipeline mode only; skip in interactive mode** (a human is already
-driving, so just run the full pipeline). An `agent:active` issue is
-frequently re-triggered — a maintainer leaves feedback, or the bot is
-re-invoked with no new information. This gate decides, before spending
-a build, whether this is a fresh run, a **human-feedback re-run**
-(highest priority), or a **bare re-run** (skip work that already ran and
-is still valid).
+driving, so just run the full pipeline). Also **skip Stage 0 when
+`PLATFORM_FALLBACK=true`** — the run is continuing on a different GPU
+platform (e.g. BMG → PVC) inside the same workflow run, not repeating on
+the same host; proceed directly to Stage 1 / Stage 2 on the new hardware.
+An `agent:active` issue is frequently re-triggered — a maintainer leaves
+feedback, or the bot is re-invoked with no new information. This gate
+decides, before spending a build, whether this is a fresh run, a
+**human-feedback re-run** (highest priority), or a **bare re-run** (skip
+work that already ran and is still valid).
 
 ### Step 0.1: Detect prior agent activity
 
@@ -311,6 +314,13 @@ on the parent; its fix lives on a dedicated branch so a human can open
 one PR per fixed sub-item.
 
 ### Extract sub-items
+
+When `PLATFORM_FALLBACK=true` and `FALLBACK_ITEMS` is a non-empty JSON
+array, restrict this fan-out to **only** the sub-items named in
+`FALLBACK_ITEMS` (each entry has `seq`, `slug`, `upstream`, `outcome`; match
+sub-items by `slug`, falling back to `upstream` or `seq`). BMG already
+settled the other sub-items, and the workflow merges BMG + PVC patches and
+`batch_summary.json` automatically.
 
 Parse the parent body into a list of sub-items. Each is either:
 

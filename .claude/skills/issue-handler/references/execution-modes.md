@@ -98,12 +98,19 @@ stage completes, and never creates a second one:
   comment; otherwise create one at Stage 1.
 - Stage 1 (triage) **fills** the comment: the `<!-- agent:session -->`
   marker followed by the triage block, replacing whatever placeholder
-  text it held.
+  text it held (except under `PLATFORM_FALLBACK=true`; see below to
+  preserve `<!-- agent:bmg-attempt -->`).
 - Stages 3-5 (root-cause, implement, verify) each **append** their block
   to that same comment.
 - Stage 6 **appends** the closing summary: verdict, branch, caveats. Its
   `**Outcome:**` line goes at the top instead, with the reason:
   `SKIPPED(no_longer_reproduces)`, never bare `SKIPPED`.
+- **Same-run platform fallback (`PLATFORM_FALLBACK=true`):** the prior
+  BMG attempt already folded its record under `<!-- agent:bmg-attempt -->`
+  inside `$SESSION_COMMENT_ID`. Keep that `<details>` block intact,
+  replace the top `**Status:**` line with the final authoritative
+  `**Outcome:**` line, append the PVC stage blocks and ONE final
+  `<!-- agent:summary -->`, and never create a second comment.
 
 Edit in place by id — read the current body, append, PATCH it back:
 
