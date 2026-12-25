@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
@@ -23,8 +25,10 @@
 #include <ATen/native/xpu/sycl/Reduce.h>
 #include <ATen/native/xpu/sycl/ResizeKernel.h>
 #include <ATen/native/xpu/sycl/WelfordNorm.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/from_blob.h>
+#include <ATen/ops/scalar_tensor.h>
 #include <ATen/ops/zeros.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
@@ -4068,6 +4072,153 @@ void batch_norm_elementwise(
   }
 }
 
+// With rows >= Rows * Rows, each of ceil(rows / Rows) interleaved chunks
+// contains Rows or Rows - 1 values. Only the last load needs a mask.
+// Center in registers before squaring to avoid cancellation. Consecutive
+// work-items read consecutive elements, including across channel boundaries.
+template <int Rows>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_partial_moments(
+    const BFloat16* RESTRICT input,
+    sycl::float2* RESTRICT partial,
+    int partial_count,
+    int elements) {
+  using acc_t = at::acc_type_device<BFloat16, kXPU>;
+  int i = syclext::this_work_item::get_nd_item<1>().get_global_id(0);
+  if (i >= partial_count)
+    return;
+  acc_t samples[Rows];
+  acc_t sum = 0;
+#pragma unroll
+  for (int k = 0; k < Rows; ++k) {
+    samples[k] = (k < Rows - 1 || i + k * partial_count < elements)
+        ? float(input[i + k * partial_count])
+        : 0;
+    sum += samples[k];
+  }
+  bool is_full = i + (Rows - 1) * partial_count < elements;
+  acc_t mean = sum / (is_full ? Rows : Rows - 1);
+  // Match the existing reduction's NaN propagation for infinite inputs.
+  if (sycl::isinf(mean))
+    mean = std::numeric_limits<float>::quiet_NaN();
+  if (!is_full)
+    samples[Rows - 1] = mean;
+  acc_t m2 = 0;
+#pragma unroll
+  for (int k = 0; k < Rows; ++k) {
+    float delta = samples[k] - mean;
+    m2 += delta * delta;
+  }
+  partial[i] = sycl::float2(mean, m2);
+}
+
+template <int Rows, int Slots>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void batch_norm_finish_moments(
+    const sycl::float2* RESTRICT partial,
+    float* mean,
+    float* variance_out,
+    int chunks,
+    int channels,
+    int rows) {
+  using acc_t = at::acc_type_device<BFloat16, kXPU>;
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int channel = item.get_group(0);
+  int local_id = item.get_local_id(0);
+  int group_size = item.get_local_range(0);
+  // Each work-item needs the same partials for both reductions.
+  // The launch limits this array to four entries.
+  sycl::float2 cached[Slots];
+  acc_t sum = 0;
+  const int full_chunks = rows - (Rows - 1) * chunks;
+#pragma unroll
+  for (int k = 0; k < Slots; ++k) {
+    int i = local_id + k * group_size;
+    cached[k] =
+        i < chunks ? partial[i * channels + channel] : sycl::float2(0.f);
+    sum += cached[k].x() * (i < full_chunks ? Rows : Rows - 1);
+  }
+  float channel_mean =
+      sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>()) /
+      rows;
+  acc_t m2 = 0;
+#pragma unroll
+  for (int k = 0; k < Slots; ++k) {
+    int i = local_id + k * group_size;
+    float delta = cached[k].x() - channel_mean;
+    if (i < chunks)
+      m2 += cached[k].y() + (i < full_chunks ? Rows : Rows - 1) * delta * delta;
+  }
+  float variance =
+      sycl::reduce_over_group(item.get_group(), m2, sycl::plus<float>()) / rows;
+
+  if (local_id == 0) {
+    mean[channel] = channel_mean;
+    variance_out[channel] = variance;
+  }
+}
+
+template <int Rows>
+static bool try_batch_norm_tiled(
+    const Tensor& input,
+    Tensor& mean,
+    Tensor& variance_out,
+    int group_size) {
+  const int channels = input.size(1);
+  int rows = input.numel() / channels;
+  int chunks = at::ceil_div(rows, Rows);
+  int partial_count = chunks * channels;
+  constexpr int partial_group_size = 256;
+  constexpr auto partial_kernel = batch_norm_partial_moments<Rows>;
+  // At most four pairs per work-item, even for the longest reduction.
+  while (chunks > 4 * group_size)
+    group_size *= 2;
+  const auto finish_limit = chunks <= group_size
+      ? at::xpu::getKernelMaxWorkGroupSize<batch_norm_finish_moments<Rows, 1>>()
+      : chunks <= 2 * group_size
+      ? at::xpu::getKernelMaxWorkGroupSize<batch_norm_finish_moments<Rows, 2>>()
+      : at::xpu::getKernelMaxWorkGroupSize<
+            batch_norm_finish_moments<Rows, 4>>();
+  if (group_size > finish_limit ||
+      partial_group_size >
+          at::xpu::getKernelMaxWorkGroupSize<partial_kernel>()) {
+    return false;
+  }
+  auto workspace = at::empty({partial_count, 2}, mean.options());
+  auto partial =
+      reinterpret_cast<sycl::float2*>(workspace.mutable_data_ptr<float>());
+  sycl_kernel_submit<partial_kernel>(
+      at::ceil_div(partial_count, partial_group_size) * partial_group_size,
+      partial_group_size,
+      getCurrentXPUStream(),
+      0,
+      input.const_data_ptr<BFloat16>(),
+      partial,
+      partial_count,
+      int(input.numel()));
+  auto finish = [&]<int Slots>() {
+    sycl_kernel_submit<batch_norm_finish_moments<Rows, Slots>>(
+        channels * group_size,
+        group_size,
+        getCurrentXPUStream(),
+        0,
+        static_cast<const sycl::float2*>(partial),
+        mean.mutable_data_ptr<float>(),
+        variance_out.mutable_data_ptr<float>(),
+        chunks,
+        channels,
+        rows);
+  };
+  if (chunks <= group_size) {
+    finish.template operator()<1>();
+  } else if (chunks <= 2 * group_size) {
+    finish.template operator()<2>();
+  } else {
+    finish.template operator()<4>();
+  }
+  return true;
+}
+
 std::tuple<Tensor&, Tensor&, Tensor&> batch_norm_kernel(
     const Tensor& self,
     const std::optional<Tensor>& weight_opt,
@@ -4087,7 +4238,48 @@ std::tuple<Tensor&, Tensor&, Tensor&> batch_norm_kernel(
   TORCH_CHECK(has_running_mean == has_running_var);
 
   if (train) {
-    batch_norm_mean_var(self, save_mean, save_invstd);
+    const auto try_tiled = [&]() {
+      const auto valid_buffer = [&](const Tensor& buffer, ScalarType dtype) {
+        return buffer.scalar_type() == dtype && buffer.dim() == 1 &&
+            buffer.numel() == self.size(1) && buffer.is_contiguous() &&
+            buffer.device() == self.device();
+      };
+      constexpr int rows_per_chunk = 32;
+      constexpr int max_rows = 65536;
+      constexpr int max_elements = 8 * 1024 * 1024;
+      // Limit workspace to about 2 MiB. Each chunk needs at least 31 rows.
+      if (self.scalar_type() == kBFloat16 && self.dim() == 4 &&
+          self.numel() > 0 && self.numel() <= max_elements &&
+          self.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+          self.numel() / self.size(1) >= rows_per_chunk * rows_per_chunk &&
+          self.numel() / self.size(1) <= max_rows &&
+          valid_buffer(*running_mean_opt, kBFloat16) &&
+          valid_buffer(*running_var_opt, kBFloat16) &&
+          valid_buffer(save_mean, kFloat) &&
+          valid_buffer(save_invstd, kFloat) &&
+          !running_mean_opt->is_alias_of(*running_var_opt) &&
+          !save_mean.is_alias_of(save_invstd) && !self.is_alias_of(save_mean) &&
+          !self.is_alias_of(save_invstd) &&
+          !save_mean.is_alias_of(*running_mean_opt) &&
+          !save_mean.is_alias_of(*running_var_opt) &&
+          !save_invstd.is_alias_of(*running_mean_opt) &&
+          !save_invstd.is_alias_of(*running_var_opt)) {
+        // One group per channel. Wide tensors already have enough groups
+        // to occupy the device, and often have fewer chunks per channel.
+        // B70 measurements favor smaller groups past these channel counts.
+        constexpr int narrow_channels = 224, medium_channels = 384;
+        const int group_size = self.size(1) <= narrow_channels
+            ? 512
+            : (self.size(1) <= medium_channels ? 256 : 64);
+        return try_batch_norm_tiled<rows_per_chunk>(
+            self, save_mean, save_invstd, group_size);
+      }
+      return false;
+    };
+    const bool used_tiled = has_running_mean && try_tiled();
+    if (!used_tiled) {
+      batch_norm_mean_var(self, save_mean, save_invstd);
+    }
     if (has_running_mean) {
       const int64_t N = self.numel() / save_mean.numel();
       batch_norm_update_stats_and_invert(
