@@ -19,8 +19,6 @@
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/algorithm/tensor_algorithms.hpp>
 
-#include <flash_attention_v2/collective/copy_block_slm.hpp>
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 #include <sycl/sycl.hpp>
 #include <limits>
 #include <numbers>
@@ -245,8 +243,14 @@ class FMHAFwdEpilogue {
     using namespace sycl::ext::oneapi::this_work_item;
 
     if constexpr (ReduceK{} == _1{}) {
+      (void)tA_max;
+      (void)thr_id;
       return std::make_tuple(tArA, tA_sum, true);
     } else {
+      static_assert(
+          ReduceK{} == _1{},
+          "ReduceK > 1 cross-subgroup SLM reduction is currently disabled");
+#if 0
       /* Identify A tile ID and k block for this subgroup. */
       auto thr_vak = group<1, 3>(TiledMMAPV{}.get_thr_layout_vmnk())
                          .get_flat_coord(assert_uniform(
@@ -367,6 +371,7 @@ class FMHAFwdEpilogue {
         }
       }
       return std::make_tuple(rA, rA_sum, active);
+#endif
     }
   }
 };
