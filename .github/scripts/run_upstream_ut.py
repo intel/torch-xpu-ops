@@ -141,9 +141,16 @@ def get_issue_files(args, category):
         f"excluded {len(done) - len(files)} Not Applicable)",
         file=sys.stderr,
     )
-    if category == "distributed":
-        return distributed
-    return [f for f in files if not f.startswith(DISTRIBUTED_PREFIX)]
+    want_distributed = category == "distributed"
+    files = [f for f in files if f.startswith(DISTRIBUTED_PREFIX) == want_distributed]
+    # The issue list can lag behind upstream deleting or moving a test file.
+    if args.pytorch_dir.is_dir():
+        gone = [f for f in files if not (args.pytorch_dir / f).is_file()]
+        if gone:
+            print(f"Skipping {len(gone)} test files missing from "
+                  f"{args.pytorch_dir}: {', '.join(gone)}", file=sys.stderr)
+            files = [f for f in files if f not in gone]
+    return files
 
 
 @dataclass(frozen=True)
