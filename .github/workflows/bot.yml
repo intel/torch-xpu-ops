@@ -1871,12 +1871,17 @@ jobs:
 
       - name: Install PyTorch build and test dependencies
         run: |
-          # The agent checks out PyTorch later, so requirements-build.txt is not available yet.
+          req_dir="$(mktemp -d)"
+          trap 'rm -rf "$req_dir"' EXIT
+          # The agent checks out PyTorch later; fetch upstream requirements directly
+          # (requirements.txt includes -r requirements-build.txt).
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements-build.txt \
+            -o "$req_dir/requirements-build.txt"
+          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements.txt \
+            -o "$req_dir/requirements.txt"
           uv pip install --python "$VENV_ROOT/bin/python" \
-            'scikit-build-core>=1.2' spin 'cmake>=3.27' ninja numpy \
-            'packaging>=24.2' pyyaml requests 'typing-extensions>=4.15' \
-            expecttest pytest pytest-timeout pytest-xdist pytest-rerunfailures \
-            hypothesis psutil unittest-xml-reporting lintrunner 'optree>=0.13.0'
+            -r "$req_dir/requirements.txt" \
+            pytest pytest-timeout pytest-xdist pytest-rerunfailures unittest-xml-reporting
           cmake --version
           ninja --version
           lintrunner --version
