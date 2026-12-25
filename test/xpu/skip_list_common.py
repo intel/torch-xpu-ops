@@ -130,21 +130,6 @@ skip_dict = {
         "test_scaled_addmm_cudagraph",
     },
     "test_sparse_csr_xpu.py": None,
-    "test_sparse_xpu.py": (
-        # BMG hang (>10 min) taking down the xdist worker
-        # https://github.com/intel/torch-xpu-ops/issues/4947
-        "test_index_select_empty_and_non_contiguous_index_xpu_float64",
-        "test_index_select_exhaustive_index_large_xpu_float64",
-        "test_to_sparse_xpu_complex128",
-        "test_to_sparse_xpu_float64",
-        "test_binary_operation_mul_SparseBSC_xpu_complex128",
-        "test_binary_operation_mul_SparseBSC_xpu_float64",
-        "test_binary_operation_mul_SparseBSR_xpu_complex128",
-        "test_binary_operation_mul_SparseCSC_xpu_complex128",
-        "test_binary_operation_mul_SparseCSC_xpu_float64",
-        "test_binary_operation_mul_SparseCSR_xpu_complex128",
-        "test_binary_operation_mul_SparseCSR_xpu_float64",
-    ),
     "test_spectral_ops_xpu.py": (
         # https://github.com/intel/torch-xpu-ops/issues/2531
         # cuFFT plan cache is CUDA-specific and has no XPU equivalent.
@@ -327,6 +312,21 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_serialization.py": None,
     f"{PYTORCH_TEST_DIR}/test_shape_ops.py": None,
     f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
+    f"{PYTORCH_TEST_DIR}/test_sparse.py": (
+        # BMG hang (>10 min) taking down the xdist worker
+        # https://github.com/intel/torch-xpu-ops/issues/4947
+        "test_index_select_empty_and_non_contiguous_index_xpu_float64",
+        "test_index_select_exhaustive_index_large_xpu_float64",
+        "test_to_sparse_xpu_complex128",
+        "test_to_sparse_xpu_float64",
+        "test_binary_operation_mul_SparseBSC_xpu_complex128",
+        "test_binary_operation_mul_SparseBSC_xpu_float64",
+        "test_binary_operation_mul_SparseBSR_xpu_complex128",
+        "test_binary_operation_mul_SparseCSC_xpu_complex128",
+        "test_binary_operation_mul_SparseCSC_xpu_float64",
+        "test_binary_operation_mul_SparseCSR_xpu_complex128",
+        "test_binary_operation_mul_SparseCSR_xpu_float64",
+    ),
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
     f"{PYTORCH_TEST_DIR}/test_transformers.py": None,
