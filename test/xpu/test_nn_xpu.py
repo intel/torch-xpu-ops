@@ -62,7 +62,6 @@ with XPUImportCtx(False):
 # ======================================================================
 
 for _name in (
-    # width 244 float32 fails: https://github.com/intel/torch-xpu-ops/issues/5535
     "test_LayerNorm_constant_input_is_exactly_zero",
     # https://github.com/intel/torch-xpu-ops/issues/6318
     "test_upsamplingBiMode2d_deterministic",
