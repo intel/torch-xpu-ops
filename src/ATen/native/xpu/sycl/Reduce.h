@@ -1255,6 +1255,15 @@ bool can_vectorize_output_store(at::TensorIterator& iter, int output_vec_size) {
   return true;
 }
 
+// Templated on the caller's reduction parameters so each Reduce*.cpp TU gets a
+// distinct vectorized_elementwise_kernel symbol during sycl-link.
+template <
+    typename scalar_t,
+    typename out_scalar_t,
+    int vt0,
+    int vt1,
+    typename ops_t,
+    typename ident_t>
 struct ReduceKernelEmptyFunctor {
   char operator()() const {
     return 0;
@@ -1524,7 +1533,8 @@ inline void gpu_reduce_kernel(
         config.semaphore_size(), at::TensorOptions().dtype(kChar).device(kXPU));
     at::detail::Array<char*, 1> data;
     data[0] = (char*)semaphores.data_ptr();
-    ReduceKernelEmptyFunctor fn;
+    ReduceKernelEmptyFunctor<scalar_t, out_scalar_t, vt0, vt1, ops_t, ident_t>
+        fn;
     int vec_size = at::native::memory::can_vectorize_up_to<decltype(fn)>(data);
     auto ic = TrivialOffsetCalculator<traits::arity>();
     launch_vectorized_kernel(config.semaphore_size(), fn, data, ic, vec_size);
