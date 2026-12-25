@@ -672,7 +672,9 @@ jobs:
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const trustedReviewers = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
             const missing = [];
+            const blocked = [];
             const approvedBy = {};
             for (const [n] of stack) {
               const reviews = await github.paginate(
@@ -681,8 +683,16 @@ jobs:
               );
               const latestByUser = new Map();
               for (const r of reviews) {
-                if (r.state === 'COMMENTED') continue;
+                if (r.state === 'COMMENTED' || r.state === 'PENDING' || !r.user?.login) continue;
+                if (!trustedReviewers.has(r.author_association)) continue;
                 latestByUser.set(r.user.login, r);
+              }
+              const changesRequested = [...latestByUser.values()]
+                .filter(r => r.state === 'CHANGES_REQUESTED')
+                .map(r => r.user.login);
+              if (changesRequested.length > 0) {
+                const who = changesRequested.map(u => `@${u}`).join(', ');
+                blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
               }
               const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
               approvedBy[n] = approvals.map(r => r.user.login);
@@ -691,12 +701,19 @@ jobs:
               }
             }
             core.setOutput('approved_by', JSON.stringify(approvedBy));
+            const errors = [];
+            if (blocked.length > 0) {
+              errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
+            }
             if (missing.length > 0) {
+              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`);
+            }
+            if (errors.length > 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`
+                body: errors.join('\n')
               });
-              core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
+              core.setFailed(errors.join(' '));
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
