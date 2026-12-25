@@ -79,9 +79,10 @@ lands atomically.
    `orig` trees match and whose `base` matches the `head` of the PR below it.
 4. Every PR to land has at least **2** approvals, counting each reviewer's latest
    non-comment review.
-5. Unless `-f` is passed, all checks and statuses on the head of every PR to
-   land must have completed and passed (`bot-review` is ignored). If any check
-   is still running, the merge fails immediately instead of waiting.
+5. All checks and statuses on the head of every PR to land must have completed
+   and passed (`bot-review` is ignored); with `-f`, only `preci-lint-check` and
+   `pr-sanity-checks` are required. If any required check is still running, the
+   merge fails immediately instead of waiting.
 6. No conflicts with the target branch. The bot does not rely on GitHub's
    mergeable state; any conflict fails the squash or cherry-pick at landing. For
    a ghstack PR, a dedicated mergeability check also runs on every push to

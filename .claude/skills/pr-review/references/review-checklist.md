@@ -135,7 +135,7 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
   - [ ] Computation operates on the loaded `vec_t` local, not on raw pointer arithmetic
 - [ ] **Pointwise launch range** — Grid-stride pointwise launches bound `global_range` by resident capacity with `xpuKernelLoopGroupRange(static_cast<int64_t>(tensor.numel()), work_group_size)`, rather than calculating one work-item per element with `ceil_div(numel, work_group_size)`
 - [ ] Claimed optimizations come with benchmark evidence or at least a concrete design rationale
-- [ ] **One root cause per performance PR** — A performance PR removes one root cause, plus only the changes that fix forces (code it invalidates, register / SLM work needed for it to fit). Other optimizations, even cheap ones on the same code path, go to separate PRs stacked with ghstack, so each PR's gain is attributable to one change. One root cause is not one small patch: when the root cause is the algorithm or the work split, the PR may be a new kernel
+- [ ] **(Blocking)** **One root cause per performance PR** — A performance PR removes one root cause, plus only the changes that fix forces (code it invalidates, register / SLM work needed for it to fit). Other optimizations, even cheap ones on the same code path, go to separate PRs stacked with ghstack, so each PR's gain is attributable to one change. One root cause is not one small patch: when the root cause is the algorithm or the work split, the PR may be a new kernel
 
 ### Conventions
 
