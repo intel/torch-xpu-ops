@@ -4,8 +4,88 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const postReview = require('./bot_post_review');
+const { skipReview } = require('./bot_review_skip');
 
 const { withdrawBotChangeRequests } = postReview;
+
+test('only an authorized skip can promote, and a failed cleanup can be retried', async () => {
+  const labels = [{ name: 'in progress' }];
+  const outputs = [];
+  const core = { setOutput: (...args) => outputs.push(args) };
+  const github = {
+    rest: {
+      repos: { getCollaboratorPermissionLevel: async ({ username }) => ({ data: { role_name: username } }) },
+      pulls: { get: async () => ({ data: { state: 'open', labels } }), listReviews: async () => [] },
+      issues: {
+        addLabels: async request => labels.push({ name: request.labels[0] }),
+        removeLabel: async ({ name }) => labels.splice(labels.findIndex(l => l.name === name), 1),
+        createComment: async () => {},
+      },
+    },
+    paginate: fn => fn(),
+  };
+  await assert.rejects(skipReview(github, core, {}, 'triage'), /requires write/);
+  assert.deepEqual(labels.map(l => l.name), ['in progress']);
+  await assert.rejects(skipReview(github, core, {}, 'write'), /Could not read bot review threads/);
+  assert.deepEqual(labels.map(l => l.name), ['in progress', 'no automated review']);
+  assert.deepEqual(outputs, []);
+  github.graphql = async () => ({ repository: { pullRequest: { reviewThreads: {
+    nodes: [], pageInfo: { hasNextPage: false },
+  } } } });
+  await skipReview(github, core, {}, 'write');
+  assert.deepEqual(labels.map(l => l.name), ['no automated review', 'ready for review']);
+  assert.deepEqual(outputs, [['promoted', 'true']]);
+});
+
+test('opt-out replay checks the latest label event, not the original sender', async () => {
+  const label = { name: 'no automated review' };
+  for (const actor of ['writer', 'triager', 'torchxpubot', 'removed', 'draft']) {
+    const labels = [label];
+    const messages = [], outputs = [], lookups = [];
+    let cleanup = false;
+    const github = {
+      paginate: fn => fn(),
+      graphql: async () => ({ repository: { pullRequest: { reviewThreads: {
+        nodes: [], pageInfo: { hasNextPage: false },
+      } } } }),
+      rest: {
+        repos: { getCollaboratorPermissionLevel: async ({ username }) => {
+          lookups.push(username);
+          return { data: { role_name: username === 'triager' ? 'triage' : 'write' } };
+        } },
+        pulls: {
+          get: async () => ({ data: { labels, state: 'open', draft: actor === 'draft' } }),
+          listReviews: async () => { cleanup = true; return []; },
+        },
+        issues: {
+          listEvents: async () => [
+            { label, event: 'labeled', actor: { login: 'writer' } },
+            { label, event: actor === 'removed' ? 'unlabeled' : 'labeled', actor: { login: actor } },
+          ],
+          createComment: async ({ body }) => messages.push(body),
+          removeLabel: async () => labels.pop(),
+          addLabels: async request => labels.push({ name: request.labels[0] }),
+        },
+      },
+    };
+    const core = { setOutput: (...args) => outputs.push(args) };
+    const run = sender => skipReview(github, core, {}, null, sender);
+    if (actor === 'removed') await assert.rejects(run('writer'), /Cannot verify current/);
+    else await run('writer');
+    assert.deepEqual(lookups, ['torchxpubot', 'removed'].includes(actor) ? [] : [actor]);
+    assert.equal(cleanup, !['triager', 'removed'].includes(actor));
+    assert.equal(labels.includes(label), actor !== 'triager');
+    if (actor === 'triager') assert.match(messages[0], /Removed/);
+    const promoted = ['writer', 'torchxpubot'].includes(actor);
+    assert.equal(labels.some(l => l.name === 'ready for review'), promoted);
+    assert.deepEqual(outputs, promoted ? [['promoted', 'true']] : []);
+    if (actor === 'draft') {
+      await run('torchxpubot');
+      assert.equal(messages.length, 1);
+      assert.match(messages[0], /Draft/);
+    }
+  }
+});
 
 const sha = 'a'.repeat(40);
 const summary = 'Fix integer overflow before merging. Recommendation: Request Changes.';
