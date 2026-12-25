@@ -79,6 +79,35 @@ class TestScan(TestCase):
                 x = pattern.repeat(rows, (columns + 3) // 4)[:, :columns]
                 self._assert_loop_scan(torch.cumsum, x, dtype, 0, 0)
 
+    def test_short_int64_scan(self):
+        limits = torch.iinfo(torch.int64)
+        pattern = torch.tensor([limits.max, 3, limits.min, -1, 0, 7])
+        shapes = ((1, 1), (7, 15), (129, 31), (1024, 32), (1025, 32), (129, 33))
+        for op in (torch.cumsum, torch.cumprod):
+            for rows, width in shapes:
+                with self.subTest(op=op, rows=rows, width=width):
+                    values = torch.randint(-5, 6, (rows, width), dtype=torch.int64)
+                    values[0, :6] = pattern[:width]
+                    expected = op(values, -1)
+                    inputs = values.xpu()
+                    self.assertEqual(op(inputs, -1).cpu(), expected)
+                    op(inputs, -1, out=inputs)
+                    self.assertEqual(inputs.cpu(), expected)
+
+    def test_short_int64_scan_offsets(self):
+        for width in (17, 32):
+            values = torch.arange(9 * width, dtype=torch.int64).view(9, width) - 5
+            for op in (torch.cumsum, torch.cumprod):
+                with self.subTest(op=op, width=width):
+                    count = values.numel()
+                    src = torch.empty(count + 1, dtype=torch.int64, device="xpu")
+                    inputs = src[1:].view_as(values).copy_(values)
+                    dst = torch.full((count + 2,), -7, dtype=torch.int64, device="xpu")
+                    op(inputs, -1, out=dst[1:-1].view_as(values))
+                    self.assertEqual(dst[1:-1].cpu().view_as(values), op(values, -1))
+                    self.assertEqual(dst[0].item(), -7)
+                    self.assertEqual(dst[-1].item(), -7)
+
     def test_cumprod_loop_scan(self):
         shapes = _loop_scan_shapes[:-1]
         for dtype in self._supported_float_dtypes():
