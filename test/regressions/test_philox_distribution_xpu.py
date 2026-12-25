@@ -44,6 +44,22 @@ void normal(at::Tensor out, const at::Tensor& key) {
   xpu::_philox_normal_xpu_(out, key, 0.0, 1.0);
 }
 
+void normal_scalar(
+    at::Tensor out,
+    const at::Tensor& key,
+    double mean,
+    double stddev) {
+  xpu::_philox_normal_xpu_(out, key, mean, stddev);
+}
+
+void normal_tensor(
+    at::Tensor out,
+    const at::Tensor& key,
+    const at::Tensor& mean,
+    const at::Tensor& std) {
+  xpu::_philox_normal_tensor_xpu_(out, key, mean, std);
+}
+
 void randint(at::Tensor out, const at::Tensor& key) {
   xpu::_philox_randint_xpu_(out, key, 0, 100);
 }
@@ -67,6 +83,8 @@ class TestPhiloxDistribution(TestCase):
                 *(op for op, _ in _DISTRIBUTIONS),
                 "uniform_scalar",
                 "uniform_tensor",
+                "normal_scalar",
+                "normal_tensor",
             ],
             extra_include_paths=[str(Path(__file__).resolve().parents[2] / "src")],
             extra_ldflags=["-ltorch_xpu"],
@@ -245,6 +263,115 @@ class TestPhiloxDistribution(TestCase):
             self.philox.uniform_tensor(out, key, out, hi)
         with self.assertRaisesRegex(RuntimeError, "single memory location"):
             self.philox.uniform_tensor(out, key, lo, out)
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    def test_normal_tensor_matches_scalar(self, device, dtype):
+        single_key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(
+            torch.uint64
+        )
+        batch_key = (
+            torch.arange(8, dtype=torch.int64, device=device)
+            .view(torch.uint64)
+            .view(4, 1, 2)
+        )
+
+        # Scalar-broadcast tensor bounds match scalar overload bitwise,
+        # including values not exactly representable in FP16/BF16 so compute_t
+        # precision is verified.
+        for mu_v, sigma_v in ((-1.5, 2.25), (0.123456789, 1.23456789)):
+            mu_s = torch.tensor(mu_v, dtype=torch.float64, device=device)
+            sigma_s = torch.tensor(sigma_v, dtype=torch.float64, device=device)
+            for key in (single_key, batch_key):
+                expected = torch.empty((4, 33), dtype=dtype, device=device)
+                actual = torch.empty_like(expected)
+                self.philox.normal_scalar(expected, key, mu_v, sigma_v)
+                self.philox.normal_tensor(actual, key, mu_s, sigma_s)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+
+        # Per-row and per-column broadcast bounds (including non-contiguous).
+        row_mu_vals = [-2.0, -0.5, 0.0, 1.5]
+        row_sigma_vals = [0.25, 0.5, 1.0, 2.5]
+        row_mu = torch.tensor(row_mu_vals, dtype=dtype, device=device).unsqueeze(1)
+        row_sigma = torch.tensor(row_sigma_vals, dtype=dtype, device=device).unsqueeze(
+            1
+        )
+        actual_rows = torch.empty((4, 33), dtype=dtype, device=device)
+        self.philox.normal_tensor(actual_rows, batch_key, row_mu, row_sigma)
+        for i, (mu_v, sigma_v) in enumerate(zip(row_mu_vals, row_sigma_vals)):
+            expected_row = torch.empty((33,), dtype=dtype, device=device)
+            self.philox.normal_scalar(expected_row, batch_key[i, 0], mu_v, sigma_v)
+            self.assertEqual(actual_rows[i], expected_row, atol=0, rtol=0)
+
+        col_mu_vals = [-1.0, 0.0, 2.5]
+        col_sigma_vals = [0.5, 1.0, 3.0]
+        col_mu_src = torch.tensor(col_mu_vals, dtype=dtype, device=device)
+        col_sigma_src = torch.tensor(col_sigma_vals, dtype=dtype, device=device)
+        col_mu = torch.stack([col_mu_src, col_mu_src], dim=-1)[:, 0]
+        col_sigma = torch.stack([col_sigma_src, col_sigma_src], dim=-1)[:, 0]
+        buf = torch.full((4, 6), -9.0, dtype=dtype, device=device)
+        out_noncontig = buf[:, ::2]
+        self.philox.normal_tensor(out_noncontig, single_key, col_mu, col_sigma)
+        for j, (mu_v, sigma_v) in enumerate(zip(col_mu_vals, col_sigma_vals)):
+            expected_full = torch.empty((4, 3), dtype=dtype, device=device)
+            self.philox.normal_scalar(expected_full, single_key, mu_v, sigma_v)
+            self.assertEqual(out_noncontig[:, j], expected_full[:, j], atol=0, rtol=0)
+        self.assertTrue((buf[:, 1::2] == -9.0).all().item())
+
+        # Empty output.
+        empty_out = torch.empty((0, 3), dtype=dtype, device=device)
+        self.philox.normal_tensor(empty_out, single_key, col_mu, col_sigma)
+        self.assertEqual(empty_out.shape, (0, 3))
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16, torch.float32, torch.float64],
+    )
+    @parametrize("arg", ["mean", "std"])
+    def test_normal_tensor_alias_output(self, device, dtype, arg):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        out = torch.full((4, 3), 0.5, dtype=dtype, device=device)
+        param = torch.full((4, 1), 0.5, dtype=dtype, device=device)
+        other = torch.full(
+            (4, 1), 1.0 if arg == "mean" else 0.0, dtype=dtype, device=device
+        )
+        expected = torch.empty((4, 3), dtype=dtype, device=device)
+        if arg == "mean":
+            self.philox.normal_tensor(expected, key, param, other)
+            self.philox.normal_tensor(out, key, out[:, :1], other)
+        else:
+            self.philox.normal_tensor(expected, key, other, param)
+            self.philox.normal_tensor(out, key, other, out[:, :1])
+        self.assertEqual(out, expected, atol=0, rtol=0)
+
+    def test_normal_tensor_errors(self, device):
+        key = torch.tensor([42, 0], dtype=torch.int64, device=device).view(torch.uint64)
+        out = torch.zeros((4, 3), dtype=torch.float32, device=device)
+        mu = torch.zeros((4, 1), dtype=torch.float32, device=device)
+        sigma = torch.ones((4, 1), dtype=torch.float32, device=device)
+
+        int_out = torch.empty((4, 3), dtype=torch.int64, device=device)
+        with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+            self.philox.normal_tensor(int_out, key, mu, sigma)
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            self.philox.normal_tensor(out, key, torch.zeros((5,), device=device), sigma)
+        for bad_dtype in (torch.complex64, torch.int64, torch.bool):
+            with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                self.philox.normal_tensor(out, key, mu.to(bad_dtype), sigma)
+        with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+            self.philox.normal_tensor(
+                out, key.view(torch.int64), mu.to(torch.int64), sigma
+            )
+        with self.assertRaisesRegex(RuntimeError, "on the same device"):
+            self.philox.normal_tensor(out, key, torch.zeros((4, 1)), sigma)
+        with self.assertRaisesRegex(RuntimeError, "on the same device"):
+            self.philox.normal_tensor(out, key, mu, torch.ones((4, 1)))
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            self.philox.normal_tensor(out, key, out, sigma)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            self.philox.normal_tensor(out, key, mu, out)
 
 
 instantiate_device_type_tests(
