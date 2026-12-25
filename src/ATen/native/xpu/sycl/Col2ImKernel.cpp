@@ -16,8 +16,8 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
-#include <ATen/OpMathType.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>
@@ -28,6 +28,7 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace at::native::xpu {
 
@@ -81,8 +82,8 @@ void col2im_ff_kernel(
   const IndexT h_col_end =
       std::min(div_stride_h.div(h_im) + static_cast<IndexT>(1), output_height);
 
-  using opmath_t = at::opmath_type<T>;
-  opmath_t val = static_cast<opmath_t>(0);
+  using acc_t = at::acc_type_device<T, at::kXPU>;
+  acc_t val = static_cast<acc_t>(0);
   for (IndexT h_col = h_col_start; h_col < h_col_end; ++h_col) {
     const auto hk_dm = div_dilation_h.divmod(h_im - h_col * stride_h);
     if (hk_dm.mod == static_cast<IndexT>(0)) {
@@ -96,7 +97,7 @@ void col2im_ff_kernel(
                h_col) *
                   output_width +
               w_col;
-          val += static_cast<opmath_t>(in_data[data_col_index]);
+          val += static_cast<acc_t>(in_data[data_col_index]);
         }
       }
     }
@@ -104,7 +105,7 @@ void col2im_ff_kernel(
   out_data[id] = static_cast<T>(val);
 }
 
-inline bool can_use_32bit_dividers(
+static bool can_use_32bit_dividers(
     int64_t channels,
     int64_t height,
     int64_t width,
@@ -118,37 +119,28 @@ inline bool can_use_32bit_dividers(
     int64_t stride_w,
     int64_t dilation_h,
     int64_t dilation_w) {
-  constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
-  if (channels <= 0 || height <= 0 || width <= 0 || output_height <= 0 ||
-      output_width <= 0 || kernel_h <= 0 || kernel_w <= 0 || stride_h <= 0 ||
-      stride_w <= 0 || dilation_h <= 0 || dilation_w <= 0 || pad_h < 0 ||
-      pad_w < 0) {
+  // col2im_shape_check guarantees positive height/width/output_height/
+  // output_width/kernel/stride/dilation and non-negative padding.
+  // IntDivider<uint32_t> requires dividends <= INT32_MAX and divisors in
+  // [1, INT32_MAX].
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (channels <= 0 || output_height > kMaxInt32 || output_width > kMaxInt32 ||
+      kernel_h > kMaxInt32 || kernel_w > kMaxInt32 || stride_h > kMaxInt32 ||
+      stride_w > kMaxInt32 || dilation_h > kMaxInt32 ||
+      dilation_w > kMaxInt32) {
     return false;
   }
-  if (channels > kMaxInt || height > kMaxInt || width > kMaxInt ||
-      output_height > kMaxInt || output_width > kMaxInt || kernel_h > kMaxInt ||
-      kernel_w > kMaxInt || pad_h > kMaxInt || pad_w > kMaxInt ||
-      stride_h > kMaxInt || stride_w > kMaxInt || dilation_h > kMaxInt ||
-      dilation_w > kMaxInt) {
+  if (height > kMaxInt32 - pad_h || width > kMaxInt32 - pad_w) {
     return false;
   }
-  if (height + pad_h > kMaxInt || width + pad_w > kMaxInt) {
+  if (kernel_h - 1 > (kMaxInt32 - 1) / dilation_h ||
+      kernel_w - 1 > (kMaxInt32 - 1) / dilation_w) {
     return false;
   }
-  if (kernel_h - 1 > kMaxInt / dilation_h ||
-      kernel_w - 1 > kMaxInt / dilation_w) {
+  if (channels > kMaxInt32 / kernel_h) {
     return false;
   }
-  const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
-  const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  if (kernel_extent_h > kMaxInt || kernel_extent_w > kMaxInt) {
-    return false;
-  }
-  if (channels > kMaxInt / kernel_h) {
-    return false;
-  }
-  if (height > ((int64_t(1) << 31) - 1) / width ||
-      channels > ((int64_t(1) << 31) - 1) / (height * width)) {
+  if (height > kMaxInt32 / width || channels > kMaxInt32 / (height * width)) {
     return false;
   }
   return true;
