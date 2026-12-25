@@ -260,6 +260,32 @@ command = [
 ]
 
 [[linter]]
+code = 'SYCL_FREE_FUNCTION'
+include_patterns = [
+    'src/**/*.cpp',
+    'src/**/*.h',
+    'src/**/*.hpp',
+]
+exclude_patterns = [
+    # Legacy functor kernels pending migration; do not add new entries.
+    'src/ATen/native/xpu/sycl/GroupNormKernels.cpp',
+    'src/ATen/native/xpu/sycl/Indexing.cpp',
+    'src/ATen/native/xpu/sycl/Indexing.h',
+    'src/ATen/native/xpu/sycl/Loops.h',
+    'src/ATen/native/xpu/sycl/SoftMaxKernels.cpp',
+    'src/ATen/native/xpu/sycl/TensorShapeKernels.cpp',
+    'src/ATen/native/xpu/sycl/UpSampleBilinear2dKernels.cpp',
+    'src/ATen/native/xpu/sycl/pstl/PSTLFunctions.h',
+    'src/comm/SYCLHelpers.h',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/sycl_free_function_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'INCLUDE'
 include_patterns = [
     'src/**/*.h',
