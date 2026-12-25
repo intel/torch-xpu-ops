@@ -754,7 +754,7 @@ jobs:
               const rule = force
                 ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
                 : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
-              errors.push(`Not enough human approvals (${missing.join(', ')}). ${rule}`);
+              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
@@ -1389,9 +1389,7 @@ jobs:
             try {
               await github.rest.pulls.createReview(reviewParams);
             } catch (error) {
-              if (event === 'COMMENT') throw error;
-              core.warning(`createReview(${event}) failed (${error.message}); falling back to COMMENT`);
-              await github.rest.pulls.createReview({ ...reviewParams, event: 'COMMENT' });
+              core.warning(`createReview(${event}) failed: ${error.message}`);
             }
             if (!gate) core.setFailed('The review output has no readable VERDICT/GATE lines.');
 
