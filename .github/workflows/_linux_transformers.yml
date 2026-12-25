@@ -8,8 +8,9 @@ on:
     branches:
       - main
     paths:
-      - '.github/scripts/check-transformers.py'
+      - '.github/scripts/hub_api_cache.py'
       - '.github/scripts/spec.py'
+      - '.github/scripts/ut_results.py'
       - '.github/workflows/_linux_transformers.yml'
   workflow_dispatch:
     inputs:
@@ -36,17 +37,17 @@ on:
       accelerate:
         required: false
         type: string
-        default: 'v1.7.0'
+        default: 'v1.16.0'
         description: Accelerate version
       datasets:
         required: false
         type: string
-        default: 'v3.6.0'
-        description: Accelerate version
+        default: 'v5.2.0'
+        description: Datasets version
       transformers:
         required: false
         type: string
-        default: 'v4.51.3'
+        default: 'v5.27.0'
         description: Transformers version
 
 permissions: read-all
@@ -55,16 +56,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
+  GH_TOKEN: ${{ github.token }}
   HF_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
   DOCKER_REGISTRY_AUTH_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
   HF_HUB_ETAG_TIMEOUT: 120
   HF_HUB_DOWNLOAD_TIMEOUT: 120
-  accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.7.0'}}
-  datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v3.6.0'}}
-  transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v4.51.3' }}
-  # No libav*-dev: they conflict with Intel libva2 in container images, and PyAV wheels bundle FFmpeg.
+  HF_HUB_DISABLE_XET: '1'
+  accelerate: ${{ inputs.accelerate != '' && inputs.accelerate || 'v1.16.0'}}
+  datasets: ${{ inputs.datasets != '' && inputs.datasets || 'v5.2.0'}}
+  transformers: ${{ inputs.transformers != '' && inputs.transformers || 'v5.27.0' }}
+  # No libav*-dev: they conflict with Intel libva2 in container images. torchcodec loads the FFmpeg runtime libraries.
   PACKAGES: |
     espeak-ng
+    ffmpeg
     git-lfs
     pkg-config
     pciutils
@@ -72,7 +76,7 @@ env:
 
 defaults:
   run:
-    shell: bash {0}
+    shell: bash -xe {0}
 
 jobs:
   config:
@@ -107,6 +111,7 @@ jobs:
       torch: ${{ steps.getver.outputs.torch }}
       torchvision: ${{ steps.getver.outputs.torchvision }}
       torchaudio: ${{ steps.getver.outputs.torchaudio }}
+      torchcodec: ${{ steps.getver.outputs.torchcodec }}
       triton_spec: ${{ steps.getver.outputs.triton_spec }}
     steps:
       - name: Checkout torch-xpu-ops
@@ -141,6 +146,15 @@ jobs:
           done
           [ -n "${triton_spec}" ] || { cat _log.txt; exit 1; }
           echo "triton_spec=${triton_spec}" | tee -a "$GITHUB_OUTPUT"
+          # datasets >= 4 and transformers v5 decode audio/video with torchcodec, built per torch nightly date.
+          torch_date=$(sed -nE 's/^ \+ torch==[^ ]*\.dev([0-9]{8}).*$/\1/p' _log.txt | head -n 1)
+          torchcodec=""
+          if [ -n "${torch_date}" ]; then
+            torchcodec=$(curl -fsSL https://download.pytorch.org/whl/nightly/xpu/torchcodec/ \
+              | sed -nE "s/.*>torchcodec-([0-9.]+dev${torch_date}\+cpu)-.*/\1/p" | head -n 1) || true
+          fi
+          [ -n "${torchcodec}" ] || echo "::warning::No torchcodec nightly for torch ${torch_date:-<unknown>}"
+          echo "torchcodec=${torchcodec}" | tee -a "$GITHUB_OUTPUT"
 
   tests:
     needs: [config, prepare]
@@ -150,7 +164,7 @@ jobs:
       image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: ${{ needs.config.outputs.container_options }}
+      options: ${{ needs.config.outputs.container_options }} --ulimit nofile=65536:65536
       env:
         PYTORCH_DEBUG_XPU_FALLBACK: '1'
         TRANSFORMERS_TEST_DEVICE_SPEC: 'spec.py'
@@ -236,46 +250,39 @@ jobs:
           # OMIX runs as root without sudo.
           SUDO=""
           [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-          start_time=$SECONDS
-          while ! ${SUDO} apt-get update; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
-          done
-          start_time=$SECONDS
+          ${SUDO} apt-get update
           # shellcheck disable=SC2086
-          while ! ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
-          done
-          start_time=$SECONDS
-          while ! git lfs install; do
-            sleep 1
-            if (( SECONDS - start_time > 60 )); then exit 1; fi
-          done
+          ${SUDO} apt-get install -y --no-install-recommends ${PACKAGES}
+          # --skip-repo: the workspace root may hold another job's checkout; hooks there break later checkouts without git-lfs.
+          git lfs install --skip-repo
       - name: Setup python
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
           python: ${{ inputs.python }}
       - name: Prepare pytorch and deps
         run: |
-          uv pip install junitparser
           uv pip install $TORCH_INDEX \
             torch==${{ needs.prepare.outputs.torch }} \
             torchvision==${{ needs.prepare.outputs.torchvision }} \
             torchaudio==${{ needs.prepare.outputs.torchaudio }} \
             "${{ needs.prepare.outputs.triton_spec }}"
+          if [ -n "${{ needs.prepare.outputs.torchcodec }}" ]; then
+            uv pip install --no-deps $TORCH_INDEX torchcodec==${{ needs.prepare.outputs.torchcodec }}
+          fi
       - name: Prepare Transformers
         run: |
           pwd
           cd transformers
+          # transformers v5 has no dev-torch extra; `all` covers torch, vision, audio, video, timm and tokenizers.
           uv pip install \
             accelerate==${{ env.accelerate }} \
-            datasets==${{ env.datasets }}
-          uv pip install -e .
-          uv pip install -e ".[dev-torch,testing,video]"
+            datasets==${{ env.datasets }} \
+            -e . \
+            -e ".[all,testing,sklearn]"
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
+          cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/hub_api_cache.py ./
       - name: Report installed versions
         run: |
           LOGS_DIR="${{ github.workspace }}/transformers/logs"
@@ -291,8 +298,8 @@ jobs:
           fi
       - name: Sanity check installed packages
         run: |
-          # Use latest pytest
-          uv pip install -U pytest pytest-timeout pytest-xdist pytest-shard
+          # transformers v5 supports pytest < 9.
+          uv pip install "pytest>=7.2.0,<9.0.0" pytest-timeout pytest-xdist pytest-shard
           # These checks are to exit earlier if for any reason Transformers
           # reinstalled torch packages back to CUDA versions (not expected).
           uv pip show torch | grep Version | grep xpu
@@ -303,11 +310,25 @@ jobs:
         shell: ci-as-user bash -xe {0}
         run: |
           cd transformers
-          python -m pytest --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \
+          # Tests that re-run themselves in a nested pytest would inherit PYTEST_ADDOPTS and start xdist
+          # workers pinned to other cores; pass these options on the command line instead.
+          mapfile -t addopts < <(python -c 'import os, shlex; print("\n".join(shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))))')
+          unset PYTEST_ADDOPTS
+          # Hub kernels repeat read-only Hub API lookups on every load; cache them per process to stay under the rate limit.
+          export PYTEST_PLUGINS=hub_api_cache
+          python -m pytest "${addopts[@]}" --make-reports=${TEST_CASE} --junit-xml=reports/${TEST_CASE}.xml \
                   -k "${{ matrix.test.filter}}" ${{ matrix.test.cmd }} || true
       - name: Check for errors in tests
         run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml
+          ut_results=torch-xpu-ops/.github/scripts/ut_results.py
+          check_dir="transformers/logs/ut-check-${TEST_CASE}"
+          # Cases of open `skipped` issues (`transformers,<class>,<test>`) are known failures.
+          python "${ut_results}" issue-cases --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" --out "transformers/logs/issue_cases-${TEST_CASE}.txt"
+          # The step summary only carries the report job's merged report.
+          python "${ut_results}" junit-check --ut transformers --runner "${{ needs.config.outputs.runner }}" \
+            --known "transformers/logs/issue_cases-${TEST_CASE}.txt" --out "${check_dir}/check" \
+            "transformers/reports/${TEST_CASE}.xml"
       - name: Print environment
         if: ${{ ! cancelled() }}
         uses: ./torch-xpu-ops/.github/actions/print-environment
@@ -337,7 +358,7 @@ jobs:
           path: ${{ github.workspace }}/transformers/logs
 
   report:
-    needs: tests
+    needs: [config, tests]
     if: ${{ success() || failure() }}
     runs-on: ubuntu-24.04
     steps:
@@ -363,71 +384,25 @@ jobs:
         uses: ./torch-xpu-ops/.github/actions/setup-python
         with:
           python: ${{ inputs.python }}
-      - name: Install pip deps
-        run: |
-          uv pip install junitparser
-      - name: Print results table
+      - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
-          # Helper function to return number preceeding given pattern, i.e:
-          #   === 25 failed, 11 warnings, 0 errors ===
-          # Call as follows:
-          #   parse_stat $line "failed"
-          function parse_stat() {
-            stat=$(cat $1 | grep $2 | sed "s/.* \([0-9]*\) $2.*/\1/")
-            if [ -n "$stat" ]; then echo $stat; else echo "0"; fi
-          }
-          cd transformers
-          {
-            echo "### Results"
-            echo "| Test group | Errors | Failed | Deselected | Passed | Skipped |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-            for stat in $(find reports -name stats.txt); do
-              # Each stat.txt is located in: reports/$test_group/stats.txt
-              test_group=$(echo $stat | cut -f 2 -d/)
-              # Get failed, passed, skipped, etc. counters
-              failed=$(parse_stat $stat failed)
-              passed=$(parse_stat $stat passed)
-              deselected=$(parse_stat $stat deselected)
-              skipped=$(parse_stat $stat skipped)
-              warnings=$(parse_stat $stat warnings)
-              errors=$(parse_stat $stat errors)
-              echo "| $test_group | $errors | $failed | $deselected | $passed | $skipped |"
-            done
-          } >> $GITHUB_STEP_SUMMARY
-      - name: Print baseline difference
+          python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" --out issue_cases.txt
+          # New failures already fail their tests shard; here they only go into the report.
+          python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
+            --runner "${{ needs.config.outputs.runner }}" \
+            --known issue_cases.txt --out ut-ci/check transformers/reports/*.xml || true
+          python torch-xpu-ops/.github/scripts/ut_results.py summary --title "Transformers UT Report" \
+            --checks ut-ci/check --out ut-ci/report
+          cat ut-ci/report/ut_report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload UT report
         if: ${{ ! cancelled() }}
-        run: |
-          python torch-xpu-ops/.github/scripts/check-transformers.py transformers/reports/*.xml >> $GITHUB_STEP_SUMMARY || true
-      - name: Print failure lines
-        if: ${{ ! cancelled() }}
-        run: |
-          cd transformers
-          {
-            echo "### Failure lines"
-            echo "| Test group |File | Error | Comment |"
-            echo "| --- | --- | --- | --- |"
-            rm -rf _failures.txt
-            for failure in $(find reports -name failures_line.txt); do
-              # Each failure_line.txt is located in: reports/$test_group/failure_line.txt
-              test_group=$(echo $failure | cut -f2 -d/)
-              tail -n +2 $failure | sed "s/^/$test_group /" >> _failures.txt
-            done
-            # failures_line.txt file does not have test case information,
-            # so we can just sort the output and report uniq values
-            sort _failures.txt | uniq > _failures_uniq.txt
-            while read line; do
-              test_group=$(echo $line | cut -f1 -d" ")
-              file=$(echo $line | cut -f2 -d" " | sed "s/\(.*\):$/\1/")
-              error=$(echo $line | cut -f3 -d" " | sed "s/\(.*\):$/\1/")
-              # Failure comments often contain special characters which complicate
-              # parsing failure lines. But fortunately we know for sure where comments
-              # start. So we just output all contents starting from this position and
-              # wrap everything in <pre></pre> to avoid collisions with Markdown formatting.
-              comment="<pre>$(echo $line | cut -f4- -d' ' | sed 's/\(.*\):$/\1/')</pre>"
-              echo "| $test_group | $file | $error | $comment |"
-            done <_failures_uniq.txt
-          } >> $GITHUB_STEP_SUMMARY
+        uses: actions/upload-artifact@v7
+        with:
+          name: Transformers-UT-Report-${{ github.run_attempt }}
+          path: ut-ci
+          if-no-files-found: ignore
       - name: Print not implemented XPU backend ops
         if: ${{ ! cancelled() }}
         run: |
@@ -462,6 +437,7 @@ jobs:
           cat $first_md >> $GITHUB_STEP_SUMMARY
           # we expect environments to be identical except for the ZE_AFFINITY_MASK line
           find transformers/logs -name "environment-*.md" | xargs sed -i '/ZE_AFFINITY_MASK/d'
+          # Shards may land on runners with different kernels; show the differences without failing
           for f in $(find transformers/logs -name "environment-*.md"); do
-             diff $f $first_md
+             diff "$f" "$first_md" || true
           done
