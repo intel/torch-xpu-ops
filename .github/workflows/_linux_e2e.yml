@@ -198,7 +198,8 @@ jobs:
           fi
           python ${{ github.workspace }}/.github/scripts/e2e_db/collect_env.py \
             --output /tmp/e2e-env.json --host-etc /host/etc \
-            --torch-name "${{ inputs.pytorch }}" --pytorch-dir pytorch --torchbench-dir benchmark
+            --torch-name "${{ inputs.pytorch }}" --pytorch-dir pytorch --torchbench-dir benchmark \
+            --runner-label "${{ inputs.runner }}"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:E2E_ENV_KEY \
             -in /tmp/e2e-env.json -out ${{ github.workspace }}/upload_files/e2e-env.json.enc
           rm -f /tmp/e2e-env.json

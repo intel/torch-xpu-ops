@@ -25,6 +25,11 @@ from pathlib import Path
 DBS = ("accuracy", "performance")
 RUN_TYPES = ("ci", "nightly", "weekly", "acceptance", "on-demand")
 CONNECT_ATTEMPTS = 4
+PERF_DROP_RATIO = 1.1
+PERF_IMPROVE_RATIO = 0.9
+REFERENCE_MAX_AGE_DAYS = 30
+# Generic device names written by the benchmark CSVs before GPU model ids.
+GENERIC_DEVICES = ("xpu", "cuda", "cpu")
 KEY_COLS = (
     "run_id",
     "device_id",
@@ -149,9 +154,7 @@ def _run_safely(db, fn, *args, psycopg_mod=None, **kwargs):
     try:
         return fn(conn, *args, **kwargs)
     except psycopg_mod.Error as exc:
-        sys.exit(
-            f"{db}: database error {type(exc).__name__} (sqlstate {exc.sqlstate})"
-        )
+        sys.exit(f"{db}: database error {type(exc).__name__} (sqlstate {exc.sqlstate})")
     finally:
         conn.close()
 
@@ -231,11 +234,67 @@ def upsert_issue(cur, repo, number, title=None):
     return cur.fetchone()[0]
 
 
-def build_values(cur, db, env_ids, row, cache):
+def device_name(gpu):
+    """Map a GPU name (host.gpu, e.g. '8x Intel(R) Arc(TM) Pro B60 Graphics') to a device id."""
+    name = re.sub(r"^\d+x\s+", "", (gpu or "").strip())
+    if not name:
+        return None
+    m = re.search(r"\bMax\s+(\d{3,4})\b", name)
+    if m:
+        return f"pvc{m.group(1)}"
+    m = re.search(r"\b([AB]\d{2,3})\b", name)
+    if m:
+        return m.group(1).lower()
+    slug = re.sub(r"\(\w+\)|\bIntel\b|\bGraphics\b", "", name, flags=re.I)
+    slug = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+    return slug[:64] or None
+
+
+def device_matcher(spec):
+    """Predicate on device ids for a device id or runner label.
+
+    `b60` / `bmg-b60` match only b60, `pvc1550` / `pvc-1550` only pvc1550, while a bare
+    family label (`bmg`, `pvc`) matches every device of that family.
+    """
+    spec = (spec or "").strip().lower()
+    m = re.fullmatch(r"(bmg|pvc)(?:[-_]?(b\d{2,3}|\d{3,4}))?", spec)
+    if not m:
+        return lambda dev: dev == spec
+    family, model = m.groups()
+    if model:
+        exact = model if family == "bmg" else f"pvc{model}"
+        return lambda dev: dev == exact
+    if family == "bmg":
+        return lambda dev: bool(dev) and re.fullmatch(r"b\d{2,3}", dev) is not None
+    return lambda dev: bool(dev) and dev.startswith("pvc")
+
+
+# How torch was installed. Release and test wheels share the version format, so the
+# collect_env.py `torch.name` label (the workflow's `pytorch` input) tells them apart.
+TORCH_BUILDS = ("source", "nightly_wheel", "test_wheel", "release_wheel")
+TORCH_BUILD_SQL = (
+    "CASE WHEN tc.version ~ '\\+git|a0' THEN 'source' "
+    "WHEN tc.version ~ '\\.dev' THEN 'nightly_wheel' "
+    "WHEN tc.name = 'test_wheel' THEN 'test_wheel' "
+    "ELSE 'release_wheel' END"
+)
+
+
+def torch_build(name, version):
+    """Python twin of TORCH_BUILD_SQL for a target's collect_env.py torch section."""
+    version = version or ""
+    if re.search(r"\+git|a0", version):
+        return "source"
+    if ".dev" in version:
+        return "nightly_wheel"
+    return "test_wheel" if name == "test_wheel" else "release_wheel"
+
+
+def build_values(cur, db, env_ids, row, cache, device=None):
     _check_db(db)
     values = {
         **env_ids,
-        "device_id": upsert_name(cur, "device", row["dev"], cache),
+        "device_id": upsert_name(cur, "device", device or row["dev"], cache),
         "backend_id": upsert_name(
             cur, "backend", row.get("backend") or "inductor", cache
         ),
@@ -260,7 +319,7 @@ def build_values(cur, db, env_ids, row, cache):
             upsert_name(cur, "result", status, cache) if status else None
         )
         # Failed cases carry 0 placeholders; store NULL instead of bogus timings.
-        failed = status not in (None, "", "pass")
+        failed = bool(status) and "pass" not in status
         inductor = None if failed else to_float(row.get("abs_latency")) or None
         eager = None if failed else to_float(row.get("eager_latency")) or None
         speedup = to_float(row.get("speedup"))
@@ -292,9 +351,7 @@ def load_csv_dir(input_dir):
     return batches, skipped_pt2e
 
 
-def upsert_cases(
-    conn, db, *, run, run_type, meta, rows, started_at=None, run_url=None
-):
+def upsert_cases(conn, db, *, run, run_type, meta, rows, started_at=None, run_url=None):
     """Insert or update a batch of case rows for `run` in `db`."""
     _check_db(db)
     with conn, conn.cursor() as cur:
@@ -314,10 +371,11 @@ def upsert_cases(
                 for table in ENV_COLS
             }
         )
+        device = device_name((meta.get("host") or {}).get("gpu"))
         for row in rows:
             if row.get("suite") == "pt2e":
                 continue
-            values = build_values(cur, db, env_ids, row, cache)
+            values = build_values(cur, db, env_ids, row, cache, device=device)
             cols = list(values)
             updates = [c for c in cols if c not in KEY_COLS]
             placeholders = ", ".join(["%s"] * len(cols))
@@ -329,6 +387,33 @@ def upsert_cases(
                 [values[c] for c in cols],
             )
     return len(rows)
+
+
+def relabel_devices(conn, db):
+    """Replace generic device names on existing rows with ids derived from host.gpu."""
+    _check_db(db)
+    generic = list(GENERIC_DEVICES)
+    total = 0
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT DISTINCT h.id, h.gpu FROM {db} t "
+            "JOIN host h ON h.id = t.host_id "
+            "JOIN device dv ON dv.id = t.device_id "
+            "WHERE dv.name = ANY(%s)",
+            (generic,),
+        )
+        cache = {}
+        for host_id, gpu in cur.fetchall():
+            dev = device_name(gpu)
+            if not dev:
+                continue
+            cur.execute(
+                f"UPDATE {db} SET device_id = %s WHERE host_id = %s "
+                "AND device_id IN (SELECT id FROM device WHERE name = ANY(%s))",
+                (upsert_name(cur, "device", dev, cache), host_id, generic),
+            )
+            total += cur.rowcount
+    return total
 
 
 # --- Read / Query ---
@@ -401,7 +486,7 @@ def query_cases(
             clauses.append(f"{col} = %s")
             params.append(val)
     if only_failed:
-        clauses.append("result IS DISTINCT FROM 'pass'")
+        clauses.append("(result IS NULL OR strpos(result, 'pass') = 0)")
     where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     params.append(limit)
     with conn.cursor() as cur:
@@ -413,28 +498,115 @@ def query_cases(
         return _rows_as_dicts(cur)
 
 
+def reference_run_type(run_type):
+    """Return reference source run_type ('nightly' for ci/nightly, else 'weekly')."""
+    if run_type and run_type not in RUN_TYPES:
+        raise ValueError(f"invalid run_type '{run_type}'; expected one of {RUN_TYPES}")
+    return "nightly" if run_type in (None, "", "ci", "nightly") else "weekly"
+
+
+# Release/test wheels are only tested in acceptance and on-demand runs, never on the weekly schedule.
+OFF_SCHEDULE_BUILDS = ("release_wheel", "test_wheel")
+
+
+def reference_run_types(run_type, build=None):
+    """Return the run types a target of `run_type` and torch `build` is compared with."""
+    ref_type = reference_run_type(run_type)
+    if ref_type == "weekly" and build in OFF_SCHEDULE_BUILDS:
+        return ("weekly", "acceptance", "on-demand")
+    return (ref_type,)
+
+
+def is_pass_result(result):
+    """Return True when result string contains 'pass'."""
+    return bool(result and "pass" in str(result))
+
+
+def is_perf_passed(result, latency):
+    """Return True when performance case passed with a positive latency."""
+    num = to_float(latency)
+    return is_pass_result(result) and num is not None and num > 0
+
+
+def classify_accuracy_case(target_result, baseline_result):
+    """Classify accuracy case into ('regression', 'failed') or ('improvement', 'passed')."""
+    t_pass = is_pass_result(target_result)
+    b_pass = is_pass_result(baseline_result)
+    if not t_pass and b_pass:
+        return "regression", "failed"
+    if t_pass and not b_pass:
+        return "improvement", "passed"
+    return None, None
+
+
+def classify_performance_case(
+    target_result,
+    target_latency,
+    baseline_result,
+    baseline_latency,
+    target_eager_latency=None,
+    baseline_eager_latency=None,
+):
+    """Classify performance case into regression (failed/drops) or improvement (passed/improves)."""
+    t_lat = to_float(target_latency)
+    b_lat = to_float(baseline_latency)
+    t_pass = is_perf_passed(target_result, t_lat)
+    b_pass = is_perf_passed(baseline_result, b_lat)
+    if not t_pass and b_pass:
+        return "regression", "failed"
+    if t_pass and not b_pass:
+        return "improvement", "passed"
+    if t_pass and b_pass:
+        ind_ratio = t_lat / b_lat
+        t_eag = to_float(target_eager_latency)
+        b_eag = to_float(baseline_eager_latency)
+        eag_ratio = (
+            t_eag / b_eag
+            if (t_eag is not None and t_eag > 0 and b_eag is not None and b_eag > 0)
+            else None
+        )
+        if ind_ratio > PERF_DROP_RATIO or (
+            eag_ratio is not None and eag_ratio > PERF_DROP_RATIO
+        ):
+            return "regression", "drops"
+        if ind_ratio < PERF_IMPROVE_RATIO or (
+            eag_ratio is not None and eag_ratio < PERF_IMPROVE_RATIO
+        ):
+            return "improvement", "improves"
+    return None, None
+
+
 def _resolve_compare_runs(cur, *, target=None, baseline=None, run_type=None):
-    if target and baseline:
-        cur.execute("SELECT id, name FROM run WHERE name = %s", (target,))
+    if target:
+        cur.execute("SELECT id, name, type FROM run WHERE name = %s", (target,))
         t_row = cur.fetchone()
         if not t_row:
             raise ValueError(f"target run '{target}' not found")
+        t_id, t_name = t_row[0], t_row[1]
+        effective_type = run_type or (t_row[2] if len(t_row) > 2 else "ci")
+    elif run_type:
+        cur.execute(
+            "SELECT id, name, type FROM run WHERE type = %s "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (run_type,),
+        )
+        t_row = cur.fetchone()
+        if not t_row:
+            raise ValueError(f"no '{run_type}' run found")
+        t_id, t_name = t_row[0], t_row[1]
+        effective_type = t_row[2] if len(t_row) > 2 else run_type
+    else:
+        raise ValueError("specify --target or --run-type")
+
+    if baseline:
         cur.execute("SELECT id, name FROM run WHERE name = %s", (baseline,))
         b_row = cur.fetchone()
         if not b_row:
             raise ValueError(f"baseline run '{baseline}' not found")
-        return t_row, b_row
-    if run_type and not target and not baseline:
-        cur.execute(
-            "SELECT id, name FROM run WHERE type = %s "
-            "ORDER BY started_at DESC, id DESC LIMIT 2",
-            (run_type,),
-        )
-        rows = cur.fetchall()
-        if len(rows) < 2:
-            raise ValueError(f"need at least 2 '{run_type}' runs to compare")
-        return rows[0], rows[1]
-    raise ValueError("specify both --target and --baseline, or --run-type")
+        return (t_id, t_name, effective_type), (b_row[0], b_row[1], None)
+
+    ref_type = reference_run_type(effective_type)
+    return (t_id, t_name, effective_type), (None, ref_type, ref_type)
 
 
 def compare_runs(
@@ -451,14 +623,50 @@ def compare_runs(
     mode=None,
     model=None,
     only_diff=False,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
 ):
-    """Compare two runs side by side in `db`."""
+    """Compare target run against an explicit baseline run or latest passed reference cases in `db`."""
     _check_db(db)
     with conn.cursor() as cur:
-        (t_id, t_name), (b_id, b_name) = _resolve_compare_runs(
-            cur, target=target, baseline=baseline, run_type=run_type
+        (t_id, t_name, effective_type), (b_id, b_name, ref_type) = (
+            _resolve_compare_runs(
+                cur, target=target, baseline=baseline, run_type=run_type
+            )
         )
-        clauses, params = [], [t_id, b_id]
+        join_keys = "device_id, backend_id, suite_id, dtype_id, mode_id, model_id"
+        if b_id is not None:
+            b_cte = f"b AS (SELECT t0.*, %s AS baseline_run FROM {db} t0 WHERE t0.run_id = %s)"
+            params = [t_id, b_name, b_id]
+        else:
+            pass_cond = (
+                "strpos(rs.name, 'pass') > 0"
+                if db == "accuracy"
+                else "strpos(rs.name, 'pass') > 0 AND t0.inductor_latency > 0"
+            )
+            # Only nightly/weekly cover the full model list; other runs compare
+            # just the cases they ran.
+            scope_clause = (
+                ""
+                if effective_type in ("nightly", "weekly")
+                else f"WHERE ({join_keys}) IN (SELECT {join_keys} FROM t)"
+            )
+            b_cte = (
+                f"b_raw AS ("
+                f"SELECT DISTINCT ON (t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id) "
+                f"t0.*, r.name AS baseline_run "
+                f"FROM {db} t0 "
+                f"JOIN run r ON r.id = t0.run_id "
+                f"JOIN result rs ON rs.id = t0.result_id "
+                f"WHERE r.type = %s AND r.id != %s AND {pass_cond} "
+                f"AND r.started_at >= now() - make_interval(days => %s) "
+                f"AND t0.device_id IN (SELECT DISTINCT device_id FROM t) "
+                f"ORDER BY t0.device_id, t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id, "
+                f"r.started_at DESC, r.id DESC"
+                f"), b AS (SELECT * FROM b_raw {scope_clause})"
+            )
+            params = [t_id, ref_type, t_id, int(max_age_days)]
+
+        clauses = []
         for val, col in (
             (device, "dv.name"),
             (backend, "bk.name"),
@@ -471,27 +679,46 @@ def compare_runs(
                 clauses.append(f"{col} = %s")
                 params.append(val)
         if db == "accuracy":
-            metrics = "rb.name AS baseline_result, rt.name AS target_result"
+            metrics = (
+                "b.baseline_run AS baseline_run, "
+                "rb.name AS baseline_result, rt.name AS target_result"
+            )
             if only_diff:
-                clauses.append("rt.name IS DISTINCT FROM rb.name")
+                clauses.append(
+                    "((rt.name IS NOT NULL AND strpos(rt.name, 'pass') > 0) "
+                    "IS DISTINCT FROM "
+                    "(rb.name IS NOT NULL AND strpos(rb.name, 'pass') > 0))"
+                )
         else:
             metrics = (
+                "b.baseline_run AS baseline_run, "
                 "rb.name AS baseline_result, rt.name AS target_result, "
                 "b.inductor_latency AS baseline_latency, "
                 "t.inductor_latency AS target_latency, "
+                "t.inductor_latency / NULLIF(b.inductor_latency, 0) AS ratio, "
+                "b.eager_latency AS baseline_eager_latency, "
+                "t.eager_latency AS target_eager_latency, "
+                "t.eager_latency / NULLIF(b.eager_latency, 0) AS eager_ratio, "
                 "b.inductor_latency / NULLIF(t.inductor_latency, 0) "
                 "AS speedup_vs_baseline"
             )
             if only_diff:
+                t_ok = "(rt.name IS NOT NULL AND strpos(rt.name, 'pass') > 0 AND t.inductor_latency IS NOT NULL AND t.inductor_latency > 0)"
+                b_ok = "(rb.name IS NOT NULL AND strpos(rb.name, 'pass') > 0 AND b.inductor_latency IS NOT NULL AND b.inductor_latency > 0)"
+                eag_ok = "(t.eager_latency IS NOT NULL AND t.eager_latency > 0 AND b.eager_latency IS NOT NULL AND b.eager_latency > 0)"
                 clauses.append(
-                    "(rt.name IS DISTINCT FROM rb.name "
-                    "OR t.inductor_latency IS DISTINCT FROM b.inductor_latency)"
+                    f"({t_ok} IS DISTINCT FROM {b_ok} "
+                    f"OR ({t_ok} AND {b_ok} AND ("
+                    f"t.inductor_latency / b.inductor_latency > {PERF_DROP_RATIO} "
+                    f"OR t.inductor_latency / b.inductor_latency < {PERF_IMPROVE_RATIO} "
+                    f"OR ({eag_ok} AND ("
+                    f"t.eager_latency / b.eager_latency > {PERF_DROP_RATIO} "
+                    f"OR t.eager_latency / b.eager_latency < {PERF_IMPROVE_RATIO})))))"
                 )
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        join_keys = "device_id, backend_id, suite_id, dtype_id, mode_id, model_id"
         cur.execute(
             f"WITH t AS (SELECT * FROM {db} WHERE run_id = %s), "
-            f"b AS (SELECT * FROM {db} WHERE run_id = %s) "
+            f"{b_cte} "
             "SELECT dv.name AS device, bk.name AS backend, s.name AS suite, "
             f"d.name AS dtype, m.name AS mode, mo.name AS model, {metrics} "
             f"FROM t FULL OUTER JOIN b USING ({join_keys}) "
@@ -506,11 +733,318 @@ def compare_runs(
             f"{where}ORDER BY s.name, d.name, m.name, mo.name",
             params,
         )
-        return {
-            "target": t_name,
-            "baseline": b_name,
-            "cases": _rows_as_dicts(cur),
+        raw_cases = _rows_as_dicts(cur)
+
+    cases = []
+    if db == "accuracy":
+        regressions = {"failed": []}
+        improvements = {"passed": []}
+    else:
+        regressions = {"failed": [], "drops": []}
+        improvements = {"passed": [], "improves": []}
+
+    for row in raw_cases:
+        if db == "accuracy":
+            cat, status = classify_accuracy_case(
+                row.get("target_result"), row.get("baseline_result")
+            )
+        else:
+            if row.get("target_latency") is not None and row.get("baseline_latency"):
+                if row.get("ratio") is None and row["baseline_latency"] > 0:
+                    row["ratio"] = row["target_latency"] / row["baseline_latency"]
+            cat, status = classify_performance_case(
+                row.get("target_result"),
+                row.get("target_latency"),
+                row.get("baseline_result"),
+                row.get("baseline_latency"),
+                row.get("target_eager_latency"),
+                row.get("baseline_eager_latency"),
+            )
+        row["status"] = status
+        if only_diff and status is None:
+            continue
+        cases.append(row)
+        if cat == "regression":
+            regressions[status].append(row)
+        elif cat == "improvement":
+            improvements[status].append(row)
+
+    return {
+        "target": t_name,
+        "baseline": b_name,
+        "cases": cases,
+        "regressions": regressions,
+        "improvements": improvements,
+    }
+
+
+def query_reference_cases(
+    conn,
+    db,
+    *,
+    run_type="ci",
+    exclude_run=None,
+    device=None,
+    build=None,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
+):
+    """Query latest passed reference cases from nightly (for CI/nightly) or weekly (for others).
+
+    `device` is a device id or runner label (see device_matcher); `build` a TORCH_BUILDS entry.
+    """
+    _check_db(db)
+    clauses = [
+        "r.type = ANY(%s)",
+        "strpos(rs.name, 'pass') > 0",
+        "r.started_at >= now() - make_interval(days => %s)",
+    ]
+    params = [list(reference_run_types(run_type, build)), int(max_age_days)]
+    if db == "performance":
+        clauses.append("t0.inductor_latency > 0")
+    if exclude_run:
+        clauses.append("r.name != %s")
+        params.append(exclude_run)
+    if device:
+        # Rows loaded before device ids existed carry a generic name; match them by host.gpu.
+        match = device_matcher(device)
+        with conn.cursor() as cur:
+            cur.execute("SELECT name FROM device")
+            names = [n for (n,) in cur.fetchall() if match(n)]
+            cur.execute("SELECT id, gpu FROM host")
+            hosts = [hid for hid, gpu in cur.fetchall() if match(device_name(gpu))]
+        clauses.append(
+            "(dv.name = ANY(%s) OR (dv.name = ANY(%s) AND t0.host_id = ANY(%s)))"
+        )
+        params += [names, list(GENERIC_DEVICES), hosts]
+    if build:
+        clauses.append(f"({TORCH_BUILD_SQL}) = %s")
+        params.append(build)
+    case_cols = "t0.backend_id, t0.suite_id, t0.dtype_id, t0.mode_id, t0.model_id"
+    if not device:
+        case_cols = f"t0.device_id, {case_cols}"
+    extra_cols = (
+        ""
+        if db == "accuracy"
+        else ", t0.eager_latency, t0.inductor_latency, "
+        "t0.eager_latency / NULLIF(t0.inductor_latency, 0) AS speedup"
+    )
+    sql = (
+        f"SELECT DISTINCT ON ({case_cols}) "
+        "r.name AS run, r.type AS run_type, dv.name AS device, bk.name AS backend, "
+        "s.name AS suite, d.name AS dtype, m.name AS mode, mo.name AS model, "
+        f"t0.batch_size, rs.name AS result, h.gpu AS host_gpu{extra_cols} "
+        f"FROM {db} t0 "
+        "JOIN run r ON r.id = t0.run_id "
+        "JOIN device dv ON dv.id = t0.device_id "
+        "JOIN torch tc ON tc.id = t0.torch_id "
+        "LEFT JOIN host h ON h.id = t0.host_id "
+        "JOIN backend bk ON bk.id = t0.backend_id "
+        "JOIN suite s ON s.id = t0.suite_id "
+        "JOIN dtype d ON d.id = t0.dtype_id "
+        "JOIN mode m ON m.id = t0.mode_id "
+        "JOIN model mo ON mo.id = t0.model_id "
+        "JOIN result rs ON rs.id = t0.result_id "
+        f"WHERE {' AND '.join(clauses)} "
+        f"ORDER BY {case_cols}, "
+        "r.started_at DESC, r.id DESC"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = _rows_as_dicts(cur)
+    for row in rows:
+        gpu = row.pop("host_gpu", None)
+        if row.get("device") in GENERIC_DEVICES:
+            row["device"] = device_name(gpu) or row["device"]
+    return sorted(
+        rows,
+        key=lambda r: (
+            r.get("suite") or "",
+            r.get("dtype") or "",
+            r.get("mode") or "",
+            r.get("model") or "",
+        ),
+    )
+
+
+def query_run_envs(conn, db, runs):
+    """Return {run name: {run_type, started_at, url, host, container, torch, python}} for `runs`."""
+    _check_db(db)
+    if not runs:
+        return {}
+    env_cols = ", ".join(
+        f"{table}_t.{col} AS {table}__{col}"
+        for table, cols in ENV_COLS.items()
+        for col in cols
+    )
+    env_joins = " ".join(
+        f"LEFT JOIN {table} {table}_t ON {table}_t.id = x.{table}_id"
+        for table in ENV_COLS
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT DISTINCT ON (r.id) r.name AS run, r.type AS run_type, "
+            f"r.started_at, r.url, {env_cols} "
+            f"FROM {db} x JOIN run r ON r.id = x.run_id {env_joins} "
+            "WHERE r.name = ANY(%s) ORDER BY r.id",
+            (sorted(runs),),
+        )
+        rows = _rows_as_dicts(cur)
+    envs = {}
+    for row in rows:
+        env = {
+            "run_type": row["run_type"],
+            "started_at": row["started_at"],
+            "url": row["url"],
         }
+        for table, cols in ENV_COLS.items():
+            env[table] = {col: row[f"{table}__{col}"] for col in cols}
+        envs[row["run"]] = env
+    return envs
+
+
+def export_reference_csvs(
+    conn,
+    db,
+    *,
+    run_type="ci",
+    output_dir,
+    exclude_run=None,
+    device=None,
+    build=None,
+    max_age_days=REFERENCE_MAX_AGE_DAYS,
+):
+    """Export latest passed reference cases from `db` into inductor-*.csv files under `output_dir`.
+
+    Also writes the env of every reference run into `output_dir/reference_env-<db>.json`.
+    """
+    _check_db(db)
+    rows = query_reference_cases(
+        conn,
+        db,
+        run_type=run_type,
+        exclude_run=exclude_run,
+        device=device,
+        build=build,
+        max_age_days=max_age_days,
+    )
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    env_path = out_root / f"reference_env-{db}.json"
+    envs = query_run_envs(conn, db, {r["run"] for r in rows if r.get("run")})
+    env_path.write_text(
+        json.dumps(envs, indent=2, sort_keys=True, default=_json_default) + "\n",
+        encoding="utf-8",
+    )
+    grouped = {}
+    for row in rows:
+        key = (
+            row.get("device") or "xpu",
+            row.get("backend") or "inductor",
+            row.get("suite"),
+            row.get("dtype"),
+            row.get("mode"),
+        )
+        grouped.setdefault(key, []).append(row)
+
+    for (dev, backend, suite, dtype, mode), items in sorted(grouped.items()):
+        subdir = out_root / f"inductor_{suite}_{dtype}_{mode}"
+        subdir.mkdir(parents=True, exist_ok=True)
+        csv_path = subdir / f"{backend}-{suite}-{dtype}-{mode}-{dev}-{db}.csv"
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            if db == "accuracy":
+                writer.writerow(
+                    [
+                        "dev",
+                        "name",
+                        "batch_size",
+                        "suite",
+                        "dtype",
+                        "mode",
+                        "scenario",
+                        "status",
+                        "accuracy",
+                        "calls_captured",
+                        "unique_graphs",
+                        "graph_breaks",
+                        "unique_graph_breaks",
+                        "autograph_rewrites",
+                        "cudagraph_skips",
+                        "backend",
+                        "run",
+                    ]
+                )
+                for item in items:
+                    res = item.get("result") or "pass"
+                    writer.writerow(
+                        [
+                            dev,
+                            item["model"],
+                            item.get("batch_size") or 0,
+                            suite,
+                            dtype,
+                            mode,
+                            "accuracy",
+                            res,
+                            res,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            backend,
+                            item.get("run") or "",
+                        ]
+                    )
+            else:
+                writer.writerow(
+                    [
+                        "dev",
+                        "name",
+                        "batch_size",
+                        "suite",
+                        "dtype",
+                        "mode",
+                        "scenario",
+                        "status",
+                        "speedup",
+                        "abs_latency",
+                        "eager_latency",
+                        "compilation_latency",
+                        "compression_ratio",
+                        "backend",
+                        "run",
+                    ]
+                )
+                for item in items:
+                    ind_lat = item.get("inductor_latency") or 0
+                    eag_lat = item.get("eager_latency") or 0
+                    speedup = (
+                        item.get("speedup")
+                        if item.get("speedup") is not None
+                        else (eag_lat / ind_lat if ind_lat > 0 else 0)
+                    )
+                    writer.writerow(
+                        [
+                            dev,
+                            item["model"],
+                            item.get("batch_size") or 0,
+                            suite,
+                            dtype,
+                            mode,
+                            "performance",
+                            item.get("result") or "pass",
+                            speedup or 0,
+                            ind_lat,
+                            eag_lat,
+                            0,
+                            0,
+                            backend,
+                            item.get("run") or "",
+                        ]
+                    )
+    return len(rows)
 
 
 # --- Update ---
@@ -674,9 +1208,7 @@ def _print_output(data, fmt):
             ""
             if row[h] is None
             else (
-                row[h].isoformat()
-                if isinstance(row[h], datetime.date)
-                else str(row[h])
+                row[h].isoformat() if isinstance(row[h], datetime.date) else str(row[h])
             )
             for h in headers
         ]
@@ -772,10 +1304,81 @@ def _cmd_compare(args):
             mode=args.mode,
             model=args.model,
             only_diff=args.only_diff,
+            max_age_days=args.max_age_days,
         )
     except ValueError as exc:
         sys.exit(str(exc))
     _print_output(data, args.format)
+
+
+def _cmd_reference(args):
+    target_dbs = DBS if args.db == "all" else (args.db,)
+    device = args.device
+    if args.output:
+        for db in target_dbs:
+            try:
+                count = _run_safely(
+                    db,
+                    export_reference_csvs,
+                    db,
+                    run_type=args.run_type,
+                    output_dir=args.output,
+                    exclude_run=args.exclude_run,
+                    device=device,
+                    build=args.torch_build,
+                    max_age_days=args.max_age_days,
+                )
+            except ValueError as exc:
+                sys.exit(str(exc))
+            ref_type = "/".join(reference_run_types(args.run_type, args.torch_build))
+            print(
+                f"{db}: exported {count} latest passed '{ref_type}' reference row(s) "
+                f"to '{args.output}'"
+            )
+        return
+    if args.db == "all":
+        sys.exit("specify --db accuracy or --db performance when not using --output")
+    try:
+        rows = _run_safely(
+            args.db,
+            query_reference_cases,
+            args.db,
+            run_type=args.run_type,
+            exclude_run=args.exclude_run,
+            device=device,
+            build=args.torch_build,
+            max_age_days=args.max_age_days,
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    _print_output(rows, args.format)
+
+
+def _cmd_device(args):
+    gpu = args.gpu
+    if args.meta:
+        meta = json.loads(args.meta.read_text(encoding="utf-8"))
+        # The runner label says which GPUs the job may land on; `bmg` covers b60 and b70.
+        label = (meta.get("runner") or "").strip().lower()
+        if re.fullmatch(r"(bmg|pvc)(?:[-_]?(b\d{2,3}|\d{3,4}))?", label):
+            print(label)
+            return
+        gpu = (meta.get("host") or {}).get("gpu")
+    dev = device_name(gpu)
+    if not dev:
+        sys.exit("unknown GPU")
+    print(dev)
+
+
+def _cmd_build(args):
+    torch_meta = json.loads(args.meta.read_text(encoding="utf-8")).get("torch") or {}
+    print(torch_build(torch_meta.get("name"), torch_meta.get("version")))
+
+
+def _cmd_relabel_devices(args):
+    for db in DBS if args.db == "all" else (args.db,):
+        count = _run_safely(db, relabel_devices, db)
+        print(f"{db}: relabeled {count} row(s)")
 
 
 def _cmd_update(args):
@@ -915,19 +1518,85 @@ def build_parser():
     p_query.add_argument("--format", choices=("json", "tsv"), default="json")
     p_query.set_defaults(func=_cmd_query)
 
-    p_cmp = sub.add_parser("compare", help="compare two runs side by side")
+    p_cmp = sub.add_parser(
+        "compare",
+        help="compare target run against DB reference (latest passed cases) or explicit baseline",
+    )
     p_cmp.add_argument("--db", required=True, choices=DBS)
     p_cmp.add_argument("--target", help="target run name")
-    p_cmp.add_argument("--baseline", help="baseline run name")
+    p_cmp.add_argument(
+        "--baseline",
+        help="optional explicit baseline run name (default: latest passed nightly/weekly cases)",
+    )
     p_cmp.add_argument(
         "--run-type",
         choices=RUN_TYPES,
-        help="compare latest vs previous run of this type",
+        help="run type (selects latest target run if --target is omitted; weekly uses weekly reference, others use nightly)",
     )
     _add_case_filter_args(p_cmp, result_flag=None)
     p_cmp.add_argument("--only-diff", action="store_true")
+    p_cmp.add_argument(
+        "--max-age-days",
+        type=int,
+        default=REFERENCE_MAX_AGE_DAYS,
+        help="ignore reference cases older than this (default reference only)",
+    )
     p_cmp.add_argument("--format", choices=("json", "tsv"), default="json")
     p_cmp.set_defaults(func=_cmd_compare)
+
+    p_ref = sub.add_parser(
+        "reference",
+        help="query or export latest passed reference cases (nightly for CI/nightly, weekly for weekly)",
+    )
+    p_ref.add_argument("--db", choices=(*DBS, "all"), default="all")
+    p_ref.add_argument("--run-type", choices=RUN_TYPES, default="ci")
+    p_ref.add_argument("--exclude-run", help="exclude target run name from reference")
+    p_ref.add_argument(
+        "--device",
+        help="device id (b60, pvc1550) or runner label (bmg-b60, bmg = any BMG, pvc = any PVC)",
+    )
+    p_ref.add_argument(
+        "--torch-build",
+        choices=TORCH_BUILDS,
+        help="only use reference runs whose torch was installed the same way",
+    )
+    p_ref.add_argument(
+        "--max-age-days",
+        type=int,
+        default=REFERENCE_MAX_AGE_DAYS,
+        help="ignore reference runs older than this",
+    )
+    p_ref.add_argument(
+        "--output",
+        type=Path,
+        help="directory to export inductor-*.csv reference files",
+    )
+    p_ref.add_argument("--format", choices=("json", "tsv"), default="json")
+    p_ref.set_defaults(func=_cmd_reference)
+
+    p_dev = sub.add_parser(
+        "device", help="print the device id for a GPU name or env metadata"
+    )
+    p_dev_src = p_dev.add_mutually_exclusive_group(required=True)
+    p_dev_src.add_argument(
+        "--gpu", help="GPU name, e.g. 'Intel(R) Arc(TM) Pro B60 Graphics'"
+    )
+    p_dev_src.add_argument("--meta", type=Path, help="collect_env.py JSON")
+    p_dev.set_defaults(func=_cmd_device)
+
+    p_build = sub.add_parser(
+        "build",
+        help=f"print how torch was installed ({'/'.join(TORCH_BUILDS)}) for env metadata",
+    )
+    p_build.add_argument("--meta", type=Path, required=True, help="collect_env.py JSON")
+    p_build.set_defaults(func=_cmd_build)
+
+    p_rel = sub.add_parser(
+        "relabel-devices",
+        help=f"replace generic device names ({'/'.join(GENERIC_DEVICES)}) with ids from host.gpu",
+    )
+    p_rel.add_argument("--db", choices=(*DBS, "all"), default="all")
+    p_rel.set_defaults(func=_cmd_relabel_devices)
 
     p_upd = sub.add_parser("update", help="update run metadata or case fields")
     p_upd.add_argument("--db", choices=(*DBS, "all"), default="all")
