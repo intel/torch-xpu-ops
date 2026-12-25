@@ -672,7 +672,21 @@ jobs:
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const writePermissions = new Set(['write', 'admin']);
+            const permissions = new Map();
+            // Fail closed: an unknown permission cannot approve but still blocks on a change request.
+            const permissionOf = async (username) => {
+              if (!permissions.has(username)) {
+                permissions.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner: context.repo.owner, repo: context.repo.repo, username
+                }).then(
+                  r => r.data.permission,
+                  e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
+              }
+              return permissions.get(username);
+            };
             const missing = [];
+            const blocked = [];
             const approvedBy = {};
             for (const [n] of stack) {
               const reviews = await github.paginate(
@@ -681,22 +695,42 @@ jobs:
               );
               const latestByUser = new Map();
               for (const r of reviews) {
-                if (r.state === 'COMMENTED') continue;
+                if (r.state === 'COMMENTED' || r.state === 'PENDING' || !r.user?.login) continue;
                 latestByUser.set(r.user.login, r);
               }
-              const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
+              const changesRequested = [];
+              const approvals = [];
+              for (const [login, r] of latestByUser) {
+                const perm = await permissionOf(login);
+                if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
+                  changesRequested.push(login);
+                } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
+                  approvals.push(r);
+                }
+              }
+              if (changesRequested.length > 0) {
+                const who = changesRequested.map(u => `@${u}`).join(', ');
+                blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
+              }
               approvedBy[n] = approvals.map(r => r.user.login);
               if (approvals.length < 2) {
                 missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
               }
             }
             core.setOutput('approved_by', JSON.stringify(approvedBy));
+            const errors = [];
+            if (blocked.length > 0) {
+              errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
+            }
             if (missing.length > 0) {
+              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals from human reviewers with write access or above are required to merge.`);
+            }
+            if (errors.length > 0) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: `Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`
+                body: errors.join('\n')
               });
-              core.setFailed(`Not enough approvals: ${missing.join(', ')}`);
+              core.setFailed(errors.join(' '));
             }
 
       # Like pytorchbot, check the CI of every PR in the stack.
