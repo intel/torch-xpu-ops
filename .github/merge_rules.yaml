@@ -5,3 +5,11 @@ skip_pr_sanity_checks_allowlist:
   - guangyey
   - etaf
   - chuanqi129
+
+# Maintainers whose single approval is sufficient for force merge (`merge -f`).
+force_merge_allowlist:
+  - EikanWang
+  - gujinghui
+  - guangyey
+  - etaf
+  - chuanqi129

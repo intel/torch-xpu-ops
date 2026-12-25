@@ -61,13 +61,13 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 | `ready for review` | Human review can begin. Pushes do not restart bot review, even if `in progress` is also present. |
 | `no automated review` | When applied by a user with `write` access or higher, the bot withdraws standing automated change requests, resolves its threads, skips review, and moves the PR to `ready for review`. |
 
-**Human review.** When the bot finds no blocking issues and verifies that its threads are resolved and earlier change requests are dismissed, it posts a `COMMENT` review (not an approval) and replaces `in progress` with `ready for review`. Add `Reviewers: @alice @bob` to the PR description to request reviewers at that point. The bot keeps existing requests without resending them, so reviewers should check the label before starting.
+**Human review.** When the bot finds no blocking issues and verifies that its threads are resolved and earlier change requests are dismissed, it submits an `APPROVE` review (excluded from human approval counts) and replaces `in progress` with `ready for review`. Add `Reviewers: @alice @bob` to the PR description to request reviewers at that point. The bot keeps existing requests without resending them, so reviewers should check the label before starting.
 
 **Re-review.** If you disagree with a bot finding, reply on its inline thread explaining why and comment `@torchxpubot review` (available to collaborators and to the PR author while the PR is `in progress`) to re-evaluate against HEAD without pushing; threads with non-author replies require a maintainer to resolve them before promotion. If a maintainer requests changes, the bot restores `in progress` and waits for your next push or `@torchxpubot review` comment. To restart review on a `ready for review` PR, a maintainer can comment `@torchxpubot review`, or remove `ready for review` and add `in progress`. The bot rejects duplicate commands while a review is queued or running.
 
 **Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` (requires `write` access or higher) to withdraw automated bot change requests, resolve bot threads, and go straight to human review.
 
-CI failures do not prevent `ready for review`; reviewers still check CI. A clean bot review is not an approval; merging still needs two maintainer approvals.
+CI failures do not prevent `ready for review`; reviewers still check CI. Bot approvals do not count toward human approvals; merging still needs two maintainer approvals.
 
 ## Developing Torch XPU Operators project on XPU
 

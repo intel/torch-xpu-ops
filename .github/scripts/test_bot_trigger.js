@@ -217,6 +217,7 @@ test('opt-out withdraws bot change requests before promoting and resumes partial
   const reviews = [
     { id: 7, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nblocking' },
     { id: 8, user: { login: 'human' }, state: 'CHANGES_REQUESTED', body: 'human feedback' },
+    { id: 10, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '**Bot review: blocking issues found.**' },
   ];
   const dismissed = [];
   const github = skipClient(labels);
@@ -230,7 +231,7 @@ test('opt-out withdraws bot change requests before promoting and resumes partial
   const remove = github.rest.issues.removeLabel;
   github.rest.issues.removeLabel = async () => { throw Object.assign(new Error(), { status: 500 }); };
   await assert.rejects(swap(context, github, core), { status: 500 });
-  assert.deepEqual(dismissed, [7]);
+  assert.deepEqual(dismissed, [7, 10]);
   assert.deepEqual(outputs, []);
   github.rest.issues.removeLabel = remove;
   await swap(context, github, core);

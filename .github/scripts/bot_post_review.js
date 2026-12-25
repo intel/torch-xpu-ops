@@ -69,8 +69,12 @@ function isInGatePR(pr, sha) {
   return isCurrentPR(pr, sha) && !pr.draft && hasLabel(pr, IN_PROGRESS) && !hasLabel(pr, READY);
 }
 
+// Match both structured bot reviews (MARKER) and legacy #6884 bot reviews without MARKER.
+const LEGACY_BOT_REVIEW_RE = /^(?:> Replying to [^\n]+\n\n)?\*\*Bot review:/;
+
 function isBotReview(review) {
-  return review?.user?.login === BOT_LOGIN && Boolean(review.body?.includes(MARKER));
+  const body = review?.body || '';
+  return review?.user?.login === BOT_LOGIN && (body.includes(MARKER) || LEGACY_BOT_REVIEW_RE.test(body));
 }
 
 function threadDigest(open) {
@@ -269,8 +273,8 @@ async function postReview(github, core, {
 
   const clean = verdict === 'ready_for_human_review';
   const inGate = isInGatePR(pr, sha);
-  const wantRequest = verdict === 'changes_requested' && inGate;
   const author = pr.user?.login || '';
+  const wantEvent = inGate && author !== BOT_LOGIN ? (clean ? 'APPROVE' : 'REQUEST_CHANGES') : 'COMMENT';
 
   const current = async () => {
     const live = (await pulls.get(target)).data;
@@ -316,7 +320,8 @@ async function postReview(github, core, {
 
   async function retract(posted, event, postedBody, expected) {
     const reviewId = posted.id;
-    if (event === 'REQUEST_CHANGES') {
+    const dismissable = event === 'REQUEST_CHANGES' || event === 'APPROVE';
+    if (dismissable) {
       try {
         await pulls.dismissReview({
           ...target, review_id: reviewId,
@@ -333,10 +338,12 @@ async function postReview(github, core, {
     if (result.threads.some(t => t.reviewId === reviewId && !t.isResolved)) {
       throw new Error(`Unresolved threads on stale review ${reviewId}`);
     }
-    if (event === 'REQUEST_CHANGES') {
+    if (dismissable) {
       const reviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
-      if (reviews.some(r => r.id === reviewId && r.state === 'CHANGES_REQUESTED')) {
-        throw new Error(`Could not retract stale change request ${reviewId}`);
+      const activeState = event === 'APPROVE' ? 'APPROVED' : 'CHANGES_REQUESTED';
+      if (reviews.some(r => r.id === reviewId && r.state === activeState)) {
+        const kind = event === 'APPROVE' ? 'approval' : 'change request';
+        throw new Error(`Could not retract stale ${kind} ${reviewId}`);
       }
     }
     await foldAndMinimizeReviews(
@@ -347,12 +354,12 @@ async function postReview(github, core, {
     return { status: 'retracted', reviewId };
   }
 
-  const base = { ...target, commit_id: sha, event: wantRequest ? 'REQUEST_CHANGES' : 'COMMENT' };
+  const base = { ...target, commit_id: sha, event: wantEvent };
   const comments = inlineComments(annotated);
   const fallbackBody = bodyFor(false);
   const attempts = [{ ...base, body: fallbackBody }];
   if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
-  if (wantRequest) attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
+  if (wantEvent !== 'COMMENT') attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
   let posted, request, fallback;
   for (request of attempts) {
     if (!await current()) return { status: 'stale' };
@@ -384,8 +391,16 @@ async function postReview(github, core, {
   async function markIncomplete(reason) {
     if (clean) {
       const body = `${header}**Bot review: incomplete.** ${reason} Please retry.${jobLink}`;
-      if (posted) await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
-      else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
+      if (posted) {
+        if (request.event === 'APPROVE') {
+          try {
+            await pulls.dismissReview({ ...target, review_id: posted.id, message: `Withdrawn: ${reason}` });
+          } catch (error) {
+            core.warning(`Could not dismiss incomplete approval ${posted.id}: ${error.message}`);
+          }
+        }
+        await pulls.updateReview({ ...target, review_id: posted.id, body: PREFIX + body });
+      } else await github.rest.issues.updateComment({ owner, repo, comment_id: fallback.data.id, body });
     } else core.warning(`Review cleanup skipped: ${reason}`);
     return { status: 'incomplete' };
   }
