@@ -2230,6 +2230,9 @@ class _SymmetricMemoryTestMixin:
         except RuntimeError as e:
             if "requires a oneCCL build" in str(e):
                 self.skipTest("oneCCL predates the LSA device API")
+            # onecclNotImplemented: oneCCL only supports windows on Arc/BMG.
+            if "onecclCommWindowRegister" in str(e) and "error code 12" in str(e):
+                self.skipTest("oneCCL windows are not supported on this device")
             raise
 
     def _sync(self, hdl, channel: int = 0):
