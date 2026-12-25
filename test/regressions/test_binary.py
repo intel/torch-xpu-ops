@@ -20,6 +20,17 @@ xpu_device = torch.device("xpu")
 
 class TestBinaryLayout(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
+    def test_padded_direct_input(self, device, dtype):
+        b = torch.randn(64, 257, dtype=dtype)
+        for pitch in (65, 128):
+            a = torch.randn(257, pitch, dtype=dtype)
+            x = a.to(device)[:, :64]
+            y = b.to(device).t()
+            expected = a[:, :64] - b.t()
+            self.assertEqual((x - y).cpu(), expected)
+            self.assertEqual((y - x).cpu(), -expected)
+
+    @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
         "batches,rows,cols,pitch,broadcast,offset",
         [
