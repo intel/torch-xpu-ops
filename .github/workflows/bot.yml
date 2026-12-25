@@ -1258,8 +1258,9 @@ jobs:
       # Hand the result to `review-post` as data. Steps that hold MERGE_TOKEN run
       # in a separate job on a fresh runner, so nothing the model did on this
       # runner (edited files, leftover processes) can reach that token.
-      # The transcript holds tool outputs (e.g. `env`), and artifacts are not
-      # masked: keep only the final result entry and redact secrets from it.
+      # Keep only the final result entry in `review-output` (redacted) for that
+      # handoff; the full scrubbed session goes to the separate transcript
+      # artifact below so `review-post` never downloads raw tool output.
       - name: Save review output
         id: save
         if: always() && steps.ai-review.outputs.execution_file

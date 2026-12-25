@@ -321,14 +321,20 @@ test('review job enables thinking summaries and saves redacted full session tran
     // Missing perl fails closed so upload-artifact is skipped.
     const noPerlBin = path.join(dir, 'noperl');
     fs.mkdirSync(noPerlBin);
+    const bashPath = execFileSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
     for (const cmd of ['rm', 'mkdir', 'find', 'cp', 'basename', 'dirname', 'jq']) {
       const resolved = execFileSync('bash', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).trim();
       fs.symlinkSync(resolved, path.join(noPerlBin, cmd));
     }
-    assert.throws(() => execFileSync('bash', ['-c', script], {
+    assert.throws(() => execFileSync(bashPath, ['-c', script], {
       env: { PATH: noPerlBin, HOME: home, RUNNER_TEMP: runnerTemp, OUT: outDir, TRANSCRIPT: '', PROMPT_DIR: promptDir, SECRETS: `${awsTok}\n` },
       stdio: 'pipe',
-    }));
+      encoding: 'utf8',
+    }), err => {
+      assert.equal(err.status, 1);
+      assert.match(String(err.stderr), /perl missing; refusing to publish unredacted artifacts/);
+      return true;
+    });
 
     // Empty run (no prompt/execution/session files) exits cleanly without creating an empty dir.
     const emptyHome = path.join(dir, 'empty-home');
