@@ -14,7 +14,8 @@ permissions: {}
 
 jobs:
   capture:
-    if: github.event.review.state == 'changes_requested'
+    # Never demote on the bot's own REQUEST_CHANGES review.
+    if: github.event.review.state == 'changes_requested' && github.event.review.user.login != 'torchxpubot'
     runs-on: ubuntu-latest
     steps:
       - run: echo "Changes requested on PR ${{ github.event.pull_request.number }}"
