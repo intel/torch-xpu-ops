@@ -667,12 +667,36 @@ jobs:
         uses: actions/github-script@v9
         env:
           STACK: ${{ steps.prinfo.outputs.stack }}
+          FORCE: ${{ needs.parse-command.outputs.force }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
             const stack = JSON.parse(process.env.STACK);
+            const force = process.env.FORCE === 'true';
             const trustedReviewers = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const forceMergeAllowlist = new Set();
+            if (force) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  path: '.github/merge_rules.yaml',
+                  ref: context.payload.repository.default_branch,
+                });
+                const text = Buffer.from(data.content, 'base64').toString('utf8');
+                let inList = false;
+                for (const line of text.split('\n')) {
+                  const s = line.split('#', 1)[0].trim();
+                  if (!s) continue;
+                  if (s === 'force_merge_allowlist:') inList = true;
+                  else if (inList && s.startsWith('- ')) forceMergeAllowlist.add(s.slice(2).trim());
+                  else if (inList) break;
+                }
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
             const missing = [];
             const blocked = [];
             const approvedBy = {};
@@ -694,10 +718,13 @@ jobs:
                 const who = changesRequested.map(u => `@${u}`).join(', ');
                 blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
               }
-              const approvals = [...latestByUser.values()].filter(r => r.state === 'APPROVED');
-              approvedBy[n] = approvals.map(r => r.user.login);
-              if (approvals.length < 2) {
-                missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
+              const approvers = [...latestByUser.values()]
+                .filter(r => r.state === 'APPROVED')
+                .map(r => r.user.login);
+              approvedBy[n] = approvers;
+              const hasForceApprover = force && approvers.some(u => forceMergeAllowlist.has(u));
+              if (approvers.length < 2 && !hasForceApprover) {
+                missing.push(stack.length > 1 ? `#${n}: ${approvers.length}/2` : `${approvers.length}/2`);
               }
             }
             core.setOutput('approved_by', JSON.stringify(approvedBy));
@@ -706,7 +733,10 @@ jobs:
               errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
             }
             if (missing.length > 0) {
-              errors.push(`Not enough approvals (${missing.join(', ')}). At least 2 approvals are required to merge.`);
+              const rule = force
+                ? 'At least 2 approvals (or 1 from `force_merge_allowlist` in `.github/merge_rules.yaml` for `merge -f`) are required to merge.'
+                : 'At least 2 approvals are required to merge.';
+              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
             }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
