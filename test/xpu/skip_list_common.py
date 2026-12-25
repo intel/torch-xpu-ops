@@ -151,7 +151,6 @@ skip_dict = {
         "test_cufft_plan_cache_xpu_float64",
     ),
     "test_tensor_creation_ops_xpu.py": None,
-    "test_torch_xpu.py": None,
     # upstreamed tests, must be sorted alphabetically
     f"{PYTORCH_TEST_DIR}/autograd/test_functional.py": None,
     f"{PYTORCH_TEST_DIR}/complex_tensor/test_complex_tensor.py": None,
@@ -329,6 +328,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_sort_and_select.py": None,
     f"{PYTORCH_TEST_DIR}/test_stateless.py": None,
     f"{PYTORCH_TEST_DIR}/test_testing.py": None,
+    f"{PYTORCH_TEST_DIR}/test_torch.py": None,
     f"{PYTORCH_TEST_DIR}/test_transformers.py": None,
     f"{PYTORCH_TEST_DIR}/test_type_promotion.py": None,
     f"{PYTORCH_TEST_DIR}/test_unary_ufuncs.py": None,
