@@ -23,18 +23,19 @@ container:
   container_options_sysfs: --device=intel.com/gpu=all --ipc=host --ulimit memlock=-1:-1 --security-opt seccomp=unconfined --cap-add=SYS_PTRACE -e ZE_AFFINITY_MASK -e NUM_GPUS --security-opt apparmor=unconfined -v /sys/devices:/sys/devices:rw
 
 ut:
-  # op UT total per platform
-  op_ut_linux: 274161
-  op_ut_windows: 203310
+  # expected passes + known failures (skipped cases excluded); a run below 95% fails
+  # op UT per platform
+  op_ut_linux: 189748
+  op_ut_windows: 110835
   # expected cases: op
-  case_op_extended: 5352
-  case_op_regression: 445
+  case_op_extended: 4298
+  case_op_regression: 1342
   case_op_regression_dev1: 1
   # expected cases: xpu
-  case_test_xpu: 69
-  case_xpu_profiling: 97
-  case_xpu_distributed: 777
+  case_test_xpu: 194
+  case_xpu_profiling: 98
+  case_xpu_distributed: 1447
   # expected cases: upstream
-  case_upstream_default: 246540
-  case_upstream_inductor: 50320
-  case_upstream_distributed: 4777
+  case_upstream_default: 123752
+  case_upstream_inductor: 27580
+  case_upstream_distributed: 5506
