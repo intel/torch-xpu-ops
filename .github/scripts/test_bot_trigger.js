@@ -357,17 +357,73 @@ test('only a verified successful publication outputs the status id for promotion
         status: state === 'model_error' ? state : 'succeeded', verdict: 'ready_for_human_review', previous_findings: [],
       }),
     };
-    await post(context, github, {
+    await post({ ...context, runId: 9001 }, github, {
       setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
     }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
       assert.deepEqual(args.previous_findings, []);
       assert.equal(args.expectedDigest, 'digest');
+      assert.equal(args.runId, '9001');
       return { status: state };
     });
     assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
     assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
     assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
   }
+});
+
+test('retrying review-post after a failed status write reuses the review and emits status_id only after success', async () => {
+  const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
+    .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');
+  const postReview = require('./bot_post_review.js');
+  const sha = 'a'.repeat(40);
+  const reviews = [], created = [];
+  let failStatus = true;
+  const github = {
+    paginate: async fn => fn(),
+    graphql: async () => ({ repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } }),
+    rest: {
+      actions: { listJobsForWorkflowRun: async () => ({ data: { jobs: [] } }) },
+      pulls: {
+        get: async () => ({ data: { ...pr, head: { sha }, labels: [progress] } }),
+        listReviews: async () => reviews.map(r => ({ ...r })),
+        listReviewComments: async () => [],
+        createReview: async req => {
+          created.push(req);
+          const r = { id: 10 + reviews.length, node_id: 'PRR_10', user: { login: 'torchxpubot' },
+            state: 'COMMENTED', commit_id: req.commit_id, body: req.body };
+          reviews.push(r);
+          return { data: r };
+        },
+      },
+      issues: { listComments: async () => [] },
+      repos: {
+        createCommitStatus: async () => {
+          if (failStatus) throw Object.assign(new Error('500'), { status: 500 });
+          return { data: { id: 777 } };
+        },
+      },
+    },
+  };
+  const files = {
+    existsSync: () => true,
+    readFileSync: name => JSON.stringify(name.endsWith('execution.json') ? [{ subtype: 'success', total_cost_usd: 1 }] : {
+      status: 'succeeded', verdict: 'ready_for_human_review', summary: 'Looks good.', findings: [], previous_findings: [],
+    }),
+  };
+  const outputs = [];
+  const env = { env: { REVIEW_SHA: sha, STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
+  const loader = name => name === 'fs' ? files : require(name);
+  const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {} };
+  await assert.rejects(post({ ...context, runId: 9001 }, github, core, env, loader), { status: 500 });
+  assert.equal(created.length, 1);
+  assert.deepEqual(outputs, []);
+  failStatus = false;
+  await post({ ...context, runId: 9001 }, github, core, env, loader);
+  assert.equal(created.length, 1);
+  assert.deepEqual(outputs, [['status_id', 777]]);
+  // "Re-run all jobs" keeps runId but produces a new STARTED_AT: must publish fresh.
+  await post({ ...context, runId: 9001 }, github, core, { env: { ...env.env, STARTED_AT: '2026-12-25T07:10:00Z' } }, loader);
+  assert.equal(created.length, 2);
 });
 
 test('manual review rejects when a review for the PR is already queued or running', async () => {

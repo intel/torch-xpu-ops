@@ -1391,6 +1391,7 @@ jobs:
               verdict: valid ? data.verdict : null, summary: data.summary,
               findings: data.findings, previous_findings: data.previous_findings,
               expectedDigest: process.env.THREAD_DIGEST || '',
+              runId: context.runId ? [context.runId, startedAt].filter(Boolean).join(':') : '',
             });
             if (['stale', 'retracted'].includes(published.status)) return;
             const complete = valid && ['published', 'comment'].includes(published.status);
