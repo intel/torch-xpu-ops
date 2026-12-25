@@ -59,6 +59,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+      statuses: read
     outputs:
       command: ${{ steps.parse.outputs.command }}
       force: ${{ steps.parse.outputs.force }}
@@ -82,7 +83,7 @@ jobs:
       invalid_reason: ${{ steps.parse.outputs.invalid_reason }}
       actor: ${{ steps.parse.outputs.actor }}
       authorized: ${{ steps.parse.outputs.authorized }}
-      author_rerun: ${{ steps.parse.outputs.author_rerun }}
+      non_write_review: ${{ steps.parse.outputs.non_write_review }}
       enter_gate: ${{ steps.parse.outputs.enter_gate }}
       skip_review: ${{ steps.parse.outputs.skip_review }}
     steps:
@@ -200,7 +201,7 @@ jobs:
 
             // `@torchxpubot review --skip`: opt out of the bot review (urgent PRs).
             const skipReview = isPR && normalizedCommand === 'review' && /(^|\s)--skip\b/.test(args);
-            let authorRerun = false;
+            let nonWriteReview = false;
             let enterGate = false;
             let reviewHead;
 
@@ -219,14 +220,16 @@ jobs:
               const labels = pr.labels.map(l => l.name);
               const role = await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username: actor })
                 .then(r => r.data.role_name, () => '');
-              const maintainer = ['triage', 'write', 'maintain', 'admin'].includes(role);
+              const writer = ['write', 'maintain', 'admin'].includes(role);
+              const maintainer = role === 'triage' || writer;
               const active = labels.includes('in progress') && !labels.includes('ready for review');
-              authorRerun = !maintainer && active && actor === pr.user?.login && actor === context.payload.issue.user?.login;
+              const authorRerun = !maintainer && active && actor === pr.user?.login && actor === context.payload.issue.user?.login;
               authorized = maintainer || authorRerun;
               if (pr.state !== 'open' || pr.draft || labels.includes('no automated review')) {
                 if (maintainer) return reject('Review requires an open, non-draft PR without `no automated review`.');
-                authorized = authorRerun = false;
+                authorized = false;
               }
+              nonWriteReview = authorized && !writer;
               enterGate = authorized && !active;
               reviewHead = pr.head.sha;
             } else if (command === 'help') {
@@ -452,7 +455,7 @@ jobs:
             core.setOutput('fix_image', fixImage);
             core.setOutput('omix_note', omixNote);
             core.setOutput('authorized', String(authorized));
-            core.setOutput('author_rerun', String(authorRerun));
+            core.setOutput('non_write_review', String(nonWriteReview));
             core.setOutput('skip_review', String(skipReview));
             core.setOutput('enter_gate', String(enterGate));
 
@@ -1177,9 +1180,9 @@ jobs:
           # branch and this job only holds read-only permissions; the action's
           # restrict_untrusted_prs default still applies to untrusted authors.
           allow_fork_prs: "true"
-          # Only non-write PR authors re-running an already `in progress` PR need
-          # this bypass; privileged runs leave it empty.
-          allowed_non_write_users: ${{ needs.parse-command.outputs.author_rerun == 'true' && needs.parse-command.outputs.actor || '' }}
+          # Only authorized non-write reviewers (`triage` collaborators and
+          # external PR authors on an `in progress` PR) need this bypass.
+          allowed_non_write_users: ${{ needs.parse-command.outputs.non_write_review == 'true' && needs.parse-command.outputs.actor || '' }}
           github_token: ${{ github.token }}
           settings: '{"alwaysThinkingEnabled": true}'
           # --max-turns only stops a runaway session. A review that reaches it is
