@@ -16,8 +16,8 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
-#include <ATen/OpMathType.h>
 
 #include <ATen/native/im2col_shape_check.h>
 #include <ATen/xpu/XPUContext.h>
@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <vector>
@@ -97,8 +98,8 @@ void col2im_ff_kernel(
   const T* batch_in =
       in_data + static_cast<size_t>(batch_idx) * col_channels * num_blocks;
 
-  using opmath_t = at::opmath_type<T>;
-  opmath_t val = static_cast<opmath_t>(0);
+  using acc_t = at::acc_type_device<T, at::kXPU>;
+  acc_t val = static_cast<acc_t>(0);
   const IndexT c_kh_base = c_im * kernel_h;
   for (IndexT h_col = h_col_start; h_col < h_col_end; ++h_col) {
     const auto hk_dm = div_dilation_h.divmod(h_im - h_col * stride_h);
@@ -116,7 +117,7 @@ void col2im_ff_kernel(
           } else {
             data_col_index = ck_idx * num_blocks + l_idx;
           }
-          val += static_cast<opmath_t>(batch_in[data_col_index]);
+          val += static_cast<acc_t>(batch_in[data_col_index]);
         }
       }
     }
@@ -124,7 +125,7 @@ void col2im_ff_kernel(
   out_data[id] = static_cast<T>(val);
 }
 
-inline bool can_use_32bit_dividers(
+static bool can_use_32bit_dividers(
     int64_t batch_size,
     int64_t channels,
     int64_t height,
@@ -139,40 +140,31 @@ inline bool can_use_32bit_dividers(
     int64_t stride_w,
     int64_t dilation_h,
     int64_t dilation_w) {
-  constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
-  if (batch_size <= 0 || channels <= 0 || height <= 0 || width <= 0 ||
-      output_height <= 0 || output_width <= 0 || kernel_h <= 0 ||
-      kernel_w <= 0 || stride_h <= 0 || stride_w <= 0 || dilation_h <= 0 ||
-      dilation_w <= 0 || pad_h < 0 || pad_w < 0) {
+  // col2im_shape_check guarantees positive height/width/output_height/
+  // output_width/kernel/stride/dilation and non-negative padding.
+  // IntDivider<uint32_t> requires dividends <= INT32_MAX and divisors in
+  // [1, INT32_MAX].
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (batch_size <= 0 || channels <= 0 || output_height > kMaxInt32 ||
+      output_width > kMaxInt32 || kernel_h > kMaxInt32 ||
+      kernel_w > kMaxInt32 || stride_h > kMaxInt32 || stride_w > kMaxInt32 ||
+      dilation_h > kMaxInt32 || dilation_w > kMaxInt32) {
     return false;
   }
-  if (batch_size > kMaxInt || channels > kMaxInt || height > kMaxInt ||
-      width > kMaxInt || output_height > kMaxInt || output_width > kMaxInt ||
-      kernel_h > kMaxInt || kernel_w > kMaxInt || pad_h > kMaxInt ||
-      pad_w > kMaxInt || stride_h > kMaxInt || stride_w > kMaxInt ||
-      dilation_h > kMaxInt || dilation_w > kMaxInt) {
+  if (height > kMaxInt32 - pad_h || width > kMaxInt32 - pad_w) {
     return false;
   }
-  if (height + pad_h > kMaxInt || width + pad_w > kMaxInt) {
+  if (kernel_h - 1 > (kMaxInt32 - 1) / dilation_h ||
+      kernel_w - 1 > (kMaxInt32 - 1) / dilation_w) {
     return false;
   }
-  if (kernel_h - 1 > kMaxInt / dilation_h ||
-      kernel_w - 1 > kMaxInt / dilation_w) {
+  if (channels > kMaxInt32 / kernel_h ||
+      channels * kernel_h > kMaxInt32 / kernel_w ||
+      output_height > kMaxInt32 / output_width) {
     return false;
   }
-  const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
-  const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  if (kernel_extent_h > kMaxInt || kernel_extent_w > kMaxInt) {
-    return false;
-  }
-  if (channels > kMaxInt / kernel_h ||
-      channels * kernel_h > kMaxInt / kernel_w ||
-      output_height > kMaxInt / output_width) {
-    return false;
-  }
-  constexpr int64_t kMaxDiv = (int64_t(1) << 31) - 1;
-  if (height > kMaxDiv / width || channels > kMaxDiv / (height * width) ||
-      batch_size > kMaxDiv / (channels * height * width)) {
+  if (height > kMaxInt32 / width || channels > kMaxInt32 / (height * width) ||
+      batch_size > kMaxInt32 / (channels * height * width)) {
     return false;
   }
   return true;
@@ -1099,8 +1091,8 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
         col_offs[cover_w] =
             static_cast<uint32_t>(slm_table[col_idx * kMaxCoverW + cover_w]);
       }
-      using opmath_t = at::opmath_type<T>;
-      opmath_t acc = static_cast<opmath_t>(0);
+      using acc_t = at::acc_type_device<T, at::kXPU>;
+      acc_t acc = static_cast<acc_t>(0);
 #pragma unroll
       for (int cover_h = kMaxCoverH - 1; cover_h >= 0; --cover_h) {
 #pragma unroll
@@ -1111,7 +1103,7 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams params) {
           // the zero-filled sentinel vector without branching.
           const uint32_t idx =
               std::min(row_offs[cover_h] + col_offs[cover_w], zero_slot_elem);
-          acc += static_cast<opmath_t>(slm_elems[idx]);
+          acc += static_cast<acc_t>(slm_elems[idx]);
         }
       }
       out_vec[j] = static_cast<T>(acc);
@@ -1235,8 +1227,8 @@ void col2im_tiled_dynamic_kernel_impl(col2im_detail::Col2ImTileParams params) {
           params.div_stride_w.div(w_im) + 1u,
           static_cast<uint32_t>(params.col_width));
 
-      using opmath_t = at::opmath_type<T>;
-      opmath_t acc = static_cast<opmath_t>(0);
+      using acc_t = at::acc_type_device<T, at::kXPU>;
+      acc_t acc = static_cast<acc_t>(0);
       for (uint32_t col_h = h_col_start; col_h < h_col_end; ++col_h) {
         const uint32_t kh = h_im - col_h * params.stride_h;
         const uint32_t row_off = ch_slm_base + kh * params.slm_kh_stride +
@@ -1245,7 +1237,7 @@ void col2im_tiled_dynamic_kernel_impl(col2im_detail::Col2ImTileParams params) {
           const uint32_t kw = w_im - col_w * params.stride_w;
           const uint32_t col_off =
               kw * params.slm_kw_stride + col_w * params.slm_ow_stride;
-          acc += static_cast<opmath_t>(slm_elems[row_off + col_off]);
+          acc += static_cast<acc_t>(slm_elems[row_off + col_off]);
         }
       }
       out_vec[j] = static_cast<T>(acc);
