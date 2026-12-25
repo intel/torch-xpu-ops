@@ -1272,7 +1272,9 @@ jobs:
           # external PR authors on an `in progress` PR) need this bypass.
           allowed_non_write_users: ${{ needs.parse-command.outputs.non_write_review == 'true' && needs.parse-command.outputs.actor || '' }}
           github_token: ${{ github.token }}
-          settings: '{"alwaysThinkingEnabled": true}'
+          # showThinkingSummaries requests thinking text instead of omitted
+          # stubs on Opus 4.7+/5.5 so saved review transcripts capture reasoning.
+          settings: '{"alwaysThinkingEnabled": true, "showThinkingSummaries": true}'
           # --max-turns only stops a runaway session. A review that reaches it is
           # lost with its whole cost, so keep it well above what a review needs.
           claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_REVIEW || env.AWS_BEDROCK_MODEL }} --max-turns 150 --allowedTools ${{ env.CLAUDE_ALLOWED_TOOLS }}"
@@ -1296,7 +1298,7 @@ jobs:
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
 
       # Both action runs write the same execution-file path; preserve Stage A's
-      # transcript and extract its Markdown review before Stage B runs.
+      # transcript, prompt, and Markdown review before Stage B runs.
       - name: "Stage A: Extract Markdown review"
         id: stage-a
         if: always() && steps.ai-review.outputs.execution_file != ''
@@ -1305,6 +1307,11 @@ jobs:
         run: |
           set -euo pipefail
           cp "$TRANSCRIPT" /tmp/stage-a-execution.json
+          rm -rf /tmp/stage-a-prompts
+          if [ -d "${RUNNER_TEMP:-}/claude-prompts" ] && [ ! -L "${RUNNER_TEMP}/claude-prompts" ]; then
+            mkdir -p /tmp/stage-a-prompts
+            find "$RUNNER_TEMP/claude-prompts" -maxdepth 1 -type f -name '*.txt' -exec cp -- {} /tmp/stage-a-prompts/ \;
+          fi
           jq -r '[.[] | select(type == "object" and .type == "result")] | last | .result | strings' /tmp/stage-a-execution.json > /tmp/stage-a-review.md
           if ! grep -q '[^[:space:]]' /tmp/stage-a-review.md; then
             echo "::warning::Stage A produced no review text"
@@ -1393,6 +1400,84 @@ jobs:
           name: review-output
           path: review-output
           retention-days: 7
+
+      # Save the full review session (initial prompt, SDK execution stream with
+      # thinking summaries, tool calls/results, and conclusion, plus native
+      # Claude Code session/subagent JSONL and spilled tool results) as a
+      # separate artifact for offline root-cause analysis. Kept separate from
+      # `review-output` so `review-post` (holding MERGE_TOKEN) never downloads it.
+      - name: Save review transcript
+        id: save-transcript
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          OUT: ${{ runner.temp }}/review-transcript
+          TRANSCRIPT: ${{ steps.ai-review.outputs.execution_file }}
+          STAGE_A_TRANSCRIPT: /tmp/stage-a-execution.json
+          STAGE_A_PROMPT_DIR: /tmp/stage-a-prompts
+          PROMPT_DIR: ${{ runner.temp }}/claude-prompts
+          SECRETS: |
+            ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+            ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          prompt_dir="${STAGE_A_PROMPT_DIR:-}"
+          [ -n "$prompt_dir" ] && [ -d "$prompt_dir" ] && [ ! -L "$prompt_dir" ] || prompt_dir="$PROMPT_DIR"
+          if [ -d "$prompt_dir" ] && [ ! -L "$prompt_dir" ]; then
+            while IFS= read -r -d '' f; do
+              cp -- "$f" "$OUT/$(basename -- "$f")"
+            done < <(find "$prompt_dir" -maxdepth 1 -type f -name '*.txt' -print0)
+          fi
+          exec_file="${STAGE_A_TRANSCRIPT:-}"
+          [ -n "$exec_file" ] && [ -f "$exec_file" ] && [ ! -L "$exec_file" ] || exec_file="$TRANSCRIPT"
+          if [ -z "$exec_file" ] && [ -n "${RUNNER_TEMP:-}" ]; then
+            exec_file="$RUNNER_TEMP/claude-execution-output.json"
+          fi
+          if [ -n "$exec_file" ] && [ -f "$exec_file" ] && [ ! -L "$exec_file" ]; then
+            cp -- "$exec_file" "$OUT/claude-execution-output.json"
+            if jq -r '[.[] | select(type == "object" and .type == "result")] | last | .result | strings' "$OUT/claude-execution-output.json" > "$OUT/conclusion.md" 2>/dev/null; then
+              [ -s "$OUT/conclusion.md" ] || rm -f "$OUT/conclusion.md"
+            else
+              rm -f "$OUT/conclusion.md"
+            fi
+          fi
+          projects_dir="$HOME/.claude/projects"
+          if [ ! -L "$HOME/.claude" ] && [ -d "$projects_dir" ] && [ ! -L "$projects_dir" ]; then
+            while IFS= read -r -d '' f; do
+              rel="${f#"$projects_dir"/}"
+              mkdir -p "$OUT/sessions/$(dirname -- "$rel")"
+              cp -- "$f" "$OUT/sessions/$rel"
+            done < <(find "$projects_dir" -type f \( -name '*.jsonl' -o -path '*/tool-results/*' \) -print0)
+          fi
+          targets=()
+          while IFS= read -r -d '' f; do
+            targets+=("$f")
+          done < <(find "$OUT" -type f -print0)
+          if [ "${#targets[@]}" -eq 0 ]; then
+            rm -rf "$OUT"
+            exit 0
+          fi
+          command -v perl >/dev/null || { echo "perl missing; refusing to publish unredacted artifacts" >&2; exit 1; }
+          while IFS= read -r secret; do
+            [ -n "$secret" ] || continue
+            b64="$(printf 'x-access-token:%s' "$secret" | base64 -w0)"
+            SECRET="$secret" perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' -- "${targets[@]}"
+            SECRET="$b64"    perl -i -pe 's/\Q$ENV{SECRET}\E/***REDACTED***/g' -- "${targets[@]}"
+          done <<< "$SECRETS"
+
+      - name: Upload review transcript
+        # Only upload when redaction succeeded (outcome ignores continue-on-error);
+        # never publish an unredacted transcript to a public artifact.
+        if: always() && steps.save-transcript.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-pr-${{ needs.parse-command.outputs.pr_number }}-transcript
+          path: ${{ runner.temp }}/review-transcript
+          retention-days: 30
+          if-no-files-found: ignore
 
   review-post:
     needs: [parse-command, review]
