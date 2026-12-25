@@ -744,3 +744,214 @@ test('stale, opted-out and invalid verdicts never create inline threads', async 
     assert.equal(comment.comments, undefined);
   }
 });
+
+function makeRetryHarness({
+  reviews = [], threads = [], restComments = [], issueComments = [],
+  errors = [], stickyDismiss = new Set(), labels = inProgress, head = sha,
+} = {}) {
+  const pr = { state: 'open', draft: false, head: { sha: head }, labels, user: { login: 'author' } };
+  const state = {
+    pr, reviews: reviews.map(r => ({ ...r })), threads, restComments,
+    issueComments: issueComments.map(c => ({ ...c })), calls: [], nextReviewId: 10, nextCommentId: 700,
+  };
+  const github = {
+    paginate: async fn => fn(),
+    graphql: async (query, vars) => {
+      if (query.includes('resolveReviewThread')) {
+        state.calls.push({ op: 'resolve', id: vars.id });
+        const t = state.threads.find(x => x.id === vars.id);
+        if (t && !t.isResolved) { t.isResolved = true; t.resolvedBy = { login: 'torchxpubot' }; }
+        return { resolveReviewThread: { thread: { isResolved: true } } };
+      }
+      if (query.includes('minimizeComment')) {
+        state.calls.push({ op: 'minimize', id: vars.id });
+        return { minimizeComment: { clientMutationId: null } };
+      }
+      return { repository: { pullRequest: { reviewThreads: {
+        pageInfo: { hasNextPage: false, endCursor: null }, nodes: state.threads,
+      } } } };
+    },
+    rest: {
+      pulls: {
+        get: async () => ({ data: state.pr }),
+        listReviews: async () => state.reviews.map(r => ({ ...r })),
+        listReviewComments: async () => state.restComments.map(c => ({ ...c })),
+        createReview: async req => {
+          state.calls.push({ op: 'createReview', ...req });
+          const err = errors.shift();
+          if (err) throw Object.assign(new Error(`HTTP ${err}`), { status: err });
+          const id = state.nextReviewId++;
+          const created = {
+            id, node_id: `PRR_${id}`, user: { login: 'torchxpubot' },
+            state: req.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+            commit_id: req.commit_id, body: req.body,
+          };
+          state.reviews.push(created);
+          for (const [i, c] of (req.comments || []).entries()) {
+            state.threads.push(makeThread({ id: `T_NEW_${id}_${i}`, rootId: 900 + id * 10 + i, reviewId: id, line: c.line }));
+          }
+          return { data: created };
+        },
+        dismissReview: async req => {
+          state.calls.push({ op: 'dismiss', ...req });
+          if (!stickyDismiss.has(req.review_id)) {
+            const r = state.reviews.find(x => x.id === req.review_id);
+            if (r) r.state = 'DISMISSED';
+          }
+        },
+        updateReview: async req => {
+          state.calls.push({ op: 'updateReview', ...req });
+          const r = state.reviews.find(x => x.id === req.review_id);
+          if (r) r.body = req.body;
+        },
+        createReplyForReviewComment: async req => {
+          state.calls.push({ op: 'reply', ...req });
+          state.threads.find(t => t.comments.nodes[0].databaseId === req.comment_id).comments.totalCount++;
+          const data = { id: 500 + state.restComments.length, in_reply_to_id: req.comment_id,
+            user: { login: 'torchxpubot' }, body: req.body, updated_at: 'v2' };
+          state.restComments.push(data);
+          return { data };
+        },
+      },
+      issues: {
+        listComments: async () => state.issueComments.map(c => ({ ...c })),
+        createComment: async req => {
+          state.calls.push({ op: 'createComment', ...req });
+          const created = { id: state.nextCommentId++, user: { login: 'torchxpubot' }, body: req.body };
+          state.issueComments.push(created);
+          return { data: created };
+        },
+        updateComment: async req => {
+          state.calls.push({ op: 'updateComment', ...req });
+          const c = state.issueComments.find(x => x.id === req.comment_id);
+          if (c) c.body = req.body;
+        },
+      },
+    },
+  };
+  const run = args => postReview(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, pr: state.pr, ...args,
+  });
+  return { state, github, run };
+}
+
+test('retrying the same runId reuses clean, inline blocking, body-only, and fallback publications without duplicates', async () => {
+  // 1. Clean review after resolving a prior thread and dismissing an earlier bot change request.
+  const prior = makeThread({ id: 'T1', rootId: 100, reviewId: 1, commentCount: 2 });
+  const priorReplies = [{ id: 101, in_reply_to_id: 100, user: { login: 'author' }, body: 'Fixed.', updated_at: 'v1' }];
+  const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+  const cleanH = makeRetryHarness({ reviews: [oldBot], threads: [prior], restComments: priorReplies });
+  const cleanDigest = postReview.threadDigest(await postReview.fetchBotThreads(cleanH.github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42,
+  }));
+  const cleanArgs = {
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Verified fixed.' }],
+    expectedDigest: cleanDigest, runId: '101',
+  };
+  const c1 = await cleanH.run(cleanArgs);
+  assert.deepEqual(c1, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  const writesBeforeRetry = cleanH.state.calls.length;
+  const c2 = await cleanH.run(cleanArgs);
+  assert.deepEqual(c2, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.equal(cleanH.state.calls.length, writesBeforeRetry);
+  // A fresh intentional same-SHA review (different runId) still publishes normally.
+  const fresh = await cleanH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    previous_findings: [], expectedDigest: postReview.threadDigest([]), runId: '102',
+  });
+  assert.deepEqual(fresh, { status: 'published', reviewId: 11, event: 'COMMENT' });
+
+  // 2. Inline blocking review with a settled old thread and a new inline thread.
+  const settledOld = makeThread({ id: 'T_OLD', rootId: 200, reviewId: 2, commentCount: 2 });
+  const oldReplies = [{ id: 201, in_reply_to_id: 200, user: { login: 'author' }, body: 'Fixed old.', updated_at: 'v1' }];
+  const inlineH = makeRetryHarness({ threads: [settledOld], restComments: oldReplies });
+  const inlineDigest = postReview.threadDigest(await postReview.fetchBotThreads(inlineH.github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42,
+  }));
+  const inlineArgs = {
+    verdict: 'changes_requested', summary, findings: [finding],
+    previous_findings: [{ thread_id: 'T_OLD', resolution: 'fixed', reason: 'Fixed.' }],
+    expectedDigest: inlineDigest, runId: '201',
+  };
+  const b1 = await inlineH.run(inlineArgs);
+  assert.deepEqual(b1, { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  const inlineWrites = inlineH.state.calls.length;
+  const b2 = await inlineH.run(inlineArgs);
+  assert.deepEqual(b2, { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  assert.equal(inlineH.state.calls.length, inlineWrites);
+
+  // 3. Body-only blocking review (inline 422 fallback).
+  const bodyH = makeRetryHarness({ errors: [422] });
+  const bodyArgs = {
+    verdict: 'changes_requested', summary, findings: [finding],
+    expectedDigest: postReview.threadDigest([]), runId: '301',
+  };
+  assert.deepEqual(await bodyH.run(bodyArgs), { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  const bodyWrites = bodyH.state.calls.length;
+  assert.deepEqual(await bodyH.run(bodyArgs), { status: 'published', reviewId: 10, event: 'REQUEST_CHANGES' });
+  assert.equal(bodyH.state.calls.length, bodyWrites);
+
+  // 4. Issue-comment fallback (all createReview calls 422).
+  const fbH = makeRetryHarness({ errors: [422, 422, 422] });
+  const fbArgs = {
+    verdict: 'changes_requested', summary, findings: [finding],
+    expectedDigest: postReview.threadDigest([]), runId: '401',
+  };
+  assert.deepEqual(await fbH.run(fbArgs), { status: 'comment' });
+  const fbWrites = fbH.state.calls.length;
+  assert.deepEqual(await fbH.run(fbArgs), { status: 'comment' });
+  assert.equal(fbH.state.calls.length, fbWrites);
+  assert.equal(fbH.state.issueComments.length, 1);
+});
+
+test('retrying a reused clean review verifies cleanup and fails closed on reopened threads or stuck requests', async () => {
+  const runTag = `<!-- bot:review-run:501:${sha} -->`;
+  const existingClean = {
+    id: 10, node_id: 'PRR_10', user: { login: 'torchxpubot' }, state: 'COMMENTED',
+    commit_id: sha, body: `<!-- bot:review -->\n${runTag}\nclean`,
+  };
+  const oldBot = { id: 1, node_id: 'PRR_1', user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', commit_id: sha, body: oldReviewBody };
+
+  // Existing clean review alone is not proof of cleanup: retry still dismisses old bot change request.
+  const partialH = makeRetryHarness({ reviews: [oldBot, existingClean] });
+  const res = await partialH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: postReview.threadDigest([]), runId: '501',
+  });
+  assert.deepEqual(res, { status: 'published', reviewId: 10, event: 'COMMENT' });
+  assert.equal(partialH.state.reviews[0].state, 'DISMISSED');
+  assert.equal(partialH.state.calls.filter(c => c.op === 'createReview').length, 0);
+
+  // If dismissal does not stick, retry marks the existing clean review incomplete and throws.
+  const stuckH = makeRetryHarness({ reviews: [oldBot, existingClean], stickyDismiss: new Set([1]) });
+  await assert.rejects(stuckH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: postReview.threadDigest([]), runId: '501',
+  }), /Could not confirm withdrawal/);
+  assert.match(stuckH.state.reviews[1].body, /incomplete/i);
+
+  // If a prior thread was reopened before retry, fail closed without posting a duplicate review.
+  const reopened = makeThread({ id: 'T1', rootId: 100, reviewId: 1, commentCount: 2 });
+  const humanReply = [{ id: 102, in_reply_to_id: 100, user: { login: 'reviewer' }, body: 'Still broken', updated_at: 'v2' }];
+  const reopenH = makeRetryHarness({ reviews: [oldBot, existingClean], threads: [reopened], restComments: humanReply });
+  const out = await reopenH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    previous_findings: [{ thread_id: 'T1', resolution: 'fixed', reason: 'Fixed.' }],
+    expectedDigest: 'stale-digest', runId: '501',
+  });
+  assert.equal(out.status, 'incomplete');
+  assert.match(reopenH.state.reviews[1].body, /incomplete/i);
+  assert.equal(reopenH.state.reviews[0].state, 'CHANGES_REQUESTED');
+  assert.equal(reopenH.state.calls.filter(c => c.op === 'createReview').length, 0);
+
+  // If HEAD moved before retry, return stale without creating or retracting reviews.
+  const staleH = makeRetryHarness({ reviews: [existingClean] });
+  staleH.state.pr = { ...staleH.state.pr, head: { sha: 'b'.repeat(40) } };
+  const staleOut = await staleH.run({
+    verdict: 'ready_for_human_review', summary: cleanSummary, findings: [],
+    expectedDigest: postReview.threadDigest([]), runId: '501',
+  });
+  assert.equal(staleOut.status, 'stale');
+  assert.equal(staleH.state.calls.filter(c => c.op === 'createReview').length, 0);
+});
