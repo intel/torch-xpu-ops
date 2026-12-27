@@ -37,6 +37,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace at {
 namespace native {
@@ -2268,40 +2269,120 @@ void host_softmax_backward(
 
 namespace log_softmax_bwd_opt {
 
-// Fixed subgroup size 32 maximizes per-subgroup row coverage for single-pass
-// register-cached kernels and matches the single-subgroup SLM (Shared Local
-// Memory) reduction width (up to 32 subgroups per work-group).
-constexpr int kSubgroupSize = 32;
+// 128-bit memory transaction width shared across Intel Xe GPUs.
 constexpr int kVecBytes = 16;
-constexpr int kCacheLineBytes = 64;
+constexpr int kSubgroupSize16 = 16;
+constexpr int kSubgroupSize32 = 32;
 
-// Work-group caps chosen to balance register-file occupancy and SLM reduction
-// overhead: 128 work-items (4 subgroups) for 1-subgroup-per-row and small
-// 1-pass rows, 256 work-items (8 subgroups) for medium 1-pass rows and
-// multi-work-group split passes.
-constexpr int64_t kSg1PassMaxWgSize = 128;
-constexpr int64_t kWg1PassSmallWgSize = 128;
-constexpr int64_t kWg1PassLargeWgSize = 256;
-constexpr int kSplitWorkGroupsPerRow = 4;
-constexpr int64_t kSplitMaxWgSize = 256;
+// Dimensionless Last-Level Cache (LLC) residency policy:
+//   - Reserve 1/2 of LLC for Pass-1 grad_output reads so rows stay warm for
+//     Pass 2 while leaving headroom for output reads and grad_input writes.
+//   - Trigger the multi-work-group chunked split when LLC-resident rows would
+//     utilize fewer than 2/3 of the device's Xe-cores.
+constexpr int64_t kLlcReadBudgetDiv = 2;
+constexpr int64_t kMinSplitCoreUtilNum = 2;
+constexpr int64_t kMinSplitCoreUtilDen = 3;
 
-// Last-level cache (LLC) residency budget fractions for Pass-1 grad_output:
-//   - Row-2-pass caps active work-groups once per-Xe-core rows exceed 1/4 LLC.
-//   - Multi-WG chunked split activates when 1 row per Xe-core exceeds 3/4 LLC,
-//     sizing each chunk to at most 1/2 LLC so Pass-1 grad_output stays warm
-//     while leaving headroom for Pass-2 output reads and grad_input writes.
-constexpr int64_t kLlcCapTriggerDiv = 4;
-constexpr int64_t kLlcRowBudgetNum = 3;
-constexpr int64_t kLlcRowBudgetDen = 4;
-constexpr int64_t kLlcChunkBudgetDiv = 2;
+struct DeviceLaunchInfo {
+  at::DeviceIndex dev_id;
+  int64_t xe_cores;
+  int64_t xve_per_core;
+  int64_t slots_per_core;
+  int64_t total_hw_threads;
+  int64_t local_mem_bytes;
+  int64_t llc_bytes;
+  uint32_t cache_line_bytes;
+  int64_t min_sg_size;
+  int preferred_sg;
+  int64_t core_wg_size;
+  int64_t half_core_wg_size;
+};
 
-inline bool device_supports_subgroup_size(int sg_size) {
-  const auto& supported =
-      at::xpu::getCurrentDeviceProperties()->sub_group_sizes;
-  return std::find(
-             supported.begin(),
-             supported.end(),
-             static_cast<size_t>(sg_size)) != supported.end();
+inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
+  const auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  auto supports_sg = [&](int sg) {
+    return std::find(
+               sg_sizes.begin(), sg_sizes.end(), static_cast<size_t>(sg)) !=
+        sg_sizes.end();
+  };
+  const int preferred_sg = supports_sg(kSubgroupSize32)
+      ? kSubgroupSize32
+      : (supports_sg(kSubgroupSize16) ? kSubgroupSize16 : 0);
+  const int64_t xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
+  const int64_t xve_per_core = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  // gpu_hw_threads_per_eu is the legacy PyTorch XPU DeviceProp API name for
+  // concurrent XVE threads per Xe Vector Engine.
+  const int64_t threads_per_xve = std::max<int64_t>(
+      1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+  const int64_t slots_per_core = xve_per_core * threads_per_xve;
+  const int64_t total_hw_threads = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
+  const int64_t local_mem_bytes =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
+  const int64_t llc_bytes =
+      static_cast<int64_t>(dev_prop->global_mem_cache_size);
+  const uint64_t raw_line =
+      static_cast<uint64_t>(dev_prop->global_mem_cache_line_size);
+  const uint32_t cache_line_bytes =
+      (raw_line >= static_cast<uint64_t>(kVecBytes))
+      ? static_cast<uint32_t>(std::bit_floor(raw_line))
+      : 64u;
+  const int64_t min_sg_size = std::max<int64_t>(
+      8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
+  // One subgroup per XVE in an Xe-core naturally sizes work-groups across
+  // Xe architectures (e.g., 256 on 8-XVE BMG/PVC, 512 on 16-XVE DG2/Xe3).
+  const int64_t core_wg_size = preferred_sg > 0
+      ? static_cast<int64_t>(std::bit_floor(
+            static_cast<uint64_t>(preferred_sg) *
+            static_cast<uint64_t>(xve_per_core)))
+      : 0;
+  const int64_t half_core_wg_size =
+      preferred_sg > 0 ? std::max<int64_t>(preferred_sg, core_wg_size / 2) : 0;
+  return {
+      dev_id,
+      xe_cores,
+      xve_per_core,
+      slots_per_core,
+      total_hw_threads,
+      local_mem_bytes,
+      llc_bytes,
+      cache_line_bytes,
+      min_sg_size,
+      preferred_sg,
+      core_wg_size,
+      half_core_wg_size};
+}
+
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
+template <auto* KernelFn>
+inline int64_t bound_wg_size(
+    const DeviceLaunchInfo& info,
+    int64_t desired_wg,
+    int64_t slm_bytes_per_sg = 0) {
+  int64_t cap = std::min<int64_t>(
+      desired_wg, cached_kernel_max_wg_size<KernelFn>(info.dev_id));
+  if (slm_bytes_per_sg > 0) {
+    const int64_t max_sgs = info.local_mem_bytes / slm_bytes_per_sg;
+    cap = std::min<int64_t>(cap, max_sgs * info.min_sg_size);
+  }
+  if (cap < info.min_sg_size) {
+    return 0;
+  }
+  return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(cap)));
 }
 
 template <typename T>
@@ -2395,14 +2476,17 @@ inline accscalar_t wg_reduce_sum_slm(
     uint32_t num_sgs) {
   const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
   const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
+  const uint32_t sg_size = static_cast<uint32_t>(sg.get_local_range()[0]);
   const accscalar_t sg_sum =
       sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
   if (sg_lid == 0u) {
     slm_sum[sg_id] = sg_sum;
   }
   sycl::group_barrier(wg);
-  const accscalar_t sg_partial =
-      (sg_lid < num_sgs) ? slm_sum[sg_lid] : accscalar_t(0);
+  accscalar_t sg_partial = accscalar_t(0);
+  for (uint32_t s = sg_lid; s < num_sgs; s += sg_size) {
+    sg_partial += slm_sum[s];
+  }
   return sycl::reduce_over_group(sg, sg_partial, sycl::plus<accscalar_t>());
 }
 
@@ -2411,7 +2495,8 @@ inline int64_t compute_pass2_peel(
     const outscalar_t* grad_out_row,
     const outscalar_t* out_row,
     const inscalar_t* grad_in_row,
-    int64_t dim_size) {
+    int64_t dim_size,
+    uint32_t cache_line_bytes) {
   constexpr bool same_elem_size = (sizeof(inscalar_t) == sizeof(outscalar_t));
   const uintptr_t addr_go = reinterpret_cast<uintptr_t>(grad_out_row);
   const uintptr_t addr_out = reinterpret_cast<uintptr_t>(out_row);
@@ -2421,13 +2506,13 @@ inline int64_t compute_pass2_peel(
       (addr_gi % sizeof(inscalar_t) != 0)) {
     return dim_size;
   }
-  // Prefer peeling to a 64B cache-line boundary so body vector stores write
+  // Prefer peeling to a device cache-line boundary so body vector stores write
   // complete cache lines without read-for-ownership merge traffic.
-  constexpr uint32_t line_mask = kCacheLineBytes - 1;
+  const uint32_t line_mask = cache_line_bytes - 1u;
   if (((addr_go & line_mask) == (addr_out & line_mask)) &&
       (!same_elem_size || ((addr_go & line_mask) == (addr_gi & line_mask)))) {
     const int64_t peel = static_cast<int64_t>(
-        ((kCacheLineBytes - static_cast<uint32_t>(addr_go & line_mask)) &
+        ((cache_line_bytes - static_cast<uint32_t>(addr_go & line_mask)) &
          line_mask) /
         sizeof(outscalar_t));
     return peel < dim_size ? peel : dim_size;
@@ -2504,10 +2589,11 @@ inline void write_row_grad_input_strided(
     int64_t dim_size,
     int64_t start_idx,
     int64_t stride,
-    accscalar_t row_sum) {
+    accscalar_t row_sum,
+    uint32_t cache_line_bytes) {
   using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
   const int64_t peel = compute_pass2_peel<inscalar_t, outscalar_t>(
-      grad_out_row, out_row, grad_in_row, dim_size);
+      grad_out_row, out_row, grad_in_row, dim_size, cache_line_bytes);
   const int64_t body_vecs = (dim_size - peel) / kVec;
   const int64_t tail_start = peel + body_vecs * kVec;
 
@@ -2551,14 +2637,15 @@ inline void write_row_grad_input_strided(
   }
 }
 
-// One subgroup per row, register-cached single pass (no SLM or work-group
-// barrier).
+// One subgroup per row, register-cached single pass (no SLM (Shared Local
+// Memory) or work-group barrier).
 template <
     typename inscalar_t,
     typename outscalar_t,
     typename accscalar_t,
     int kVec,
-    int kMaxVecs>
+    int kMaxVecs,
+    int kSubgroupSize>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void log_softmax_bwd_sg_1pass_kernel(
@@ -2646,13 +2733,12 @@ void log_softmax_bwd_sg_1pass_kernel(
 }
 
 // One work-group per row, register-cached single pass with one SLM reduction
-// barrier.
+// barrier (subgroup-size agnostic).
 template <
     typename inscalar_t,
     typename outscalar_t,
     typename accscalar_t,
     int kVec>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void log_softmax_bwd_wg_1pass_kernel(
     inscalar_t* RESTRICT grad_input,
@@ -2665,7 +2751,7 @@ void log_softmax_bwd_wg_1pass_kernel(
   auto sg = item.get_sub_group();
   const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
   const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
-  const uint32_t num_sgs = wg_size / static_cast<uint32_t>(kSubgroupSize);
+  const uint32_t num_sgs = static_cast<uint32_t>(sg.get_group_range()[0]);
   accscalar_t* slm_sum = local_scratch_ptr<accscalar_t>();
 
   const int64_t row = static_cast<int64_t>(item.get_group(0));
@@ -2723,7 +2809,8 @@ void log_softmax_bwd_wg_1pass_kernel(
   }
 }
 
-// Persistent LLC-capped work-group-per-row 2-pass kernel for medium/wide rows.
+// Persistent LLC-capped work-group-per-row 2-pass kernel for medium/wide
+// rows.
 template <
     typename inscalar_t,
     typename outscalar_t,
@@ -2735,7 +2822,8 @@ void log_softmax_bwd_row_2pass_kernel(
     const outscalar_t* RESTRICT output,
     const outscalar_t* RESTRICT grad_output,
     int64_t dim_size,
-    int64_t outer_size) {
+    int64_t outer_size,
+    uint32_t cache_line_bytes) {
   auto item = syclext::this_work_item::get_nd_item<1>();
   const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
@@ -2755,30 +2843,37 @@ void log_softmax_bwd_row_2pass_kernel(
         item.get_group(), local_sum, sycl::plus<accscalar_t>());
 
     write_row_grad_input_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
-        gi_row, out_row, go_row, dim_size, local_id, wg_size, row_sum);
+        gi_row,
+        out_row,
+        go_row,
+        dim_size,
+        local_id,
+        wg_size,
+        row_sum,
+        cache_line_bytes);
   }
 }
 
 // Deadlock-free, atomic-free two-kernel split for ultra-wide rows whose
-// per-Xe-core working set exceeds LLC capacity. Host dispatches chunks of rows
-// fitting within 1/2 LLC so grad_output read in Pass 1 stays resident for
-// Pass 2 while kSplitWorkGroupsPerRow work-groups cooperate per row.
+// per-Xe-core working set exceeds LLC capacity. Host dispatches chunks of
+// rows fitting within 1/2 LLC so grad_output read in Pass 1 stays resident
+// for Pass 2 while split_wgs work-groups cooperate per row.
 template <typename outscalar_t, typename accscalar_t, int kVec>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void log_softmax_bwd_split_pass1_kernel(
     const outscalar_t* RESTRICT grad_output,
     accscalar_t* RESTRICT partials,
     int64_t dim_size,
-    int64_t row_start) {
+    int64_t row_start,
+    int split_wgs) {
   auto item = syclext::this_work_item::get_nd_item<1>();
   const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
   const int64_t group_id = static_cast<int64_t>(item.get_group(0));
-  const int64_t local_row = group_id / kSplitWorkGroupsPerRow;
-  const int64_t split_id = group_id % kSplitWorkGroupsPerRow;
+  const int64_t local_row = group_id / split_wgs;
+  const int64_t split_id = group_id % split_wgs;
   const int64_t row_off = (row_start + local_row) * dim_size;
-  const int64_t split_stride =
-      static_cast<int64_t>(kSplitWorkGroupsPerRow) * wg_size;
+  const int64_t split_stride = static_cast<int64_t>(split_wgs) * wg_size;
 
   const accscalar_t local_sum =
       reduce_row_grad_sum_strided<outscalar_t, accscalar_t, kVec>(
@@ -2805,22 +2900,21 @@ void log_softmax_bwd_split_pass2_kernel(
     const outscalar_t* RESTRICT grad_output,
     const accscalar_t* RESTRICT partials,
     int64_t dim_size,
-    int64_t row_start) {
+    int64_t row_start,
+    int split_wgs,
+    uint32_t cache_line_bytes) {
   auto item = syclext::this_work_item::get_nd_item<1>();
   const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
   const int64_t group_id = static_cast<int64_t>(item.get_group(0));
-  const int64_t local_row = group_id / kSplitWorkGroupsPerRow;
-  const int64_t split_id = group_id % kSplitWorkGroupsPerRow;
+  const int64_t local_row = group_id / split_wgs;
+  const int64_t split_id = group_id % split_wgs;
   const int64_t row_off = (row_start + local_row) * dim_size;
-  const int64_t split_stride =
-      static_cast<int64_t>(kSplitWorkGroupsPerRow) * wg_size;
+  const int64_t split_stride = static_cast<int64_t>(split_wgs) * wg_size;
 
   accscalar_t row_sum = accscalar_t(0);
-  const accscalar_t* RESTRICT row_partials =
-      partials + local_row * kSplitWorkGroupsPerRow;
-#pragma unroll
-  for (int s = 0; s < kSplitWorkGroupsPerRow; ++s) {
+  const accscalar_t* RESTRICT row_partials = partials + local_row * split_wgs;
+  for (int s = 0; s < split_wgs; ++s) {
     row_sum += row_partials[s];
   }
   write_row_grad_input_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
@@ -2830,7 +2924,8 @@ void log_softmax_bwd_split_pass2_kernel(
       dim_size,
       split_id * wg_size + local_id,
       split_stride,
-      row_sum);
+      row_sum,
+      cache_line_bytes);
 }
 
 template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
@@ -2841,15 +2936,18 @@ inline bool try_launch_chunked_split(
     const at::Tensor& grad_output,
     int64_t outer_size,
     int64_t dim_size,
-    int64_t num_xe_cores,
-    int64_t llc_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr int kVec = kVecBytes / sizeof(outscalar_t);
   const int64_t row_bytes =
       dim_size * static_cast<int64_t>(sizeof(outscalar_t));
-  const int64_t row_llc_budget =
-      (llc_bytes * kLlcRowBudgetNum) / kLlcRowBudgetDen;
-  if (llc_bytes <= 0 || row_bytes * num_xe_cores <= row_llc_budget ||
-      num_xe_cores < kSplitWorkGroupsPerRow) {
+  if (info.llc_bytes <= 0 || row_bytes <= 0) {
+    return false;
+  }
+  const int64_t llc_read_budget = info.llc_bytes / kLlcReadBudgetDiv;
+  const int64_t rows_in_llc = llc_read_budget / row_bytes;
+  if (rows_in_llc * kMinSplitCoreUtilDen >=
+      info.xe_cores * kMinSplitCoreUtilNum) {
     return false;
   }
 
@@ -2861,36 +2959,49 @@ inline bool try_launch_chunked_split(
       accscalar_t,
       kVec>;
   const int64_t max_wg = std::min<int64_t>(
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<pass1_fn>()),
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<pass2_fn>()));
+      cached_kernel_max_wg_size<pass1_fn>(info.dev_id),
+      cached_kernel_max_wg_size<pass2_fn>(info.dev_id));
+  const int64_t desired_wg = info.core_wg_size > 0 ? info.core_wg_size : max_wg;
   const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(kSplitMaxWgSize, max_wg))));
-  if (wg_size < kSubgroupSize) {
+      static_cast<uint64_t>(std::min<int64_t>(desired_wg, max_wg))));
+  if (wg_size < info.min_sg_size) {
     return false;
   }
 
-  const int64_t chunk_llc_budget = llc_bytes / kLlcChunkBudgetDiv;
-  const int64_t max_rows_by_llc =
-      std::max<int64_t>(1, chunk_llc_budget / std::max<int64_t>(1, row_bytes));
-  const int64_t wgs_per_core = std::max<int64_t>(
-      1,
-      static_cast<int64_t>(at::xpu::getDeviceMaxWorkItemsPerXeCore()) /
-          wg_size);
-  const int64_t max_rows_by_cores = std::max<int64_t>(
-      1, (num_xe_cores * wgs_per_core) / kSplitWorkGroupsPerRow);
+  const int64_t items_per_core = info.slots_per_core * info.min_sg_size;
+  const int64_t wgs_per_core = std::max<int64_t>(1, items_per_core / wg_size);
+  const int64_t max_resident_wgs = info.xe_cores * wgs_per_core;
+  // Require at least one 4x-unrolled vector iteration per cooperating WG.
+  const int64_t max_useful_split =
+      at::ceil_div<int64_t>(dim_size, static_cast<int64_t>(kVec) * wg_size * 4);
+  const int64_t max_split =
+      std::min<int64_t>(max_resident_wgs, max_useful_split);
+  if (max_split < 2) {
+    return false;
+  }
+  const int64_t needed_split =
+      at::ceil_div<int64_t>(info.xe_cores, std::max<int64_t>(1, rows_in_llc));
+  const int64_t split_wgs_i64 = std::clamp<int64_t>(
+      static_cast<int64_t>(std::bit_ceil(
+          static_cast<uint64_t>(std::max<int64_t>(2, needed_split)))),
+      2,
+      static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(max_split))));
+  const int split_wgs = static_cast<int>(split_wgs_i64);
+
+  const int64_t max_rows_by_llc = std::max<int64_t>(1, rows_in_llc);
+  const int64_t max_rows_by_cores =
+      std::max<int64_t>(1, max_resident_wgs / split_wgs_i64);
   const int64_t chunk_rows =
       std::min<int64_t>({outer_size, max_rows_by_llc, max_rows_by_cores});
 
   const auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
   at::Tensor partials = at::empty(
-      {chunk_rows * kSplitWorkGroupsPerRow},
-      grad_output.options().dtype(acc_dtype));
+      {chunk_rows * split_wgs_i64}, grad_output.options().dtype(acc_dtype));
   accscalar_t* partials_ptr = partials.mutable_data_ptr<accscalar_t>();
-  auto stream = getCurrentXPUStream();
 
   for (int64_t row_start = 0; row_start < outer_size; row_start += chunk_rows) {
     const int64_t rows = std::min<int64_t>(chunk_rows, outer_size - row_start);
-    const int64_t global_range = rows * kSplitWorkGroupsPerRow * wg_size;
+    const int64_t global_range = rows * split_wgs_i64 * wg_size;
     sycl_kernel_submit<pass1_fn>(
         global_range,
         wg_size,
@@ -2899,7 +3010,8 @@ inline bool try_launch_chunked_split(
         go_ptr,
         partials_ptr,
         dim_size,
-        row_start);
+        row_start,
+        split_wgs);
     sycl_kernel_submit<pass2_fn>(
         global_range,
         wg_size,
@@ -2910,18 +3022,26 @@ inline bool try_launch_chunked_split(
         go_ptr,
         partials_ptr,
         dim_size,
-        row_start);
+        row_start,
+        split_wgs,
+        info.cache_line_bytes);
   }
   return true;
 }
 
-template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
-inline bool try_launch_sg_1pass(
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kSubgroupSize>
+inline bool try_launch_sg_1pass_impl(
     inscalar_t* gi_ptr,
     const outscalar_t* out_ptr,
     const outscalar_t* go_ptr,
     int64_t outer_size,
-    int64_t dim_size) {
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr int kVec = kVecBytes / sizeof(outscalar_t);
   constexpr int kSgMaxVecs = (sizeof(outscalar_t) == 2) ? 2 : 1;
   constexpr int64_t kSgMaxDim =
@@ -2934,11 +3054,12 @@ inline bool try_launch_sg_1pass(
       outscalar_t,
       accscalar_t,
       kVec,
-      kSgMaxVecs>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<sg_fn>());
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(kSg1PassMaxWgSize, max_wg))));
+      kSgMaxVecs,
+      kSubgroupSize>;
+  const int64_t desired_wg = (outer_size >= info.total_hw_threads * 2)
+      ? info.core_wg_size
+      : info.half_core_wg_size;
+  const int64_t wg_size = bound_wg_size<sg_fn>(info, desired_wg);
   if (wg_size < kSubgroupSize) {
     return false;
   }
@@ -2947,7 +3068,7 @@ inline bool try_launch_sg_1pass(
   sycl_kernel_submit<sg_fn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       0,
       gi_ptr,
       out_ptr,
@@ -2959,38 +3080,68 @@ inline bool try_launch_sg_1pass(
 }
 
 template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool try_launch_sg_1pass(
+    inscalar_t* gi_ptr,
+    const outscalar_t* out_ptr,
+    const outscalar_t* go_ptr,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  if (info.preferred_sg == kSubgroupSize32) {
+    return try_launch_sg_1pass_impl<
+        inscalar_t,
+        outscalar_t,
+        accscalar_t,
+        kSubgroupSize32>(
+        gi_ptr, out_ptr, go_ptr, outer_size, dim_size, info, stream);
+  }
+  if (info.preferred_sg == kSubgroupSize16) {
+    return try_launch_sg_1pass_impl<
+        inscalar_t,
+        outscalar_t,
+        accscalar_t,
+        kSubgroupSize16>(
+        gi_ptr, out_ptr, go_ptr, outer_size, dim_size, info, stream);
+  }
+  return false;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
 inline bool try_launch_wg_1pass(
     inscalar_t* gi_ptr,
     const outscalar_t* out_ptr,
     const outscalar_t* go_ptr,
     int64_t outer_size,
     int64_t dim_size,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr int kVec = kVecBytes / sizeof(outscalar_t);
-  if (dim_size > kWg1PassLargeWgSize * kVec) {
-    return false;
-  }
   constexpr auto wg_fn = log_softmax_bwd_wg_1pass_kernel<
       inscalar_t,
       outscalar_t,
       accscalar_t,
       kVec>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<wg_fn>());
-  const int64_t desired_wg = (dim_size <= kWg1PassSmallWgSize * kVec)
-      ? kWg1PassSmallWgSize
-      : kWg1PassLargeWgSize;
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(desired_wg, max_wg))));
-  const int64_t slm_bytes =
-      (wg_size / kSubgroupSize) * static_cast<int64_t>(sizeof(accscalar_t));
-  if (wg_size < desired_wg || slm_bytes > dev_slm_bytes) {
+  const int64_t max_wg_1pass = bound_wg_size<wg_fn>(
+      info, info.core_wg_size, static_cast<int64_t>(sizeof(accscalar_t)));
+  if (max_wg_1pass < info.min_sg_size || dim_size > max_wg_1pass * kVec) {
+    return false;
+  }
+  const int64_t needed_wg = static_cast<int64_t>(std::bit_ceil(
+      static_cast<uint64_t>(at::ceil_div<int64_t>(dim_size, kVec))));
+  const int64_t wg_size = std::clamp<int64_t>(
+      needed_wg,
+      std::min<int64_t>(info.half_core_wg_size, max_wg_1pass),
+      max_wg_1pass);
+  const int64_t slm_bytes = at::ceil_div<int64_t>(wg_size, info.min_sg_size) *
+      static_cast<int64_t>(sizeof(accscalar_t));
+  if (slm_bytes > info.local_mem_bytes) {
     return false;
   }
   sycl_kernel_submit<wg_fn>(
       outer_size * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       gi_ptr,
       out_ptr,
@@ -3012,26 +3163,16 @@ inline void dispatch_log_softmax_bwd(
   const outscalar_t* out_ptr = output.const_data_ptr<outscalar_t>();
   const outscalar_t* go_ptr = grad_output.const_data_ptr<outscalar_t>();
 
-  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
-  const int64_t num_xe_cores = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
-  const int64_t llc_bytes =
-      static_cast<int64_t>(dev_prop->global_mem_cache_size);
-  const int64_t row_bytes =
-      dim_size * static_cast<int64_t>(sizeof(outscalar_t));
-  const bool has_sg32 = device_supports_subgroup_size(kSubgroupSize);
-  const int64_t dev_slm_bytes =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
+  auto stream = getCurrentXPUStream();
+  const DeviceLaunchInfo info = query_device_launch_info(stream.device_index());
 
-  if (has_sg32 &&
-      try_launch_sg_1pass<inscalar_t, outscalar_t, accscalar_t>(
-          gi_ptr, out_ptr, go_ptr, outer_size, dim_size)) {
+  if (try_launch_sg_1pass<inscalar_t, outscalar_t, accscalar_t>(
+          gi_ptr, out_ptr, go_ptr, outer_size, dim_size, info, stream)) {
     return;
   }
 
-  if (has_sg32 &&
-      try_launch_wg_1pass<inscalar_t, outscalar_t, accscalar_t>(
-          gi_ptr, out_ptr, go_ptr, outer_size, dim_size, dev_slm_bytes)) {
+  if (try_launch_wg_1pass<inscalar_t, outscalar_t, accscalar_t>(
+          gi_ptr, out_ptr, go_ptr, outer_size, dim_size, info, stream)) {
     return;
   }
 
@@ -3042,8 +3183,8 @@ inline void dispatch_log_softmax_bwd(
           grad_output,
           outer_size,
           dim_size,
-          num_xe_cores,
-          llc_bytes)) {
+          info,
+          stream)) {
     return;
   }
 
@@ -3053,29 +3194,35 @@ inline void dispatch_log_softmax_bwd(
       outscalar_t,
       accscalar_t,
       kVec>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<row_fn>());
+  const int64_t max_wg = cached_kernel_max_wg_size<row_fn>(info.dev_id);
   const int64_t local_size = std::max<int64_t>(
       1, std::min<int64_t>(at::ceil_div<int64_t>(dim_size, kVec), max_wg));
   int64_t num_wgs = outer_size;
-  if (llc_bytes > 0 &&
-      row_bytes * num_xe_cores > llc_bytes / kLlcCapTriggerDiv) {
-    const int64_t row_llc_budget =
-        (llc_bytes * kLlcRowBudgetNum) / kLlcRowBudgetDen;
-    const int64_t llc_wgs =
-        std::max<int64_t>(1, row_llc_budget / std::max<int64_t>(1, row_bytes));
-    num_wgs = std::min<int64_t>({outer_size, num_xe_cores, llc_wgs});
+  if (info.llc_bytes > 0) {
+    const int64_t row_bytes =
+        dim_size * static_cast<int64_t>(sizeof(outscalar_t));
+    const int64_t llc_read_budget = info.llc_bytes / kLlcReadBudgetDiv;
+    const int64_t items_per_core = info.slots_per_core * info.min_sg_size;
+    const int64_t wgs_per_core =
+        std::max<int64_t>(1, items_per_core / local_size);
+    const int64_t full_wgs = info.xe_cores * wgs_per_core;
+    if (row_bytes * full_wgs > llc_read_budget) {
+      const int64_t llc_wgs = std::max<int64_t>(
+          1, llc_read_budget / std::max<int64_t>(1, row_bytes));
+      num_wgs = std::min<int64_t>({outer_size, info.xe_cores, llc_wgs});
+    }
   }
   sycl_kernel_submit<row_fn>(
       num_wgs * local_size,
       local_size,
-      getCurrentXPUStream(),
+      stream,
       0,
       gi_ptr,
       out_ptr,
       go_ptr,
       dim_size,
-      outer_size);
+      outer_size,
+      info.cache_line_bytes);
 }
 
 inline bool try_log_softmax_backward(
