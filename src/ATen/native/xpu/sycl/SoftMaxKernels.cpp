@@ -3560,6 +3560,130 @@ inline bool launch_outer_strided(
   return true;
 }
 
+// Contiguous vectorized spatial softmax (inner_size % kVec == 0, zero SLM,
+// subgroup-size agnostic).
+template <typename scalar_t, typename accscalar_t, int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_spatial_vec_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    scalar_t* RESTRICT out_ptr,
+    int64_t total_vecs,
+    int64_t inner_vecs,
+    int64_t dim_size,
+    at::detail::IntDivider<unsigned int> inner_div,
+    bool use_u32) {
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  const auto* RESTRICT in_v = reinterpret_cast<const vec_t*>(in_ptr);
+  auto* RESTRICT out_v = reinterpret_cast<vec_t*>(out_ptr);
+  const int64_t gstride = static_cast<int64_t>(item.get_global_range(0));
+  for (int64_t idx = static_cast<int64_t>(item.get_global_linear_id());
+       idx < total_vecs;
+       idx += gstride) {
+    int64_t oi, iv;
+    if (use_u32) {
+      const auto dm = inner_div.divmod(static_cast<unsigned int>(idx));
+      oi = static_cast<int64_t>(dm.div);
+      iv = static_cast<int64_t>(dm.mod);
+    } else {
+      oi = idx / inner_vecs;
+      iv = idx - oi * inner_vecs;
+    }
+    const int64_t base_v = oi * dim_size * inner_vecs + iv;
+    if (dim_size == 2) {
+      const vec_t p0 = in_v[base_v], p1 = in_v[base_v + inner_vecs];
+      vec_t o0, o1;
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        const accscalar_t x0 = static_cast<accscalar_t>(p0[k]);
+        const accscalar_t x1 = static_cast<accscalar_t>(p1[k]);
+        const accscalar_t mv = max_propagate_nan(x0, x1);
+        const accscalar_t e0 = exp_diff_safe(x0, mv);
+        const accscalar_t e1 = exp_diff_safe(x1, mv);
+        const accscalar_t inv = safe_inv_sum(e0 + e1);
+        o0[k] = static_cast<scalar_t>(e0 * inv);
+        o1[k] = static_cast<scalar_t>(e1 * inv);
+      }
+      out_v[base_v] = o0;
+      out_v[base_v + inner_vecs] = o1;
+    } else {
+      accscalar_t m[kVec], s[kVec];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        m[k] = kNegInf;
+        s[k] = accscalar_t(0);
+      }
+      for (int64_t d = 0; d < dim_size; ++d) {
+        const vec_t p = in_v[base_v + d * inner_vecs];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          online_update(m[k], s[k], static_cast<accscalar_t>(p[k]));
+        }
+      }
+      accscalar_t inv[kVec];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        inv[k] = safe_inv_sum(s[k]);
+      }
+      for (int64_t d = 0; d < dim_size; ++d) {
+        const vec_t p = in_v[base_v + d * inner_vecs];
+        vec_t o;
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          const accscalar_t v = static_cast<accscalar_t>(p[k]);
+          o[k] = static_cast<scalar_t>(
+              std::isnan(inv[k]) ? inv[k] : (std::exp(v - m[k]) * inv[k]));
+        }
+        out_v[base_v + d * inner_vecs] = o;
+      }
+    }
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec>
+inline bool launch_spatial_vec(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int64_t inner_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  if (((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u) ||
+      (inner_size % kVec) != 0) {
+    return false;
+  }
+  constexpr auto kfn = softmax_spatial_vec_kernel<scalar_t, accscalar_t, kVec>;
+  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
+  if (wg < info.min_sg_size) {
+    return false;
+  }
+  const int64_t inner_vecs = inner_size / kVec;
+  const int64_t total_vecs = outer_size * inner_vecs;
+  const bool use_u32 = total_vecs <= std::numeric_limits<int32_t>::max();
+  const auto div = use_u32 ? at::detail::IntDivider<unsigned int>(
+                                 static_cast<unsigned int>(inner_vecs))
+                           : at::detail::IntDivider<unsigned int>(1u);
+  const int64_t max_wgs = std::max<int64_t>(1, info.total_hw_threads * 4);
+  const int64_t num_wgs =
+      std::min<int64_t>(at::ceil_div<int64_t>(total_vecs, wg), max_wgs);
+  sycl_kernel_submit<kfn>(
+      num_wgs * wg,
+      wg,
+      stream,
+      0,
+      in_p,
+      out_p,
+      total_vecs,
+      inner_vecs,
+      dim_size,
+      div,
+      use_u32);
+  return true;
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
@@ -3646,7 +3770,35 @@ inline bool try_softmax_fwd(
     return false;
   }
   if (!dim_is_last) {
-    return false;
+    if (half_to_float) {
+      return false;
+    }
+    const int64_t outer_size =
+        c10::multiply_integers(input.sizes().slice(0, dim));
+    const int64_t inner_size =
+        c10::multiply_integers(input.sizes().slice(dim + 1));
+    const int64_t dim_size = input.size(dim);
+    bool sp_ok = false;
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::BFloat16,
+        at::ScalarType::Half,
+        input.scalar_type(),
+        "softmax_spatial_vec_xpu_opt",
+        [&] {
+          if constexpr (sizeof(scalar_t) <= 4) {
+            using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+            constexpr int kVec = kVecBytes / sizeof(scalar_t);
+            sp_ok = launch_spatial_vec<scalar_t, acc_t, kVec>(
+                input.const_data_ptr<scalar_t>(),
+                output.mutable_data_ptr<scalar_t>(),
+                outer_size,
+                inner_size,
+                dim_size,
+                info,
+                stream);
+          }
+        });
+    return sp_ok;
   }
   const Tensor in = input.dim() == 0 ? input.view(1) : input;
   const int64_t outer_size = c10::multiply_integers(in.sizes().slice(0, dim));
