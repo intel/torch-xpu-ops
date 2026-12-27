@@ -83,11 +83,18 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
             (32, 1024),
             (32, 2048),
             (16, 4096),
+            (8, 32005),
+            (4, 128112),
         ],
     )
     def test_log_softmax_forward_sg_1pass(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
         self._assert_fwd_matches_cpu(x)
+
+    def test_log_softmax_forward_half_to_float(self, device):
+        for shape in [(32, 256), (8, 32005)]:
+            x = torch.randn(shape, device=device, dtype=torch.float16)
+            self._assert_fwd_matches_cpu(x, half_to_float=True)
 
     def test_log_softmax_forward_specials_and_edge_cases(self, device):
         x = torch.randn((32, 256), device=device, dtype=torch.float32)
