@@ -134,7 +134,7 @@ A single line of code can have deep cross-cutting implications: a missing device
 
 The review checklist is large. **Spawn sub-agents** to investigate whether checklist items apply: read surrounding code, check upstream PyTorch implementation for parity, or verify tests exist. Spawn them in parallel for independent areas.
 
-Whenever you spawn a review sub-agent, pass it the diff (or diff file path), the path to [review-checklist.md](references/review-checklist.md), and any applicable `REVIEW.md` paths. For large diffs (over 300 changed lines or when tool output is persisted to disk), spawn a dedicated checklist sub-agent to read [review-checklist.md](references/review-checklist.md) in full and check every applicable **(Blocking)** section and item against the diff, returning `file:line` evidence.
+Whenever you spawn a review sub-agent, pass it the diff (or diff file path), the path to [review-checklist.md](references/review-checklist.md), and any applicable `REVIEW.md` paths. For large diffs (over 350 changed lines, matching the checklist's Scope threshold, or when tool output is persisted to disk), spawn a dedicated checklist sub-agent to read [review-checklist.md](references/review-checklist.md) in full and check every applicable **(Blocking)** section and item against the diff, returning `file:line` evidence.
 
 ## Maintainer Comments
 
@@ -157,9 +157,9 @@ The review re-runs on every push, and the author is fixing what the last review 
 
 1. **Settle the earlier blocking findings first.** Earlier automated reviews are PR reviews by `torchxpubot` with inline comments or, as a fallback, conversation comments (read `pulls/<PR_NUMBER>/reviews`, `pulls/<PR_NUMBER>/comments`, and `issues/<PR_NUMBER>/comments`), so objections to a finding may come as inline replies or top-level PR comments, and an author may comment `@torchxpubot review` to re-evaluate replies against HEAD without pushing new code. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD: drop the finding only if the claim holds, otherwise report it again and address the reply.
 2. **Review what changed since the last review in full**, with the same scrutiny as a first review.
-3. **Always read and evaluate [review-checklist.md](references/review-checklist.md).** On every round — even when HEAD has no new commits since the last review and even when another blocking issue (such as an unaddressed maintainer comment) is already found — read [review-checklist.md](references/review-checklist.md) in full and check all applicable **(Blocking)** sections and items against the diff. Do not rely on memory or assume an earlier round covered newly added or missed checklist rules.
+3. **Always read and evaluate [review-checklist.md](references/review-checklist.md).** Steps 1.6 and 3 apply on every round — even with no new commits since the last review or an already-found blocker (such as an unaddressed maintainer comment).
 4. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break) — say why it was not raised before — **except** an unaddressed maintainer comment (see "Maintainer Comments") or a violation of any section or item marked **(Blocking)** in [review-checklist.md](references/review-checklist.md) or an applicable `REVIEW.md`, which always blocks whatever code it is on. Any other new point on unchanged code is non-blocking.
-5. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse.
+5. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse, or the point violates a **(Blocking)** checklist or `REVIEW.md` item (see rule 4).
 
 ## Directory Review Guides (`REVIEW.md`)
 
@@ -175,7 +175,7 @@ Before reviewing, build understanding of what the PR touches and why:
 3. Note the scope of changes (files affected, lines changed)
 4. Spawn sub-agents to read the unchanged code surrounding each significantly changed file to understand existing patterns and infrastructure
 5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above)
-6. Read [review-checklist.md](references/review-checklist.md) in full with the Read tool — do not rely on memory, because checklist rules change over time
+6. Read [review-checklist.md](references/review-checklist.md) in full (open the file; do not rely on memory, because checklist rules change over time)
 
 ### Step 2: Verify Upstream Semantics
 
@@ -189,7 +189,7 @@ Use `gh api` or spawn a sub-agent to fetch the upstream file content. Do NOT pro
 
 ### Step 3: Deep Review
 
-Do NOT proceed to Step 5 (Formulate Review) until [review-checklist.md](references/review-checklist.md) has been read in this session and every applicable **(Blocking)** section and item has been evaluated against the full diff — even if you already found another blocking issue (such as an unaddressed maintainer comment) or HEAD has not changed since an earlier review. For large diffs (over 300 changed lines or persisted tool output), run the dedicated checklist sub-agent described in "Using sub-agents".
+Do NOT proceed to Step 5 (Formulate Review) until [review-checklist.md](references/review-checklist.md) has been read in this session and every applicable **(Blocking)** section and item has been evaluated against the full diff — even if you already found another blocking issue (such as an unaddressed maintainer comment) or HEAD has not changed since an earlier review. For large diffs (over 350 changed lines or persisted tool output), run the dedicated checklist sub-agent described in "Using sub-agents".
 
 Go through **every changed line** in the diff and evaluate it against [review-checklist.md](references/review-checklist.md) and any applicable `REVIEW.md` files identified in Step 1.
 
@@ -226,7 +226,7 @@ GATE: <ready_for_human_review | changes_requested>
 ## Branch Review: <branch-name> (vs main)
 
 ### Summary
-What the PR does (1 sentence), applied `REVIEW.md` files (if any), one comma-separated line of checked **(Blocking)** headings from [review-checklist.md](references/review-checklist.md) (heading names only, or `N/A`; no pass/fail commentary or praise), then the overall verdict.
+What the PR does (1 sentence), applied `REVIEW.md` files (if any), then the overall verdict.
 
 ### Correctness & Security
 [Problems only — CUDA semantic parity, edge cases, cross-stream races, indexing/layout/precision, dispatch/fallback, CI/workflow security]
