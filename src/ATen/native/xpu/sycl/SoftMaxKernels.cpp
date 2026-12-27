@@ -17,6 +17,7 @@
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
+#include <c10/util/accumulate.h>
 #include <comm/SYCLContext.h>
 
 #include <ATen/ops/_softmax_backward_data.h>
@@ -1581,9 +1582,9 @@ void spatial_softmax_forward(
     const Tensor& output,
     const Tensor& input,
     int dim) {
-  auto inner_size = input.stride(dim);
+  auto inner_size = c10::multiply_integers(input.sizes().slice(dim + 1));
   auto dim_size = input.size(dim);
-  auto outer_size = input.numel() / (inner_size * dim_size);
+  auto outer_size = c10::multiply_integers(input.sizes().slice(0, dim));
 
   constexpr int float4_size = sizeof(float) * 4;
   constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
@@ -1758,9 +1759,9 @@ void spatial_softmax_backward(
     Tensor& output,
     Tensor& gradOutput,
     int dim) {
-  auto inner_size = output.stride(dim);
+  auto inner_size = c10::multiply_integers(output.sizes().slice(dim + 1));
   auto dim_size = output.size(dim);
-  auto outer_size = output.numel() / (dim_size * inner_size);
+  auto outer_size = c10::multiply_integers(output.sizes().slice(0, dim));
 
   constexpr int float4_size = sizeof(float) * 4;
   constexpr int max_vec_size = float4_size / sizeof(inscalar_t);
