@@ -56,6 +56,8 @@
     }                                           \
   }()
 
+#define DROPOUT_SWITCH BOOL_SWITCH
+
 #define FP16_SWITCH(COND, ...)            \
   [&] {                                   \
     if (COND) {                           \
