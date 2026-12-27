@@ -26,6 +26,12 @@
 
 #include <ATen/native/xpu/sycl/SoftMaxKernels.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+
 namespace at {
 namespace native {
 namespace xpu {
@@ -2274,12 +2280,305 @@ void _softmax_backward_kernel(
       grad.contiguous(), output.contiguous(), dim, half_to_float, grad_input);
 }
 
+namespace log_softmax_bwd_opt {
+
+namespace syclexp = sycl::ext::oneapi::experimental;
+
+constexpr int kVecBytes = 16;
+constexpr int kSubgroupSize16 = 16;
+constexpr int kSubgroupSize32 = 32;
+
+struct DeviceLaunchInfo {
+  at::DeviceIndex dev_id;
+  int64_t total_hw_threads, min_sg_size;
+  int preferred_sg;
+  int64_t core_wg_size, half_core_wg_size;
+};
+
+inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
+  const auto& sgs = at::xpu::getDeviceProperties(dev_id)->sub_group_sizes;
+  auto has_sg = [&](int sg) {
+    return std::find(sgs.begin(), sgs.end(), static_cast<size_t>(sg)) !=
+        sgs.end();
+  };
+  const int pref = has_sg(kSubgroupSize32)
+      ? kSubgroupSize32
+      : (has_sg(kSubgroupSize16) ? kSubgroupSize16 : 0);
+  const int64_t xve = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t hw = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
+  const int64_t min_sg = std::max<int64_t>(
+      8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
+  const int64_t core_wg = pref > 0
+      ? static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(pref * xve)))
+      : 0;
+  return {
+      dev_id,
+      hw,
+      min_sg,
+      pref,
+      core_wg,
+      pref > 0 ? std::max<int64_t>(pref, core_wg / 2) : 0};
+}
+
+template <auto* KernelFn>
+inline int64_t bound_wg_size(const DeviceLaunchInfo& info, int64_t desired_wg) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_UNLIKELY(cached.first != info.dev_id || cached.second <= 0)) {
+    cached = {
+        info.dev_id,
+        static_cast<int64_t>(
+            at::xpu::getKernelMaxWorkGroupSize<KernelFn>(info.dev_id))};
+  }
+  const int64_t cap = std::min<int64_t>(desired_wg, cached.second);
+  return cap < info.min_sg_size
+      ? 0
+      : static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(cap)));
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline inscalar_t bwd_elem(outscalar_t g, outscalar_t o, accscalar_t row_sum) {
+  return static_cast<inscalar_t>(
+      static_cast<accscalar_t>(g) -
+      std::exp(static_cast<accscalar_t>(o)) * row_sum);
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec>
+inline void store_eval_vec(
+    inscalar_t* RESTRICT gi_base,
+    int64_t vi,
+    const memory::aligned_vector<outscalar_t, kVec>& gv,
+    const memory::aligned_vector<outscalar_t, kVec>& ov,
+    accscalar_t row_sum) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  in_vec_t res;
+#pragma unroll
+  for (int k = 0; k < kVec; ++k) {
+    res[k] =
+        bwd_elem<inscalar_t, outscalar_t, accscalar_t>(gv[k], ov[k], row_sum);
+  }
+  if (sizeof(inscalar_t) == sizeof(outscalar_t) ||
+      (reinterpret_cast<uintptr_t>(gi_base) & (sizeof(in_vec_t) - 1)) == 0u) {
+    reinterpret_cast<in_vec_t*>(gi_base)[vi] = res;
+    return;
+  }
+  inscalar_t* RESTRICT dst = gi_base + vi * kVec;
+#pragma unroll
+  for (int k = 0; k < kVec; ++k) {
+    dst[k] = res[k];
+  }
+}
+
+// One subgroup per row, register-cached 1-pass kernel (no SLM or WG barrier).
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecs,
+    int kSubgroupSize>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void log_softmax_bwd_sg_1pass_kernel(
+    inscalar_t* RESTRICT grad_input,
+    const outscalar_t* RESTRICT output,
+    const outscalar_t* RESTRICT grad_output,
+    int64_t dim_size,
+    int64_t outer_size,
+    int64_t rows_per_wg) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
+  const int64_t row = static_cast<int64_t>(item.get_group(0)) * rows_per_wg +
+      static_cast<int64_t>(sg.get_group_linear_id());
+  if (row >= outer_size) {
+    return;
+  }
+  const int64_t off = row * dim_size;
+  const auto* RESTRICT vec_go =
+      reinterpret_cast<const out_vec_t*>(grad_output + off);
+  const auto* RESTRICT vec_out =
+      reinterpret_cast<const out_vec_t*>(output + off);
+  inscalar_t* RESTRICT gi_row = grad_input + off;
+  const uint32_t num_vecs = static_cast<uint32_t>(dim_size / kVec);
+  out_vec_t cached_go[kMaxVecs];
+  out_vec_t cached_out[kMaxVecs];
+  accscalar_t local_sum = accscalar_t(0);
+#pragma unroll
+  for (int u = 0; u < kMaxVecs; ++u) {
+    const uint32_t vi = static_cast<uint32_t>(u * kSubgroupSize) + sg_lid;
+    if (vi < num_vecs) {
+      cached_go[u] = vec_go[vi];
+      cached_out[u] = vec_out[vi];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        local_sum += static_cast<accscalar_t>(cached_go[u][k]);
+      }
+    }
+  }
+  const accscalar_t row_sum =
+      sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
+#pragma unroll
+  for (int u = 0; u < kMaxVecs; ++u) {
+    const uint32_t vi = static_cast<uint32_t>(u * kSubgroupSize) + sg_lid;
+    if (vi < num_vecs) {
+      store_eval_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
+          gi_row, vi, cached_go[u], cached_out[u], row_sum);
+    }
+  }
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kSG>
+inline bool launch_sg_1pass(
+    inscalar_t* gi_p,
+    const outscalar_t* out_p,
+    const outscalar_t* go_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr int kVec = kVecBytes / sizeof(outscalar_t);
+  constexpr int kMaxVecs = (sizeof(outscalar_t) == 2) ? 2 : 1;
+  constexpr uintptr_t in_mask =
+      sizeof(memory::aligned_vector<inscalar_t, kVec>) - 1;
+  if (dim_size > static_cast<int64_t>(kMaxVecs) * kSG * kVec ||
+      (dim_size % kVec) != 0 ||
+      ((reinterpret_cast<uintptr_t>(go_p) & (kVecBytes - 1)) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(gi_p) & in_mask) != 0u)) {
+    return false;
+  }
+  constexpr auto kfn = log_softmax_bwd_sg_1pass_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec,
+      kMaxVecs,
+      kSG>;
+  const int64_t desired = (outer_size >= info.total_hw_threads * 2)
+      ? info.core_wg_size
+      : info.half_core_wg_size;
+  const int64_t wg = bound_wg_size<kfn>(info, desired);
+  if (wg < kSG) {
+    return false;
+  }
+  const int64_t rpw = wg / kSG;
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      0,
+      gi_p,
+      out_p,
+      go_p,
+      dim_size,
+      outer_size,
+      rpw);
+  return true;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool dispatch_log_softmax_bwd(
+    at::Tensor& gi,
+    const at::Tensor& out,
+    const at::Tensor& grad,
+    int64_t outer_size,
+    int64_t dim_size) {
+  auto stream = getCurrentXPUStream();
+  const DeviceLaunchInfo info = query_device_launch_info(stream.device_index());
+  auto* gi_p = gi.mutable_data_ptr<inscalar_t>();
+  const auto* out_p = out.const_data_ptr<outscalar_t>();
+  const auto* go_p = grad.const_data_ptr<outscalar_t>();
+  if (info.preferred_sg == kSubgroupSize32) {
+    return launch_sg_1pass<
+        inscalar_t,
+        outscalar_t,
+        accscalar_t,
+        kSubgroupSize32>(gi_p, out_p, go_p, outer_size, dim_size, info, stream);
+  }
+  return info.preferred_sg == kSubgroupSize16 &&
+      launch_sg_1pass<inscalar_t, outscalar_t, accscalar_t, kSubgroupSize16>(
+             gi_p, out_p, go_p, outer_size, dim_size, info, stream);
+}
+
+inline bool try_log_softmax_backward(
+    const Tensor& grad_output,
+    const Tensor& output,
+    int64_t dim_,
+    bool half_to_float,
+    const Tensor& grad_input) {
+  const int64_t ndim = grad_output.dim() == 0 ? 1 : grad_output.dim();
+  const int64_t dim = at::maybe_wrap_dim(dim_, ndim);
+  TORCH_CHECK(
+      dim >= 0 && dim < ndim,
+      "dim must be non-negative and less than input dimensions");
+  if (output.numel() == 0) {
+    return true;
+  }
+  const auto dtype = grad_input.scalar_type();
+  if (!at::native::canUse32BitIndexMath(grad_output) ||
+      !at::native::canUse32BitIndexMath(output) ||
+      !at::native::canUse32BitIndexMath(grad_input) ||
+      !grad_input.is_contiguous() || grad_input.is_alias_of(grad_output) ||
+      grad_input.is_alias_of(output) ||
+      (dtype != at::ScalarType::Float && dtype != at::ScalarType::BFloat16 &&
+       dtype != at::ScalarType::Half) ||
+      (half_to_float && dtype != at::ScalarType::Half) ||
+      (grad_output.dim() > dim + 1 &&
+       c10::multiply_integers(grad_output.sizes().slice(dim + 1)) != 1)) {
+    return false;
+  }
+  at::Tensor grad =
+      grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+  at::Tensor out = output.is_contiguous() ? output : output.contiguous();
+  if (grad.dim() == 0) {
+    grad = grad.view(1);
+    out = out.view(1);
+  }
+  const int64_t outer_size = c10::multiply_integers(grad.sizes().slice(0, dim));
+  const int64_t dim_size = grad.size(dim);
+  at::Tensor gi = grad_input;
+  bool launched = false;
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::BFloat16,
+      at::ScalarType::Half,
+      dtype,
+      "log_softmax_backward_xpu_opt",
+      [&] {
+        using acc_t = at::acc_type_device<scalar_t, kXPU>;
+        if (std::is_same_v<scalar_t, at::Half> && half_to_float) {
+          launched = dispatch_log_softmax_bwd<scalar_t, acc_t, acc_t>(
+              gi, out, grad, outer_size, dim_size);
+        } else {
+          launched = dispatch_log_softmax_bwd<scalar_t, scalar_t, acc_t>(
+              gi, out, grad, outer_size, dim_size);
+        }
+      });
+  return launched;
+}
+
+} // namespace log_softmax_bwd_opt
+
 void _log_softmax_backward_kernel(
     const Tensor& grad,
     const Tensor& output,
     int64_t dim,
     bool half_to_float,
     const Tensor& grad_input) {
+  if (log_softmax_bwd_opt::try_log_softmax_backward(
+          grad, output, dim, half_to_float, grad_input)) {
+    return;
+  }
   host_softmax_backward<true>(
       grad.contiguous(), output.contiguous(), dim, half_to_float, grad_input);
 }
