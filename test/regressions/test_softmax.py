@@ -96,6 +96,17 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
             x = torch.randn(shape, device=device, dtype=torch.float16)
             self._assert_fwd_matches_cpu(x, half_to_float=True)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_log_softmax_forward_chunked_split(self, device, dtype):
+        props = torch.xpu.get_device_properties(device)
+        xe = max(1, props.gpu_subslice_count)
+        llc = props.last_level_cache_size
+        elem_bytes = torch.empty((), dtype=dtype).element_size()
+        min_row_bytes = (llc // (2 * xe)) + 4096 if llc > 0 else 256008 * elem_bytes
+        cols = max((min_row_bytes + elem_bytes - 1) // elem_bytes, 4096) + 3
+        x = torch.randn((8, cols), device=device, dtype=dtype)
+        self._assert_fwd_matches_cpu(x)
+
     def test_log_softmax_forward_specials_and_edge_cases(self, device):
         x = torch.randn((32, 256), device=device, dtype=torch.float32)
         x[0, 0] = float("nan")
