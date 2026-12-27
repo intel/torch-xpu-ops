@@ -2266,6 +2266,8 @@ constexpr int kNhwcMaxVecsPerItem = 4;
 constexpr int kNhwcBankShiftStep = 8;
 constexpr int kNhwcBankShiftVecs = 1;
 constexpr int kMaxOuterDims = 8;
+constexpr int kMaxSpatialOuterDims = 8;
+constexpr int kStridedSpatialRegLimit = 8;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
@@ -3684,6 +3686,264 @@ inline bool launch_spatial_vec(
   return true;
 }
 
+struct StridedSpatialDesc {
+  int ndims_outer;
+  bool use_u32;
+  int64_t outer_sizes[kMaxSpatialOuterDims];
+  at::detail::IntDivider<unsigned int> u_outer_divs[kMaxSpatialOuterDims];
+  int64_t in_outer_vstrides[kMaxSpatialOuterDims];
+  int64_t out_outer_vstrides[kMaxSpatialOuterDims];
+  int64_t inner_vecs;
+  at::detail::IntDivider<unsigned int> u_inner_div;
+  int64_t dim_size, in_dim_vstride, out_dim_vstride, total_vec_fibers;
+};
+
+template <int kVec>
+inline bool build_strided_spatial_desc(
+    const at::Tensor& in,
+    const at::Tensor& out,
+    int64_t dim,
+    int64_t inner_size,
+    StridedSpatialDesc& desc) {
+  int64_t exp_st = 1;
+  for (int64_t d = in.dim() - 1; d > dim; --d) {
+    if (in.size(d) > 1) {
+      if (in.stride(d) != exp_st || out.stride(d) != exp_st) {
+        return false;
+      }
+      exp_st *= in.size(d);
+    }
+  }
+  int64_t osz[kMaxSpatialOuterDims], ist[kMaxSpatialOuterDims],
+      ost[kMaxSpatialOuterDims];
+  int cnt = 0;
+  for (int64_t d = 0; d < dim; ++d) {
+    if (in.size(d) <= 1) {
+      continue;
+    }
+    const int64_t s = in.size(d), is = in.stride(d), os = out.stride(d);
+    if ((is % kVec != 0) || (os % kVec != 0)) {
+      return false;
+    }
+    if (cnt > 0 && ist[cnt - 1] == s * is && ost[cnt - 1] == s * os) {
+      osz[cnt - 1] *= s;
+      ist[cnt - 1] = is;
+      ost[cnt - 1] = os;
+    } else {
+      if (cnt >= kMaxSpatialOuterDims) {
+        return false;
+      }
+      osz[cnt] = s;
+      ist[cnt] = is;
+      ost[cnt] = os;
+      ++cnt;
+    }
+  }
+  const int64_t iv = inner_size / kVec;
+  int64_t tot = iv;
+  desc.ndims_outer = cnt;
+  for (int i = 0; i < cnt; ++i) {
+    desc.outer_sizes[i] = osz[i];
+    desc.in_outer_vstrides[i] = ist[i] / kVec;
+    desc.out_outer_vstrides[i] = ost[i] / kVec;
+    tot *= osz[i];
+  }
+  desc.inner_vecs = iv;
+  desc.use_u32 = tot <= std::numeric_limits<int32_t>::max();
+  if (desc.use_u32) {
+    desc.u_inner_div =
+        at::detail::IntDivider<unsigned int>(static_cast<unsigned int>(iv));
+    for (int i = 0; i < cnt; ++i) {
+      desc.u_outer_divs[i] = at::detail::IntDivider<unsigned int>(
+          static_cast<unsigned int>(osz[i]));
+    }
+  }
+  desc.dim_size = in.size(dim);
+  desc.in_dim_vstride = in.stride(dim) / kVec;
+  desc.out_dim_vstride = out.stride(dim) / kVec;
+  desc.total_vec_fibers = tot;
+  return true;
+}
+
+// Subgroup-cooperative 16B-vectorized strided spatial softmax (dim_size > 8).
+template <typename scalar_t, typename accscalar_t, int kVec>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_strided_spatial_vec_sg_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    scalar_t* RESTRICT out_ptr,
+    StridedSpatialDesc desc) {
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int sgs_per_wg =
+      static_cast<int>(item.get_local_range(0)) / kSubgroupSize;
+  const int64_t fid = static_cast<int64_t>(item.get_group(0)) * sgs_per_wg +
+      static_cast<int64_t>(sg.get_group_linear_id());
+  if (fid >= desc.total_vec_fibers) {
+    return;
+  }
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  int64_t ib = 0, ob = 0;
+  if (sg_lid == 0) {
+    if (desc.use_u32) {
+      const auto iv = desc.u_inner_div.divmod(static_cast<unsigned int>(fid));
+      unsigned int u = iv.div;
+      ib = ob = static_cast<int64_t>(iv.mod);
+      for (int d = desc.ndims_outer - 1; d >= 0; --d) {
+        const auto dm = desc.u_outer_divs[d].divmod(u);
+        u = dm.div;
+        ib += static_cast<int64_t>(dm.mod) * desc.in_outer_vstrides[d];
+        ob += static_cast<int64_t>(dm.mod) * desc.out_outer_vstrides[d];
+      }
+    } else {
+      int64_t rem = fid;
+      ib = ob = rem % desc.inner_vecs;
+      rem /= desc.inner_vecs;
+      for (int d = desc.ndims_outer - 1; d >= 0; --d) {
+        const int64_t c = rem % desc.outer_sizes[d];
+        rem /= desc.outer_sizes[d];
+        ib += c * desc.in_outer_vstrides[d];
+        ob += c * desc.out_outer_vstrides[d];
+      }
+    }
+  }
+  const auto* RESTRICT in_v =
+      reinterpret_cast<const vec_t*>(in_ptr) + sycl::group_broadcast(sg, ib, 0);
+  auto* RESTRICT out_v =
+      reinterpret_cast<vec_t*>(out_ptr) + sycl::group_broadcast(sg, ob, 0);
+  if (desc.dim_size <= kStridedSpatialRegLimit * kSubgroupSize) {
+    vec_t p_reg[kStridedSpatialRegLimit];
+    accscalar_t m[kVec], sum_v[kVec], inv[kVec];
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      m[k] = kNegInf;
+      sum_v[k] = accscalar_t(0);
+    }
+#pragma unroll
+    for (int s = 0; s < kStridedSpatialRegLimit; ++s) {
+      const int64_t d = sg_lid + s * kSubgroupSize;
+      if (d < desc.dim_size) {
+        p_reg[s] = in_v[d * desc.in_dim_vstride];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          m[k] = max_propagate_nan(m[k], static_cast<accscalar_t>(p_reg[s][k]));
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      m[k] = sg_reduce_max_nan(sg, m[k]);
+    }
+#pragma unroll
+    for (int s = 0; s < kStridedSpatialRegLimit; ++s) {
+      const int64_t d = sg_lid + s * kSubgroupSize;
+      if (d < desc.dim_size) {
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          sum_v[k] +=
+              exp_diff_safe(static_cast<accscalar_t>(p_reg[s][k]), m[k]);
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      inv[k] = safe_inv_sum(
+          sycl::reduce_over_group(sg, sum_v[k], sycl::plus<accscalar_t>()));
+    }
+#pragma unroll
+    for (int s = 0; s < kStridedSpatialRegLimit; ++s) {
+      const int64_t d = sg_lid + s * kSubgroupSize;
+      if (d < desc.dim_size) {
+        vec_t o;
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          o[k] = static_cast<scalar_t>(
+              exp_diff_safe(static_cast<accscalar_t>(p_reg[s][k]), m[k]) *
+              inv[k]);
+        }
+        out_v[d * desc.out_dim_vstride] = o;
+      }
+    }
+  } else {
+    accscalar_t m[kVec], s[kVec], inv[kVec];
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      m[k] = kNegInf;
+      s[k] = accscalar_t(0);
+    }
+    for (int64_t d = sg_lid; d < desc.dim_size; d += kSubgroupSize) {
+      const vec_t p = in_v[d * desc.in_dim_vstride];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        online_update(m[k], s[k], static_cast<accscalar_t>(p[k]));
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+#pragma unroll
+      for (int mask = kSubgroupSize / 2; mask >= 1; mask >>= 1) {
+        online_combine(
+            m[k],
+            s[k],
+            sycl::permute_group_by_xor(sg, m[k], mask),
+            sycl::permute_group_by_xor(sg, s[k], mask));
+      }
+      inv[k] = safe_inv_sum(s[k]);
+    }
+    for (int64_t d = sg_lid; d < desc.dim_size; d += kSubgroupSize) {
+      const vec_t p = in_v[d * desc.in_dim_vstride];
+      vec_t o;
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        const accscalar_t v = static_cast<accscalar_t>(p[k]);
+        o[k] = static_cast<scalar_t>(
+            std::isnan(inv[k]) ? inv[k] : (std::exp(v - m[k]) * inv[k]));
+      }
+      out_v[d * desc.out_dim_vstride] = o;
+    }
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec>
+inline bool launch_strided_spatial(
+    const at::Tensor& in,
+    const at::Tensor& out,
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t dim,
+    int64_t inner_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  if (((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u) ||
+      (inner_size % kVec) != 0 || in.size(dim) <= kStridedSpatialRegLimit ||
+      (in.stride(dim) % kVec) != 0 || (out.stride(dim) % kVec) != 0) {
+    return false;
+  }
+  StridedSpatialDesc desc{};
+  if (!build_strided_spatial_desc<kVec>(in, out, dim, inner_size, desc)) {
+    return false;
+  }
+  constexpr auto kfn =
+      softmax_strided_spatial_vec_sg_kernel<scalar_t, accscalar_t, kVec>;
+  const int64_t wg = bound_wg_size<kfn>(info, info.half_core_wg_size);
+  if (wg < kSubgroupSize) {
+    return false;
+  }
+  const int64_t sgs = wg / kSubgroupSize;
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(desc.total_vec_fibers, sgs) * wg,
+      wg,
+      stream,
+      0,
+      in_p,
+      out_p,
+      desc);
+  return true;
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
@@ -3732,6 +3992,34 @@ inline bool try_softmax_fwd(
   const bool dim_is_last = input.dim() <= dim + 1 ||
       c10::multiply_integers(input.sizes().slice(dim + 1)) == 1;
   if (!input.is_contiguous()) {
+    if (!half_to_float && !dim_is_last) {
+      const int64_t inner_size =
+          c10::multiply_integers(input.sizes().slice(dim + 1));
+      bool ok = false;
+      AT_DISPATCH_FLOATING_TYPES_AND2(
+          at::ScalarType::BFloat16,
+          at::ScalarType::Half,
+          input.scalar_type(),
+          "softmax_strided_spatial_xpu_opt",
+          [&] {
+            if constexpr (sizeof(scalar_t) <= 4) {
+              using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+              constexpr int kVec = kVecBytes / sizeof(scalar_t);
+              ok = launch_strided_spatial<scalar_t, acc_t, kVec>(
+                  input,
+                  output,
+                  input.const_data_ptr<scalar_t>(),
+                  output.mutable_data_ptr<scalar_t>(),
+                  dim,
+                  inner_size,
+                  info,
+                  stream);
+            }
+          });
+      if (ok) {
+        return true;
+      }
+    }
     OuterStrideDesc desc;
     if (!half_to_float && dim_is_last && input.stride(dim) == 1 &&
         input.size(dim) <= 16 * info.core_wg_size &&
