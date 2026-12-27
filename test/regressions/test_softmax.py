@@ -79,6 +79,7 @@ class TestSoftmaxForwardFastPaths(TestCase):
             (32, 512),
             (32, 1533),
             (16, 2048),
+            (8, 32005),
         ],
     )
     def test_softmax_forward_row_regimes(self, device, dtype, shape):
@@ -86,7 +87,7 @@ class TestSoftmaxForwardFastPaths(TestCase):
         self._assert_fwd_matches_cpu(x)
 
     def test_softmax_forward_half_to_float_bitwise_parity(self, device):
-        for shape in [(32, 512), (16, 1533), (16, 2048)]:
+        for shape in [(32, 512), (16, 1533), (16, 2048), (4, 32005)]:
             x_h = torch.randn(shape, device=device, dtype=torch.float16)
             y_h2f = torch.ops.aten._softmax(x_h, -1, True)
             y_f = torch.ops.aten._softmax(x_h.float(), -1, False)
