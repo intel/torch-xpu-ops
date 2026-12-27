@@ -2272,10 +2272,12 @@ constexpr int kSubgroupSize16 = 16;
 constexpr int kSubgroupSize32 = 32;
 constexpr int64_t kSgMaxGridOversub = 8;
 constexpr int64_t kPersistentOversubFactor = 4;
+constexpr int64_t kLlcReadBudgetDiv = 2;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t max_work_items, local_mem_bytes, min_sg_size;
+  int64_t xe_cores, slots_per_core, max_work_items, local_mem_bytes;
+  int64_t llc_bytes, min_sg_size;
   uint32_t cache_line_bytes;
   int preferred_sg;
   int64_t core_wg_size, half_core_wg_size;
@@ -2291,12 +2293,17 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   const int pref = has_sg(kSubgroupSize32)
       ? kSubgroupSize32
       : (has_sg(kSubgroupSize16) ? kSubgroupSize16 : 0);
+  const int64_t xe = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
   const int64_t xve = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t tpx =
+      std::max<int64_t>(1, static_cast<int64_t>(prop->gpu_hw_threads_per_eu));
   const int64_t max_wi = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems(dev_id)));
   const int64_t slm =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
+  const int64_t llc = static_cast<int64_t>(prop->global_mem_cache_size);
   const uint64_t raw_cl =
       static_cast<uint64_t>(prop->global_mem_cache_line_size);
   const uint32_t cl = raw_cl >= static_cast<uint64_t>(kVecBytes)
@@ -2309,13 +2316,25 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       : 0;
   return {
       dev_id,
+      xe,
+      xve * tpx,
       max_wi,
       slm,
+      llc,
       min_sg,
       cl,
       pref,
       core_wg,
       pref > 0 ? std::max<int64_t>(pref, core_wg / 2) : 0};
+}
+
+inline int64_t concurrency_wg_size(
+    const DeviceLaunchInfo& info,
+    int64_t target_wgs_per_core) {
+  const int64_t target = std::max<int64_t>(
+      info.min_sg_size,
+      (info.slots_per_core * info.min_sg_size) / target_wgs_per_core);
+  return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(target)));
 }
 
 template <auto* KernelFn>
@@ -2931,7 +2950,7 @@ inline void row_pass2_strided(
 }
 
 // Persistent 2-pass online log_softmax WG-per-row kernel with double-buffered
-// SLM reduction (subgroup-size agnostic).
+// SLM reduction and optional subgroup chunk rotation (subgroup-size agnostic).
 template <
     typename inscalar_t,
     typename outscalar_t,
@@ -2943,6 +2962,7 @@ void log_softmax_2pass_persistent_kernel(
     outscalar_t* RESTRICT out_data,
     int64_t outer_size,
     int64_t dim_size,
+    bool rotate_chunks,
     uint32_t cl_bytes) {
   constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
@@ -2950,7 +2970,10 @@ void log_softmax_2pass_persistent_kernel(
   auto sg = item.get_sub_group();
   const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
   const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
+  const uint32_t sg_size = static_cast<uint32_t>(sg.get_local_range()[0]);
   const uint32_t num_sgs = static_cast<uint32_t>(sg.get_group_range()[0]);
+  const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
+  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
   const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
   accscalar_t* slm_base = local_scratch_ptr<accscalar_t>();
   uint32_t bank = 0u;
@@ -2961,9 +2984,12 @@ void log_softmax_2pass_persistent_kernel(
     outscalar_t* RESTRICT out_row = out_data + row * dim_size;
     const RowPeelInfo pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
         in_row, out_row, dim_u32, cl_bytes);
+    const uint32_t vs = rotate_chunks
+        ? (((sg_id + static_cast<uint32_t>(row)) % num_sgs) * sg_size + sg_lid)
+        : lid;
     accscalar_t lm = -kInf, ls = accscalar_t(0);
     row_pass1_strided<inscalar_t, accscalar_t, kVec>(
-        in_row, dim_u32, pi, lid, lid, wg_size, lm, ls);
+        in_row, dim_u32, pi, lid, vs, wg_size, lm, ls);
     sg_reduce_online(sg, lm, ls);
     accscalar_t* slm_m = slm_base + bank * (2u * num_sgs);
     accscalar_t rm, rs;
@@ -2975,7 +3001,7 @@ void log_softmax_2pass_persistent_kernel(
         dim_u32,
         pi,
         lid,
-        lid,
+        vs,
         wg_size,
         rm,
         finalize_log_sum(rm, rs));
@@ -3000,15 +3026,38 @@ inline bool launch_2pass_persistent(
       accscalar_t,
       kVec>;
   const int64_t slm_per_sg = 4 * static_cast<int64_t>(sizeof(accscalar_t));
-  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size, slm_per_sg);
+  const int64_t med_max =
+      2 * std::max<int64_t>(info.min_sg_size, info.core_wg_size) * kVec;
+  const bool is_med = dim_size <= med_max;
+  const int64_t desired_wg =
+      is_med ? info.core_wg_size : concurrency_wg_size(info, 2);
+  const int64_t wg = bound_wg_size<kfn>(info, desired_wg, slm_per_sg);
   if (wg < info.min_sg_size) {
     return false;
   }
   const int64_t slm_bytes =
       at::ceil_div<int64_t>(wg, info.min_sg_size) * slm_per_sg;
-  const int64_t max_wgs =
-      std::max<int64_t>(1, info.max_work_items / wg * kPersistentOversubFactor);
-  const int64_t num_wgs = std::min<int64_t>(outer_size, max_wgs);
+  int64_t num_wgs = outer_size;
+  if (is_med) {
+    const int64_t max_wgs = std::max<int64_t>(
+        1, info.max_work_items / wg * kPersistentOversubFactor);
+    num_wgs = std::min<int64_t>(outer_size, max_wgs);
+  } else if (info.llc_bytes > 0) {
+    const int64_t in_bytes =
+        dim_size * static_cast<int64_t>(sizeof(inscalar_t));
+    const int64_t full_wgs = info.xe_cores *
+        std::max<int64_t>(1, (info.slots_per_core * info.min_sg_size) / wg);
+    if (in_bytes * full_wgs > info.llc_bytes / kLlcReadBudgetDiv) {
+      const int64_t active_bytes = dim_size *
+          static_cast<int64_t>(sizeof(inscalar_t) + sizeof(outscalar_t));
+      num_wgs = std::min<int64_t>(
+          outer_size,
+          std::min<int64_t>(
+              full_wgs,
+              std::max<int64_t>(
+                  1, info.llc_bytes / std::max<int64_t>(1, active_bytes))));
+    }
+  }
   sycl_kernel_submit<kfn>(
       num_wgs * wg,
       wg,
@@ -3018,6 +3067,7 @@ inline bool launch_2pass_persistent(
       out_p,
       outer_size,
       dim_size,
+      !is_med,
       info.cache_line_bytes);
   return true;
 }
