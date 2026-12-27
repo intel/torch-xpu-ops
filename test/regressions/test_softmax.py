@@ -73,10 +73,10 @@ def _split_trigger_cols(device, elem_bytes, *, force_split8=False):
         return 128112
     min_row_bytes = llc_bytes // (4 * xe_cores) + 4096
     if force_split8:
-        # Exceed (llc_bytes / 3) / max(1, xe_cores // 2) and >= llc_bytes // 8
-        # so split_wgs == 8 is selected and chunk_rows <= 4 on any GPU.
-        split8_bytes = (llc_bytes // 3) // max(1, xe_cores // 2) + 4096
-        min_row_bytes = max(min_row_bytes, split8_bytes, llc_bytes // 8)
+        # Ensure rows_in_llc = (llc_bytes / 2) / row_bytes <= 4 so chunk_rows
+        # <= 4 and dynamic split_wgs >= 8 on multi-Xe-core GPUs.
+        high_split_bytes = (llc_bytes // 2) // max(1, (2 * xe_cores) // 5) + 4096
+        min_row_bytes = max(min_row_bytes, high_split_bytes, llc_bytes // 8)
     cols = (min_row_bytes + elem_bytes - 1) // elem_bytes
     return max(cols, 4096) + 3
 
