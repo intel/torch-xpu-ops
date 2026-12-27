@@ -2265,7 +2265,7 @@ constexpr int kSubgroupSize = 32;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t total_hw_threads, min_sg_size;
+  int64_t total_hw_threads, local_mem_bytes, min_sg_size;
   int64_t core_wg_size, half_core_wg_size;
   bool has_sg32;
 };
@@ -2279,6 +2279,8 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
   const int64_t hw = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
+  const int64_t slm =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
   const int64_t min_sg = std::max<int64_t>(
       8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
   const int64_t core_wg = static_cast<int64_t>(
@@ -2286,10 +2288,20 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   return {
       dev_id,
       hw,
+      slm,
       min_sg,
       core_wg,
       std::max<int64_t>(kSubgroupSize, core_wg / 2),
       has_sg32};
+}
+
+template <typename T>
+inline T* local_scratch_ptr() {
+  auto* raw = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  return reinterpret_cast<T*>(sycl::address_space_cast<
+                                  sycl::access::address_space::local_space,
+                                  sycl::access::decorated::no>(raw)
+                                  .get());
 }
 
 template <auto* KernelFn>
@@ -2578,6 +2590,172 @@ inline bool launch_sg_vec(
   return true;
 }
 
+template <
+    typename SG,
+    typename scalar_t,
+    typename accscalar_t,
+    int kItemsPerRow,
+    int kMaxElems>
+inline void softmax_subrow_reduce(
+    const SG& sg,
+    const scalar_t* in_row,
+    scalar_t* out_row,
+    int dim_size,
+    int lane,
+    bool valid) {
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  accscalar_t rf[kMaxElems];
+  accscalar_t max_val = valid ? kNegInf : accscalar_t(0);
+  if (valid) {
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        rf[s] = static_cast<accscalar_t>(in_row[c]);
+        max_val = max_propagate_nan(max_val, rf[s]);
+      }
+    }
+  }
+  if constexpr (kItemsPerRow == kSubgroupSize) {
+    max_val = sg_reduce_max_nan(sg, max_val);
+  } else {
+#pragma unroll
+    for (int m = 1; m < kItemsPerRow; m <<= 1) {
+      max_val = max_propagate_nan(
+          max_val, sycl::permute_group_by_xor(sg, max_val, m));
+    }
+  }
+  accscalar_t sum_val = valid ? accscalar_t(0) : accscalar_t(1);
+  if (valid) {
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        rf[s] = exp_diff_safe(rf[s], max_val);
+        sum_val += rf[s];
+      }
+    }
+  }
+  if constexpr (kItemsPerRow == kSubgroupSize) {
+    sum_val = sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>());
+  } else {
+#pragma unroll
+    for (int m = 1; m < kItemsPerRow; m <<= 1) {
+      sum_val += sycl::permute_group_by_xor(sg, sum_val, m);
+    }
+  }
+  if (valid) {
+    const accscalar_t inv_sum = safe_inv_sum(sum_val);
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        out_row[c] = static_cast<scalar_t>(rf[s] * inv_sum);
+      }
+    }
+  }
+}
+
+// Multi-row SLM-coalesced kernel for unaligned 2-byte contiguous rows.
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kRowsPerWG,
+    int kItemsPerRow,
+    int kMaxElems>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_slm_multirow_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    scalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int dim_size) {
+  constexpr int kVec = kVecBytes / sizeof(scalar_t);
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
+  constexpr int kWG = kRowsPerWG * kItemsPerRow;
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int64_t row_base = static_cast<int64_t>(item.get_group(0)) * kRowsPerWG;
+  const int local_row = lid / kItemsPerRow;
+  const int lane =
+      static_cast<int>(sg.get_local_linear_id()) & (kItemsPerRow - 1);
+  if (row_base + kRowsPerWG <= outer_size) {
+    vec_t* slm_v = local_scratch_ptr<vec_t>();
+    const int nvecs = (kRowsPerWG * dim_size) / kVec;
+    const auto* RESTRICT iv =
+        reinterpret_cast<const vec_t*>(in_ptr + row_base * dim_size);
+    for (int v = lid; v < nvecs; v += kWG) {
+      slm_v[v] = iv[v];
+    }
+    sycl::group_barrier(item.get_group());
+    scalar_t* row_s = reinterpret_cast<scalar_t*>(slm_v) + local_row * dim_size;
+    softmax_subrow_reduce<
+        decltype(sg),
+        scalar_t,
+        accscalar_t,
+        kItemsPerRow,
+        kMaxElems>(sg, row_s, row_s, dim_size, lane, true);
+    sycl::group_barrier(item.get_group());
+    auto* RESTRICT ov = reinterpret_cast<vec_t*>(out_ptr + row_base * dim_size);
+    for (int v = lid; v < nvecs; v += kWG) {
+      ov[v] = slm_v[v];
+    }
+  } else {
+    const int64_t row = row_base + local_row;
+    const bool valid = row < outer_size;
+    softmax_subrow_reduce<
+        decltype(sg),
+        scalar_t,
+        accscalar_t,
+        kItemsPerRow,
+        kMaxElems>(
+        sg,
+        valid ? in_ptr + row * dim_size : nullptr,
+        valid ? out_ptr + row * dim_size : nullptr,
+        dim_size,
+        lane,
+        valid);
+  }
+}
+
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kRowsPerWG,
+    int kItemsPerRow,
+    int kMaxElems>
+inline bool launch_slm_multirow(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr int64_t kWG = kRowsPerWG * kItemsPerRow;
+  constexpr auto kfn = softmax_slm_multirow_kernel<
+      scalar_t,
+      accscalar_t,
+      kRowsPerWG,
+      kItemsPerRow,
+      kMaxElems>;
+  const int64_t slm_bytes =
+      kRowsPerWG * dim_size * static_cast<int64_t>(sizeof(scalar_t));
+  if (bound_wg_size<kfn>(info, kWG) < kWG || slm_bytes > info.local_mem_bytes) {
+    return false;
+  }
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, kRowsPerWG) * kWG,
+      kWG,
+      stream,
+      static_cast<size_t>(slm_bytes),
+      in_p,
+      out_p,
+      outer_size,
+      static_cast<int>(dim_size));
+  return true;
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
@@ -2642,6 +2820,23 @@ inline bool try_softmax_fwd(
             }
             if (launched) {
               return;
+            }
+          }
+          if constexpr (sizeof(scalar_t) == 2) {
+            if ((dim_size % kVec) != 0 && dim_size <= 128) {
+              if (dim_size <= 16) {
+                launched = launch_slm_multirow<scalar_t, acc_t, 64, 4, 4>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              } else if (dim_size <= 64) {
+                launched = launch_slm_multirow<scalar_t, acc_t, 32, 8, 8>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              } else {
+                launched = launch_slm_multirow<scalar_t, acc_t, 16, 16, 8>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              }
+              if (launched) {
+                return;
+              }
             }
           }
           if (dim_size < kSubgroupSize * kVec / 2) {
