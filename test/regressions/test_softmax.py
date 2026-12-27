@@ -127,6 +127,19 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
         out_sp[1, 0] = float("-inf")
         self._assert_bwd_matches_cpu(grad, out_sp, -1, torch.float32)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_log_softmax_backward_chunked_split(self, device, dtype):
+        props = torch.xpu.get_device_properties(device)
+        xe = max(1, props.gpu_subslice_count)
+        llc = props.last_level_cache_size
+        elem_bytes = torch.empty((), dtype=dtype).element_size()
+        min_row_bytes = (llc * 3) // (4 * xe) + 4096 if llc > 0 else 256008 * elem_bytes
+        cols = max((min_row_bytes + elem_bytes - 1) // elem_bytes, 4096) + 3
+        x = torch.randn((8, cols), device=device, dtype=dtype)
+        out = F.log_softmax(x, dim=-1)
+        grad = torch.randn((8, cols), device=device, dtype=dtype)
+        self._assert_bwd_matches_cpu(grad, out, -1, dtype)
+
 
 instantiate_device_type_tests(
     TestLogSoftmaxBackwardFastPaths, globals(), only_for="xpu"
