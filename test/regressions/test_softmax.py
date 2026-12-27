@@ -79,7 +79,10 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
             (64, 128),
             (256, 320),
             (256, 512),
+            (256, 1000),
             (32, 1024),
+            (32, 2048),
+            (16, 4096),
         ],
     )
     def test_log_softmax_forward_sg_1pass(self, device, dtype, shape):
