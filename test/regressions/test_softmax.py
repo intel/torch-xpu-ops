@@ -9,7 +9,11 @@
 # Owner(s): ["module: intel"]
 import torch
 import torch.nn.functional as F
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
 cpu_device = torch.device("cpu")
 xpu_device = torch.device("xpu")
@@ -44,3 +48,55 @@ class TestNNMethod(TestCase):
                 y_xpu.backward(grad.clone().to(xpu_device))
                 self.assertEqual(y_cpu, y_xpu.cpu())
                 self.assertEqual(x_cpu.grad, x_xpu.grad.cpu())
+
+
+_DTYPE_TOLERANCES = {
+    torch.float64: dict(atol=1e-12, rtol=1e-12),
+    torch.float32: dict(atol=1e-5, rtol=1e-5),
+    torch.float16: dict(atol=1e-3, rtol=1e-3),
+    torch.bfloat16: dict(atol=1.6e-2, rtol=1.6e-2),
+}
+
+
+class TestLogSoftmaxForwardFastPaths(TestCase):
+    def _assert_fwd_matches_cpu(self, x_xpu, dim=-1, half_to_float=False):
+        out_dtype = torch.float32 if half_to_float else x_xpu.dtype
+        ref_dtype = torch.float64 if x_xpu.dtype == torch.float64 else torch.float32
+        ref = torch.ops.aten._log_softmax(x_xpu.cpu().to(ref_dtype), dim, False).to(
+            out_dtype
+        )
+        actual = torch.ops.aten._log_softmax(x_xpu, dim, half_to_float)
+        self.assertEqual(actual.cpu(), ref, **_DTYPE_TOLERANCES[out_dtype])
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize(
+        "shape",
+        [
+            (64, 8),
+            (64, 16),
+            (64, 32),
+            (64, 64),
+            (64, 128),
+            (256, 320),
+            (256, 512),
+            (32, 1024),
+        ],
+    )
+    def test_log_softmax_forward_sg_1pass(self, device, dtype, shape):
+        x = torch.randn(shape, device=device, dtype=dtype)
+        self._assert_fwd_matches_cpu(x)
+
+    def test_log_softmax_forward_specials_and_edge_cases(self, device):
+        x = torch.randn((32, 256), device=device, dtype=torch.float32)
+        x[0, 0] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, 0] = float("inf")
+        self._assert_fwd_matches_cpu(x)
+        self._assert_fwd_matches_cpu(torch.tensor(2.0, device=device), dim=0)
+        self._assert_fwd_matches_cpu(torch.empty((0, 64), device=device))
+
+
+instantiate_device_type_tests(TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu")
+
+if __name__ == "__main__":
+    run_tests()
