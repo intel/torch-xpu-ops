@@ -82,7 +82,17 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @parametrize(
         "shape",
-        [(16, 8), (64, 64), (2048, 64), (2048, 128), (2048, 320), (16, 113)],
+        [
+            (16, 8),
+            (64, 64),
+            (2048, 64),
+            (2048, 128),
+            (2048, 320),
+            (16, 113),
+            (128, 1000),
+            (32, 999),
+            (32, 2000),
+        ],
     )
     def test_log_softmax_backward_sg_1pass(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
