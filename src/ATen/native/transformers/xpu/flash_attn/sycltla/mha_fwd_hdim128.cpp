@@ -16,31 +16,17 @@
 namespace sycltla::detail {
 
 template <>
-void run_mha_fwd_<cute::half_t, 128, false, false>(
+void run_mha_fwd_<cute::half_t, 128, false>(
     sycl::queue& queue,
     FLASH_FWD_params& params) {
-  run_mha_fwd_hdim128<cute::half_t, false, false>(queue, params);
+  run_mha_fwd_hdim128<cute::half_t, false>(queue, params);
 }
 
 template <>
-void run_mha_fwd_<cute::half_t, 128, true, false>(
+void run_mha_fwd_<cute::bfloat16_t, 128, false>(
     sycl::queue& queue,
     FLASH_FWD_params& params) {
-  run_mha_fwd_hdim128<cute::half_t, true, false>(queue, params);
-}
-
-template <>
-void run_mha_fwd_<cute::bfloat16_t, 128, false, false>(
-    sycl::queue& queue,
-    FLASH_FWD_params& params) {
-  run_mha_fwd_hdim128<cute::bfloat16_t, false, false>(queue, params);
-}
-
-template <>
-void run_mha_fwd_<cute::bfloat16_t, 128, true, false>(
-    sycl::queue& queue,
-    FLASH_FWD_params& params) {
-  run_mha_fwd_hdim128<cute::bfloat16_t, true, false>(queue, params);
+  run_mha_fwd_hdim128<cute::bfloat16_t, false>(queue, params);
 }
 
 } // namespace sycltla::detail
