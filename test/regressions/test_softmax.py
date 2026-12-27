@@ -69,7 +69,19 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
         self.assertEqual(actual.cpu(), ref, **_DTYPE_TOLERANCES[out_dtype])
 
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    @parametrize("shape", [(64, 128), (256, 320), (256, 512), (32, 1024)])
+    @parametrize(
+        "shape",
+        [
+            (64, 8),
+            (64, 16),
+            (64, 32),
+            (64, 64),
+            (64, 128),
+            (256, 320),
+            (256, 512),
+            (32, 1024),
+        ],
+    )
     def test_log_softmax_forward_sg_1pass(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
         self._assert_fwd_matches_cpu(x)
