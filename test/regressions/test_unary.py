@@ -53,6 +53,50 @@ class Dtypes:  # noqa: UP004
 
 
 class TestSimpleUnary(TestCase):
+    def test_nan_to_num_half_dense(self):
+        # Include all half encodings, both signs of zero and all NaN payloads.
+        bits = torch.arange(-32768, 32768, dtype=torch.int32).short()
+        x = bits.view(torch.float16).xpu()
+        for view in (
+            x,
+            x[1:2048],
+            x[2:2051],
+            x[4:2053],
+            x[:2049],
+            x.view(256, 256).t(),
+            x.as_strided((256, 1, 256), (256, 9, 1)),
+        ):
+            result = torch.nan_to_num(view)
+            expected = torch.nan_to_num(view.cpu())
+            self.assertEqual(result.stride(), view.stride())
+            self.assertNotEqual(result.data_ptr(), view.data_ptr())
+            self.assertEqual(result.cpu().view(torch.int16), expected.view(torch.int16))
+        self.assertEqual(x.cpu().view(torch.int16), bits)
+
+    def test_nan_to_num_fallback(self):
+        x = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), -0.0, 1.0],
+            dtype=torch.float16,
+            device="xpu",
+        )
+        for view in (x[:0], x[::2], x.expand(3, -1), x.float()):
+            self.assertEqual(torch.nan_to_num(view).cpu(), torch.nan_to_num(view.cpu()))
+        for kwargs in ({"nan": 2.0}, {"posinf": 3.0}, {"neginf": -4.0}):
+            self.assertEqual(
+                torch.nan_to_num(x, **kwargs).cpu(),
+                torch.nan_to_num(x.cpu(), **kwargs),
+            )
+
+    def test_nan_to_num_half_backward(self):
+        x = torch.tensor(
+            [float("inf"), -float("inf"), float("nan"), -0.0, 1.0],
+            dtype=torch.float16,
+            device="xpu",
+            requires_grad=True,
+        )
+        torch.nan_to_num(x).sum().backward()
+        self.assertEqual(x.grad, torch.isfinite(x).to(x.dtype))
+
     def _test_unary_out_ops(self, fn_str, dtype):
         a_cpu = (torch.randn(2049) * 10).to(dtype)
         a_xpu = a_cpu.xpu()

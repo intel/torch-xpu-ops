@@ -24,6 +24,12 @@ TORCH_XPU_API void exp_kernel(TensorIteratorBase& iter);
 
 TORCH_XPU_API void expm1_kernel(TensorIteratorBase& iter);
 
+TORCH_XPU_API Tensor nan_to_num_xpu(
+    const Tensor& self,
+    std::optional<double> nan,
+    std::optional<double> posinf,
+    std::optional<double> neginf);
+
 TORCH_XPU_API void nan_to_num_kernel(
     TensorIteratorBase& iter,
     std::optional<double> nan,
