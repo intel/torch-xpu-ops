@@ -2262,21 +2262,27 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 constexpr int kVecBytes = 16;
 // Locked to 32 for half_to_float/float reduction-order parity (#6495).
 constexpr int kSubgroupSize = 32;
+constexpr int kNhwcMaxVecsPerItem = 4;
+constexpr int kNhwcBankShiftStep = 8;
+constexpr int kNhwcBankShiftVecs = 1;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t total_hw_threads, local_mem_bytes, min_sg_size;
+  int64_t slots_per_core, total_hw_threads, local_mem_bytes, min_sg_size;
   int64_t core_wg_size, half_core_wg_size;
   bool has_sg32;
 };
 
 inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
-  const auto& sgs = at::xpu::getDeviceProperties(dev_id)->sub_group_sizes;
+  const auto* prop = at::xpu::getDeviceProperties(dev_id);
+  const auto& sgs = prop->sub_group_sizes;
   const bool has_sg32 =
       std::find(sgs.begin(), sgs.end(), static_cast<size_t>(kSubgroupSize)) !=
       sgs.end();
   const int64_t xve = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t tpx =
+      std::max<int64_t>(1, static_cast<int64_t>(prop->gpu_hw_threads_per_eu));
   const int64_t hw = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
   const int64_t slm =
@@ -2287,12 +2293,22 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       std::bit_floor(static_cast<uint64_t>(kSubgroupSize * xve)));
   return {
       dev_id,
+      xve * tpx,
       hw,
       slm,
       min_sg,
       core_wg,
       std::max<int64_t>(kSubgroupSize, core_wg / 2),
       has_sg32};
+}
+
+inline int64_t concurrency_wg_size(
+    const DeviceLaunchInfo& info,
+    int64_t target_wgs_per_core) {
+  const int64_t target = std::max<int64_t>(
+      info.min_sg_size,
+      (info.slots_per_core * info.min_sg_size) / target_wgs_per_core);
+  return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(target)));
 }
 
 template <typename T>
@@ -3187,12 +3203,171 @@ inline bool launch_large_row_2pass(
   return true;
 }
 
+// NHWC 4D channel-last tiled SLM transpose + width-dim softmax kernel.
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecsPerItem>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_nhwc_tile_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    scalar_t* RESTRICT out_ptr,
+    int channels,
+    int height,
+    int width,
+    int c_tile,
+    int slm_row_vecs,
+    int64_t stride_n,
+    int64_t stride_h) {
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int wg_size = static_cast<int>(item.get_local_range(0));
+  const int c_tiles = channels / c_tile;
+  const int64_t gid = static_cast<int64_t>(item.get_group(0));
+  const int ct = static_cast<int>(gid % c_tiles);
+  const int64_t nh = gid / c_tiles;
+  const int64_t n = nh / height, h = nh - n * height;
+  const int c_base = ct * c_tile;
+  vec_t* slm_vecs = local_scratch_ptr<vec_t>();
+  scalar_t* slm_elems = reinterpret_cast<scalar_t*>(slm_vecs);
+  const int slm_row_elems = slm_row_vecs * kVec;
+  const auto* RESTRICT in_tile = reinterpret_cast<const vec_t*>(
+      in_ptr + n * stride_n + h * stride_h + c_base);
+  const int c_total_v = channels / kVec, c_tile_v = c_tile / kVec;
+  for (int v = lid; v < width * c_tile_v; v += wg_size) {
+    const int w = v / c_tile_v, cv = v - w * c_tile_v;
+    const vec_t iv = in_tile[w * c_total_v + cv];
+    const int c_lb = cv * kVec;
+    const int bshift =
+        (((c_lb / kNhwcBankShiftStep) & 1) * kNhwcBankShiftVecs) * kVec;
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      slm_elems[(c_lb + k) * slm_row_elems + bshift + w] = iv[k];
+    }
+  }
+  sycl::group_barrier(item.get_group());
+  const int c_local = static_cast<int>(sg.get_group_linear_id());
+  if (c_local >= c_tile) {
+    return;
+  }
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int w_vecs = width / kVec;
+  const vec_t* slm_row = slm_vecs + c_local * slm_row_vecs +
+      (((c_local / kNhwcBankShiftStep) & 1) * kNhwcBankShiftVecs);
+  accscalar_t rf[kMaxVecsPerItem][kVec], max_val = kNegInf;
+#pragma unroll
+  for (int s = 0; s < kMaxVecsPerItem; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < w_vecs) {
+      const vec_t p = slm_row[v];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        rf[s][k] = static_cast<accscalar_t>(p[k]);
+        max_val = max_propagate_nan(max_val, rf[s][k]);
+      }
+    }
+  }
+  max_val = sg_reduce_max_nan(sg, max_val);
+  accscalar_t sum_val = accscalar_t(0);
+#pragma unroll
+  for (int s = 0; s < kMaxVecsPerItem; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < w_vecs) {
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        rf[s][k] = exp_diff_safe(rf[s][k], max_val);
+        sum_val += rf[s][k];
+      }
+    }
+  }
+  const accscalar_t inv_s = safe_inv_sum(
+      sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>()));
+  scalar_t* RESTRICT out_row =
+      out_ptr + ((n * channels + (c_base + c_local)) * height + h) * width;
+#pragma unroll
+  for (int s = 0; s < kMaxVecsPerItem; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < w_vecs) {
+      store_normalized_vec<scalar_t, accscalar_t, kVec>(
+          out_row, v, rf[s], inv_s);
+    }
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec>
+inline bool try_dispatch_nhwc(
+    const at::Tensor& in,
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  const int64_t batch = in.size(0), channels = in.size(1), height = in.size(2),
+                width = in.size(3);
+  const int64_t sn = in.stride(0), sh = in.stride(2);
+  if (((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u) ||
+      channels < kVec || (channels % kVec != 0) || width < kVec ||
+      (width % kVec != 0) ||
+      width > kNhwcMaxVecsPerItem * kSubgroupSize * kVec || (sn % kVec != 0) ||
+      (sh % kVec != 0)) {
+    return false;
+  }
+  constexpr auto kfn = softmax_nhwc_tile_kernel<
+      scalar_t,
+      accscalar_t,
+      kVec,
+      kNhwcMaxVecsPerItem>;
+  const int64_t max_wg = bound_wg_size<kfn>(info, concurrency_wg_size(info, 2));
+  const int64_t max_c_tile = ((max_wg / kSubgroupSize) / kVec) * kVec;
+  if (max_c_tile < kVec) {
+    return false;
+  }
+  const int64_t slm_row_vecs = (width / kVec + 1) | 1;
+  const int64_t vb =
+      static_cast<int64_t>(sizeof(memory::aligned_vector<scalar_t, kVec>));
+  int64_t c_tile = 0, slm_bytes = 0;
+  for (int64_t c = std::min(channels, max_c_tile); c >= kVec; c -= kVec) {
+    if (channels % c == 0) {
+      const int64_t cs = (c * slm_row_vecs + kNhwcBankShiftVecs) * vb;
+      if (cs <= info.local_mem_bytes) {
+        c_tile = c;
+        slm_bytes = cs;
+        break;
+      }
+    }
+  }
+  if (c_tile < kVec) {
+    return false;
+  }
+  const int64_t wg = c_tile * kSubgroupSize;
+  sycl_kernel_submit<kfn>(
+      batch * height * (channels / c_tile) * wg,
+      wg,
+      stream,
+      static_cast<size_t>(slm_bytes),
+      in_p,
+      out_p,
+      static_cast<int>(channels),
+      static_cast<int>(height),
+      static_cast<int>(width),
+      static_cast<int>(c_tile),
+      static_cast<int>(slm_row_vecs),
+      sn,
+      sh);
+  return true;
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
     bool half_to_float,
     const Tensor& output) {
-  if (input.numel() == 0 || !input.is_contiguous() || !output.is_contiguous() ||
+  if (input.numel() == 0 || !output.is_contiguous() ||
       input.is_alias_of(output) || !at::native::canUse32BitIndexMath(input) ||
       !at::native::canUse32BitIndexMath(output) ||
       (half_to_float && input.scalar_type() != at::ScalarType::Half)) {
@@ -3200,14 +3375,41 @@ inline bool try_softmax_fwd(
   }
   const int64_t ndim = input.dim() == 0 ? 1 : input.dim();
   const int64_t dim = at::maybe_wrap_dim(dim_, ndim);
-  if (dim < 0 || dim >= ndim ||
-      (input.dim() > dim + 1 &&
-       c10::multiply_integers(input.sizes().slice(dim + 1)) != 1)) {
+  if (dim < 0 || dim >= ndim) {
     return false;
   }
   auto stream = getCurrentXPUStream();
   const DeviceLaunchInfo info = query_device_launch_info(stream.device_index());
   if (!info.has_sg32) {
+    return false;
+  }
+  if (!half_to_float && input.dim() == 4 && dim == 3 && input.stride(1) == 1 &&
+      input.stride(3) == input.size(1)) {
+    bool nhwc_ok = false;
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::BFloat16,
+        at::ScalarType::Half,
+        input.scalar_type(),
+        "softmax_nhwc_xpu_opt",
+        [&] {
+          if constexpr (sizeof(scalar_t) <= 4) {
+            using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+            constexpr int kVec = kVecBytes / sizeof(scalar_t);
+            nhwc_ok = try_dispatch_nhwc<scalar_t, acc_t, kVec>(
+                input,
+                input.const_data_ptr<scalar_t>(),
+                output.mutable_data_ptr<scalar_t>(),
+                info,
+                stream);
+          }
+        });
+    if (nhwc_ok) {
+      return true;
+    }
+  }
+  if (!input.is_contiguous() ||
+      (input.dim() > dim + 1 &&
+       c10::multiply_integers(input.sizes().slice(dim + 1)) != 1)) {
     return false;
   }
   const Tensor in = input.dim() == 0 ? input.view(1) : input;
