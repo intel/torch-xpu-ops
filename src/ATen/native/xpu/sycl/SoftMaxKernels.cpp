@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace at {
 namespace native {
@@ -2271,49 +2272,159 @@ void host_softmax_backward(
 
 namespace softmax_fwd_opt {
 
-// Fixed subgroup size 32 maximizes single-pass register-cached row width and
-// bounds work-group SLM (Shared Local Memory) reduction arrays.
+// Compile-time architectural and register-array invariants:
+//   - kSubgroupSize = 32 maximizes single-pass register-cached row width and
+//     guarantees identical subgroup reduction order between half_to_float and
+//     float paths for bitwise parity (#6495).
+//   - kVecBytes = 16 matches the 128-bit memory transaction width across Xe
+//     GPUs; kSlmBankCycleBytes = 128 is the 32 x 4B SLM (Shared Local Memory)
+//     bank cycle used to stagger NHWC transpose rows.
+//   - kNhwcMaxVecsPerItem, kStridedSpatialRegLimit, and
+//     kOuterStridedSgMediumMaxItems size per-work-item register arrays.
 constexpr int kSubgroupSize = 32;
 constexpr int kVecBytes = 16;
 constexpr int kMaxOuterDims = 5;
 constexpr int kMaxSpatialOuterDims = 4;
-
-// Named work-group size caps and tile parameters chosen for register-file
-// occupancy, SLM bank-conflict avoidance, and reduction width:
-//   - NHWC tile: up to 512 work-items (16 subgroups = up to 16 channels/tile);
-//     channels >= 8 shift by 2 vectors (32B) in SLM to spread bank access.
-//   - Sub-row packed: up to 256 work-items (8 subgroups) for high occupancy
-//     without excessive tail rounding on small batches.
-//   - Large-row 2-pass: up to 512 work-items (16 subgroups) for online
-//     reduction while keeping register usage compact.
-//   - Spatial vectorized: 64 work-items on small grids (<= 4096 vectors) to
-//     expose more work-groups, 256 on larger grids; strided spatial uses 128
-//     (4 subgroups per work-group).
-constexpr int64_t kNhwcMaxWgSize = 512;
 constexpr int kNhwcMaxVecsPerItem = 3;
-constexpr int kNhwcBankShiftChannel = 8;
+constexpr int kSlmBankCycleBytes = 128;
+constexpr int kNhwcBankShiftStep = kSlmBankCycleBytes / kVecBytes;
 constexpr int kNhwcBankShiftVecs = 2;
-constexpr int64_t kSubrowMaxWgSize = 256;
-constexpr int64_t kLargeRowMaxWgSize = 512;
-constexpr int64_t kSpatialSmallGridThreshold = 4096;
-constexpr int64_t kSpatialSmallWgSize = 64;
-constexpr int64_t kSpatialLargeWgSize = 256;
-constexpr int64_t kStridedSpatialMaxWgSize = 128;
 constexpr int kStridedSpatialRegLimit = 8;
-// Single-subgroup outer-strided limit: 18 elements/item * 32 = 576 covers
-// common attention sequence lengths (e.g., 513 and 24*24 = 576) in 1 pass
-// without SLM barriers.
 constexpr int kOuterStridedSgMediumMaxItems = 18;
 constexpr int64_t kOuterStridedSgMediumMaxDim =
     static_cast<int64_t>(kOuterStridedSgMediumMaxItems) * kSubgroupSize;
 
-inline bool device_supports_subgroup_size(int sg_size) {
-  const auto& supported =
-      at::xpu::getCurrentDeviceProperties()->sub_group_sizes;
+struct DeviceLaunchInfo {
+  at::DeviceIndex dev_id;
+  int64_t xe_cores;
+  int64_t xve_per_core;
+  int64_t slots_per_core;
+  int64_t total_hw_threads;
+  int64_t local_mem_bytes;
+  int64_t llc_bytes;
+  int64_t cache_line_bytes;
+  int64_t min_sg_size;
+  int64_t core_wg_size;
+  int64_t half_core_wg_size;
+};
+
+inline bool device_supports_subgroup_size(at::DeviceIndex dev_id, int sg_size) {
+  const auto& supported = at::xpu::getDeviceProperties(dev_id)->sub_group_sizes;
   return std::find(
              supported.begin(),
              supported.end(),
              static_cast<size_t>(sg_size)) != supported.end();
+}
+
+inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
+  const auto* dev_prop = at::xpu::getDeviceProperties(dev_id);
+  const int64_t xe_cores = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
+  const int64_t xve_per_core = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  // gpu_hw_threads_per_eu is the legacy PyTorch XPU DeviceProp API name for
+  // concurrent XVE threads per Xe Vector Engine.
+  const int64_t threads_per_xve = std::max<int64_t>(
+      1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+  const int64_t slots_per_core = xve_per_core * threads_per_xve;
+  const int64_t total_hw_threads = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
+  const int64_t local_mem_bytes =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
+  const int64_t llc_bytes =
+      static_cast<int64_t>(dev_prop->global_mem_cache_size);
+  const uint64_t raw_line =
+      static_cast<uint64_t>(dev_prop->global_mem_cache_line_size);
+  const int64_t cache_line_bytes =
+      (raw_line >= static_cast<uint64_t>(kVecBytes))
+      ? static_cast<int64_t>(std::bit_floor(raw_line))
+      : 64;
+  const int64_t min_sg_size = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
+  // One subgroup per XVE in an Xe-core naturally sizes work-groups across
+  // Xe architectures (e.g., 256 on 8-XVE BMG/PVC, 512 on 16-XVE DG2/Xe3).
+  const int64_t core_wg_size = static_cast<int64_t>(std::bit_floor(
+      static_cast<uint64_t>(kSubgroupSize) *
+      static_cast<uint64_t>(xve_per_core)));
+  const int64_t half_core_wg_size =
+      std::max<int64_t>(kSubgroupSize, core_wg_size / 2);
+  return {
+      dev_id,
+      xe_cores,
+      xve_per_core,
+      slots_per_core,
+      total_hw_threads,
+      local_mem_bytes,
+      llc_bytes,
+      cache_line_bytes,
+      min_sg_size,
+      core_wg_size,
+      half_core_wg_size};
+}
+
+inline int64_t concurrency_wg_size(
+    const DeviceLaunchInfo& info,
+    int64_t target_wgs_per_core) {
+  // Each hardware thread executes one native (min_sg_size) subgroup, so an
+  // Xe-core holds slots_per_core * min_sg_size concurrent work-items.
+  const int64_t items_per_core = info.slots_per_core * info.min_sg_size;
+  const int64_t target_items =
+      std::max<int64_t>(info.min_sg_size, items_per_core / target_wgs_per_core);
+  return static_cast<int64_t>(
+      std::bit_floor(static_cast<uint64_t>(target_items)));
+}
+
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
+template <auto* KernelFn>
+inline int64_t bound_wg_size(
+    const DeviceLaunchInfo& info,
+    int64_t desired_wg,
+    int64_t slm_bytes_per_sg = 0) {
+  int64_t cap = std::min<int64_t>(
+      desired_wg, cached_kernel_max_wg_size<KernelFn>(info.dev_id));
+  if (slm_bytes_per_sg > 0) {
+    const int64_t max_sgs = info.local_mem_bytes / slm_bytes_per_sg;
+    cap = std::min<int64_t>(cap, max_sgs * kSubgroupSize);
+  }
+  if (cap < kSubgroupSize) {
+    return 0;
+  }
+  return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(cap)));
+}
+
+// Grow rows_per_wg by powers of two only while enough work-groups remain to
+// saturate all Xe-cores (scales automatically from small iGPUs to PVC/Xe3).
+inline int64_t select_occupancy_rows_per_wg(
+    int64_t outer_size,
+    int64_t cols_per_row,
+    int64_t min_rows_per_wg,
+    int64_t max_rows_per_wg,
+    const DeviceLaunchInfo& info) {
+  const int64_t sgs_per_row =
+      std::max<int64_t>(1, cols_per_row / kSubgroupSize);
+  int64_t rpw = std::max<int64_t>(1, min_rows_per_wg);
+  const int64_t limit = std::max<int64_t>(rpw, max_rows_per_wg);
+  while (rpw * 2 <= limit) {
+    const int64_t next_rpw = rpw * 2;
+    const int64_t next_wgs = at::ceil_div<int64_t>(outer_size, next_rpw);
+    const int64_t next_sgs = next_wgs * next_rpw * sgs_per_row;
+    if (next_wgs < info.xe_cores * 2 || next_sgs < info.total_hw_threads) {
+      break;
+    }
+    rpw = next_rpw;
+  }
+  return rpw;
 }
 
 template <typename T>
@@ -2550,9 +2661,8 @@ void softmax_nhwc_tile_kernel(
     const int cv = v - w * c_tile_vecs;
     const vec_t in_vec = in_tile[w * c_total_vecs + cv];
     const int c_local_base = cv * kVec;
-    const int bank_shift = (c_local_base >= kNhwcBankShiftChannel)
-        ? (kNhwcBankShiftVecs * kVec)
-        : 0;
+    const int bank_shift =
+        (((c_local_base / kNhwcBankShiftStep) & 1) * kNhwcBankShiftVecs) * kVec;
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
       slm_elems[(c_local_base + k) * slm_row_elems + bank_shift + w] =
@@ -2568,7 +2678,7 @@ void softmax_nhwc_tile_kernel(
   const int sg_lid = static_cast<int>(sg.get_local_linear_id());
   const int w_vecs = width / kVec;
   const vec_t* slm_row = slm_vecs + c_local * slm_row_vecs +
-      ((c_local >= kNhwcBankShiftChannel) ? kNhwcBankShiftVecs : 0);
+      (((c_local / kNhwcBankShiftStep) & 1) * kNhwcBankShiftVecs);
 
   accscalar_t rf[kMaxVecsPerItem][kVec];
   accscalar_t max_val = kNegInf;
@@ -3343,9 +3453,9 @@ void softmax_large_row_2pass_kernel(
   }
 }
 
-// Contiguous vectorized spatial softmax (inner_size % kVec == 0, zero SLM).
+// Contiguous vectorized spatial softmax (inner_size % kVec == 0, zero SLM,
+// subgroup-size agnostic).
 template <typename scalar_t, typename accscalar_t, int kVec>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void softmax_spatial_vec_kernel(
     const scalar_t* RESTRICT in_ptr,
@@ -3663,17 +3773,16 @@ inline bool launch_subrow_vec(
     const inscalar_t* in_ptr,
     outscalar_t* out_ptr,
     int64_t outer_size,
-    int num_vecs) {
+    int num_vecs,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_subrow_vec_kernel<
       inscalar_t,
       outscalar_t,
       accscalar_t,
       kVec,
       kItemsPerRow>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(kSubrowMaxWgSize, max_wg))));
+  const int64_t wg_size = bound_wg_size<kfn>(info, info.core_wg_size);
   if (wg_size < kSubgroupSize) {
     return false;
   }
@@ -3682,7 +3791,7 @@ inline bool launch_subrow_vec(
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       0,
       in_ptr,
       out_ptr,
@@ -3703,7 +3812,9 @@ inline bool launch_sg_vec(
     outscalar_t* out_ptr,
     int64_t outer_size,
     int dim_size,
-    int64_t desired_rows_per_wg) {
+    int64_t desired_rows_per_wg,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_sg_vec_kernel<
       inscalar_t,
       outscalar_t,
@@ -3711,11 +3822,8 @@ inline bool launch_sg_vec(
       kVec,
       kMaxVecs,
       kAligned>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
   const int64_t wg_size =
-      static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(
-          std::min<int64_t>(desired_rows_per_wg * kSubgroupSize, max_wg))));
+      bound_wg_size<kfn>(info, desired_rows_per_wg * kSubgroupSize);
   if (wg_size < kSubgroupSize) {
     return false;
   }
@@ -3724,7 +3832,7 @@ inline bool launch_sg_vec(
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       0,
       in_ptr,
       out_ptr,
@@ -3744,7 +3852,8 @@ inline bool launch_slm_multirow(
     scalar_t* out_ptr,
     int64_t outer_size,
     int dim_size,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_slm_multirow_kernel<
       scalar_t,
       accscalar_t,
@@ -3754,15 +3863,15 @@ inline bool launch_slm_multirow(
   constexpr int64_t kWG = static_cast<int64_t>(kRowsPerWG) * kItemsPerRow;
   const int64_t slm_bytes =
       static_cast<int64_t>(kRowsPerWG) * dim_size * sizeof(scalar_t);
-  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>()) < kWG ||
-      slm_bytes > dev_slm_bytes) {
+  if (cached_kernel_max_wg_size<kfn>(info.dev_id) < kWG ||
+      slm_bytes > info.local_mem_bytes) {
     return false;
   }
   const int64_t num_wgs = at::ceil_div<int64_t>(outer_size, kRowsPerWG);
   sycl_kernel_submit<kfn>(
       num_wgs * kWG,
       kWG,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       in_ptr,
       out_ptr,
@@ -3785,7 +3894,8 @@ inline bool launch_wg_vec(
     int dim_size,
     int64_t cols_per_row,
     int64_t desired_rows_per_wg,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_wg_vec_kernel<
       inscalar_t,
       outscalar_t,
@@ -3793,8 +3903,7 @@ inline bool launch_wg_vec(
       kVec,
       kMaxVecs,
       kAligned>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
+  const int64_t max_wg = cached_kernel_max_wg_size<kfn>(info.dev_id);
   if (max_wg < cols_per_row) {
     return false;
   }
@@ -3805,7 +3914,7 @@ inline bool launch_wg_vec(
   const int64_t sgs_per_row = cols_per_row / kSubgroupSize;
   const int64_t slm_bytes =
       2 * rows_per_wg * sgs_per_row * static_cast<int64_t>(sizeof(accscalar_t));
-  if (slm_bytes > dev_slm_bytes) {
+  if (slm_bytes > info.local_mem_bytes) {
     return false;
   }
   const int64_t wg_size = rows_per_wg * cols_per_row;
@@ -3813,7 +3922,7 @@ inline bool launch_wg_vec(
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       in_ptr,
       out_ptr,
@@ -3837,33 +3946,27 @@ inline bool launch_outer_strided(
     int dim_size,
     const OuterStrideDesc& odesc,
     int64_t desired_wg,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_outer_strided_kernel<
       inscalar_t,
       outscalar_t,
       accscalar_t,
       kMaxPerItem,
       kMultiSubgroup>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(desired_wg, max_wg))));
+  const int64_t slm_per_sg =
+      kMultiSubgroup ? (2 * static_cast<int64_t>(sizeof(accscalar_t))) : 0;
+  const int64_t wg_size = bound_wg_size<kfn>(info, desired_wg, slm_per_sg);
   if (wg_size < (kMultiSubgroup ? desired_wg : kSubgroupSize)) {
     return false;
   }
-  const int64_t slm_bytes = kMultiSubgroup
-      ? (2 * (wg_size / kSubgroupSize) *
-         static_cast<int64_t>(sizeof(accscalar_t)))
-      : 0;
-  if (slm_bytes > dev_slm_bytes) {
-    return false;
-  }
+  const int64_t slm_bytes = (wg_size / kSubgroupSize) * slm_per_sg;
   const int64_t rows_per_wg = kMultiSubgroup ? 1 : (wg_size / kSubgroupSize);
   const int64_t num_wgs = at::ceil_div<int64_t>(outer_size, rows_per_wg);
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       in_ptr,
       out_ptr,
@@ -3879,26 +3982,27 @@ inline bool launch_spatial_vec(
     scalar_t* out_ptr,
     int64_t outer_size,
     int64_t inner_size,
-    int64_t dim_size) {
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_spatial_vec_kernel<scalar_t, accscalar_t, kVec>;
   const int64_t inner_vecs = inner_size / kVec;
   const int64_t total_vecs = outer_size * inner_vecs;
   const bool use_u32 = (total_vecs <= std::numeric_limits<int32_t>::max());
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
-  const int64_t desired_wg = (total_vecs <= kSpatialSmallGridThreshold)
-      ? kSpatialSmallWgSize
-      : kSpatialLargeWgSize;
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(desired_wg, max_wg))));
+  int64_t wg_size = bound_wg_size<kfn>(info, info.core_wg_size);
   if (wg_size < kSubgroupSize) {
     return false;
+  }
+  // Halve work-group size on small grids so all Xe-cores receive work.
+  while (wg_size > kSubgroupSize &&
+         at::ceil_div<int64_t>(total_vecs, wg_size) < info.xe_cores * 4) {
+    wg_size /= 2;
   }
   const int64_t num_wgs = xpuKernelLoopGroupRange(total_vecs, wg_size);
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       0,
       in_ptr,
       out_ptr,
@@ -3998,33 +4102,28 @@ inline bool launch_large_row_2pass(
     int64_t outer_size,
     int64_t dim_size,
     const OuterStrideDesc& odesc,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   constexpr auto kfn = softmax_large_row_2pass_kernel<
       inscalar_t,
       outscalar_t,
       accscalar_t,
       kVec>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
-  const int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(kLargeRowMaxWgSize, max_wg))));
-  const int64_t slm_bytes =
-      2 * (wg_size / kSubgroupSize) * static_cast<int64_t>(sizeof(accscalar_t));
-  if (wg_size < kSubgroupSize || slm_bytes > dev_slm_bytes) {
+  const int64_t slm_per_sg = 2 * static_cast<int64_t>(sizeof(accscalar_t));
+  const int64_t desired_wg = concurrency_wg_size(info, 4);
+  const int64_t wg_size = bound_wg_size<kfn>(info, desired_wg, slm_per_sg);
+  if (wg_size < kSubgroupSize) {
     return false;
   }
-  const int64_t num_xe_cores = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
+  const int64_t slm_bytes = (wg_size / kSubgroupSize) * slm_per_sg;
   const int64_t wgs_per_core = std::max<int64_t>(
-      1,
-      static_cast<int64_t>(at::xpu::getDeviceMaxWorkItemsPerXeCore()) /
-          wg_size);
+      1, info.slots_per_core / std::max<int64_t>(1, wg_size / kSubgroupSize));
   const int64_t num_groups =
-      std::min<int64_t>(outer_size, num_xe_cores * wgs_per_core);
+      std::min<int64_t>(outer_size, info.xe_cores * wgs_per_core);
   sycl_kernel_submit<kfn>(
       num_groups * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       in_ptr,
       out_ptr,
@@ -4040,7 +4139,8 @@ inline bool try_dispatch_nhwc(
     const scalar_t* in_ptr,
     scalar_t* out_ptr,
     bool align_vec,
-    int64_t dev_slm_bytes) {
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   const int64_t batch = in_work.size(0);
   const int64_t channels = in_work.size(1);
   const int64_t height = in_work.size(2);
@@ -4059,40 +4159,46 @@ inline bool try_dispatch_nhwc(
       accscalar_t,
       kVec,
       kNhwcMaxVecsPerItem>;
-  const int64_t max_wg =
-      static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
-  int64_t wg_size = static_cast<int64_t>(std::bit_floor(
-      static_cast<uint64_t>(std::min<int64_t>(kNhwcMaxWgSize, max_wg))));
+  const int64_t desired_wg = concurrency_wg_size(info, 2);
+  int64_t wg_size = bound_wg_size<kfn>(info, desired_wg);
   const int64_t max_sgs = wg_size / kSubgroupSize;
   const int64_t max_c_tile = (max_sgs / kVec) * kVec;
   if (max_c_tile < kVec) {
     return false;
   }
 
-  // Pick largest divisor of channels (multiple of kVec) up to max_c_tile.
-  int64_t c_tile = kVec;
-  for (int64_t cand = std::min(channels, max_c_tile); cand >= kVec;
-       cand -= kVec) {
-    if (channels % cand == 0) {
-      c_tile = cand;
-      break;
-    }
-  }
-  wg_size = c_tile * kSubgroupSize;
   const int64_t w_vecs = width / kVec;
   // Odd vector stride avoids SLM bank conflicts across channels.
   const int64_t slm_row_vecs = (w_vecs + 1) | 1;
-  const int64_t slm_bytes = (c_tile * slm_row_vecs + kNhwcBankShiftVecs) *
+  const int64_t vec_bytes =
       static_cast<int64_t>(sizeof(memory::aligned_vector<scalar_t, kVec>));
-  if (slm_bytes > dev_slm_bytes) {
+
+  // Pick largest divisor of channels (multiple of kVec) up to max_c_tile that
+  // fits in the device SLM budget.
+  int64_t c_tile = 0;
+  int64_t slm_bytes = 0;
+  for (int64_t cand = std::min(channels, max_c_tile); cand >= kVec;
+       cand -= kVec) {
+    if (channels % cand == 0) {
+      const int64_t cand_slm =
+          (cand * slm_row_vecs + kNhwcBankShiftVecs) * vec_bytes;
+      if (cand_slm <= info.local_mem_bytes) {
+        c_tile = cand;
+        slm_bytes = cand_slm;
+        break;
+      }
+    }
+  }
+  if (c_tile < kVec) {
     return false;
   }
+  wg_size = c_tile * kSubgroupSize;
 
   const int64_t total_tiles = batch * height * (channels / c_tile);
   sycl_kernel_submit<kfn>(
       total_tiles * wg_size,
       wg_size,
-      getCurrentXPUStream(),
+      stream,
       static_cast<size_t>(slm_bytes),
       in_ptr,
       out_ptr,
@@ -4118,23 +4224,12 @@ inline bool try_dispatch_contig_row(
     int64_t outer_size,
     int64_t dim_size,
     bool align_vec,
-    int64_t dev_slm_bytes) {
-  // Work-group sizing thresholds balancing subgroup occupancy against tail
-  // rounding across small and large batch sizes.
-  constexpr int64_t kLargeBatchRows = 1024;
-  constexpr int64_t kSgSmallBatchRowsPerWg = 4;
-  constexpr int64_t kSgLargeBatchRowsPerWg = 32;
-  constexpr int64_t kSlmMultiRowMinRows = 64;
-  constexpr int64_t kSlmMultiRowWideMinRows = 2048;
-  constexpr int64_t kSg8BLargeBatchRows = 256;
-  constexpr int64_t kSgPeeledLargeBatchRowsPerWg = 8;
-  constexpr int64_t kSg8BSmallBatchRowsPerWg = 2;
-  constexpr int64_t kSg8BLargeBatchRowsPerWg = 8;
-  constexpr int64_t kWgColsSmall = 64;
-  constexpr int64_t kWgColsMedium = 128;
-  constexpr int64_t kWgColsLarge = 256;
-  constexpr int64_t kWgLargeBatchRows = 4096;
-  constexpr int64_t kWgLargeBatchRowsPerWg = 4;
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  const int64_t sg_per_core_wg =
+      std::max<int64_t>(1, info.core_wg_size / kSubgroupSize);
+  const int64_t sg_per_half_wg =
+      std::max<int64_t>(1, info.half_core_wg_size / kSubgroupSize);
 
   // Sub-subgroup packed aligned short rows (D % kVec == 0, num_vecs <= 16).
   if (align_vec && dim_size >= kVec && (dim_size % kVec == 0) &&
@@ -4144,23 +4239,23 @@ inline bool try_dispatch_contig_row(
     if (num_vecs == 1) {
       launched =
           launch_subrow_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 1>(
-              in_ptr, out_ptr, outer_size, num_vecs);
+              in_ptr, out_ptr, outer_size, num_vecs, info, stream);
     } else if (num_vecs == 2) {
       launched =
           launch_subrow_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 2>(
-              in_ptr, out_ptr, outer_size, num_vecs);
+              in_ptr, out_ptr, outer_size, num_vecs, info, stream);
     } else if (num_vecs <= 4) {
       launched =
           launch_subrow_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 4>(
-              in_ptr, out_ptr, outer_size, num_vecs);
+              in_ptr, out_ptr, outer_size, num_vecs, info, stream);
     } else if (num_vecs <= 8) {
       launched =
           launch_subrow_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 8>(
-              in_ptr, out_ptr, outer_size, num_vecs);
+              in_ptr, out_ptr, outer_size, num_vecs, info, stream);
     } else {
       launched =
           launch_subrow_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 16>(
-              in_ptr, out_ptr, outer_size, num_vecs);
+              in_ptr, out_ptr, outer_size, num_vecs, info, stream);
     }
     if (launched) {
       return true;
@@ -4170,15 +4265,18 @@ inline bool try_dispatch_contig_row(
   // 1-subgroup aligned 16B vector rows (16*kVec < D <= 64*kVec).
   if (align_vec && dim_size > 16 * kVec && (dim_size % kVec == 0) &&
       dim_size <= 64 * kVec) {
-    const int64_t rows_per_wg = (outer_size >= kLargeBatchRows)
-        ? kSgLargeBatchRowsPerWg
-        : kSgSmallBatchRowsPerWg;
+    const int64_t max_rpw = std::max<int64_t>(
+        sg_per_core_wg, concurrency_wg_size(info, 2) / kSubgroupSize);
+    const int64_t rows_per_wg = select_occupancy_rows_per_wg(
+        outer_size, kSubgroupSize, sg_per_half_wg, max_rpw, info);
     if (launch_sg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 2, true>(
             in_ptr,
             out_ptr,
             outer_size,
             static_cast<int>(dim_size),
-            rows_per_wg)) {
+            rows_per_wg,
+            info,
+            stream)) {
       return true;
     }
   }
@@ -4189,65 +4287,76 @@ inline bool try_dispatch_contig_row(
   if constexpr (is_same_dtype && sizeof(inscalar_t) == 2) {
     const bool align8 = ((reinterpret_cast<uintptr_t>(in_ptr) & 7u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u);
-    if (align_vec && dim_size >= 2 && dim_size <= 16 &&
-        outer_size >= kSlmMultiRowMinRows) {
+    if (align_vec && dim_size >= 2 && dim_size <= 16 && outer_size >= 64) {
       if (launch_slm_multirow<inscalar_t, accscalar_t, 64, 2, 8>(
               in_ptr,
               out_ptr,
               outer_size,
               static_cast<int>(dim_size),
-              dev_slm_bytes)) {
+              info,
+              stream)) {
         return true;
       }
     }
-    if (align_vec && dim_size > 16 && dim_size < 64 &&
-        outer_size >= kSlmMultiRowMinRows) {
+    if (align_vec && dim_size > 16 && dim_size < 64 && outer_size >= 64) {
       if (launch_slm_multirow<inscalar_t, accscalar_t, 64, 8, 8>(
               in_ptr,
               out_ptr,
               outer_size,
               static_cast<int>(dim_size),
-              dev_slm_bytes)) {
+              info,
+              stream)) {
         return true;
       }
     }
     if (align8 && dim_size > 64 && (dim_size % 4 == 0) && dim_size <= 256) {
-      const int64_t rows_per_wg = (outer_size >= kSg8BLargeBatchRows)
-          ? kSg8BLargeBatchRowsPerWg
-          : kSg8BSmallBatchRowsPerWg;
+      const int64_t rows_per_wg = select_occupancy_rows_per_wg(
+          outer_size, kSubgroupSize, 2, sg_per_core_wg, info);
       if (launch_sg_vec<inscalar_t, outscalar_t, accscalar_t, 4, 2, true>(
               in_ptr,
               out_ptr,
               outer_size,
               static_cast<int>(dim_size),
-              rows_per_wg)) {
+              rows_per_wg,
+              info,
+              stream)) {
         return true;
       }
     }
     if (align_vec && dim_size > 64 && dim_size <= 256 &&
-        outer_size >= kSlmMultiRowWideMinRows) {
+        outer_size >= info.total_hw_threads) {
       if (launch_slm_multirow<inscalar_t, accscalar_t, 16, 32, 8>(
               in_ptr,
               out_ptr,
               outer_size,
               static_cast<int>(dim_size),
-              dev_slm_bytes)) {
+              info,
+              stream)) {
         return true;
       }
     }
   }
 
-  // Multi-subgroup aligned 16B vector rows (64*kVec < D <= 512*kVec).
+  // Multi-subgroup aligned 16B vector rows (64*kVec < D <= 2*core_wg*kVec).
+  const int64_t max_wg_aligned_dim = 2 * info.core_wg_size * kVec;
   if (align_vec && (dim_size % kVec == 0) && dim_size > 64 * kVec &&
-      dim_size <= 512 * kVec) {
-    int64_t cols_per_row = kWgColsLarge;
-    int64_t rows_per_wg = 1;
-    if (dim_size <= 128 * kVec ||
-        (dim_size <= 256 * kVec && outer_size <= kLargeBatchRows)) {
-      cols_per_row = kWgColsMedium;
-    } else if (outer_size >= kWgLargeBatchRows) {
-      rows_per_wg = kWgLargeBatchRowsPerWg;
-    }
+      dim_size <= max_wg_aligned_dim) {
+    const int64_t min_cols = std::max<int64_t>(
+        info.half_core_wg_size,
+        static_cast<int64_t>(std::bit_ceil(
+            static_cast<uint64_t>(at::ceil_div<int64_t>(dim_size, 2 * kVec)))));
+    const int64_t occ_cols =
+        at::ceil_div<int64_t>(info.total_hw_threads / 2, outer_size) *
+        kSubgroupSize;
+    int64_t cols_per_row = std::clamp<int64_t>(
+        static_cast<int64_t>(std::bit_ceil(
+            static_cast<uint64_t>(std::max<int64_t>(min_cols, occ_cols)))),
+        info.half_core_wg_size,
+        info.core_wg_size);
+    const int64_t max_rpw =
+        std::max<int64_t>(1, concurrency_wg_size(info, 2) / cols_per_row);
+    const int64_t rows_per_wg = select_occupancy_rows_per_wg(
+        outer_size, cols_per_row, 1, max_rpw, info);
     if (launch_wg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 2, true>(
             in_ptr,
             out_ptr,
@@ -4255,29 +4364,33 @@ inline bool try_dispatch_contig_row(
             static_cast<int>(dim_size),
             cols_per_row,
             rows_per_wg,
-            dev_slm_bytes)) {
+            info,
+            stream)) {
       return true;
     }
   }
 
-  // Peeled contiguous vector rows (arbitrary D <= 1024*kVec).
-  if (align_vec && dim_size >= kVec && dim_size <= 1024 * kVec) {
-    if (dim_size <= 128 * kVec) {
-      const int64_t rows_per_wg = (outer_size >= kLargeBatchRows)
-          ? kSgPeeledLargeBatchRowsPerWg
-          : kSgSmallBatchRowsPerWg;
+  // Peeled contiguous vector rows (arbitrary D <= 4*core_wg*kVec).
+  const int64_t max_peeled_dim = 4 * info.core_wg_size * kVec;
+  if (align_vec && dim_size >= kVec && dim_size <= max_peeled_dim) {
+    if (dim_size <= 4 * kSubgroupSize * kVec) {
+      const int64_t rows_per_wg = select_occupancy_rows_per_wg(
+          outer_size, kSubgroupSize, sg_per_half_wg, sg_per_core_wg, info);
       if (launch_sg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 4, false>(
               in_ptr,
               out_ptr,
               outer_size,
               static_cast<int>(dim_size),
-              rows_per_wg)) {
+              rows_per_wg,
+              info,
+              stream)) {
         return true;
       }
     } else {
-      const int64_t cols_per_row = (dim_size <= 256 * kVec)
-          ? kWgColsSmall
-          : ((dim_size <= 512 * kVec) ? kWgColsMedium : kWgColsLarge);
+      const int64_t needed_cols = static_cast<int64_t>(std::bit_ceil(
+          static_cast<uint64_t>(at::ceil_div<int64_t>(dim_size, 4 * kVec))));
+      const int64_t cols_per_row = std::clamp<int64_t>(
+          needed_cols, 2 * kSubgroupSize, info.core_wg_size);
       if (launch_wg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 4, false>(
               in_ptr,
               out_ptr,
@@ -4285,7 +4398,8 @@ inline bool try_dispatch_contig_row(
               static_cast<int>(dim_size),
               cols_per_row,
               1,
-              dev_slm_bytes)) {
+              info,
+              stream)) {
         return true;
       }
     }
@@ -4304,7 +4418,9 @@ inline bool try_dispatch_spatial(
     int64_t inner_size,
     bool in_contig,
     bool out_contig,
-    bool align_vec) {
+    bool align_vec,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   const int64_t ndim = in_work.dim();
   const int64_t dim_size = in_work.size(dim);
   if (!align_vec || inner_size <= 1 || (inner_size % kVec != 0)) {
@@ -4313,7 +4429,7 @@ inline bool try_dispatch_spatial(
 
   if (in_contig && out_contig && dim_size <= kStridedSpatialRegLimit) {
     return launch_spatial_vec<scalar_t, accscalar_t, kVec>(
-        in_ptr, out_ptr, outer_size, inner_size, dim_size);
+        in_ptr, out_ptr, outer_size, inner_size, dim_size, info, stream);
   }
 
   if (dim < ndim - 1 && dim_size > kStridedSpatialRegLimit &&
@@ -4323,23 +4439,18 @@ inline bool try_dispatch_spatial(
             in_work, out_work, dim, inner_size, desc)) {
       constexpr auto kfn =
           softmax_strided_spatial_vec_sg_kernel<scalar_t, accscalar_t, kVec>;
-      const int64_t max_wg =
-          static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>());
+      const int64_t max_sgs_per_wg =
+          std::max<int64_t>(1, info.half_core_wg_size / kSubgroupSize);
+      const int64_t sgs_per_wg = select_occupancy_rows_per_wg(
+          desc.total_vec_fibers, kSubgroupSize, 1, max_sgs_per_wg, info);
       const int64_t wg_size =
-          static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(
-              std::min<int64_t>(kStridedSpatialMaxWgSize, max_wg))));
+          bound_wg_size<kfn>(info, sgs_per_wg * kSubgroupSize);
       if (wg_size >= kSubgroupSize) {
-        const int64_t sgs_per_wg = wg_size / kSubgroupSize;
+        const int64_t actual_sgs_per_wg = wg_size / kSubgroupSize;
         const int64_t num_wgs =
-            at::ceil_div<int64_t>(desc.total_vec_fibers, sgs_per_wg);
+            at::ceil_div<int64_t>(desc.total_vec_fibers, actual_sgs_per_wg);
         sycl_kernel_submit<kfn>(
-            num_wgs * wg_size,
-            wg_size,
-            getCurrentXPUStream(),
-            0,
-            in_ptr,
-            out_ptr,
-            desc);
+            num_wgs * wg_size, wg_size, stream, 0, in_ptr, out_ptr, desc);
         return true;
       }
     }
@@ -4347,7 +4458,7 @@ inline bool try_dispatch_spatial(
 
   if (in_contig && out_contig) {
     return launch_spatial_vec<scalar_t, accscalar_t, kVec>(
-        in_ptr, out_ptr, outer_size, inner_size, dim_size);
+        in_ptr, out_ptr, outer_size, inner_size, dim_size, info, stream);
   }
   return false;
 }
@@ -4360,7 +4471,9 @@ template <
 inline bool dispatch_softmax_fwd(
     const at::Tensor& in_work,
     at::Tensor& out_work,
-    int64_t dim) {
+    int64_t dim,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
   // Size kVec by the wider dtype so half_to_float takes the exact same
   // reduction layout and work-group config as the float path (bitwise parity).
   constexpr int kMaxElemBytes = sizeof(inscalar_t) > sizeof(outscalar_t)
@@ -4371,12 +4484,6 @@ inline bool dispatch_softmax_fwd(
       sizeof(memory::aligned_vector<inscalar_t, kVec>) - 1;
   constexpr uintptr_t kOutVecMask =
       sizeof(memory::aligned_vector<outscalar_t, kVec>) - 1;
-  // Work-group sizes for outer-strided / unaligned 1-pass tiers: 128 work-items
-  // (4 subgroups) for short rows and 256 (8 subgroups) for medium/wide rows.
-  constexpr int64_t kOuterStridedSmallWgSize = 128;
-  constexpr int64_t kOuterStridedLargeWgSize = 256;
-  constexpr int64_t kCacheLineBytes = 64;
-  constexpr int64_t kTransposedMaterializeMinRows = 4096;
 
   const inscalar_t* in_ptr = in_work.const_data_ptr<inscalar_t>();
   outscalar_t* out_ptr = out_work.mutable_data_ptr<outscalar_t>();
@@ -4387,15 +4494,13 @@ inline bool dispatch_softmax_fwd(
   const bool align_vec =
       ((reinterpret_cast<uintptr_t>(in_ptr) & kInVecMask) == 0) &&
       ((reinterpret_cast<uintptr_t>(out_ptr) & kOutVecMask) == 0);
-  const int64_t dev_slm_bytes =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize());
 
   // Generalized 4D channels-last (NHWC, dim == 3) fused SLM tile-transpose.
   if constexpr (is_same_dtype && sizeof(inscalar_t) <= 4) {
     if (!in_contig && out_contig && ndim == 4 && dim == 3 &&
         in_work.stride(1) == 1 && in_work.stride(3) == in_work.size(1)) {
       if (try_dispatch_nhwc<inscalar_t, accscalar_t, kVec>(
-              in_work, in_ptr, out_ptr, align_vec, dev_slm_bytes)) {
+              in_work, in_ptr, out_ptr, align_vec, info, stream)) {
         return true;
       }
       // Fallback for NHWC shapes outside SLM tile limits: materialize once
@@ -4405,7 +4510,7 @@ inline bool dispatch_softmax_fwd(
           inscalar_t,
           outscalar_t,
           accscalar_t,
-          is_same_dtype>(in_c, out_work, dim);
+          is_same_dtype>(in_c, out_work, dim, info, stream);
     }
   }
 
@@ -4435,17 +4540,13 @@ inline bool dispatch_softmax_fwd(
               accscalar_t,
               is_same_dtype,
               kVec>(
-              in_ptr,
-              out_ptr,
-              outer_size,
-              dim_size,
-              align_vec,
-              dev_slm_bytes)) {
+              in_ptr, out_ptr, outer_size, dim_size, align_vec, info, stream)) {
         return true;
       }
     } else if (
-        dim_size * static_cast<int64_t>(kMaxElemBytes) < kCacheLineBytes &&
-        outer_size >= kTransposedMaterializeMinRows) {
+        dim_size * static_cast<int64_t>(kMaxElemBytes) <
+            info.cache_line_bytes &&
+        outer_size >= info.total_hw_threads) {
       // Sub-cache-line transposed non-contiguous rows: materialize once to
       // avoid strided read amplification and reuse the vectorized contiguous
       // kernels. Never materialize if any outer dimension is 0-stride
@@ -4467,12 +4568,18 @@ inline bool dispatch_softmax_fwd(
             inscalar_t,
             outscalar_t,
             accscalar_t,
-            is_same_dtype>(in_c, out_work, dim);
+            is_same_dtype>(in_c, out_work, dim, info, stream);
       }
     }
 
-    // General zero-copy outer-strided / unaligned 1-pass kernels (D <= 4096).
-    if (dim_size <= 256) {
+    // General zero-copy outer-strided / unaligned 1-pass kernels.
+    const int64_t sg_per_half_wg =
+        std::max<int64_t>(1, info.half_core_wg_size / kSubgroupSize);
+    const int64_t sg_per_core_wg =
+        std::max<int64_t>(1, info.core_wg_size / kSubgroupSize);
+    if (dim_size <= 8 * kSubgroupSize) {
+      const int64_t rpw = select_occupancy_rows_per_wg(
+          outer_size, kSubgroupSize, 1, sg_per_half_wg, info);
       return launch_outer_strided<
           inscalar_t,
           outscalar_t,
@@ -4484,10 +4591,13 @@ inline bool dispatch_softmax_fwd(
           outer_size,
           static_cast<int>(dim_size),
           odesc,
-          kOuterStridedSmallWgSize,
-          dev_slm_bytes);
+          rpw * kSubgroupSize,
+          info,
+          stream);
     }
     if (sizeof(accscalar_t) == 4 && dim_size <= kOuterStridedSgMediumMaxDim) {
+      const int64_t rpw = select_occupancy_rows_per_wg(
+          outer_size, kSubgroupSize, 1, sg_per_core_wg, info);
       return launch_outer_strided<
           inscalar_t,
           outscalar_t,
@@ -4499,10 +4609,14 @@ inline bool dispatch_softmax_fwd(
           outer_size,
           static_cast<int>(dim_size),
           odesc,
-          kOuterStridedLargeWgSize,
-          dev_slm_bytes);
+          rpw * kSubgroupSize,
+          info,
+          stream);
     }
-    if (dim_size <= 1024) {
+    if (dim_size <= 8 * info.core_wg_size) {
+      const int64_t desired_wg = (dim_size <= 8 * info.half_core_wg_size)
+          ? info.half_core_wg_size
+          : info.core_wg_size;
       return launch_outer_strided<
           inscalar_t,
           outscalar_t,
@@ -4514,25 +4628,11 @@ inline bool dispatch_softmax_fwd(
           outer_size,
           static_cast<int>(dim_size),
           odesc,
-          kOuterStridedSmallWgSize,
-          dev_slm_bytes);
+          desired_wg,
+          info,
+          stream);
     }
-    if (dim_size <= 2048) {
-      return launch_outer_strided<
-          inscalar_t,
-          outscalar_t,
-          accscalar_t,
-          8,
-          true>(
-          in_ptr,
-          out_ptr,
-          outer_size,
-          static_cast<int>(dim_size),
-          odesc,
-          kOuterStridedLargeWgSize,
-          dev_slm_bytes);
-    }
-    if (dim_size <= 4096) {
+    if (dim_size <= 16 * info.core_wg_size) {
       return launch_outer_strided<
           inscalar_t,
           outscalar_t,
@@ -4544,25 +4644,23 @@ inline bool dispatch_softmax_fwd(
           outer_size,
           static_cast<int>(dim_size),
           odesc,
-          kOuterStridedLargeWgSize,
-          dev_slm_bytes);
+          info.core_wg_size,
+          info,
+          stream);
     }
     // For contiguous wide rows whose per-Xe-core active row set fits in LLC
     // (<= 1/2 LLC), fall back to the default 3-pass kernel which avoids
     // online-rescaling overhead while re-reading from LLC. Use the zero-copy
     // 2-pass online kernel when inputs are non-contiguous or spill LLC.
     // Size row bytes by kMaxElemBytes to preserve half_to_float parity.
-    const int64_t llc_bytes = static_cast<int64_t>(
-        at::xpu::getCurrentDeviceProperties()->global_mem_cache_size);
-    const int64_t num_xe_cores = std::max<int64_t>(
-        1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount()));
     const int64_t active_row_bytes =
-        dim_size * static_cast<int64_t>(kMaxElemBytes) * num_xe_cores;
-    if (in_contig && llc_bytes > 0 && active_row_bytes <= llc_bytes / 2) {
+        dim_size * static_cast<int64_t>(kMaxElemBytes) * info.xe_cores;
+    if (in_contig && info.llc_bytes > 0 &&
+        active_row_bytes <= info.llc_bytes / 2) {
       return false;
     }
     return launch_large_row_2pass<inscalar_t, outscalar_t, accscalar_t, kVec>(
-        in_ptr, out_ptr, outer_size, dim_size, odesc, dev_slm_bytes);
+        in_ptr, out_ptr, outer_size, dim_size, odesc, info, stream);
   }
 
   // Vectorized spatial softmax (inner_size > 1, same-dtype).
@@ -4577,7 +4675,9 @@ inline bool dispatch_softmax_fwd(
         inner_size,
         in_contig,
         out_contig,
-        align_vec);
+        align_vec,
+        info,
+        stream);
   }
   return false;
 }
@@ -4600,13 +4700,16 @@ inline bool try_softmax_fwd(
   if (input_.numel() == 0) {
     return true;
   }
+  auto stream = getCurrentXPUStream();
+  const auto dev_id = stream.device_index();
   if (!at::native::canUse32BitIndexMath(input_) ||
       !at::native::canUse32BitIndexMath(output) || !output.is_contiguous() ||
       input_.is_alias_of(output) ||
-      !device_supports_subgroup_size(kSubgroupSize)) {
+      !device_supports_subgroup_size(dev_id, kSubgroupSize)) {
     return false;
   }
 
+  const DeviceLaunchInfo info = query_device_launch_info(dev_id);
   at::Tensor in_work = (input_.dim() == 0) ? input_.reshape({1}) : input_;
   at::Tensor out_work = (output.dim() == 0) ? output.reshape({1}) : output;
 
@@ -4622,12 +4725,12 @@ inline bool try_softmax_fwd(
           if (half_to_float) {
             launched =
                 dispatch_softmax_fwd<scalar_t, accscalar_t, accscalar_t, false>(
-                    in_work, out_work, dim);
+                    in_work, out_work, dim, info, stream);
             return;
           }
         }
         launched = dispatch_softmax_fwd<scalar_t, scalar_t, accscalar_t, true>(
-            in_work, out_work, dim);
+            in_work, out_work, dim, info, stream);
       });
   return launched;
 }
