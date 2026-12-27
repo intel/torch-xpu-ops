@@ -2265,6 +2265,7 @@ constexpr int kSubgroupSize = 32;
 constexpr int kNhwcMaxVecsPerItem = 4;
 constexpr int kNhwcBankShiftStep = 8;
 constexpr int kNhwcBankShiftVecs = 1;
+constexpr int kMaxOuterDims = 8;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
@@ -3362,6 +3363,203 @@ inline bool try_dispatch_nhwc(
   return true;
 }
 
+struct OuterStrideDesc {
+  int ndims;
+  bool use_u32;
+  int64_t sizes[kMaxOuterDims];
+  at::detail::IntDivider<unsigned int> u_divs[kMaxOuterDims];
+  int64_t strides[kMaxOuterDims];
+
+  inline int64_t offset(int64_t idx) const {
+    int64_t off = 0;
+    if (use_u32) {
+      unsigned int u = static_cast<unsigned int>(idx);
+      for (int d = ndims - 1; d >= 0; --d) {
+        const auto dm = u_divs[d].divmod(u);
+        u = dm.div;
+        off += static_cast<int64_t>(dm.mod) * strides[d];
+      }
+      return off;
+    }
+    for (int d = ndims - 1; d >= 0; --d) {
+      off += (idx % sizes[d]) * strides[d];
+      idx /= sizes[d];
+    }
+    return off;
+  }
+};
+
+inline bool build_outer_desc(
+    const at::Tensor& in,
+    int64_t dim,
+    OuterStrideDesc& desc) {
+  int64_t sz[kMaxOuterDims], st[kMaxOuterDims];
+  int cnt = 0;
+  for (int64_t d = 0; d < in.dim(); ++d) {
+    if (d == dim || in.size(d) <= 1) {
+      continue;
+    }
+    const int64_t s = in.size(d), r = in.stride(d);
+    if (cnt > 0 && st[cnt - 1] == s * r) {
+      sz[cnt - 1] *= s;
+      st[cnt - 1] = r;
+    } else {
+      if (cnt >= kMaxOuterDims) {
+        return false;
+      }
+      sz[cnt] = s;
+      st[cnt] = r;
+      ++cnt;
+    }
+  }
+  int64_t tot = 1;
+  for (int i = 0; i < cnt; ++i) {
+    tot *= sz[i];
+  }
+  desc.ndims = cnt;
+  desc.use_u32 = tot <= std::numeric_limits<int32_t>::max();
+  for (int i = 0; i < cnt; ++i) {
+    desc.sizes[i] = sz[i];
+    if (desc.use_u32) {
+      desc.u_divs[i] = at::detail::IntDivider<unsigned int>(
+          static_cast<unsigned int>(sz[i]));
+    }
+    desc.strides[i] = st[i];
+  }
+  return true;
+}
+
+// Zero-copy outer-strided (stride(dim) == 1) single-pass softmax kernel.
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kMaxPerItem,
+    bool kMultiSubgroup>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_outer_strided_kernel(
+    const inscalar_t* RESTRICT in_ptr,
+    outscalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int dim_size,
+    OuterStrideDesc desc) {
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int wg_size = static_cast<int>(item.get_local_range(0));
+  const int sg_id = static_cast<int>(sg.get_group_linear_id());
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int cols_per_row = kMultiSubgroup ? wg_size : kSubgroupSize;
+  const int col =
+      kMultiSubgroup ? static_cast<int>(item.get_local_linear_id()) : sg_lid;
+  const int64_t row = kMultiSubgroup
+      ? static_cast<int64_t>(item.get_group(0))
+      : (static_cast<int64_t>(item.get_group(0)) * (wg_size / kSubgroupSize) +
+         sg_id);
+  if (row >= outer_size) {
+    return;
+  }
+  const int64_t off =
+      sycl::group_broadcast(sg, (sg_lid == 0) ? desc.offset(row) : 0, 0);
+  const inscalar_t* RESTRICT in_row = in_ptr + off;
+  accscalar_t rf[kMaxPerItem], max_val = kNegInf;
+#pragma unroll
+  for (int s = 0; s < kMaxPerItem; ++s) {
+    const int c = col + s * cols_per_row;
+    if (c < dim_size) {
+      rf[s] = static_cast<accscalar_t>(in_row[c]);
+      max_val = max_propagate_nan(max_val, rf[s]);
+    }
+  }
+  max_val = sg_reduce_max_nan(sg, max_val);
+  if constexpr (kMultiSubgroup) {
+    const int ns = wg_size / kSubgroupSize;
+    accscalar_t* sm = local_scratch_ptr<accscalar_t>();
+    if (sg_lid == 0) {
+      sm[sg_id] = max_val;
+    }
+    sycl::group_barrier(item.get_group());
+    max_val = kNegInf;
+    for (int s = 0; s < ns; ++s) {
+      max_val = max_propagate_nan(max_val, sm[s]);
+    }
+  }
+  accscalar_t sum_val = accscalar_t(0);
+#pragma unroll
+  for (int s = 0; s < kMaxPerItem; ++s) {
+    const int c = col + s * cols_per_row;
+    if (c < dim_size) {
+      rf[s] = exp_diff_safe(rf[s], max_val);
+      sum_val += rf[s];
+    }
+  }
+  sum_val = sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>());
+  if constexpr (kMultiSubgroup) {
+    const int ns = wg_size / kSubgroupSize;
+    accscalar_t* ss = local_scratch_ptr<accscalar_t>() + ns;
+    if (sg_lid == 0) {
+      ss[sg_id] = sum_val;
+    }
+    sycl::group_barrier(item.get_group());
+    sum_val = accscalar_t(0);
+    for (int s = 0; s < ns; ++s) {
+      sum_val += ss[s];
+    }
+  }
+  const accscalar_t inv_s = safe_inv_sum(sum_val);
+  outscalar_t* RESTRICT out_row = out_ptr + row * dim_size;
+#pragma unroll
+  for (int s = 0; s < kMaxPerItem; ++s) {
+    const int c = col + s * cols_per_row;
+    if (c < dim_size) {
+      out_row[c] = static_cast<outscalar_t>(rf[s] * inv_s);
+    }
+  }
+}
+
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kMaxPerItem,
+    bool kMultiSubgroup>
+inline bool launch_outer_strided(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const OuterStrideDesc& desc,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr auto kfn = softmax_outer_strided_kernel<
+      scalar_t,
+      scalar_t,
+      accscalar_t,
+      kMaxPerItem,
+      kMultiSubgroup>;
+  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
+  if (wg < kSubgroupSize) {
+    return false;
+  }
+  const int64_t slm =
+      kMultiSubgroup ? 2 * (wg / kSubgroupSize) * sizeof(accscalar_t) : 0;
+  if (slm > info.local_mem_bytes) {
+    return false;
+  }
+  const int64_t rpw = kMultiSubgroup ? 1 : (wg / kSubgroupSize);
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      static_cast<size_t>(slm),
+      in_p,
+      out_p,
+      outer_size,
+      static_cast<int>(dim_size),
+      desc);
+  return true;
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
@@ -3407,9 +3605,47 @@ inline bool try_softmax_fwd(
       return true;
     }
   }
-  if (!input.is_contiguous() ||
-      (input.dim() > dim + 1 &&
-       c10::multiply_integers(input.sizes().slice(dim + 1)) != 1)) {
+  const bool dim_is_last = input.dim() <= dim + 1 ||
+      c10::multiply_integers(input.sizes().slice(dim + 1)) == 1;
+  if (!input.is_contiguous()) {
+    OuterStrideDesc desc;
+    if (!half_to_float && dim_is_last && input.stride(dim) == 1 &&
+        input.size(dim) <= 16 * info.core_wg_size &&
+        build_outer_desc(input, dim, desc)) {
+      const int64_t outer_size =
+          c10::multiply_integers(input.sizes().slice(0, dim));
+      const int64_t dim_size = input.size(dim);
+      bool ok = false;
+      AT_DISPATCH_FLOATING_TYPES_AND2(
+          at::ScalarType::BFloat16,
+          at::ScalarType::Half,
+          input.scalar_type(),
+          "softmax_outer_strided_xpu_opt",
+          [&] {
+            using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+            const auto* ip = input.const_data_ptr<scalar_t>();
+            auto* op = output.mutable_data_ptr<scalar_t>();
+            if (dim_size <= 8 * kSubgroupSize) {
+              ok = launch_outer_strided<scalar_t, acc_t, 8, false>(
+                  ip, op, outer_size, dim_size, desc, info, stream);
+            } else if (dim_size <= 16 * kSubgroupSize) {
+              ok = launch_outer_strided<scalar_t, acc_t, 16, false>(
+                  ip, op, outer_size, dim_size, desc, info, stream);
+            } else if (dim_size <= 4 * info.core_wg_size) {
+              ok = launch_outer_strided<scalar_t, acc_t, 4, true>(
+                  ip, op, outer_size, dim_size, desc, info, stream);
+            } else {
+              ok = launch_outer_strided<scalar_t, acc_t, 16, true>(
+                  ip, op, outer_size, dim_size, desc, info, stream);
+            }
+          });
+      if (ok) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!dim_is_last) {
     return false;
   }
   const Tensor in = input.dim() == 0 ? input.view(1) : input;
