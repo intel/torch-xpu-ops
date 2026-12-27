@@ -373,10 +373,10 @@ template <typename T, bool IS_CAUSAL>
 void run_mha_fwd_hdim128(sycl::queue& queue, FLASH_FWD_params& params) {
   using namespace cute;
   constexpr int PipelineStages = 2;
-  using TileShapeQK = Shape<_128, _32, _32>;
-  using TileShapePV = Shape<_128, _32, _32>;
-  using TileShapeOutput = Shape<_128, _128>;
-  using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+  using TileShapeQK = Shape<_256, _32, _32>;
+  using TileShapePV = Shape<_256, _32, _32>;
+  using TileShapeOutput = Shape<_256, _128>;
+  using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
   DROPOUT_SWITCH(params.p_dropout < 1.f, IS_DROPOUT, [&] {
     run_mha_fwd_specialized(
         TileShapeQK,
