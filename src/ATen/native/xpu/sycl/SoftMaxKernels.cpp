@@ -26,6 +26,13 @@
 
 #include <ATen/native/xpu/sycl/SoftMaxKernels.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <utility>
+
 namespace at {
 namespace native {
 namespace xpu {
@@ -2248,11 +2255,613 @@ void host_softmax_backward(
   // return gI;
 }
 
+namespace softmax_fwd_opt {
+
+namespace syclexp = sycl::ext::oneapi::experimental;
+
+constexpr int kVecBytes = 16;
+// Locked to 32 for half_to_float/float reduction-order parity (#6495).
+constexpr int kSubgroupSize = 32;
+
+struct DeviceLaunchInfo {
+  at::DeviceIndex dev_id;
+  int64_t total_hw_threads, local_mem_bytes, min_sg_size;
+  int64_t core_wg_size, half_core_wg_size;
+  bool has_sg32;
+};
+
+inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
+  const auto& sgs = at::xpu::getDeviceProperties(dev_id)->sub_group_sizes;
+  const bool has_sg32 =
+      std::find(sgs.begin(), sgs.end(), static_cast<size_t>(kSubgroupSize)) !=
+      sgs.end();
+  const int64_t xve = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t hw = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
+  const int64_t slm =
+      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
+  const int64_t min_sg = std::max<int64_t>(
+      8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
+  const int64_t core_wg = static_cast<int64_t>(
+      std::bit_floor(static_cast<uint64_t>(kSubgroupSize * xve)));
+  return {
+      dev_id,
+      hw,
+      slm,
+      min_sg,
+      core_wg,
+      std::max<int64_t>(kSubgroupSize, core_wg / 2),
+      has_sg32};
+}
+
+template <typename T>
+inline T* local_scratch_ptr() {
+  auto* raw = static_cast<char*>(syclexp::get_work_group_scratch_memory());
+  return reinterpret_cast<T*>(sycl::address_space_cast<
+                                  sycl::access::address_space::local_space,
+                                  sycl::access::decorated::no>(raw)
+                                  .get());
+}
+
+template <auto* KernelFn>
+inline int64_t bound_wg_size(const DeviceLaunchInfo& info, int64_t desired_wg) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_UNLIKELY(cached.first != info.dev_id || cached.second <= 0)) {
+    cached = {
+        info.dev_id,
+        static_cast<int64_t>(
+            at::xpu::getKernelMaxWorkGroupSize<KernelFn>(info.dev_id))};
+  }
+  const int64_t cap = std::min<int64_t>(desired_wg, cached.second);
+  return cap < info.min_sg_size
+      ? 0
+      : static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(cap)));
+}
+
+template <typename accscalar_t>
+inline accscalar_t max_propagate_nan(accscalar_t a, accscalar_t b) {
+  return std::isnan(a) ? a : (std::isnan(b) ? b : (a > b ? a : b));
+}
+
+template <typename SG, typename accscalar_t>
+inline accscalar_t sg_reduce_max_nan(const SG& sg, accscalar_t val) {
+  const bool any_nan = sycl::any_of_group(sg, std::isnan(val));
+  const accscalar_t clean =
+      std::isnan(val) ? -std::numeric_limits<accscalar_t>::infinity() : val;
+  const accscalar_t m =
+      sycl::reduce_over_group(sg, clean, sycl::maximum<accscalar_t>());
+  return any_nan ? std::numeric_limits<accscalar_t>::quiet_NaN() : m;
+}
+
+template <typename accscalar_t>
+inline accscalar_t exp_diff_safe(accscalar_t x, accscalar_t max_val) {
+  if (!std::isfinite(max_val)) {
+    return (std::isnan(max_val) || std::isnan(x) || x == max_val)
+        ? std::numeric_limits<accscalar_t>::quiet_NaN()
+        : accscalar_t(0);
+  }
+  return std::exp(x - max_val);
+}
+
+template <typename accscalar_t>
+inline accscalar_t safe_inv_sum(accscalar_t sum_val) {
+  return (sum_val == accscalar_t(0) || std::isnan(sum_val))
+      ? std::numeric_limits<accscalar_t>::quiet_NaN()
+      : (accscalar_t(1) / sum_val);
+}
+
+template <typename outscalar_t, typename accscalar_t, int kVec>
+inline void store_normalized_vec(
+    outscalar_t* RESTRICT dst_base,
+    int64_t vec_idx,
+    const accscalar_t (&rf)[kVec],
+    accscalar_t inv_sum) {
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  out_vec_t out_vec;
+#pragma unroll
+  for (int k = 0; k < kVec; ++k) {
+    out_vec[k] = static_cast<outscalar_t>(rf[k] * inv_sum);
+  }
+  reinterpret_cast<out_vec_t*>(dst_base)[vec_idx] = out_vec;
+}
+
+// Sub-subgroup multi-row vectorized kernel: packs kSubgroupSize / kItemsPerRow
+// narrow rows per subgroup using XOR butterfly reductions (zero SLM/barriers).
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kItemsPerRow>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_subrow_vec_kernel(
+    const inscalar_t* RESTRICT in_ptr,
+    outscalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int num_vecs) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int rpw = static_cast<int>(item.get_local_range(0)) / kItemsPerRow;
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int64_t row =
+      static_cast<int64_t>(item.get_group(0)) * rpw + (lid / kItemsPerRow);
+  const int lane = sg_lid & (kItemsPerRow - 1);
+  const bool valid = (row < outer_size) && (lane < num_vecs);
+  accscalar_t rf[kVec];
+  accscalar_t max_val = (row < outer_size) ? kNegInf : accscalar_t(0);
+  if (valid) {
+    const in_vec_t p =
+        reinterpret_cast<const in_vec_t*>(in_ptr)[row * num_vecs + lane];
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      rf[k] = static_cast<accscalar_t>(p[k]);
+      max_val = max_propagate_nan(max_val, rf[k]);
+    }
+  }
+#pragma unroll
+  for (int m = 1; m < kItemsPerRow; m <<= 1) {
+    max_val =
+        max_propagate_nan(max_val, sycl::permute_group_by_xor(sg, max_val, m));
+  }
+  accscalar_t sum_val = (row < outer_size) ? accscalar_t(0) : accscalar_t(1);
+  if (valid) {
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      rf[k] = exp_diff_safe(rf[k], max_val);
+      sum_val += rf[k];
+    }
+  }
+#pragma unroll
+  for (int m = 1; m < kItemsPerRow; m <<= 1) {
+    sum_val += sycl::permute_group_by_xor(sg, sum_val, m);
+  }
+  if (valid) {
+    store_normalized_vec<outscalar_t, accscalar_t, kVec>(
+        out_ptr, row * num_vecs + lane, rf, safe_inv_sum(sum_val));
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec, int kItemsPerRow>
+inline bool launch_subrow_vec(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int num_vecs,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr auto kfn = softmax_subrow_vec_kernel<
+      scalar_t,
+      scalar_t,
+      accscalar_t,
+      kVec,
+      kItemsPerRow>;
+  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
+  if (wg < kSubgroupSize) {
+    return false;
+  }
+  const int64_t rpw = wg / kItemsPerRow;
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      0,
+      in_p,
+      out_p,
+      outer_size,
+      num_vecs);
+  return true;
+}
+
+// Single-pass subgroup kernel with head/tail peel (no SLM or WG barrier).
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecs>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_sg_vec_kernel(
+    const inscalar_t* RESTRICT in_ptr,
+    outscalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int dim_size) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int rpw = static_cast<int>(item.get_local_range(0)) / kSubgroupSize;
+  const int64_t row = static_cast<int64_t>(item.get_group(0)) * rpw +
+      static_cast<int64_t>(sg.get_group_linear_id());
+  if (row >= outer_size) {
+    return;
+  }
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int64_t row_off = row * dim_size;
+  const inscalar_t* RESTRICT in_row = in_ptr + row_off;
+  outscalar_t* RESTRICT out_row = out_ptr + row_off;
+  const int mis = static_cast<int>(row_off & (kVec - 1));
+  const int peel = std::min<int>((mis == 0) ? 0 : (kVec - mis), dim_size);
+  const int num_vecs = (dim_size - peel) / kVec;
+  const int tail_start = peel + num_vecs * kVec;
+  const int tail = dim_size - tail_start;
+  accscalar_t head_rf[kVec], tail_rf[kVec], rf[kMaxVecs][kVec];
+  accscalar_t max_val = kNegInf;
+  if (sg_lid == 0) {
+    for (int c = 0; c < peel; ++c) {
+      head_rf[c] = static_cast<accscalar_t>(in_row[c]);
+      max_val = max_propagate_nan(max_val, head_rf[c]);
+    }
+    for (int c = 0; c < tail; ++c) {
+      tail_rf[c] = static_cast<accscalar_t>(in_row[tail_start + c]);
+      max_val = max_propagate_nan(max_val, tail_rf[c]);
+    }
+  }
+  const auto* RESTRICT in_vecs =
+      reinterpret_cast<const in_vec_t*>(in_row + peel);
+#pragma unroll
+  for (int s = 0; s < kMaxVecs; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < num_vecs) {
+      const in_vec_t p = in_vecs[v];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        rf[s][k] = static_cast<accscalar_t>(p[k]);
+        max_val = max_propagate_nan(max_val, rf[s][k]);
+      }
+    }
+  }
+  max_val = sg_reduce_max_nan(sg, max_val);
+  accscalar_t sum_val = accscalar_t(0);
+  if (sg_lid == 0) {
+    for (int c = 0; c < peel; ++c) {
+      head_rf[c] = exp_diff_safe(head_rf[c], max_val);
+      sum_val += head_rf[c];
+    }
+    for (int c = 0; c < tail; ++c) {
+      tail_rf[c] = exp_diff_safe(tail_rf[c], max_val);
+      sum_val += tail_rf[c];
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < kMaxVecs; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < num_vecs) {
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        rf[s][k] = exp_diff_safe(rf[s][k], max_val);
+        sum_val += rf[s][k];
+      }
+    }
+  }
+  const accscalar_t inv_sum = safe_inv_sum(
+      sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>()));
+  outscalar_t* RESTRICT out_al = out_row + peel;
+#pragma unroll
+  for (int s = 0; s < kMaxVecs; ++s) {
+    const int v = sg_lid + s * kSubgroupSize;
+    if (v < num_vecs) {
+      store_normalized_vec<outscalar_t, accscalar_t, kVec>(
+          out_al, v, rf[s], inv_sum);
+    }
+  }
+  if (sg_lid == 0) {
+    for (int c = 0; c < peel; ++c) {
+      out_row[c] = static_cast<outscalar_t>(head_rf[c] * inv_sum);
+    }
+    for (int c = 0; c < tail; ++c) {
+      out_row[tail_start + c] = static_cast<outscalar_t>(tail_rf[c] * inv_sum);
+    }
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec, int kMaxVecs>
+inline bool launch_sg_vec(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr auto kfn =
+      softmax_sg_vec_kernel<scalar_t, scalar_t, accscalar_t, kVec, kMaxVecs>;
+  const int64_t desired = (outer_size >= info.total_hw_threads * 2)
+      ? info.core_wg_size
+      : info.half_core_wg_size;
+  const int64_t wg = bound_wg_size<kfn>(info, desired);
+  if (wg < kSubgroupSize) {
+    return false;
+  }
+  const int64_t rpw = wg / kSubgroupSize;
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      0,
+      in_p,
+      out_p,
+      outer_size,
+      static_cast<int>(dim_size));
+  return true;
+}
+
+template <
+    typename SG,
+    typename scalar_t,
+    typename accscalar_t,
+    int kItemsPerRow,
+    int kMaxElems>
+inline void softmax_subrow_reduce(
+    const SG& sg,
+    const scalar_t* in_row,
+    scalar_t* out_row,
+    int dim_size,
+    int lane,
+    bool valid) {
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  accscalar_t rf[kMaxElems];
+  accscalar_t max_val = valid ? kNegInf : accscalar_t(0);
+  if (valid) {
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        rf[s] = static_cast<accscalar_t>(in_row[c]);
+        max_val = max_propagate_nan(max_val, rf[s]);
+      }
+    }
+  }
+  if constexpr (kItemsPerRow == kSubgroupSize) {
+    max_val = sg_reduce_max_nan(sg, max_val);
+  } else {
+#pragma unroll
+    for (int m = 1; m < kItemsPerRow; m <<= 1) {
+      max_val = max_propagate_nan(
+          max_val, sycl::permute_group_by_xor(sg, max_val, m));
+    }
+  }
+  accscalar_t sum_val = valid ? accscalar_t(0) : accscalar_t(1);
+  if (valid) {
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        rf[s] = exp_diff_safe(rf[s], max_val);
+        sum_val += rf[s];
+      }
+    }
+  }
+  if constexpr (kItemsPerRow == kSubgroupSize) {
+    sum_val = sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>());
+  } else {
+#pragma unroll
+    for (int m = 1; m < kItemsPerRow; m <<= 1) {
+      sum_val += sycl::permute_group_by_xor(sg, sum_val, m);
+    }
+  }
+  if (valid) {
+    const accscalar_t inv_sum = safe_inv_sum(sum_val);
+#pragma unroll
+    for (int s = 0; s < kMaxElems; ++s) {
+      const int c = lane + s * kItemsPerRow;
+      if (c < dim_size) {
+        out_row[c] = static_cast<scalar_t>(rf[s] * inv_sum);
+      }
+    }
+  }
+}
+
+// Multi-row SLM-coalesced kernel for unaligned 2-byte contiguous rows.
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kRowsPerWG,
+    int kItemsPerRow,
+    int kMaxElems>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_slm_multirow_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    scalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int dim_size) {
+  constexpr int kVec = kVecBytes / sizeof(scalar_t);
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
+  constexpr int kWG = kRowsPerWG * kItemsPerRow;
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int64_t row_base = static_cast<int64_t>(item.get_group(0)) * kRowsPerWG;
+  const int local_row = lid / kItemsPerRow;
+  const int lane =
+      static_cast<int>(sg.get_local_linear_id()) & (kItemsPerRow - 1);
+  if (row_base + kRowsPerWG <= outer_size) {
+    vec_t* slm_v = local_scratch_ptr<vec_t>();
+    const int nvecs = (kRowsPerWG * dim_size) / kVec;
+    const auto* RESTRICT iv =
+        reinterpret_cast<const vec_t*>(in_ptr + row_base * dim_size);
+    for (int v = lid; v < nvecs; v += kWG) {
+      slm_v[v] = iv[v];
+    }
+    sycl::group_barrier(item.get_group());
+    scalar_t* row_s = reinterpret_cast<scalar_t*>(slm_v) + local_row * dim_size;
+    softmax_subrow_reduce<
+        decltype(sg),
+        scalar_t,
+        accscalar_t,
+        kItemsPerRow,
+        kMaxElems>(sg, row_s, row_s, dim_size, lane, true);
+    sycl::group_barrier(item.get_group());
+    auto* RESTRICT ov = reinterpret_cast<vec_t*>(out_ptr + row_base * dim_size);
+    for (int v = lid; v < nvecs; v += kWG) {
+      ov[v] = slm_v[v];
+    }
+  } else {
+    const int64_t row = row_base + local_row;
+    const bool valid = row < outer_size;
+    softmax_subrow_reduce<
+        decltype(sg),
+        scalar_t,
+        accscalar_t,
+        kItemsPerRow,
+        kMaxElems>(
+        sg,
+        valid ? in_ptr + row * dim_size : nullptr,
+        valid ? out_ptr + row * dim_size : nullptr,
+        dim_size,
+        lane,
+        valid);
+  }
+}
+
+template <
+    typename scalar_t,
+    typename accscalar_t,
+    int kRowsPerWG,
+    int kItemsPerRow,
+    int kMaxElems>
+inline bool launch_slm_multirow(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr int64_t kWG = kRowsPerWG * kItemsPerRow;
+  constexpr auto kfn = softmax_slm_multirow_kernel<
+      scalar_t,
+      accscalar_t,
+      kRowsPerWG,
+      kItemsPerRow,
+      kMaxElems>;
+  const int64_t slm_bytes =
+      kRowsPerWG * dim_size * static_cast<int64_t>(sizeof(scalar_t));
+  if (bound_wg_size<kfn>(info, kWG) < kWG || slm_bytes > info.local_mem_bytes) {
+    return false;
+  }
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, kRowsPerWG) * kWG,
+      kWG,
+      stream,
+      static_cast<size_t>(slm_bytes),
+      in_p,
+      out_p,
+      outer_size,
+      static_cast<int>(dim_size));
+  return true;
+}
+
+inline bool try_softmax_fwd(
+    const Tensor& input,
+    int64_t dim_,
+    bool half_to_float,
+    const Tensor& output) {
+  if (half_to_float || input.numel() == 0 || !input.is_contiguous() ||
+      !output.is_contiguous() || input.is_alias_of(output) ||
+      !at::native::canUse32BitIndexMath(input) ||
+      !at::native::canUse32BitIndexMath(output)) {
+    return false;
+  }
+  const int64_t ndim = input.dim() == 0 ? 1 : input.dim();
+  const int64_t dim = at::maybe_wrap_dim(dim_, ndim);
+  if (dim < 0 || dim >= ndim ||
+      (input.dim() > dim + 1 &&
+       c10::multiply_integers(input.sizes().slice(dim + 1)) != 1)) {
+    return false;
+  }
+  auto stream = getCurrentXPUStream();
+  const DeviceLaunchInfo info = query_device_launch_info(stream.device_index());
+  if (!info.has_sg32) {
+    return false;
+  }
+  const Tensor in = input.dim() == 0 ? input.view(1) : input;
+  const int64_t outer_size = c10::multiply_integers(in.sizes().slice(0, dim));
+  const int64_t dim_size = in.size(dim);
+  bool launched = false;
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::BFloat16,
+      at::ScalarType::Half,
+      in.scalar_type(),
+      "softmax_xpu_opt",
+      [&] {
+        if constexpr (sizeof(scalar_t) <= 4) {
+          using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+          constexpr int kVec = kVecBytes / sizeof(scalar_t);
+          const auto* in_p = in.const_data_ptr<scalar_t>();
+          auto* out_p = output.mutable_data_ptr<scalar_t>();
+          const bool ptr_al =
+              ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) == 0u) &&
+              ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) == 0u);
+          if (!ptr_al || dim_size > 2 * kSubgroupSize * kVec) {
+            return;
+          }
+          if ((dim_size % kVec) == 0 && dim_size <= 16 * kVec) {
+            const int nv = static_cast<int>(dim_size / kVec);
+            if (nv <= 1) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 1>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 2) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 2>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 4) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 4>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 8) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 8>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 16>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            }
+            if (launched) {
+              return;
+            }
+          }
+          if constexpr (sizeof(scalar_t) == 2) {
+            if ((dim_size % kVec) != 0 && dim_size <= 128) {
+              if (dim_size <= 16) {
+                launched = launch_slm_multirow<scalar_t, acc_t, 64, 4, 4>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              } else if (dim_size <= 64) {
+                launched = launch_slm_multirow<scalar_t, acc_t, 32, 8, 8>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              } else {
+                launched = launch_slm_multirow<scalar_t, acc_t, 16, 16, 8>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+              }
+              if (launched) {
+                return;
+              }
+            }
+          }
+          if (dim_size < kSubgroupSize * kVec / 2) {
+            return;
+          }
+          launched = (dim_size <= kSubgroupSize * kVec)
+              ? launch_sg_vec<scalar_t, acc_t, kVec, 1>(
+                    in_p, out_p, outer_size, dim_size, info, stream)
+              : launch_sg_vec<scalar_t, acc_t, kVec, 2>(
+                    in_p, out_p, outer_size, dim_size, info, stream);
+        }
+      });
+  return launched;
+}
+
+} // namespace softmax_fwd_opt
+
 void _softmax_kernel(
     const Tensor& input,
     const int64_t dim,
     const bool half_to_float,
     const Tensor& output) {
+  if (softmax_fwd_opt::try_softmax_fwd(input, dim, half_to_float, output)) {
+    return;
+  }
   return host_softmax<false>(input.contiguous(), dim, half_to_float, output);
 }
 
