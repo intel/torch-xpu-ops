@@ -125,23 +125,13 @@ inline int select_subgroup_size(const at::xpu::DeviceProp* dev_prop) {
   return preferred <= kSubgroupSize16 ? kSubgroupSize16 : kSubgroupSize32;
 }
 
-template <auto* KernelFn>
-inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
-  // Cache per-kernel device work-group limit per thread to avoid repeating
-  // SYCL kernel-info queries on every launch.
-  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
-  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
-    return cached.second;
-  }
-  const int64_t max_wg = static_cast<int64_t>(
-      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
-  cached = {dev_id, max_wg};
-  return max_wg;
-}
-
 template <auto* KernelFn, typename accscalar_t, int kSubgroupSize>
 inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
-  const int64_t kernel_max_wg = cached_kernel_max_wg_size<KernelFn>(dev_id);
+  // Query the kernel's max work-group size directly. This is a cheap SYCL
+  // kernel-info lookup; caching it per (thread, device) added complexity for
+  // no measurable gain (see ABLATION_EVALUATION.md).
+  const int64_t kernel_max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
   const int64_t xve_per_core = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
   // One subgroup per XVE in an Xe-core naturally sizes the work-group across
