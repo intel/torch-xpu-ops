@@ -9,7 +9,7 @@ name: bot-review label
 #     `ready for review` is not.
 # A passing review swaps `in progress` for `ready for review`; human review
 # starts there. CI does not gate it: reviewers judge CI failures.
-# `no automated review` opts the PR out: it goes straight to `ready for review`.
+# Authorized `no automated review` skips the gate after verified bot cleanup.
 # A maintainer requesting changes on a `ready for review` PR sends it back to
 # `in progress`; the next push or explicit review command re-runs the review.
 # On promotion, .github/scripts/bot_review_promote.py requests reviewers from
@@ -106,38 +106,39 @@ jobs:
               inputs: { pr_number: String(issue_number) }
             });
 
-  # Opted out of automated review (with or without `in progress`): skip straight
-  # to human review, like pytorch.
+  # Retry partial swaps, but don't trigger again on our own ready label.
   opt-out:
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
-      contains(fromJSON('["opened", "labeled", "reopened", "ready_for_review"]'), github.event.action) &&
-      !github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'no automated review') &&
-      !contains(github.event.pull_request.labels.*.name, 'ready for review')
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'no automated review') ||
+        ((contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
+          (github.event.action == 'labeled' && github.event.label.name != 'ready for review')) &&
+          !github.event.pull_request.draft &&
+          contains(github.event.pull_request.labels.*.name, 'no automated review') &&
+          (!contains(github.event.pull_request.labels.*.name, 'ready for review') ||
+           contains(github.event.pull_request.labels.*.name, 'in progress')))
+      )
+    permissions:
+      contents: read
+    concurrency:
+      group: bot-review-publish-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: swap
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
-            const { owner, repo } = context.repo;
-            const issue_number = context.payload.pull_request.number;
-            // The event snapshot can be stale; act on live state only.
-            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
-            const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || !labels.includes('no automated review')) return;
-            // A retry can resume after adding the ready label but before removing the old one.
-            if (!labels.includes('ready for review')) {
-              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['ready for review'] });
-            } else if (!labels.includes('in progress')) return;
-            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'in progress' }).catch(error => {
-              if (error.status !== 404) throw error;
-            });
-            core.setOutput('promoted', 'true');
+            const { skipReview } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_skip.js`);
+            await skipReview(github, core, { ...context.repo, pull_number: context.payload.pull_request.number },
+              null, context.payload.label?.name === 'no automated review' ? context.payload.sender.login : null);
       - name: Request reviewers
         if: steps.swap.outputs.promoted == 'true'
         env:
@@ -213,7 +214,7 @@ jobs:
             }
             let by = null;
             for (const [username, state] of latest) {
-              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login) continue;
+              if (state !== 'CHANGES_REQUESTED' || username === pr.user.login || username === 'torchxpubot') continue;
               // Fail closed: an unknown role still demotes (a re-review is cheap).
               const role = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
                 r => r.data.role_name,
