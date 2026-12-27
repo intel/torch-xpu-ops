@@ -18,7 +18,6 @@
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/atom/mma_atom.hpp>
 
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 #include <numbers>
 
 #include <sycltla/dropout.h>
@@ -37,6 +36,7 @@ namespace sycltla::fmha::collective {
 template <
     class DispatchPolicy_,
     bool CausalMask_,
+    bool IsDropout_,
     class TiledMMAQK_, // Tiling for Q*K GEMM
     class TiledMMAPV_, // Tiling for P*V GEMM
     int VTiles_, // # of tiles in V dimension
@@ -57,6 +57,7 @@ struct FMHAFwdMainloop {
 template <
     int Stages,
     bool CausalMask_,
+    bool IsDropout_,
     class TiledMMAQK_,
     class TiledMMAPV_,
     int VTiles_,
@@ -69,6 +70,7 @@ template <
 struct FMHAFwdMainloop<
     XeDefault<Stages>,
     CausalMask_,
+    IsDropout_,
     TiledMMAQK_,
     TiledMMAPV_,
     VTiles_,
@@ -143,6 +145,7 @@ struct FMHAFwdMainloop<
   using ElementA = typename TiledMMAPV::ValTypeD;
 
   static constexpr bool CausalMask = CausalMask_;
+  static constexpr bool IsDropout = IsDropout_;
 
   // User-facing arguments
   struct Arguments {
@@ -214,9 +217,8 @@ struct FMHAFwdMainloop<
       // For LSE
       int& tile_row_idx,
       const int& rows_of_maxima,
-      // For dropout
-      bool is_dropout,
-      sycltla::detail::Dropout& dropout) {
+      // For dropout (unused when IsDropout == false)
+      sycltla::detail::Dropout* dropout) {
     using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
@@ -396,28 +398,29 @@ struct FMHAFwdMainloop<
        * same XE_DPAS m8×n16 atomic block, each lane owns the same 8 elements
        * within a given atomic block, so the generated mask matches.
        */
-      static_assert(size<0>(typename TiledMMAQK::AtomShape_MNK{}) == 8);
-      int block_row_id = get<0>(cS_thread(0)) / 8;
-      int block_col_id = get<1>(cS_thread(0)) / intel::sg_size;
-      if (params.p_ptr != nullptr) {
-        // Store the S matrix for debug purposes.
-        auto rP_drop = make_fragment_like(tSrS);
-        cute::copy(tSrS, rP_drop);
-        dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
-            rP_drop, block_row_id, block_col_id);
-        float* p_ptr = params.p_ptr;
-        for (int i = 0; i < rP_drop.size(); ++i) {
-          auto row_idx = get<0>(cS_thread(i));
-          auto col_idx = get<1>(cS_thread(i));
-          if (row_idx < seq_len_qo && col_idx < seq_len_kv) {
-            int64_t idx = int64_t(row_idx) * params.p_row_stride + col_idx;
-            p_ptr[idx] = rP_drop(i);
+      if constexpr (IsDropout) {
+        static_assert(size<0>(typename TiledMMAQK::AtomShape_MNK{}) == 8);
+        int block_row_id = get<0>(cS_thread(0)) / 8;
+        int block_col_id = get<1>(cS_thread(0)) / intel::sg_size;
+        if (params.p_ptr != nullptr) {
+          // Store the S matrix for debug purposes.
+          auto rP_drop = make_fragment_like(tSrS);
+          cute::copy(tSrS, rP_drop);
+          dropout->template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
+              rP_drop, block_row_id, block_col_id);
+          float* p_ptr = params.p_ptr;
+          for (int i = 0; i < rP_drop.size(); ++i) {
+            auto row_idx = get<0>(cS_thread(i));
+            auto col_idx = get<1>(cS_thread(i));
+            if (row_idx < seq_len_qo && col_idx < seq_len_kv) {
+              int64_t idx = int64_t(row_idx) * params.p_row_stride + col_idx;
+              p_ptr[idx] = rP_drop(i);
+            }
           }
         }
-      }
-
-      if (is_dropout) {
-        dropout.apply_dropout(tSrS, block_row_id, block_col_id);
+        dropout->apply_dropout(tSrS, block_row_id, block_col_id);
+      } else {
+        (void)dropout;
       }
 
       reorder(tSrS, tArP);

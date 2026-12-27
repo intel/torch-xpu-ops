@@ -19,8 +19,6 @@
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/algorithm/tensor_algorithms.hpp>
 
-#include <flash_attention_v2/collective/copy_block_slm.hpp>
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 #include <sycl/sycl.hpp>
 #include <limits>
 #include <numbers>
@@ -154,10 +152,9 @@ class FMHAFwdEpilogue {
       FragARow& tA_sum, // Softmax row-wise sum accumulator
       QVCoord blk_qv, // WG tile indices: (q,v)
       int thr_id, // Work-item ID
-      float* pLSE, // Global LSE Ptr
+      float* pLSE, // Global LSE Ptr (nullptr skips LSE computation and store)
       const std::tuple<int, int64_t, int, int, int>&
-          metadata_for_lse, // Metadata for LSE to calculate offset
-      bool is_dropout // Whether dropout is enabled
+          metadata_for_lse // Metadata for LSE to calculate offset
   ) {
     using namespace cute;
     using ElementA = typename FragA::element_type;
@@ -181,8 +178,9 @@ class FMHAFwdEpilogue {
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++) {
       rA(i) *= broadcast<0>(rA_sum, rA, i);
-      if (is_dropout)
+      if constexpr (CollectiveMainloop::IsDropout) {
         rA(i) *= params.rp_dropout;
+      }
     }
 
     /* Tile output */
@@ -200,34 +198,36 @@ class FMHAFwdEpilogue {
     reorder(rA, tOrO);
     copy(copy_o, tOrO, tOgO);
 
-    /* Calculate the LSE*/
-    auto [blk_q, lse_base, seq_len_qo, tile_row_idx, rows_of_maxima] =
-        metadata_for_lse;
-    int blk_q_coord = get<0>(blk_qv);
-    size_t lse_offset = lse_base + // start of this (batch, head) row
-        blk_q_coord * blk_q; // shift to the particular tile
-    size_t seq_coord = blk_q_coord * blk_q + tile_row_idx;
+    /* Calculate and store LSE when requested */
+    if (pLSE != nullptr) {
+      auto [blk_q, lse_base, seq_len_qo, tile_row_idx, rows_of_maxima] =
+          metadata_for_lse;
+      int blk_q_coord = get<0>(blk_qv);
+      size_t lse_offset = lse_base + // start of this (batch, head) row
+          blk_q_coord * blk_q; // shift to the particular tile
+      size_t seq_coord = blk_q_coord * blk_q + tile_row_idx;
 
-    // There is an implicit mapping that lane_id 0 will map to the first row
-    // maxima
-    auto sg = compat::get_nd_item<1>().get_sub_group();
-    int lane_id = static_cast<int>(sg.get_local_linear_id());
+      // There is an implicit mapping that lane_id 0 will map to the first row
+      // maxima
+      auto sg = compat::get_nd_item<1>().get_sub_group();
+      int lane_id = static_cast<int>(sg.get_local_linear_id());
 
-    if (tile_row_idx != -1 && seq_coord < seq_len_qo &&
-        (tile_row_idx % rows_of_maxima) ==
-            lane_id) { // only 1 lane contain the correct row maxima for that
-                       // particular row
-      // The softmax scale was multiplied by log2(e) in the mainloop
-      // Multiply by ln(2) == 1/log2(e) to restore the value
-      tA_max[0] = tA_max[0] * std::numbers::ln2_v<float>;
-      // A zero softmax sum means the row is fully masked. Write +inf, matching
-      // upstream FA2's fully-masked path. This is a sentinel, not the
-      // mathematical value: log(0) is -inf, but the backward evaluates
-      // exp(S - LSE), which collapses to zero for +inf and blows up to NaN for
-      // -inf.
-      *(pLSE + lse_offset + tile_row_idx) = non_reciprocal_rAsum == 0
-          ? std::numeric_limits<float>::infinity()
-          : tA_max[0] + logf(non_reciprocal_rAsum);
+      if (tile_row_idx != -1 && seq_coord < seq_len_qo &&
+          (tile_row_idx % rows_of_maxima) ==
+              lane_id) { // only 1 lane contain the correct row maxima for that
+                         // particular row
+        // The softmax scale was multiplied by log2(e) in the mainloop
+        // Multiply by ln(2) == 1/log2(e) to restore the value
+        tA_max[0] = tA_max[0] * std::numbers::ln2_v<float>;
+        // A zero softmax sum means the row is fully masked. Write +inf,
+        // matching upstream FA2's fully-masked path. This is a sentinel, not
+        // the mathematical value: log(0) is -inf, but the backward evaluates
+        // exp(S - LSE), which collapses to zero for +inf and blows up to NaN
+        // for -inf.
+        *(pLSE + lse_offset + tile_row_idx) = non_reciprocal_rAsum == 0
+            ? std::numeric_limits<float>::infinity()
+            : tA_max[0] + logf(non_reciprocal_rAsum);
+      }
     }
   }
 
@@ -245,8 +245,14 @@ class FMHAFwdEpilogue {
     using namespace sycl::ext::oneapi::this_work_item;
 
     if constexpr (ReduceK{} == _1{}) {
+      (void)tA_max;
+      (void)thr_id;
       return std::make_tuple(tArA, tA_sum, true);
     } else {
+      static_assert(
+          ReduceK{} == _1{},
+          "ReduceK > 1 cross-subgroup SLM reduction is currently disabled");
+#if 0
       /* Identify A tile ID and k block for this subgroup. */
       auto thr_vak = group<1, 3>(TiledMMAPV{}.get_thr_layout_vmnk())
                          .get_flat_coord(assert_uniform(
@@ -367,6 +373,7 @@ class FMHAFwdEpilogue {
         }
       }
       return std::make_tuple(rA, rA_sum, active);
+#endif
     }
   }
 };
