@@ -92,6 +92,9 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
             (128, 1000),
             (32, 999),
             (32, 2000),
+            (32, 8192),
+            (8, 50265),
+            (4, 128112),
         ],
     )
     def test_log_softmax_backward_sg_1pass(self, device, dtype, shape):
