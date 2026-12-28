@@ -241,29 +241,7 @@ runs:
         if [[ "${{ inputs.suite }}" =~ huggingface|timm_models|torchbench|pt2e ]];then
           uv pip install "numpy<2" pandas scipy scikit-learn opencv-python numba ml_dtypes
         fi
-    - name: Download Pytorch wheel
-      uses: actions/download-artifact@v4
-      with:
-        name: manywheel-py3_12-xpu
-        github-token: ${{ github.token }}
-        repository: pytorch/pytorch
-        run-id: 50715647864
-        path: ${{ github.workspace }}/wheels
-    - name: Install test target
-      shell: bash -xe {0}
-      run: |
-        uv pip uninstall torch || true
-        uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu --index-strategy unsafe-best-match
-        uv pip list |grep -E 'intel|torch|triton'
-    - name: Install oneAPI Compiler 2026.3.1 wheels
-      shell: ci-as-user bash -xe {0}
-      run: |
-        AF_BASE="/home/jenkins/compiler_2026.3.1"
-        if [ -d "${AF_BASE}" ]; then
-          ls -la "${AF_BASE}"
-          uv pip install --no-deps --force-reinstall --no-index "${AF_BASE}"/*.whl
-        fi
-        uv pip list | grep -E 'intel|dpcpp|torch|triton'
+
     - name: Detect devices
       shell: bash -euo pipefail {0}
       run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-v -rfEsxw --only-rerun crashed.*while.*running --reruns 2'
@@ -296,3 +274,26 @@ runs:
           echo "Torch is re-installed when installing deps, please check"
           exit 1
         fi
+    - name: Download Pytorch wheel
+      uses: actions/download-artifact@v4
+      with:
+        name: manywheel-py3_12-xpu
+        github-token: ${{ github.token }}
+        repository: pytorch/pytorch
+        run-id: 50715647864
+        path: ${{ github.workspace }}/wheels
+    - name: Install test target
+      shell: bash -xe {0}
+      run: |
+        uv pip uninstall torch || true
+        uv pip install ${{ github.workspace }}/wheels/torch-*.whl --extra-index-url https://download.pytorch.org/whl/nightly/xpu --index-strategy unsafe-best-match
+        uv pip list |grep -E 'intel|torch|triton'
+    - name: Install oneAPI Compiler 2026.3.1 wheels
+      shell: ci-as-user bash -xe {0}
+      run: |
+        AF_BASE="/home/jenkins/compiler_2026.3.1"
+        if [ -d "${AF_BASE}" ]; then
+          ls -la "${AF_BASE}"
+          uv pip install --no-deps --force-reinstall --no-index "${AF_BASE}"/*.whl
+        fi
+        uv pip list | grep -E 'intel|dpcpp|torch|triton'
