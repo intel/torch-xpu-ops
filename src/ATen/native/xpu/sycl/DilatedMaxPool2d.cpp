@@ -1224,7 +1224,10 @@ void max_pool2d_with_indices_backward_kernel(
       const int count =
           nbatch * nInputPlane * ((inputHeight + 3) / 4) * inputWidth;
       constexpr auto kernel = max_pool2d_mixed_backward_kernel<scalar_t>;
-      const auto group_size = at::xpu::getKernelMaxWorkGroupSize<kernel>();
+      constexpr int kMixedBackwardGroupLimit = 128;
+      const int group_size = std::min<int>(
+          kMixedBackwardGroupLimit,
+          at::xpu::getKernelMaxWorkGroupSize<kernel>());
       sycl_kernel_submit<kernel>(
           (count + group_size - 1) / group_size * group_size,
           group_size,
