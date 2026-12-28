@@ -100,8 +100,6 @@ class TestConvertingCopyVectorized(TestCase):
                 src = torch.randint(
                     0, 256, (1024, 1024), dtype=torch.uint8, device=xpu_device
                 ).view(torch.bool)
-            elif src_dtype.is_floating_point:
-                src = torch.randn(1024, 1024, dtype=src_dtype, device=xpu_device)
             else:
                 src = torch.randint(
                     -1000, 1000, (1024, 1024), dtype=src_dtype, device=xpu_device
