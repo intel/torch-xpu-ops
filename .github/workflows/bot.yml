@@ -1826,12 +1826,7 @@ jobs:
       - name: File skip issue and rerun UT check
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
-        run: |
-          python3 .github/scripts/bot_ut_disable.py \
-            --pr-number ${{ needs.parse-command.outputs.pr_number }} \
-            --repo ${{ github.repository }} \
-            --actor "${{ needs.parse-command.outputs.actor }}" \
-            --comment-url "${{ github.event.comment.html_url }}"
+        run: python3 .github/scripts/bot_ut_disable.py --pr-number ${{ needs.parse-command.outputs.pr_number }} --repo ${{ github.repository }} --actor "${{ needs.parse-command.outputs.actor }}" --comment-url "${{ github.event.comment.html_url }}"
 
   cherry-pick:
     needs: parse-command

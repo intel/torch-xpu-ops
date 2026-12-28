@@ -32,7 +32,7 @@ def test_latest_check_artifacts_keeps_newest_attempt():
         "UT-Check-linux-op_ut-2", "UT-Check-windows-basic-1"]
 
 
-@pytest.mark.parametrize("verdict,label", [
+@pytest.mark.parametrize(("verdict", "label"), [
     ({"os": "windows", "runner": "win-bmg"}, "skipped_windows"),
     ({"os": "linux", "runner": "BMG-17691"}, "skipped_bmg"),
     ({"os": "linux", "runner": "distributed"}, "skipped"),
@@ -75,19 +75,16 @@ def github(monkeypatch):
     state = {"unrelated": unrelated}
 
     def gh(*args):
+        if args[:2] == ("pr", "view"):
+            return json.dumps({"headRefOid": "a" * 40})
+        if args[0] == "api" and "/runs?" in args[1]:
+            return json.dumps({"workflow_runs": [{"id": 7, "status": "completed",
+                                                  "html_url": "https://run", "run_attempt": 1}]})
         if args[:2] == ("issue", "edit"):
             calls["edits"].append(args)
         elif args[:2] == ("api", "-X"):
             calls["reruns"].append(args[3])
         return ""
-
-    def gh_json(*args):
-        if args[0] == "pr":
-            return {"headRefOid": "a" * 40}
-        if args[0] == "api":
-            return {"workflow_runs": [{"id": 7, "status": "completed",
-                                       "html_url": "https://run", "run_attempt": 1}]}
-        return []
 
     def gh_lines(path, jq):
         if "/jobs" in path:
@@ -99,7 +96,6 @@ def github(monkeypatch):
         return 100 + len(calls["issues"])
 
     monkeypatch.setattr(d, "gh", gh)
-    monkeypatch.setattr(d, "gh_json", gh_json)
     monkeypatch.setattr(d, "gh_lines", gh_lines)
     monkeypatch.setattr(d, "read_new_failures", lambda _: (scoped, {}))
     monkeypatch.setattr(d, "unrelated_cases", lambda *a: state["unrelated"])

@@ -213,4 +213,3 @@ def test_report_rows_are_what_ut_disable_reads():
     assert f"{MOD}.TestA::test_0" not in found
     assert f"{MOD}.TestA::test_1" in found
     assert len(found) == u.MAX_FAILURE_ROWS - 1
-
