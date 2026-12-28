@@ -63,7 +63,7 @@ skip_files_list = [
     "test_distributions_xpu.py",
     f"{PYTORCH_TEST_DIR}/test_dynamic_shapes.py",
     f"{PYTORCH_TEST_DIR}/test_foreach.py",
-    "test_linalg_xpu.py",
+    f"{PYTORCH_TEST_DIR}/test_linalg.py",
     f"{PYTORCH_TEST_DIR}/test_maskedtensor.py",
     # f"{PYTORCH_TEST_DIR}/test_masked.py",
     "test_matmul_cuda_xpu.py",

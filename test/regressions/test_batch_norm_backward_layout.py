@@ -8,10 +8,11 @@
 import unittest
 
 import torch
+from torch.testing._internal.common_utils import TestCase, run_tests
 
 
 @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
-class TestBatchNormBackwardLayout(unittest.TestCase):
+class TestBatchNormBackwardLayout(TestCase):
     def test_channels_last_mismatched_grad(self):
         # (channels, pixel stride, storage offset, extra pixels per row)
         # A zero pixel stride here denotes a separate contiguous NCHW tensor.
@@ -28,13 +29,16 @@ class TestBatchNormBackwardLayout(unittest.TestCase):
             with self.subTest(c=c, pitch=pitch, offset=offset, extra=extra):
                 self._check_layout(c, pitch, offset, extra)
 
-    def _check_layout(self, c, pitch, offset, extra):
-        n, h, w = 3, 15, 17
+    def test_pitched_grad_cross_group_merge(self):
+        self._check_layout(8, 16, 0, 0, (64, 112, 112))
+
+    def _check_layout(self, c, pitch, offset, extra, spatial=(3, 15, 17)):
+        n, h, w = spatial
         dtype = torch.bfloat16
         x = torch.randn(n, h, w, c, device="xpu", dtype=dtype).permute(0, 3, 1, 2)
         if pitch:
             storage = torch.randn(n, h, w + extra, pitch, device="xpu", dtype=dtype)
-            dy = storage[:, :, :w, offset : offset + c].permute(0, 3, 1, 2)
+            dy = storage[:, :, :w].narrow(3, offset, c).permute(0, 3, 1, 2)
         else:
             dy = torch.randn(n, c, h, w, device="xpu", dtype=dtype)
         weight = torch.randn(c, device="xpu", dtype=dtype)
@@ -61,8 +65,8 @@ class TestBatchNormBackwardLayout(unittest.TestCase):
         self.assertEqual(actual[0].stride(), x.stride())
         for got, ref in zip(actual, expected):
             self.assertEqual(got.dtype, dtype)
-            torch.testing.assert_close(got.cpu().double(), ref, rtol=0.008, atol=0.0005)
+            self.assertEqual(got.cpu(), ref, exact_dtype=False)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    run_tests()
