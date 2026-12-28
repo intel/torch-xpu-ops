@@ -46,6 +46,8 @@ PRELUDE = """\
 
 FWD_TEMPLATE = """\
 {prelude}
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_fwd_launch.h>
 
 namespace sycltla::detail {{
@@ -57,6 +59,8 @@ namespace sycltla::detail {{
 
 BWD_TEMPLATE = """\
 {prelude}
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_bwd_launch.h>
 
 namespace sycltla::detail {{
