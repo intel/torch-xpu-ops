@@ -201,10 +201,22 @@ class Case:
 
 # Which outcome wins when one case ran more than once (reruns, retried jobs).
 STATUS_PRIORITY = {"passed": 0, "failed": 1, "skipped": 2}
+NOT_RUN_PREFIX = "not run:"
 
 
 def status_rank(status: str) -> int:
     return STATUS_PRIORITY.get(status, len(STATUS_PRIORITY))
+
+
+def case_rank(case: Case) -> int:
+    """Rank a case outcome for dedupe; lower wins.
+
+    A synthetic `not run:` failure (e.g. all GPUs offline) never executed the
+    test, so any real outcome from a rerun — including `skipped` — supersedes it.
+    """
+    if case.status == "failed" and case.message.startswith(NOT_RUN_PREFIX):
+        return len(STATUS_PRIORITY) + 1
+    return status_rank(case.status)
 
 
 @dataclass
@@ -411,7 +423,7 @@ class Report:
         best: dict[tuple[str, str, str, str], Case] = {}
         for case in self.cases:
             kept = best.get(case.key)
-            if kept is None or status_rank(case.status) < status_rank(kept.status):
+            if kept is None or case_rank(case) < case_rank(kept):
                 best[case.key] = case
         self.cases = list(best.values())
 
@@ -1104,6 +1116,22 @@ GPU_OFFLINE_HEADER = ["GPU", "Worker", "Detail"]
 CASE_LOG_KINDS = ("all_cases", "passed", "failures", "category")
 
 
+def latest_attempt_artifacts(artifacts: list[Path]) -> list[Path]:
+    """Keep only the highest-numbered attempt per artifact prefix.
+
+    Artifact directories are named `UT-Data-<platform>-<ut>[-<tag>]-<attempt>`.
+    Split jobs (e.g. `<ut>` and `<ut>_distributed`) have distinct prefixes and
+    each keeps its own latest attempt.
+    """
+    latest: dict[str, tuple[int, Path]] = {}
+    for artifact in artifacts:
+        m = re.match(r"^(.*)-(\d+)$", artifact.name)
+        prefix, attempt = (m.group(1), int(m.group(2))) if m else (artifact.name, 0)
+        if prefix not in latest or attempt >= latest[prefix][0]:
+            latest[prefix] = (attempt, artifact)
+    return [path for _, path in latest.values()]
+
+
 def read_xpu_events(artifacts: list[Path]) -> list[dict]:
     """Events the pytest XPU plugin wrote: pattern reruns and GPU health."""
     events = []
@@ -1228,7 +1256,9 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
                     [md_row([category, *case_fields(line), links[category, line]])
                      for category, line in pass_lines])
         rerun_rows, offline_rows = xpu_event_rows(
-            ut_job, read_xpu_events([artifact for artifact, _ in members]))
+            ut_job,
+            read_xpu_events(latest_attempt_artifacts([artifact for artifact, _ in members])),
+        )
         write_lines(out_job / PATTERN_RERUNS_CSV, rerun_rows)
         write_lines(out_job / GPU_OFFLINE_CSV, offline_rows)
         verdict["pattern_reruns"] = len(rerun_rows)
