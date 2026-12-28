@@ -8,7 +8,7 @@
 import unittest
 
 import torch
-from torch.testing._internal.common_utils import TestCase, run_tests
+from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
