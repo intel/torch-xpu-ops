@@ -1156,7 +1156,8 @@ void run_mha_bwd_specialized(
       sycl::ext::oneapi::experimental::work_group_scratch_size(
           Trait::smem_size)};
   compat::experimental::kernel_properties kernel_props1{
-      sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
+      sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>,
+      sycl::ext::intel::experimental::grf_size_automatic};
   compat::experimental::launch_policy policy1{
       dimGrid1, dimBlock1, launch_props1, kernel_props1};
   compat::experimental::launch<mha_backward_seq<Trait>, MhaBackwardName<Trait>>(
