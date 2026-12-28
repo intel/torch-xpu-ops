@@ -50,7 +50,7 @@ Rules are evaluated top-to-bottom; use the FIRST matching rule set.
 - If modifying `_windows_*.yml` or `.github/actions/windows-*` → keep windows jobs running, add `windows_ci`: `disable_ut,disable_e2e,disable_distributed`
 - If modifying `.github/ci-config/` or `.ci/docker/` → shared CI config/image changes affect multiple pipelines: `none`
 - If modifying `pull.yml` only (trigger/condition/concurrency changes) → `disable_all`
-- If modifying only non-functional workflows (`auto_label.yml`, `auto_merge_by_comment.yml`, `issue_operator.yml`, `bot.yml`) or bot scripts (`.github/scripts/bot_*.py`) → `disable_all`
+- If modifying only non-functional workflows (`auto_label.yml`, `issue_operator.yml`, `bot.yml`) or bot scripts (`.github/scripts/bot_*.py`) → `disable_all`
 - If modifying MULTIPLE workflow areas or unclear scope → run full CI: `none`
 
 **Additional:** If no `src/`, `cmake/`, `CMakeLists.txt` files changed, add `disable_build`.

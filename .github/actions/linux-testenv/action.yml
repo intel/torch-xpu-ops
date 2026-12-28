@@ -26,6 +26,9 @@ runs:
       with:
         python: ${{ inputs.python }}
         setup_gcc: 'true'
+    - name: Set up test user
+      shell: bash -e {0}
+      run: bash "${{ github.action_path }}/../../scripts/container-user.sh" setup
     - name: Check runner
       shell: bash -xe {0}
       run: |
@@ -211,6 +214,10 @@ runs:
           curl -fsSL https://raw.githubusercontent.com/facebookresearch/dlrm/refs/heads/torchrec-dlrm/requirements.txt |xargs uv pip install
           uv pip uninstall fbgemm_gpu_nightly-cpu
           cd ../pytorch
+        elif [[ "${{ inputs.suite }}" == *"key_models"* ]];then
+          # Exclude the torch stack from the resolution so the build under test stays installed
+          printf '%s\n' torch torchvision torchaudio triton triton-xpu pytorch-triton-xpu torchcodec > /tmp/key-excludes.txt
+          uv pip install --excludes /tmp/key-excludes.txt -r ${{ github.workspace }}/.ci/benchmarks/key_models/requirements.txt
         elif [[ "${{ inputs.suite }}" != *"huggingface"* && "${{ inputs.suite }}" != *"timm_models"* ]];then
           # Remove mkl hardcode installation to avoid potential conflicts with torch xpu wheel 
           # Also drop the intel-openmp cap: it downgrades UR/UMF below the wheel's SYCL runtime
@@ -242,9 +249,9 @@ runs:
       shell: bash -euo pipefail {0}
       run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-v -rfEsxw --only-rerun crashed.*while.*running --reruns 2'
     - name: Torch Config
-      shell: bash -xe {0}
+      shell: ci-as-user bash -xe {0}
       run: |
-        printenv
+        id && printenv
         python -c "import torch; print(torch.__config__.show())"
         python -c "import torch; print(torch.__config__.parallel_info())"
         python -c "import torch; print(torch.__config__.torch.xpu.device_count())"
