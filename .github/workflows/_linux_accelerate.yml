@@ -65,12 +65,13 @@ jobs:
     outputs:
       runner: ${{ steps.runner.outputs.ut }}
       image: ${{ steps.runner.outputs.ut_image }}
+      container_options: ${{ steps.runner.outputs.container_options }}
     steps:
       - name: Checkout torch-xpu-ops
         uses: actions/checkout@v7
         with:
           sparse-checkout: .github
-      - name: Select runner and image
+      - name: Select runner, image and container options
         id: runner
         uses: ./.github/actions/ci-config
         with:
@@ -84,9 +85,7 @@ jobs:
       image: ${{ needs.config.outputs.image }}
       volumes:
         - ${{ github.workspace }}:${{ github.workspace }}
-      options: --device=/dev/dri
-              --security-opt seccomp=unconfined --cap-add=SYS_PTRACE --shm-size=8g
-              -e ZE_AFFINITY_MASK
+      options: ${{ needs.config.outputs.container_options }}
       env:
         WORK_DIR: 'accelerate'
         PYTORCH_DEBUG_XPU_FALLBACK: 1
@@ -104,6 +103,8 @@ jobs:
         with:
           python: ${{ inputs.python }}
           setup_gcc: 'true'
+      - name: Set up test user
+        run: bash ${{ github.workspace }}/.github/scripts/container-user.sh setup
       - name: Detect devices
         run: ${{ github.workspace }}/.github/scripts/detect-devices.sh --pytest-others-args '-rsf'
       - name: Checkout Accelerate
@@ -153,6 +154,7 @@ jobs:
           python -c 'import torch; exit(not torch.xpu.is_available())'
           printenv
       - name: Run tests
+        shell: ci-as-user bash -xe {0}
         run: |
           cd $WORK_DIR && rm -rf reports && mkdir -p reports
           # Excluding tests due to:
@@ -199,7 +201,4 @@ jobs:
       - name: Cleanup workspace
         if: ${{ always() }}
         run: |
-          # Runner user's uid differs per node; /__e is its read-only externals mount.
-          if [ -e /__e ]; then
-            chown "$(stat -c %u:%g /__e)" /__w /github ./ -R
-          fi
+          bash ${{ github.workspace }}/.github/scripts/container-user.sh restore

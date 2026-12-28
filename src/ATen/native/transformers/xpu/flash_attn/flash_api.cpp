@@ -60,8 +60,6 @@ _flash_attention_forward(
       "num_splits > 1 requires FA3. Register FA3 with `register_flash_attention_fa3()` to set num_splits.");
 
   const auto softmax_scale = sdp::calculate_scale(query, scale).expect_float();
-  std::optional<at::Tensor> seqused_k = _seqused_k;
-  std::optional<at::Tensor> block_table = _block_table;
   std::optional<at::Tensor> alibi_slopes = _alibi_slopes;
   const float softcap = 0.0;
   const int window_left = window_size_left.value_or(-1);
@@ -79,10 +77,10 @@ _flash_attention_forward(
       philox_offset, debug_attn_mask;
   if (cumulative_sequence_length_q.has_value()) {
     TORCH_CHECK(
-        !seqused_k.has_value(),
+        !_seqused_k.has_value(),
         "_flash_attention_forward on xpu does not support seqused_k yet");
     TORCH_CHECK(
-        !block_table.has_value(),
+        !_block_table.has_value(),
         "_flash_attention_forward on xpu does not support block_table yet");
     std::tie(
         output,
@@ -257,103 +255,4 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> _flash_attention_backward(
 #endif
 }
 
-// Deprecated: Use _flash_attention_forward instead.
-std::tuple<
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    c10::SymInt,
-    c10::SymInt,
-    at::Tensor,
-    at::Tensor>
-flash_attention_forward(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const double dropout,
-    const bool is_causal,
-    const float scale) {
-#ifndef USE_SYCLTLA
-  TORCH_CHECK(
-      false,
-      "flash_attention_forward: Torch XPU was not compiled with SYCLTLA support.");
-  return std::make_tuple(
-      at::Tensor(),
-      at::Tensor(),
-      at::Tensor(),
-      at::Tensor(),
-      c10::SymInt(0),
-      c10::SymInt(0),
-      at::Tensor(),
-      at::Tensor());
-#else
-  auto
-      [attention,
-       logsumexp,
-       cumulative_sequence_length_q,
-       cumulative_sequence_length_k,
-       max_seqlen_batch_q,
-       max_seqlen_batch_k,
-       philox_seed,
-       philox_offset] =
-          flash_attention_forward_sycltla(
-              query, key, value, dropout, is_causal, scale);
-  return std::make_tuple(
-      std::move(attention),
-      std::move(logsumexp),
-      std::move(cumulative_sequence_length_q),
-      std::move(cumulative_sequence_length_k),
-      std::move(max_seqlen_batch_q),
-      std::move(max_seqlen_batch_k),
-      std::move(philox_seed),
-      std::move(philox_offset));
-#endif
-}
-
-// Deprecated: Use _flash_attention_backward instead.
-std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attention_backward(
-    const at::Tensor& grad_out,
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const at::Tensor& out,
-    const at::Tensor& logsumexp,
-    const at::Tensor& cumulative_sequence_length_q,
-    const at::Tensor& cumulative_sequence_length_k,
-    const int64_t max_seqlen_batch_q,
-    const int64_t max_seqlen_batch_k,
-    const double dropout,
-    const bool is_causal,
-    const at::Tensor& philox_seed,
-    const at::Tensor& philox_offset,
-    const float scale) {
-#ifndef USE_SYCLTLA
-  TORCH_CHECK(
-      false,
-      "flash_attention_backward: Torch XPU was not compiled with SYCLTLA support.");
-  return std::make_tuple(at::Tensor(), at::Tensor(), at::Tensor());
-#else
-  //  XPU code assumes that dout is contiguous
-  auto contiguous_grad_out = grad_out.contiguous();
-  auto [grad_query, grad_key, grad_value] = flash_attention_backward_sycltla(
-      contiguous_grad_out,
-      query,
-      key,
-      value,
-      out,
-      logsumexp,
-      cumulative_sequence_length_q,
-      cumulative_sequence_length_k,
-      max_seqlen_batch_q,
-      max_seqlen_batch_k,
-      dropout,
-      is_causal,
-      philox_seed,
-      philox_offset,
-      scale);
-  return std::make_tuple(
-      std::move(grad_query), std::move(grad_key), std::move(grad_value));
-#endif
-}
 } // namespace sycltla

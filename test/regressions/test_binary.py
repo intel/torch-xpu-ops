@@ -100,6 +100,62 @@ class TestSimpleBinary(TestCase):
         c_cpu = a_cpu - b_cpu
         self.assertEqual(c_cpu, c_xpu.to(cpu_device))
 
+    def test_sub_inner_broadcast_low_precision(self):
+        for dtype, broadcast_left, offset in (
+            (torch.float16, True, 2),
+            (torch.bfloat16, False, 2),
+            (torch.float16, False, 1),
+        ):
+            with self.subTest(dtype=dtype, left=broadcast_left, offset=offset):
+                # Six columns with a ten-element pitch and a two-element offset.
+                dense = torch.arange(50, dtype=dtype, device=xpu_device).view(1, 5, 10)
+                dense = dense[:, :, 2:8]
+                row = torch.arange(64, dtype=dtype, device=xpu_device).view(64, 1, 1)
+                lhs, rhs = (row, dense) if broadcast_left else (dense, row)
+                expected = lhs.cpu() - rhs.cpu()
+                expected_backing = torch.full(
+                    (offset + expected.numel() + 2,), -127, dtype=dtype
+                )
+                backing = expected_backing.to(xpu_device)
+                torch.sub(lhs, rhs, out=backing[offset:-2].view_as(expected))
+                expected_backing[offset:-2] = expected.flatten()
+                self.assertEqual(backing.cpu(), expected_backing, atol=0, rtol=0)
+
+    def test_sub_device_scalar_float_tail(self):
+        # One full work-group of vec4 plus one tail element.
+        size, guard = 1025, 4
+        dense = torch.arange(size, dtype=torch.float32)
+        scalar = torch.tensor(2.5, dtype=dense.dtype)
+        for lhs, rhs in ((scalar, dense), (dense, scalar)):
+            with self.subTest(scalar_on_left=lhs.ndim == 0):
+                expected = torch.full((size + 2 * guard,), -127, dtype=dense.dtype)
+                backing = expected.to(xpu_device)
+                torch.sub(
+                    lhs.to(xpu_device), rhs.to(xpu_device), out=backing[guard:-guard]
+                )
+                expected[guard:-guard] = lhs - rhs
+                self.assertEqual(backing.cpu(), expected, atol=0, rtol=0)
+
+    def test_le_inner_broadcast_int64(self):
+        dense = torch.arange(12, dtype=torch.int64).view(3, 4).repeat(1, 128)
+        dense += torch.tensor([[1 << 32], [-(1 << 32)], [0]])
+        row = torch.tensor([[2], [-1], [9]], dtype=torch.int64)
+        self.assertEqual(
+            torch.le(dense.to(xpu_device), row.to(xpu_device)).cpu(), dense <= row
+        )
+
+    def test_sub_broadcast_overlapping_bounds(self):
+        dense = torch.arange(2048, dtype=torch.float32).view(2, -1)
+        row_stride = 4 + dense.numel()
+        backing = torch.arange(row_stride + 1, dtype=dense.dtype)
+        actual = backing.to(xpu_device)
+        # The output lies between the two broadcast values in the same storage.
+        row = actual[::row_stride].view(2, 1)
+        torch.sub(dense.to(xpu_device), row, out=actual[4:-1].view_as(dense))
+        expected = backing.clone()
+        expected[4:-1] = (dense - backing[::row_stride].view(2, 1)).flatten()
+        self.assertEqual(actual.cpu(), expected)
+
     def test_mul(self, dtype=torch.float):
         a_cpu = torch.randn(2, 3)
         b_cpu = torch.randn(2, 3)
@@ -368,3 +424,45 @@ class TestSimpleBinary(TestCase):
         x_cpu_clone.ldexp_(e_cpu)
         x_xpu_clone.ldexp_(e_xpu)
         self.assertEqual(x_cpu_clone, x_xpu_clone.to(cpu_device))
+
+
+class TestAlignedRowBinary(TestCase):
+    @parametrize(
+        "cols,dtype",
+        [(126, torch.float32), (128, torch.float32), (128, torch.bfloat16)],
+    )
+    def test_transposed_padded_rows(self, device, cols, dtype):
+        # Different pitches require independent input offsets. A 126-element
+        # row only admits vec2; 128 also admits FP32 vec4 or BF16 vec8.
+        a = torch.randn(16384, 136, dtype=dtype)
+        b = torch.randn(16384, 144, dtype=dtype)
+
+        def apply(a, b):
+            a, b = a[:, :cols].t(), b[:, :cols].t()
+            if dtype == torch.bfloat16:
+                return torch.ops.aten.leaky_relu_backward(a, b, 0.125, False)
+            return torch.sub(a, b)
+
+        actual = apply(a.to(device), b.to(device))
+        self.assertEqual(actual.stride(), (1, cols))
+        self.assertEqual(actual.cpu(), apply(a, b))
+
+    def test_inplace_outer_broadcast(self, device):
+        x = torch.randn(16, 128, 32, 32, dtype=torch.float16).contiguous(
+            memory_format=torch.channels_last
+        )
+        bias = torch.randn(16, 128, 1, 1, dtype=x.dtype)
+        mask = bias < 0
+        actual = x.to(device)
+        actual.add_(bias.to(device))
+        x.add_(bias)
+        self.assertEqual(actual.cpu(), x)
+        actual.masked_fill_(mask.to(device), 3)
+        x.masked_fill_(mask, 3)
+        self.assertEqual(actual.stride(), x.stride())
+        self.assertEqual(actual.cpu(), x)
+
+
+instantiate_device_type_tests(
+    TestAlignedRowBinary, globals(), only_for="xpu", allow_xpu=True
+)

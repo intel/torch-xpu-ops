@@ -22,9 +22,7 @@
 #include <sycltla/collective/xe_fmha_fwd_mainloop.h>
 #include <sycltla/kernel/xe_tile_scheduler.h>
 
-namespace cutlass::fmha::kernel {
-
-using namespace cute;
+namespace sycltla::fmha::kernel {
 
 ///////////////////////////////////////////////////////////////////////////////
 template <bool IsVarLen_ = false>
@@ -95,7 +93,7 @@ class XeFMHAFwdKernel {
   };
 
   static constexpr int SharedStorageSize =
-      is_empty_v<SharedStorage> ? size_t(0) : sizeof(SharedStorage);
+      cute::is_empty_v<SharedStorage> ? size_t(0) : sizeof(SharedStorage);
 
   // Device side arguments
   struct KernelArguments {
@@ -124,7 +122,7 @@ class XeFMHAFwdKernel {
     KernelArguments kernel{};
     MainloopArguments mainloop{};
     EpilogueArguments epilogue{};
-    KernelHardwareInfo hw_info{};
+    cutlass::KernelHardwareInfo hw_info{};
   };
 
   // Kernel entry point API
@@ -162,24 +160,25 @@ class XeFMHAFwdKernel {
   static cutlass::Status initialize_workspace(
       Arguments const& args,
       void* workspace = nullptr,
-      cudaStream_t stream = nullptr,
-      CudaHostAdapter* cuda_adapter = nullptr) {
-    return Status::kSuccess;
+      cutlass::cudaStream_t stream = nullptr,
+      cutlass::CudaHostAdapter* cuda_adapter = nullptr) {
+    return cutlass::Status::kSuccess;
   }
 
-  static dim3 get_grid_shape(Params const& params) {
+  static cutlass::dim3 get_grid_shape(Params const& params) {
     return TileScheduler::template get_grid_shape<SGPerWG::value>(
         params.scheduler);
   }
 
-  static dim3 get_block_shape() {
-    return dim3(SGPerWG::value * intel::sg_size, 1, 1);
+  static cutlass::dim3 get_block_shape() {
+    return cutlass::dim3(SGPerWG::value * cute::intel::sg_size, 1, 1);
   }
 
   CUTLASS_DEVICE
-  Shape<int, int> get_sequence_length_shape(
+  cute::Shape<int, int> get_sequence_length_shape(
       ProblemShape const& problem_shape,
       int const& batch) {
+    using namespace cute;
     if constexpr (is_var_len) {
       return cutlass::fmha::collective::apply_variable_length(
           Shape<VariableLength, VariableLength>{
@@ -206,6 +205,7 @@ class XeFMHAFwdKernel {
 
   CUTLASS_DEVICE
   void operator()(Params const& params, char* smem_buf) {
+    using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
     SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
@@ -242,7 +242,7 @@ class XeFMHAFwdKernel {
       auto blk_qv = make_coord(blk_q, blk_v);
       int head = head_q / head_group_q;
 
-      FLASH_NAMESPACE::Dropout dropout(
+      sycltla::detail::Dropout dropout(
           std::get<0>(seed_offset),
           std::get<1>(seed_offset),
           params.mainloop.p_dropout_in_uint16_t,
@@ -340,7 +340,8 @@ class XeFMHAFwdKernel {
             mainloop.params.p_row_stride = max_k;
           } else {
             mainloop.params.p_ptr +=
-                (l_coord * s.num_heads_q + head_q) * seq_len_qo * seq_len_kv;
+                (int64_t(l_coord) * s.num_heads_q + head_q) * seq_len_qo *
+                seq_len_kv;
             mainloop.params.p_row_stride = seq_len_kv;
           }
         }
@@ -359,7 +360,6 @@ class XeFMHAFwdKernel {
             seq_len,
             seq_len_qo,
             seq_len_kv,
-            idx_b,
             tile_row_idx,
             rows_of_maxima,
             is_dropout,
@@ -402,4 +402,4 @@ class XeFMHAFwdKernel {
   }
 };
 
-} // namespace cutlass::fmha::kernel
+} // namespace sycltla::fmha::kernel

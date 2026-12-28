@@ -49,7 +49,7 @@
 #include <ATen/ops/full.h>
 #endif
 
-namespace cute {
+namespace sycltla::detail {
 
 // Declared but not defined here -- explicit specializations are provided by
 // the per-headdim compilation units (mha_fwd_hdim*.cpp).
@@ -67,9 +67,11 @@ void run_mha_fwd(sycl::queue& queue, FLASH_FWD_params& params) {
     });
   });
 }
-} // namespace cute
+} // namespace sycltla::detail
 
 namespace sycltla {
+
+using namespace detail;
 
 std::tuple<
     at::Tensor,
@@ -99,9 +101,15 @@ mha_fwd(
   TORCH_CHECK(
       alibi_slopes_.has_value() == false,
       "mha_fwd on xpu does not support alibi_slopes yet");
+  // Causal can arrive as is_causal or as window (-1, 0), as in FA2.
+  if (is_causal) {
+    window_size_right = 0;
+  }
   TORCH_CHECK(
-      window_size_left == -1 && window_size_right == -1,
-      "mha_fwd on xpu does not support window_size yet");
+      window_size_left == -1 &&
+          (window_size_right == -1 || window_size_right == 0),
+      "mha_fwd on xpu only supports window_size (-1, -1), or (-1, 0) for causal");
+  is_causal = window_size_right == 0;
   TORCH_CHECK(softcap == 0.0, "mha_fwd on xpu does not support softcap yet");
   TORCH_CHECK(
       !gen_.has_value(),
@@ -170,7 +178,8 @@ mha_fwd(
     at::Tensor philox_offset = at::empty({}, opts.dtype(at::kLong));
     at::Tensor p = at::empty({0}, opts);
     if (return_softmax) {
-      p = at::empty({0, numhead_qo, seqlen_qo, seqlen_kv}, opts);
+      p = at::empty(
+          {0, numhead_qo, seqlen_qo, seqlen_kv}, opts.dtype(at::kFloat));
     }
     return {
         std::move(out),
@@ -192,6 +201,11 @@ mha_fwd(
   TORCH_CHECK(
       headsize_qk <= 256,
       "mha_fwd on xpu: only support head dimension at most 256");
+
+  // With one query per sequence the bottom-right causal mask keeps every key.
+  if (seqlen_qo == 1) {
+    is_causal = false;
+  }
 
   const int headsize_padded = round_up_headdim(headsize_qk);
   const bool needs_headsize_pad = headsize_padded > headsize_qk;
@@ -225,11 +239,12 @@ mha_fwd(
       ? at::empty({batch_size, seqlen_qo, numhead_qo, headsize_padded}, opts)
       : out;
 
-  // Base pointers must be 64-byte aligned for block 2D load
-  q_padded = ensure_alignment_for_sdpa(q_padded);
-  k_padded = ensure_alignment_for_sdpa(k_padded);
-  v_padded = ensure_alignment_for_sdpa(v_padded);
-  out_padded = ensure_alignment_for_sdpa(out_padded);
+  // Base pointers and strides must satisfy Xe block 2D alignment/pitch rules
+  q_padded = ensure_alignment_for_sdpa(q_padded, /*is_varlen=*/false);
+  k_padded = ensure_alignment_for_sdpa(k_padded, /*is_varlen=*/false);
+  v_padded = ensure_alignment_for_sdpa(v_padded, /*is_varlen=*/false);
+  out_padded =
+      ensure_output_alignment_for_sdpa(out_padded, /*is_varlen=*/false);
 
   at::Tensor logsumexp =
       at::empty({batch_size, numhead_qo, seqlen_qo}, opts.dtype(at::kFloat));
@@ -257,8 +272,6 @@ mha_fwd(
       seqlen_kv,
       headsize_padded,
       headsize_padded,
-      0, // unused seqlen_qo_pad
-      0, // unused seqlen_kv_pad
       q_padded,
       k_padded,
       v_padded,
@@ -286,7 +299,7 @@ mha_fwd(
     //
     // Total unique offsets = batch_size × nheads × subgroup_size.
     int64_t counter_offset =
-        params.batch_size * params.num_heads_qo * kSubgroupSize;
+        int64_t(params.batch_size) * params.num_heads_qo * kSubgroupSize;
     std::lock_guard<std::mutex> lock(gen->mutex_);
     at::PhiloxXpuState philox_state = gen->philox_xpu_state(counter_offset);
     params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
@@ -294,13 +307,13 @@ mha_fwd(
     params.philox_args = philox_state;
   }
 
-  if (seqlen_kv > 0) {
-    cute::run_mha_fwd(sycl_queue, params);
+  if (seqlen_qo > 0 && seqlen_kv > 0) {
+    detail::run_mha_fwd(sycl_queue, params);
   } else {
-    // If seqlen_k == 0, then we have an empty tensor. We need to set the output
-    // to 0.
+    // Skip launching a zero-sized grid when either sequence is empty.
+    // When seqlen_k == 0, O = 0 and LSE = +inf, matching FA2 and varlen.
     out_padded.zero_();
-    logsumexp.fill_(-std::numeric_limits<float>::infinity());
+    logsumexp.fill_(std::numeric_limits<float>::infinity());
   }
 
   if (!out_padded.is_same(out)) {
@@ -459,11 +472,11 @@ mha_varlen_fwd(
       ? at::empty({total_q, numhead_qo, headsize_padded}, opts)
       : out;
 
-  // Base pointers must be 64-byte aligned for block 2D load
-  q_padded = ensure_alignment_for_sdpa(q_padded);
-  k_padded = ensure_alignment_for_sdpa(k_padded);
-  v_padded = ensure_alignment_for_sdpa(v_padded);
-  out_padded = ensure_alignment_for_sdpa(out_padded);
+  // Base pointers and strides must satisfy Xe block 2D alignment/pitch rules
+  q_padded = ensure_alignment_for_sdpa(q_padded, /*is_varlen=*/true);
+  k_padded = ensure_alignment_for_sdpa(k_padded, /*is_varlen=*/true);
+  v_padded = ensure_alignment_for_sdpa(v_padded, /*is_varlen=*/true);
+  out_padded = ensure_output_alignment_for_sdpa(out_padded, /*is_varlen=*/true);
 
   at::Tensor logsumexp =
       at::empty({numhead_qo, total_q}, opts.dtype(at::kFloat));
@@ -494,8 +507,6 @@ mha_varlen_fwd(
       max_seqlen_k,
       headsize_padded,
       headsize_padded,
-      0, // unused seqlen_qo_pad
-      0, // unused seqlen_kv_pad
       q_padded.unsqueeze(0),
       k_padded.unsqueeze(0),
       v_padded.unsqueeze(0),
@@ -521,7 +532,7 @@ mha_varlen_fwd(
     // subgroup lane). The mask depends only on the document index and the
     // position inside the document, so the backward rebuilds it the same way.
     int64_t counter_offset =
-        params.batch_size * params.num_heads_qo * kSubgroupSize;
+        int64_t(params.batch_size) * params.num_heads_qo * kSubgroupSize;
     std::lock_guard<std::mutex> lock(gen->mutex_);
     at::PhiloxXpuState philox_state = gen->philox_xpu_state(counter_offset);
     params.rng_seed = reinterpret_cast<uint64_t*>(philox_seed.data_ptr());
@@ -530,7 +541,7 @@ mha_varlen_fwd(
   }
 
   if (max_seqlen_q > 0 && max_seqlen_k > 0) {
-    cute::run_mha_fwd(sycl_queue, params);
+    detail::run_mha_fwd(sycl_queue, params);
   } else {
     // No keys: O = 0 and LSE = +inf, matching FA2's varlen path and the
     // kernel's fully-masked rows.
@@ -551,75 +562,6 @@ mha_varlen_fwd(
       std::move(philox_seed),
       std::move(philox_offset),
       std::move(p)};
-}
-
-std::tuple<
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    c10::SymInt,
-    c10::SymInt,
-    at::Tensor,
-    at::Tensor>
-flash_attention_forward_sycltla(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const double dropout,
-    const bool is_causal,
-    const float scale) {
-  // Query (Batch x Num_heads x Q_seq_len  x Dim_per_head)
-  // Key   (Batch x Num_heads x KV_seq_len x Dim_per_head)
-  // Value (Batch x Num_heads x KV_seq_len x Dim_per_head)
-  const int seqlen_qo = query.sizes()[2];
-  const int seqlen_kv = key.sizes()[2];
-
-  // Query -> Query(Batch x Q_seq_len  x Num_heads x Dim_per_head)
-  // Key   -> Key  (Batch x KV_seq_len x Num_heads x Dim_per_head)
-  // Value -> Value(Batch x KV_seq_len x Num_heads x Dim_per_head)
-  at::Tensor q_t = query.transpose(1, 2);
-  at::Tensor k_t = key.transpose(1, 2);
-  at::Tensor v_t = value.transpose(1, 2);
-
-  std::optional<at::Tensor> _out = std::nullopt;
-  std::optional<at::Tensor> _alibi_slopes = std::nullopt;
-
-  auto
-      [out,
-       q_padded,
-       k_padded,
-       v_padded,
-       logsumexp,
-       philox_seed,
-       philox_offset,
-       debug_attn_mask] =
-          mha_fwd(
-              q_t,
-              k_t,
-              v_t,
-              _out,
-              _alibi_slopes,
-              dropout,
-              scale,
-              is_causal,
-              -1,
-              -1,
-              0.0,
-              false,
-              std::nullopt);
-
-  // Reshape output to convert nnz to batch_size and seq_len
-  at::Tensor attention = out.transpose(1, 2);
-  return {
-      std::move(attention),
-      std::move(logsumexp),
-      /* cumulative_sequence_length_q */ at::Tensor(),
-      /* cumulative_sequence_length_k */ at::Tensor(),
-      /* max_seqlen_batch_q */ c10::SymInt(seqlen_qo),
-      /* max_seqlen_batch_k */ c10::SymInt(seqlen_kv),
-      std::move(philox_seed),
-      std::move(philox_offset)};
 }
 
 } // namespace sycltla
