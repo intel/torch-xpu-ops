@@ -518,7 +518,7 @@ void small_index_kernel(
   sycl_kernel_submit<small_index_kernel_impl<func_t, index_buf_type>, 1>(
       sycl::range<1>(global_size),
       sycl::range<1>(wgroup_size),
-      queue,
+      getCurrentXPUStream(),
       indices_size * sizeof(int64_t),
       f,
       indices_size,
@@ -627,7 +627,7 @@ void index_functor_kernel(
       1>(
       sycl::range<1>(global_size),
       sycl::range<1>(wgroup_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       f,
       offset_calc,
@@ -692,7 +692,7 @@ void _index_kernel(
   if (small_index) {
     using index_buf_type = char*;
 
-    int64_t max_group_num = syclMaxDSSNum();
+    int64_t max_group_num = at::xpu::getDeviceXeCoreCount();
     int64_t wgroup_size = at::xpu::getKernelMaxWorkGroupSize<
         small_index_kernel_impl<func_t, index_buf_type>>();
     auto indices_size = iter.tensor(2).size(-1);
@@ -862,7 +862,7 @@ void launch_index_put_deterministic_kernel(
         index_put_deterministic_accumulate_kernel_impl<scalar_t, accscalar_t>>(
         cfg.global_size(),
         cfg.group_size(),
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices,
         indices,
@@ -886,7 +886,7 @@ void launch_index_put_deterministic_kernel(
     sycl_kernel_submit<index_put_deterministic_kernel_impl<scalar_t>>(
         cfg.global_size(),
         cfg.group_size(),
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices,
         indices,
@@ -926,7 +926,7 @@ static void launch_index_group_stride_kernel(const int64_t N, const func_t& f) {
       at::xpu::getDeviceEUCountPerXeCore();
   int num_wg = (N + wg_sz * vt - 1) / (wg_sz * vt);
   sycl_kernel_submit<index_elementwise_kernel_impl<vt, func_t>, 1>(
-      wg_sz * num_wg, wg_sz, getCurrentSYCLQueue(), 0, N, f);
+      wg_sz * num_wg, wg_sz, getCurrentXPUStream(), 0, N, f);
 }
 
 #define TAKE_PUT_UNROLL_SZIE 4
