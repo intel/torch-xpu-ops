@@ -9,6 +9,9 @@
  */
 
 // #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch_v2.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/ceil_div.h>

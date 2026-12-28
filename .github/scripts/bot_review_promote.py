@@ -4,15 +4,15 @@
 
 """Bot review gate: move a PR from `in progress` to `ready for review`.
 
-Promotes once the bot review passed on the PR's head commit (`bot-review`
-commit status is success). A review the author disputed also counts; the
-promotion comment flags it to reviewers.
+After JS confirms thread resolution, verify this run's successful `bot-review`
+status on the PR head, standing bot requests and newer human change requests.
 
 CI does not gate promotion: human reviewers judge CI. Comparing failures with
 nightly could not tell flaky or crashed jobs from real regressions, so it held
 back PRs with unrelated failures. Usage:
 
-    bot_review_promote.py --repo intel/torch-xpu-ops --pr 123
+    bot_review_promote.py --repo intel/torch-xpu-ops --pr 123 \
+        --sha SHA --status-id 456 --started-at 2026-11-20T07:00:00Z
 """
 
 import argparse
@@ -21,10 +21,10 @@ import re
 import subprocess
 import sys
 import urllib.parse
+from datetime import datetime
 
 IN_PROGRESS, READY, OPT_OUT = "in progress", "ready for review", "no automated review"
 STATUS_CONTEXT = "bot-review"
-DISPUTED = "Author disputed"  # `bot-review` description set by `@torchxpubot dispute`
 MAINTAINER_ROLES = {"triage", "write", "maintain", "admin"}
 UNKNOWN_ROLE = "unknown"  # permission lookup failed
 BOT_LOGINS = {"torchxpubot"}
@@ -54,6 +54,19 @@ def reviewers_to_request(body, reviews, author):
         if u != author and u not in BOT_LOGINS and u.lower() not in {o.lower() for o in out}:
             out.append(u)
     return out
+
+
+LEGACY_BOT_REVIEW_RE = re.compile(r"^(?:> Replying to [^\n]+\n\n)?\*\*Bot review:")
+
+
+def has_standing_bot_change_request(reviews):
+    """Whether any automated bot review still stands as CHANGES_REQUESTED."""
+    return any(
+        (r.get("user") or {}).get("login") in BOT_LOGINS
+        and r.get("state") == "CHANGES_REQUESTED"
+        and ("<!-- bot:review -->" in (r.get("body") or "") or LEGACY_BOT_REVIEW_RE.match(r.get("body") or ""))
+        for r in reviews
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -86,9 +99,10 @@ class Repo:
         return r.stdout.strip() if r.returncode == 0 else UNKNOWN_ROLE
 
 
-def request_reviewers(repo, pr):
+def request_reviewers(repo, pr, reviews=None):
     """Ask reviewers now that the PR is ready; only collaborators who can review."""
-    reviews = api_items(f"repos/{repo.name}/pulls/{pr['number']}/reviews?per_page=100")
+    if reviews is None:
+        reviews = api_items(f"repos/{repo.name}/pulls/{pr['number']}/reviews?per_page=100")
     candidates = reviewers_to_request(pr.get("body"), reviews, pr["user"]["login"])
     logins = [u for u in candidates[:MAX_REVIEWERS] if repo.role(u) in MAINTAINER_ROLES]
     if logins:
@@ -106,27 +120,58 @@ def comment_once(repo, pr, sha, kind, body):
     gh("api", f"repos/{repo.name}/issues/{pr}/comments", "-f", f"body={body}\n{marker}")
 
 
-def promote(repo, pr_number):
-    pr = api(f"repos/{repo.name}/pulls/{pr_number}")
+def promote(repo, pr_number, sha, status_id, started_at):
+    pull = f"repos/{repo.name}/pulls/{pr_number}"
+    pr = api(pull)
+    if pr["head"]["sha"] != sha:
+        print("PR head changed; skipping promotion")
+        return
     labels = {label["name"] for label in pr["labels"]}
     if pr["state"] != "open" or pr["draft"] or IN_PROGRESS not in labels or labels & {READY, OPT_OUT}:
         print("not an `in progress` PR in the gate; nothing to do")
         return
-    sha = pr["head"]["sha"]
     # The combined status holds the latest status per context.
     status = next((s for s in api(f"repos/{repo.name}/commits/{sha}/status")["statuses"]
                    if s["context"] == STATUS_CONTEXT), None)
-    if not status or status["state"] != "success":
-        print(f"bot review has not passed on {sha}")
+    if not status or status["state"] != "success" or status.get("id") != status_id:
+        print(f"bot-review status {status_id} is not the current success on {sha}")
         return
-    gh("api", f"repos/{repo.name}/issues/{pr_number}/labels", "-f", f"labels[]={READY}")
-    gh("api", "-X", "DELETE",
-       f"repos/{repo.name}/issues/{pr_number}/labels/{urllib.parse.quote(IN_PROGRESS)}", check=False)
-    asked = request_reviewers(repo, pr)
+    reviews = api_items(f"{pull}/reviews?per_page=100")
+    if has_standing_bot_change_request(reviews):
+        sys.exit("automated bot change request still stands; refusing to promote")
+    start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    for review in reviews:
+        user = review.get("user") or {}
+        if (review["state"] == "CHANGES_REQUESTED" and user.get("login") not in BOT_LOGINS
+                and user.get("type") != "Bot"
+                and datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00")) > start):
+            print("human requested changes after review started; skipping promotion")
+            return
+
+    live = api(pull)
+    labels = {label["name"] for label in live["labels"]}
+    if (live["head"]["sha"] != sha or live["state"] != "open" or live["draft"]
+            or IN_PROGRESS not in labels or labels & {READY, OPT_OUT}):
+        print("PR head or review state changed before promotion")
+        return
+    path = f"repos/{repo.name}/issues/{pr_number}/labels"
+    gh("api", path, "-f", f"labels[]={READY}")
+    # Label writes cannot be conditional on the head. Undo an unverified swap.
+    removed = confirmed = False
+    try:
+        gh("api", "-X", "DELETE", f"{path}/{urllib.parse.quote(IN_PROGRESS)}")
+        removed = True
+        confirmed = api(pull)["head"]["sha"] == sha
+        if not confirmed:
+            print("PR head changed during promotion; restoring labels")
+            return
+    finally:
+        if not confirmed:
+            gh("api", "-X", "DELETE", f"{path}/{urllib.parse.quote(READY)}")
+            if removed:
+                gh("api", path, "-f", f"labels[]={IN_PROGRESS}")
+    asked = request_reviewers(repo, pr, reviews)
     note = f" Requested review from {', '.join('@' + u for u in asked)}." if asked else ""
-    if (status.get("description") or "").startswith(DISPUTED):
-        note += ("\n\n**Reviewers, please check:** the author disputed the bot review's blocking findings "
-                 "(`@torchxpubot dispute`); the bot did not judge the reason.")
     comment_once(repo, pr_number, sha, "promoted",
                  f"Bot review passed: moved to `{READY}` for maintainers.{note}")
     print("promoted")
@@ -136,6 +181,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--sha")
+    parser.add_argument("--status-id", type=int)
+    parser.add_argument("--started-at")
     parser.add_argument("--request-reviewers", action="store_true",
                         help="only request reviewers (for PRs promoted by the opt-out label)")
     args = parser.parse_args()
@@ -143,7 +191,9 @@ def main():
     if args.request_reviewers:
         print(request_reviewers(repo, api(f"repos/{repo.name}/pulls/{args.pr}")))
     else:
-        promote(repo, args.pr)
+        if not (args.sha and args.status_id and args.started_at):
+            parser.error("promotion requires --sha, --status-id and --started-at")
+        promote(repo, args.pr, args.sha, args.status_id, args.started_at)
 
 
 if __name__ == "__main__":
