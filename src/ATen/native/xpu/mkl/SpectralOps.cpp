@@ -23,7 +23,6 @@
 #include <ATen/ops/real.h>
 #include <ATen/ops/zeros_like.h>
 #include <c10/util/strides.h>
-#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 #include <oneapi/mkl/dft.hpp>

@@ -14,7 +14,6 @@
 #include <type_traits>
 
 #include <c10/util/complex.h>
-#include <c10/xpu/XPUException.h>
 
 #include <ATen/ops/_convert_indices_from_coo_to_csr.h>
 #include <ATen/ops/zeros.h>
