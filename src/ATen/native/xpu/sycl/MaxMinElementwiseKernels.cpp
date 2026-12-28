@@ -37,6 +37,11 @@ struct MaximumIntFunctor<bool> {
 template <typename scalar_t>
 struct MaximumFunctor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      if (a == 0 && b == 0) {
+        return a;
+      }
+    }
     if (a != a) {
       return a;
     } else if (b != b) {
@@ -96,6 +101,11 @@ struct MinimumIntFunctor<bool> {
 template <typename scalar_t>
 struct MinimumFunctor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      if (a == 0 && b == 0) {
+        return a;
+      }
+    }
     if (a != a) {
       return a;
     } else if (b != b) {
