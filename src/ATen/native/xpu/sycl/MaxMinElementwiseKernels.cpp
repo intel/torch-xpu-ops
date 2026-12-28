@@ -37,6 +37,11 @@ struct MaximumIntFunctor<bool> {
 template <typename scalar_t>
 struct MaximumFunctor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      if (a == 0 && b == 0) {
+        return a;
+      }
+    }
     if (a != a) {
       return a;
     } else if (b != b) {
@@ -46,6 +51,10 @@ struct MaximumFunctor {
     }
   }
 };
+
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, MaximumFunctor<double>>> = true;
 
 void maximum_kernel(TensorIteratorBase& iter) {
   if (iter.common_dtype() == ScalarType::Bool) {
@@ -92,6 +101,11 @@ struct MinimumIntFunctor<bool> {
 template <typename scalar_t>
 struct MinimumFunctor {
   scalar_t operator()(scalar_t a, scalar_t b) const {
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      if (a == 0 && b == 0) {
+        return a;
+      }
+    }
     if (a != a) {
       return a;
     } else if (b != b) {
@@ -101,6 +115,10 @@ struct MinimumFunctor {
     }
   }
 };
+
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, MinimumFunctor<double>>> = true;
 
 void minimum_kernel(TensorIteratorBase& iter) {
   if (iter.common_dtype() == ScalarType::Bool) {
@@ -136,6 +154,10 @@ struct FmaxFunctor {
   }
 };
 
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, FmaxFunctor<double>>> = true;
+
 void fmax_kernel(TensorIteratorBase& iter) {
   if (isFloatingType(iter.common_dtype())) {
     AT_DISPATCH_V2(
@@ -159,6 +181,10 @@ struct FminFunctor {
     return std::fmin(a, b);
   }
 };
+
+template <>
+constexpr bool enable_mixed_double_broadcast<
+    BinaryFunctor<double, double, double, FminFunctor<double>>> = true;
 
 void fmin_kernel(TensorIteratorBase& iter) {
   if (isFloatingType(iter.common_dtype())) {
