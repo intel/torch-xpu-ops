@@ -93,6 +93,7 @@ def test_parse_command_fix_review():
 
 
 def test_invalid_reviewer_responses():
+    case = {**HANDOFF, "issue_kind": "general"}
     for bad in (
         response("OK"),
         response(resolved={"F2": "unknown"}),
@@ -101,10 +102,12 @@ def test_invalid_reviewer_responses():
         {"stopReason": "end_turn", "output": {"message": {"content": [{"text": "not json"}]}}},
     ):
         with patch.object(bot, "converse", return_value=bad), pytest.raises(ValueError):
-            bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {}, set(), 1, 3)
+            bot.call_reviewer(bot.DEFAULT_MODEL, case, {}, set(), 1, 3)
     reused = response("REQUEST_CHANGES", {"F1": "reused"}, {"F1": "fixed"})
     with patch.object(bot, "converse", return_value=reused), pytest.raises(ValueError):
-        bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {"F1": "original"}, set(), 2, 3)
+        bot.call_reviewer(bot.DEFAULT_MODEL, case, {"F1": "original"}, set(), 2, 3)
+    with pytest.raises(KeyError):
+        bot.call_reviewer(bot.DEFAULT_MODEL, HANDOFF, {}, set(), 1, 3)
 
 
 @pytest.fixture
@@ -162,7 +165,51 @@ def test_review_round_limit(review_env):
         for attempt, expected in enumerate(["NEED_EVIDENCE", "NEED_EVIDENCE", "NEEDS_HUMAN"], 1):
             update_json(unit, verification_attempt=attempt)
             assert run_review(unit.name)["route"] == expected
-        assert set(reviewer.call_args.args[1]["case"]) == {*HANDOFF, "diff"}
+        assert set(reviewer.call_args.args[1]["case"]) == {*HANDOFF, "issue_kind", "diff"}
+        assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("general")
+
+
+def test_issue_kind_prompt_routing_and_digest_binding(review_env):
+    space, _ = review_env
+    disabled_title = "DISABLED test_double_xpu (__main__.TestDoubleXPU)"
+    unit = make_unit(space, "one", upstream_disabled_issue=210348)
+    with patch.object(bot, "fetch_upstream_issue_title", return_value=disabled_title) as fetch:
+        with patch.object(bot, "converse", return_value=response()) as reviewer:
+            assert run_review(unit.name)["route"] == "APPROVED"
+            case = reviewer.call_args.args[1]["case"]
+            assert case["issue_kind"] == "ci_disabled"
+            assert case["upstream_disabled_issue"] == f"pytorch/pytorch#210348: {disabled_title}"
+            assert reviewer.call_args.kwargs["prompt"] == bot.prompt_for("ci_disabled")
+        fetch.assert_called_once_with("210348")
+        fetch.side_effect = bot.HTTPException("unexpected lookup at export")
+        update_json(unit, verdict="PASSED")
+        assert exporter.export(str(space), str(space / "out_ok"), str(space)) == (1, 0, [])
+
+        update_json(unit, upstream_disabled_issue=199163)
+        made, salvaged, errors = exporter.export(str(space), str(space / "out_tamper"), str(space))
+        assert (made, salvaged) == (0, 1) and len(errors) == 1 and "stale" in errors[0]
+        fetch.assert_called_once_with("210348")
+
+    with patch.object(bot, "fetch_upstream_issue_title", side_effect=AssertionError("unexpected fetch")):
+        assert bot.issue_kind_for({}) == ("general", None)
+        assert bot.issue_kind_for({"branch": "agent/fix-pytorch-issue-210348"}) == ("general", None)
+
+    with patch.object(bot, "fetch_upstream_issue_title", return_value="DISABLED test_missing_class"):
+        assert bot.issue_kind_for({"upstream_disabled_issue": 199163}) == ("general", None)
+    with patch.object(bot, "fetch_upstream_issue_title", return_value=disabled_title) as fetch:
+        assert bot.issue_kind_for({"upstream_disabled_issue": "https://github.com/pytorch/pytorch/issues/210348"})[0] == "ci_disabled"
+        fetch.assert_called_once_with("210348")
+
+    # Upstream title lookup rejects PRs and treats 404 as None.
+    replies = [
+        io.BytesIO(json.dumps({"title": disabled_title}).encode()),
+        io.BytesIO(json.dumps({"title": disabled_title, "pull_request": {}}).encode()),
+        bot.urllib.error.HTTPError("", 404, "not found", {}, None),
+    ]
+    with patch.object(bot.urllib.request, "urlopen", side_effect=replies):
+        assert bot.fetch_upstream_issue_title("210348") == disabled_title
+        assert bot.fetch_upstream_issue_title("210348") is None
+        assert bot.fetch_upstream_issue_title("999999") is None
 
 
 def test_extra_commit_rejected(review_env):

@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_NO_OPERATORS
+
 #include <ATen/native/nested/NestedTensorBinaryOps.h>
 #include <ATen/native/nested/xpu/sycl/NestedTensorBinaryOpsKernels.h>
 
