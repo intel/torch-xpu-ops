@@ -18,6 +18,7 @@
 #include <ATen/native/TensorIteratorDynamicCasting.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/xpu/XPUException.h>
 
 #include <ATen/native/xpu/sycl/BinaryLayoutKernel.h>
 #include <ATen/native/xpu/sycl/ElementwiseInvoke.h>
@@ -683,7 +684,7 @@ static inline void launch_strided_unary(
   using kernel_name =
       StridedElementwiseKernel<vec_size, true, func_t, in_calc_t>;
   const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
-  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
+  auto cgf = [&](sycl::handler& handler) {
     handler.parallel_for<kernel_name>(
         range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
           const int64_t index = int64_t(item.get_group(0)) * work_group_size +
@@ -700,7 +701,8 @@ static inline void launch_strided_unary(
             }
           }
         });
-  });
+  };
+  C10_XPU_CHECK(getCurrentXPUStream().queue().submit(cgf));
 }
 
 template <int vec_size, typename func_t, typename array_t, typename in_calc_t>
@@ -722,7 +724,7 @@ static inline void launch_strided_binary(
   using kernel_name =
       StridedElementwiseKernel<vec_size, false, func_t, in_calc_t>;
   const sycl::nd_range<1> range(groups * work_group_size, work_group_size);
-  getCurrentXPUStream().queue().submit([&](sycl::handler& handler) {
+  auto cgf = [&](sycl::handler& handler) {
     handler.parallel_for<kernel_name>(range, [=](sycl::nd_item<1> item) {
       const int64_t index =
           int64_t(item.get_group(0)) * work_group_size + item.get_local_id(0);
@@ -734,7 +736,8 @@ static inline void launch_strided_binary(
         apply_strided_vector<vec_size>(f, output, index, a, b);
       }
     });
-  });
+  };
+  C10_XPU_CHECK(getCurrentXPUStream().queue().submit(cgf));
 }
 
 static inline bool is_aligned_strided_row(

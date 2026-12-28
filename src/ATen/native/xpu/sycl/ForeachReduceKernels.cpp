@@ -19,6 +19,7 @@
 #include <ATen/native/xpu/sycl/ForeachFunctors.h>
 #include <ATen/native/xpu/sycl/MultiTensorApply.h>
 #include <ATen/xpu/EmptyTensor.h>
+#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/ForeachReduceKernels.h>
@@ -346,10 +347,10 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
                 }
-                q.memcpy(
+                C10_XPU_CHECK(q.memcpy(
                     (void*)metaAddress,
                     (void*)tensor_list_addresses,
-                    sizeof(void*) * ntensors);
+                    sizeof(void*) * ntensors));
 
                 at::getHostAllocator(at::kXPU)->record_event(
                     (void*)tensor_list_addresses,
@@ -393,10 +394,10 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
                 }
-                q.memcpy(
+                C10_XPU_CHECK(q.memcpy(
                     (void*)metaAddress,
                     (void*)tensor_list_addresses,
-                    sizeof(void*) * ntensors);
+                    sizeof(void*) * ntensors));
 
                 at::getHostAllocator(at::kXPU)->record_event(
                     (void*)tensor_list_addresses,
@@ -443,10 +444,10 @@ std::vector<Tensor> foreach_norm_kernel_impl(
                   tensor_list_addresses[i] =
                       ret_per_tensor[i].mutable_data_ptr<out_t>();
                 }
-                q.memcpy(
+                C10_XPU_CHECK(q.memcpy(
                     (void*)metaAddress,
                     (void*)tensor_list_addresses,
-                    sizeof(void*) * ntensors);
+                    sizeof(void*) * ntensors));
 
                 at::getHostAllocator(at::kXPU)->record_event(
                     (void*)tensor_list_addresses,
@@ -688,16 +689,16 @@ std::vector<Tensor> foreach_max_kernel(TensorList tensors) {
         for (int i = 0; i < ntensors; i++) {
           tensor_list_addresses[i] = vec_res[i].mutable_data_ptr<scalar_t>();
         }
-        q.memcpy(
+        C10_XPU_CHECK(q.memcpy(
             (void*)metaAddress,
             (void*)tensor_list_addresses,
-            sizeof(void*) * ntensors);
+            sizeof(void*) * ntensors));
         at::getHostAllocator(at::kXPU)->record_event(
             (void*)tensor_list_addresses,
             tensor_list_addresses_dptr.get_context(),
             at::xpu::getCurrentXPUStream());
-        q.memcpy(
-            (void*)metaCounts, (void*)thunk_counts, sizeof(int) * ntensors);
+        C10_XPU_CHECK(q.memcpy(
+            (void*)metaCounts, (void*)thunk_counts, sizeof(int) * ntensors));
         at::getHostAllocator(at::kXPU)->record_event(
             (void*)thunk_counts,
             thunk_counts_dptr.get_context(),

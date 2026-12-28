@@ -15,6 +15,7 @@
 #include <ATen/Context.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/native/ResizeCommon.h>
+#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/ResizeKernel.h>
@@ -42,8 +43,8 @@ void resize_bytes_xpu(StorageImpl* storage, size_t size_bytes) {
     at::globalContext().lazyInitDevice(c10::DeviceType::XPU);
 
     auto q = at::xpu::getCurrentXPUStream().queue();
-    q.memcpy(
-        data.get(), storage->data(), std::min(storage->nbytes(), size_bytes));
+    C10_XPU_CHECK(q.memcpy(
+        data.get(), storage->data(), std::min(storage->nbytes(), size_bytes)));
   }
 
   // Destructively overwrite data_ptr

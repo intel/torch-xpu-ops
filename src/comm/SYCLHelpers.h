@@ -23,6 +23,7 @@ DISABLE_SYCL_DEPRECATED_WARNING_END
 
 // Must follow the guarded <sycl/sycl.hpp> above; it includes sycl.hpp itself.
 #include <ATen/xpu/XPUContext.h>
+#include <c10/xpu/XPUException.h>
 
 namespace syclext = sycl::ext::oneapi;
 namespace syclexp = sycl::ext::oneapi::experimental;
@@ -68,7 +69,7 @@ static inline void sycl_kernel_submit(
     ::sycl::queue q,
     ker_t ker) {
   auto cgf = [&](::sycl::handler& cgh) { cgh.parallel_for<ker_t>(range, ker); };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 // Additional convention of SYCL kernel configuration. Besides construct kernel
@@ -98,7 +99,7 @@ static inline void sycl_kernel_submit(
     cgh.parallel_for<ker_t>(
         ::sycl::nd_range<dim>(global_range, local_range), ker);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t, int dim>
@@ -112,7 +113,7 @@ static inline void sycl_kernel_submit(
     cgh.parallel_for<ker_t>(
         ::sycl::nd_range<dim>(global_range, local_range), ker);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t>
@@ -129,7 +130,7 @@ static inline void sycl_kernel_submit(
             ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
         ker);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t>
@@ -145,7 +146,7 @@ static inline void sycl_kernel_submit(
             ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
         ker);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 // Overloads accepting kernel properties (e.g., sub_group_size, grf_size).
@@ -183,7 +184,7 @@ static inline void sycl_kernel_submit(
     cgh.parallel_for<ker_t>(
         ::sycl::nd_range<dim>(global_range, local_range), wrapped);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t, typename Props, int dim>
@@ -200,7 +201,7 @@ static inline void sycl_kernel_submit(
     cgh.parallel_for<ker_t>(
         ::sycl::nd_range<dim>(global_range, local_range), wrapped);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t, typename Props>
@@ -220,7 +221,7 @@ static inline void sycl_kernel_submit(
             ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
         wrapped);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 template <typename ker_t, typename Props>
@@ -239,7 +240,7 @@ static inline void sycl_kernel_submit(
             ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
         wrapped);
   };
-  q.submit(cgf);
+  C10_XPU_CHECK(q.submit(cgf));
 }
 
 // For SYCL free function
@@ -290,19 +291,21 @@ struct KernelLaunch<void (*)(Params...)> {
     bool is_pre_xe2 = at::xpu::getCurrentDeviceProperties()->architecture <
         syclexp::architecture::intel_gpu_bmg_g21;
     if (is_pre_xe2) {
-      queue.submit([&](sycl::handler& cgh) {
+      auto cgf = [&](sycl::handler& cgh) {
         syclexp::nd_launch(
             cgh,
             config,
             kernel,
             static_cast<Params>(std::forward<Args>(args))...);
-      });
+      };
+      C10_XPU_CHECK(queue.submit(cgf));
     } else {
-      syclexp::nd_launch(
-          queue,
-          config,
-          kernel,
-          static_cast<Params>(std::forward<Args>(args))...);
+      C10_XPU_CHECK(
+          syclexp::nd_launch(
+              queue,
+              config,
+              kernel,
+              static_cast<Params>(std::forward<Args>(args))...));
     }
   }
 };

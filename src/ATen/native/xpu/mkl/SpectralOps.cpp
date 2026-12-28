@@ -23,6 +23,7 @@
 #include <ATen/ops/real.h>
 #include <ATen/ops/zeros_like.h>
 #include <c10/util/strides.h>
+#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 #include <oneapi/mkl/dft.hpp>
@@ -106,7 +107,7 @@ void _mkl_dft(
   } else {
     event = compute_backward(desc, in_data, out_data);
   }
-  queue.throw_asynchronous();
+  C10_XPU_CHECK(queue.throw_asynchronous());
 }
 
 void _fft_with_size(

@@ -18,6 +18,7 @@
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/xpu/XPUCachingAllocator.h>
+#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 
@@ -534,8 +535,8 @@ void commit(sycl::queue& q, fft_descriptor& desc) {
       src_bundle;
 
   // Compute the number of batches that fit in the cache and related parameters.
-  auto cache_size_bytes =
-      q.get_device().get_info<sycl::info::device::global_mem_cache_size>();
+  auto cache_size_bytes = C10_XPU_CHECK(
+      q.get_device().get_info<sycl::info::device::global_mem_cache_size>());
   auto bytes_per_element = 2 * sizeof(T); // cmplx has 2 fp components
   auto bytes_per_transform = bytes_per_element;
   for (size_t dim = 0; dim < desc.fft_len.size(); ++dim) {
@@ -564,7 +565,8 @@ void commit(sycl::queue& q, fft_descriptor& desc) {
     auto slm_size = fact0 * fact1 * 2;
     TORCH_CHECK(
         slm_size * static_cast<std::int64_t>(sizeof(T)) <=
-            q.get_device().get_info<sycl::info::device::local_mem_size>(),
+            C10_XPU_CHECK(
+                q.get_device().get_info<sycl::info::device::local_mem_size>()),
         "Required SLM size exceeds device limits");
     desc.slm_size[dim] = slm_size;
     desc.twidl_table_size[dim] = fact0 * fact1 * 2;
@@ -695,12 +697,14 @@ void commit(sycl::queue& q, fft_descriptor& desc) {
         // SYCL runtime handles concurrent builds of identical source - but the
         // redundant compilation is wasteful and can be improved.
         if (!src_bundle) {
-          src_bundle = syclexp::create_kernel_bundle_from_source(
-              q.get_context(), syclexp::source_language::sycl, kernel_src);
+          src_bundle = C10_XPU_CHECK(
+              syclexp::create_kernel_bundle_from_source(
+                  q.get_context(), syclexp::source_language::sycl, kernel_src));
         }
-        cached = syclexp::build(
-            *src_bundle,
-            syclexp::properties{syclexp::build_options{fft_build_opts}});
+        cached = C10_XPU_CHECK(
+            syclexp::build(
+                *src_bundle,
+                syclexp::properties{syclexp::build_options{fft_build_opts}}));
         bundle_cache.put(cache_key, *cached);
       }
       desc.exe_bundle[dim][dir_val] = std::move(cached);
@@ -762,7 +766,7 @@ static sycl::event compute(
       auto& bundle = *(desc.exe_bundle[dim][dir]);
       std::string kernel_name =
           "dft_2_facts_kernel_" + std::to_string(dim) + dir_suffix;
-      auto kernel = bundle.ext_oneapi_get_kernel(kernel_name);
+      auto kernel = C10_XPU_CHECK(bundle.ext_oneapi_get_kernel(kernel_name));
 
       sycl::range<3> global_range;
       if (desc.rem_batch_in_cache &&
@@ -789,14 +793,15 @@ static sycl::event compute(
       auto in_dist_moved = (dim == 0)
           ? ((dir == 0) ? desc.fwd_dist_cache_batch : desc.bwd_dist_cache_batch)
           : out_dist_moved;
-      prev_ev = q.submit([&](sycl::handler& h) {
+      auto cgf = [&](sycl::handler& h) {
         h.set_arg(0, input + cache_batch * in_dist_moved);
         h.set_arg(1, out + cache_batch * out_dist_moved);
         h.set_arg(2, sycl::local_accessor<T, 1>(desc.slm_size[dim], h));
         h.set_arg(3, static_cast<const T*>(desc.twidl_table[dim][dir]));
 
         h.parallel_for(ndrange, kernel);
-      });
+      };
+      prev_ev = C10_XPU_CHECK(q.submit(cgf));
     }
   }
   return prev_ev;
@@ -896,7 +901,7 @@ void _fft_with_size_sycl(
   } else {
     run(double{});
   }
-  queue.throw_asynchronous();
+  C10_XPU_CHECK(queue.throw_asynchronous());
 }
 
 // Execute a general fft operation (can be c2c, onesided r2c or onesided c2r)
