@@ -12,14 +12,17 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <comm/Macros.h>
 // clang-format off
 DISABLE_RETURN_TYPE_WARNING_BEGIN
 // clang-format on
 
-#include <ATen/ATen.h>
 #include <ATen/AccumulateType.h>
+#include <ATen/Dispatch.h>
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/utils/ParamUtils.h>

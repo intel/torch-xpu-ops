@@ -8,7 +8,9 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#define TORCH_ASSERT_NO_OPERATORS
+
+#include <ATen/Dispatch.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/FunctionOfAMatrixUtilsKernels.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>

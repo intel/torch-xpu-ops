@@ -73,6 +73,8 @@
  *  https://github.com/open-mmlab/mmdetection/blob/master/mmdet/ops/dcn/src/deform_conv_cuda.cpp
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <limits>
 
 #include <comm/Macros.h>
@@ -88,6 +90,15 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <c10/core/DeviceGuard.h>
 #include <comm/SYCLContext.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/ones_like.h>
+#include <ATen/ops/zeros.h>
+#include <ATen/ops/zeros_like.h>
+#endif
 
 #include <ATen/native/xpu/sycl/DeformConv2dKernels.h>
 

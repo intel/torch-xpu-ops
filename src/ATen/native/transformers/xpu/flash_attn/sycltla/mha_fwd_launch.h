@@ -46,7 +46,13 @@
 #include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 
-namespace cute {
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
+
+namespace sycltla::detail {
 
 template <class...>
 class MhaName;
@@ -58,14 +64,14 @@ struct FA2Runner {
   using ElementV = typename FMHAPrefillKernel::ElementV;
   using ElementO = typename FMHAPrefillKernel::ElementO;
 
-  using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
+  using ProblemShapeType = sycltla::fmha::kernel::FMHAProblemShape<isVarLen>;
 
   void run(sycl::queue& queue, typename FMHAPrefillKernel::Params params) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
-    dim3 const block = FMHAPrefillKernel::get_block_shape();
-    dim3 const grid = FMHAPrefillKernel::get_grid_shape(params);
+    cutlass::dim3 const block = FMHAPrefillKernel::get_block_shape();
+    cutlass::dim3 const grid = FMHAPrefillKernel::get_grid_shape(params);
 
     int smem_size = FMHAPrefillKernel::SharedStorageSize;
 
@@ -103,8 +109,15 @@ struct FA2Runner {
     shape.batch = batch;
     shape.num_heads_q = num_heads_qo;
     shape.num_heads_kv = num_heads_kv;
-    shape.seq_len_qo = seq_len_qo;
-    shape.seq_len_kv = seq_len_kv;
+    if constexpr (isVarLen) {
+      // seq_len_* holds the max length; per-doc lengths come from cu_seqlens.
+      shape.seq_len_qo = {seq_len_qo, params.cu_seqlens_q};
+      shape.seq_len_kv = {seq_len_kv, params.cu_seqlens_k};
+      shape.total_seq_len_qo = params.total_q;
+    } else {
+      shape.seq_len_qo = seq_len_qo;
+      shape.seq_len_kv = seq_len_kv;
+    }
     shape.head_size_qk = head_size_qk;
     shape.head_size_vo = head_size_vo;
 
@@ -187,11 +200,12 @@ template <
     bool IS_CAUSAL,
     typename TileShapeQK,
     typename TileShapePV,
-    typename TileShapeOutPut,
+    typename TileShapeOutput,
     typename SubgroupLayoutQK,
     int PipelineStages,
     bool isVarLen = false>
 void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   using ElementQ = T;
   using ElementK = T;
   using ElementV = T;
@@ -220,7 +234,7 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
   static_assert(SGTileQ <= 16, "Subgroup tile in Q dimension must be <= 16");
   using MMAOperation = XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, T>;
   using SubgroupLayoutPV =
-      decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{}));
+      decltype(sycltla::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{}));
   using TiledMMAQK = typename TiledMMAHelper<
       MMA_Atom<MMAOperation>,
       Layout<TileShapeQK>,
@@ -230,14 +244,14 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
       Layout<TileShapePV>,
       SubgroupLayoutPV>::TiledMMA;
   static_assert(
-      get<0>(TileShapeOutPut{}) == get<0>(TileShapePV{}),
+      get<0>(TileShapeOutput{}) == get<0>(TileShapePV{}),
       "Output tile and P*V tile have different sizes in Q dimension");
-  constexpr int VTiles = get<1>(TileShapeOutPut{}) / get<1>(TileShapePV{});
+  constexpr int VTiles = get<1>(TileShapeOutput{}) / get<1>(TileShapePV{});
 
   cutlass::KernelHardwareInfo hw_info;
 
-  using MainloopDispatchPolicy = cutlass::fmha::XeDefault<PipelineStages>;
-  using CollectiveMainloop = cutlass::fmha::collective::FMHAFwdMainloop<
+  using MainloopDispatchPolicy = sycltla::fmha::XeDefault<PipelineStages>;
+  using CollectiveMainloop = sycltla::fmha::collective::FMHAFwdMainloop<
       MainloopDispatchPolicy,
       IS_CAUSAL,
       TiledMMAQK,
@@ -247,12 +261,12 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
       TensorK,
       TensorV>;
 
-  using CollectiveEpilogue = cutlass::fmha::collective::
-      FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutPut, TensorO>;
+  using CollectiveEpilogue = sycltla::fmha::collective::
+      FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO>;
 
-  using Scheduler = cutlass::fmha::kernel::XeFMHAIndividualTileScheduler;
-  using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
-  using FMHAPrefillKernel = cutlass::fmha::kernel::XeFMHAFwdKernel<
+  using Scheduler = sycltla::fmha::kernel::XeFMHAIndividualTileScheduler;
+  using ProblemShapeType = sycltla::fmha::kernel::FMHAProblemShape<isVarLen>;
+  using FMHAPrefillKernel = sycltla::fmha::kernel::XeFMHAFwdKernel<
       ProblemShapeType,
       CollectiveMainloop,
       CollectiveEpilogue,
@@ -266,7 +280,7 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
 #define run_mha_fwd_specialized( \
     TileShapeQK_,                \
     TileShapePV_,                \
-    TileShapeOutPut_,            \
+    TileShapeOutput_,            \
     SubgroupLayoutQK_,           \
     PipelineStages_)             \
   run_mha_fwd_impl<              \
@@ -274,126 +288,134 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
       IS_CAUSAL,                 \
       TileShapeQK_,              \
       TileShapePV_,              \
-      TileShapeOutPut_,          \
+      TileShapeOutput_,          \
       SubgroupLayoutQK_,         \
-      PipelineStages_>(queue, params)
+      PipelineStages_,           \
+      IS_VARLEN>(queue, params)
 
 // Per-headdim dispatch functions.
 // The template functions below are implementation details used by the
 // per-headdim .cpp files. The non-template entry points declared after
 // them are what mha_fwd.cpp calls for runtime headdim dispatch.
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim32(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
   using TileShapeQK = Shape<_128, _64, _32>;
   using TileShapePV = Shape<_128, _32, _64>;
-  using TileShapeOutPut = Shape<_128, _32>;
+  using TileShapeOutput = Shape<_128, _32>;
   using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
   run_mha_fwd_specialized(
       TileShapeQK,
       TileShapePV,
-      TileShapeOutPut,
+      TileShapeOutput,
       SubgroupLayoutQK,
       PipelineStages);
 }
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim64(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
-  int64_t batch_size = params.batch_size;
   int64_t num_heads_qo = params.num_heads_qo;
-  int64_t seqlen_qo = params.seqlen_qo;
-  if (batch_size * num_heads_qo * seqlen_qo <= 8192) {
+  int64_t total_q = IS_VARLEN
+      ? static_cast<int64_t>(params.total_q)
+      : static_cast<int64_t>(params.batch_size) * params.seqlen_qo;
+  if (total_q * num_heads_qo <= 8192) {
     using TileShapeQK = Shape<_64, _64, _32>;
     using TileShapePV = Shape<_64, _32, _64>;
-    using TileShapeOutPut = Shape<_64, _64>;
+    using TileShapeOutput = Shape<_64, _64>;
     using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
     run_mha_fwd_specialized(
         TileShapeQK,
         TileShapePV,
-        TileShapeOutPut,
+        TileShapeOutput,
         SubgroupLayoutQK,
         PipelineStages);
   } else {
     using TileShapeQK = Shape<_128, _64, _32>;
     using TileShapePV = Shape<_128, _32, _64>;
-    using TileShapeOutPut = Shape<_128, _64>;
+    using TileShapeOutput = Shape<_128, _64>;
     using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
     run_mha_fwd_specialized(
         TileShapeQK,
         TileShapePV,
-        TileShapeOutPut,
+        TileShapeOutput,
         SubgroupLayoutQK,
         PipelineStages);
   }
 }
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim96(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
   using TileShapeQK = Shape<_128, _64, _32>;
   using TileShapePV = Shape<_128, _32, _64>;
-  using TileShapeOutPut = Shape<_128, _96>;
+  using TileShapeOutput = Shape<_128, _96>;
   using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
   run_mha_fwd_specialized(
       TileShapeQK,
       TileShapePV,
-      TileShapeOutPut,
+      TileShapeOutput,
       SubgroupLayoutQK,
       PipelineStages);
 }
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim128(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
   using TileShapeQK = Shape<_128, _32, _32>;
   using TileShapePV = Shape<_128, _32, _32>;
-  using TileShapeOutPut = Shape<_128, _128>;
+  using TileShapeOutput = Shape<_128, _128>;
   using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
   run_mha_fwd_specialized(
       TileShapeQK,
       TileShapePV,
-      TileShapeOutPut,
+      TileShapeOutput,
       SubgroupLayoutQK,
       PipelineStages);
 }
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim192(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
   using TileShapeQK = Shape<_256, _64, _32>;
   using TileShapePV = Shape<_256, _32, _64>;
-  using TileShapeOutPut = Shape<_256, _192>;
+  using TileShapeOutput = Shape<_256, _192>;
   using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
   run_mha_fwd_specialized(
       TileShapeQK,
       TileShapePV,
-      TileShapeOutPut,
+      TileShapeOutput,
       SubgroupLayoutQK,
       PipelineStages);
 }
 
-template <typename T, bool IS_CAUSAL>
+template <typename T, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_hdim256(sycl::queue& queue, FLASH_FWD_params& params) {
+  using namespace cute;
   constexpr int PipelineStages = 2;
   using TileShapeQK = Shape<_256, _64, _32>;
   using TileShapePV = Shape<_256, _32, _64>;
-  using TileShapeOutPut = Shape<_256, _256>;
+  using TileShapeOutput = Shape<_256, _256>;
   using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
   run_mha_fwd_specialized(
       TileShapeQK,
       TileShapePV,
-      TileShapeOutPut,
+      TileShapeOutput,
       SubgroupLayoutQK,
       PipelineStages);
 }
 
 // Primary template declaration -- explicit specializations are provided by
 // the per-headdim compilation units (mha_fwd_hdim*.cpp).
-template <typename T, int Headdim, bool IS_CAUSAL>
+template <typename T, int Headdim, bool IS_CAUSAL, bool IS_VARLEN>
 void run_mha_fwd_(sycl::queue& queue, FLASH_FWD_params& params);
 
 #undef run_mha_fwd_specialized
 
-} // namespace cute
+} // namespace sycltla::detail

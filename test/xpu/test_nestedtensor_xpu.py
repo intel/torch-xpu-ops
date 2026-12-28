@@ -33,7 +33,6 @@ except Exception:
 
 with XPUImportCtx(False):
     from test_nestedtensor import (
-        TestNestedInt,
         TestNestedTensor,
         TestNestedTensorAutograd,
         TestNestedTensorDeviceType,

@@ -8,9 +8,17 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/NestedTensorImpl.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/nested/NestedTensorUtils.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/mm.h>
+#endif
 
 namespace at {
 namespace native {

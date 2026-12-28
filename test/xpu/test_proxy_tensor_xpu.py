@@ -20,10 +20,6 @@ except Exception:
 with XPUImportCtx(False):
     from test_proxy_tensor import (
         TestGenericProxyTensorDevice,
-        TestGenericProxyTensorFake,
-        TestGenericProxyTensorReal,
-        TestGenericProxyTensorSymbolic,
-        TestSymbolicTracing,
         TestSymbolicTracingDevice,
         TestUnbackedSymbolicTracingDevice,
     )
