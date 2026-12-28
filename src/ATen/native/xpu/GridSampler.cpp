@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/op_registration/adaption.h>
 
 #include <ATen/native/xpu/sycl/GridSamplerKernels.h>

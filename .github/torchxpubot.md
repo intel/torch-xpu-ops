@@ -174,31 +174,37 @@ flowchart TD
   adds `in progress` for internal contributors.
   It identifies them by repository role (`triage`, `write`, `maintain`, or
   `admin`), not organization membership.
-- **Manual:** An owner, member, or collaborator can comment `@torchxpubot review`.
-  Anyone with permission to label the PR can also add `in progress`.
+- **Manual:** Users with `triage` access or higher (and the PR author while the
+  PR is `in progress`) can comment `@torchxpubot review`. Anyone with permission
+  to label the PR can also add `in progress`.
 - **Re-review:** Each push while `in progress` triggers a new review.
-  [`bot_review_demote.yml`](workflows/bot_review_demote.yml) captures change
-  requests. If a maintainer's request is still outstanding, the label workflow
-  restores `in progress` and waits for the next push or explicit command.
+  [`bot_review_demote.yml`](workflows/bot_review_demote.yml) captures human
+  change requests (ignoring `torchxpubot`'s own review). If a maintainer's
+  request is still outstanding, the label workflow restores `in progress` and
+  waits for the next push or explicit command.
 
 [`bot.yml`](workflows/bot.yml) runs the [PR review skill](../.claude/skills/pr-review/SKILL.md)
-and records `bot-review` on the reviewed commit.
+in two stages, posts inline blocking comments via
+[`bot_post_review.js`](scripts/bot_post_review.js), and records `bot-review` on
+the reviewed commit.
 [`bot_review_promote.py`](scripts/bot_review_promote.py)
-checks the current head so a pass on an older commit cannot promote a newer one.
+verifies the current head, status ID, and absence of standing bot or newer human
+change requests before promoting.
 
 ### Skip review
 
-For urgent PRs, an owner, member, or collaborator can comment
-`@torchxpubot review --skip`. This adds `no automated review`. Applying the
-label directly has the same effect: the PR goes straight to `ready for review`.
+For urgent PRs, users with `write`, `maintain`, or `admin` access can comment
+`@torchxpubot review --skip` or add `no automated review`.
+[`bot_review_skip.js`](scripts/bot_review_skip.js) verifies the actor's
+permission, dismisses standing bot change requests, resolves bot-started
+threads, and moves non-draft PRs to `ready for review`.
 
-### Dispute blocking findings
+### Addressing blocking findings
 
-If the bot reports blocking findings on the current head of an `in progress`
-PR, the author can comment `@torchxpubot dispute <reason>` and explain why
-the findings do not apply. The bot marks that commit's `bot-review` status
-as successful and flags the dispute for human reviewers to judge. Unlike
-`--skip`, a dispute does not opt the PR out of future reviews.
+If the bot reports blocking findings on an `in progress` PR, fix them and push
+or reply on the inline thread explaining why a finding does not apply and
+comment `@torchxpubot review` to re-evaluate without pushing. Threads with
+non-author replies require a maintainer to resolve them before promotion.
 
 ## Issue triage and fix
 
