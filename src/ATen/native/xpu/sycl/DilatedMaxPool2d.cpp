@@ -1223,9 +1223,11 @@ void max_pool2d_with_indices_backward_kernel(
     auto launch = [&]<typename scalar_t>() {
       const int count =
           nbatch * nInputPlane * ((inputHeight + 3) / 4) * inputWidth;
-      sycl_kernel_submit<max_pool2d_mixed_backward_kernel<scalar_t>>(
-          (count + 127) / 128 * 128,
-          128,
+      constexpr auto kernel = max_pool2d_mixed_backward_kernel<scalar_t>;
+      const auto group_size = at::xpu::getKernelMaxWorkGroupSize<kernel>();
+      sycl_kernel_submit<kernel>(
+          (count + group_size - 1) / group_size * group_size,
+          group_size,
           at::xpu::getCurrentXPUStream(),
           0,
           gradInput.mutable_data_ptr<scalar_t>(),
