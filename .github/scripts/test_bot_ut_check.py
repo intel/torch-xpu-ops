@@ -197,3 +197,30 @@ def test_case_count_row_is_an_unrelated_new_failure(tmp_path):
     assert [(f["category"], f["class"], f["status"]) for f in failures] == [
         ("op_ut", "case_count", "failed")]
     assert u.classify_relevance(failures[0], ["test_ops_xpu"], ["add"]) == "Unrelated"
+
+
+def report_for(failures):
+    return u.build_report({
+        "pr_number": 1,
+        "failures": failures,
+        "new_tests": [],
+        "new_tests_summary": {"passed": [], "failed": [], "skipped": [], "not_run": []},
+        "changed_files": {"operator_source": [], "test_files": [], "skip_lists": []},
+        "verdict": "Likely safe to merge",
+        "verdict_reason": "",
+    })
+
+
+def test_report_rows_are_what_ut_disable_reads():
+    import bot_ut_disable as d
+
+    failures = [
+        {"class": f"{MOD}.TestA", "test": f"test_{i}", "category": "op_ut",
+         "status": "failed", "relevance": "Unrelated"}
+        for i in range(u.MAX_FAILURE_ROWS + 5)
+    ]
+    failures[0]["relevance"] = "Possibly related"
+    found = set(d.UNRELATED_ROW.findall(report_for(failures)))
+    assert f"{MOD}.TestA::test_0" not in found
+    assert f"{MOD}.TestA::test_1" in found
+    assert len(found) == u.MAX_FAILURE_ROWS - 1

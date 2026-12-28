@@ -37,6 +37,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 

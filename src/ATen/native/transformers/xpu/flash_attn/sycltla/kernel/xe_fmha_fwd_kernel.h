@@ -15,9 +15,8 @@
 #include <cutlass/gemm/dispatch_policy.hpp>
 #include <cutlass/gemm/gemm.h>
 #include <cutlass/kernel_hardware_info.hpp>
-#include <flash_attention_v2/collective/copy_block_slm.hpp>
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 
+#include <sycltla/collective/fmha_fusion.h>
 #include <sycltla/collective/xe_fmha_fwd_epilogue.h>
 #include <sycltla/collective/xe_fmha_fwd_mainloop.h>
 #include <sycltla/kernel/xe_tile_scheduler.h>
@@ -28,7 +27,7 @@ namespace sycltla::fmha::kernel {
 template <bool IsVarLen_ = false>
 struct FMHAProblemShape {
   using SeqLenType = cute::
-      conditional_t<IsVarLen_, cutlass::fmha::collective::VariableLength, int>;
+      conditional_t<IsVarLen_, sycltla::fmha::collective::VariableLength, int>;
   int batch;
   int num_heads_q, num_heads_kv;
   SeqLenType seq_len_qo, seq_len_kv;
@@ -49,9 +48,9 @@ class XeFMHAFwdKernel {
   // Type Aliases
   //
   using ProblemShape = ProblemShape_;
-  using VariableLength = cutlass::fmha::collective::VariableLength;
+  using VariableLength = sycltla::fmha::collective::VariableLength;
   static constexpr bool is_var_len =
-      cutlass::fmha::collective::is_variable_length_v<
+      sycltla::fmha::collective::is_variable_length_v<
           typename ProblemShape::SeqLenType>;
   // Mainloop derived types
   using CollectiveMainloop = CollectiveMainloop_;
@@ -180,7 +179,7 @@ class XeFMHAFwdKernel {
       int const& batch) {
     using namespace cute;
     if constexpr (is_var_len) {
-      return cutlass::fmha::collective::apply_variable_length(
+      return sycltla::fmha::collective::apply_variable_length(
           Shape<VariableLength, VariableLength>{
               problem_shape.seq_len_qo, problem_shape.seq_len_kv},
           batch);
