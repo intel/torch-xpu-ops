@@ -280,7 +280,17 @@ class TestBatchNormChannelPairs(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
         "rows,channels",
-        [(255, 36), (256, 36), (257, 37), (65537, 36), (8193, 1040)],
+        [
+            (3, 128),
+            (4, 128),
+            (127, 36),
+            (128, 36),
+            (255, 36),
+            (256, 36),
+            (257, 37),
+            (65537, 36),
+            (8193, 1040),
+        ],
     )
     def test_channel_pairs(self, device, dtype, rows, channels):
         # A grid of whole work-groups need not contain whole rows. Use
