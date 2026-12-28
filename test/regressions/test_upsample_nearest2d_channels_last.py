@@ -10,7 +10,7 @@ from torch.testing._internal.common_utils import parametrize, run_tests, TestCas
 
 class TestNearest2dChannelsLast(TestCase):
     @dtypes(torch.float16, torch.bfloat16)
-    @parametrize("exact", [False])
+    @parametrize("exact", [False, True])
     @parametrize("size", [(14, 22), (9, 17), (4, 6)])
     @parametrize(
         "channels,src_offset,dst_offset",

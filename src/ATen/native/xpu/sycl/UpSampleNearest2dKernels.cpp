@@ -494,9 +494,8 @@ void upsample_nearest2d_channels_last_frame(
         index_op);
   };
   if constexpr (
-      !std::is_same_v<index_op_t, NearestExactIndexOp> &&
-      (std::is_same_v<scalar_t, c10::Half> ||
-       std::is_same_v<scalar_t, c10::BFloat16>)) {
+      std::is_same_v<scalar_t, c10::Half> ||
+      std::is_same_v<scalar_t, c10::BFloat16>) {
     using Wide = memory::aligned_vector<scalar_t, 8>;
     using Pair = memory::aligned_vector<scalar_t, 2>;
     const auto addresses =
