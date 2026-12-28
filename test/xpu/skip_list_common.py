@@ -27,24 +27,6 @@ skip_dict = {
         # https://github.com/intel/torch-xpu-ops/issues/5638 (not XPU-specific, fix: pytorch/pytorch#200914)
         "test_source_multithreaded",
     ),
-    "quantization/core/test_quantized_op_xpu.py": (
-        # AssertionError: Tensor-likes are not close!
-        # RuntimeError: value cannot be converted to type int without overflow
-        "test_add_scalar_relu_xpu",
-        # AssertionError: Tensor-likes are not close!
-        "test_cat_nhwc_xpu",
-        # AssertionError: Quantized tensor-likes are not close!
-        # Rounding mismatch at quantization midpoint due to hypothesis
-        # derandomize seed difference from _xpu suffix.
-        # https://github.com/intel/torch-xpu-ops/issues/3482
-        "test_leaky_relu_observed_output_xpu",
-        # QuantizedXPU is deprecated https://github.com/pytorch/pytorch/pull/173923
-        "test_max_pool2d_cudnn_xpu",
-        "test_qgelu_xpu",
-        "test_qrelu_xpu",
-        # CPU-only qnnpack backend, not applicable to XPU
-        "test_qsoftmax_qnnpack_xpu",
-    ),
     "quantization/core/test_workflow_module_xpu.py": None,
     "quantization/core/test_workflow_ops_xpu.py": (
         # AssertionError:
@@ -69,7 +51,6 @@ skip_dict = {
         "test_foward_mode_AD_xpu",
     ),
     "test_binary_ufuncs_xpu.py": None,
-    "test_cuda_nvml_based_avail_xpu.py": None,
     "test_cuda_primary_ctx_xpu.py": None,
     "test_cuda_sanitizer_xpu.py": None,
     "test_custom_ops_xpu.py": (
@@ -97,37 +78,9 @@ skip_dict = {
         "test_quick_core_backward__unsafe_masked_index_xpu_float64",
     ),
     "test_distributions_xpu.py": None,
+    "test_flash_attention_xpu.py": None,
     "test_flash_varlen_xpu.py": None,
     "test_fx_experimental_xpu.py": None,
-    "test_linalg_xpu.py": (
-        # skipped due to #2309, unsupported ops: aten::_dyn_quant_pack_4bit_weight, aten::narrow_copy
-        "test__dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
-        "test__dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu",
-        "test__dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu",
-        "test__dyn_quant_matmul_4bit_m_1_k_64_n_4096_xpu",
-        "test__dyn_quant_matmul_4bit_m_32_k_128_n_11008_xpu",
-        "test__dyn_quant_matmul_4bit_m_32_k_128_n_4096_xpu",
-        "test__dyn_quant_matmul_4bit_m_32_k_64_n_11008_xpu",
-        "test__dyn_quant_matmul_4bit_m_32_k_64_n_4096_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_256_n_128_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_256_n_32_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_256_n_48_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_256_n_64_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_64_n_128_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_64_n_32_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_64_n_48_xpu",
-        "test__dyn_quant_pack_4bit_weight_k_64_n_64_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_1_k_128_n_11008_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_1_k_128_n_4096_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_1_k_64_n_11008_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_1_k_64_n_4096_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_32_k_128_n_11008_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_32_k_128_n_4096_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_32_k_64_n_11008_xpu",
-        "test_compile_dyn_quant_matmul_4bit_m_32_k_64_n_4096_xpu",
-        "_tunableop_",
-        "_tuning_tunableop_",
-    ),
     "test_matmul_cuda_xpu.py": None,
     "test_meta_xpu.py": (
         # skipped due to #2309, unsupported ops: aten::narrow_copy
@@ -176,7 +129,6 @@ skip_dict = {
         "test_scaled_addmm_fullgraph",
         "test_scaled_addmm_cudagraph",
     },
-    "test_schema_check_xpu.py": None,
     "test_sparse_csr_xpu.py": None,
     "test_sparse_xpu.py": (
         # BMG hang (>10 min) taking down the xdist worker
@@ -276,6 +228,15 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/nn/test_pruning.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_execution_trace.py": None,
     f"{PYTORCH_TEST_DIR}/profiler/test_memory_profiler.py": None,
+    f"{PYTORCH_TEST_DIR}/quantization/core/test_quantized_op.py": (
+        # CPU-only tests, not related to XPU
+        # https://github.com/intel/torch-xpu-ops/issues/6204
+        "test_add_scalar_relu",
+        "test_cat_nhwc",
+        "test_qthreshold",
+        # https://github.com/intel/torch-xpu-ops/issues/6435
+        "test_qconv2d_fp8",
+    ),
     f"{PYTORCH_TEST_DIR}/test_ao_sparsity.py": None,
     f"{PYTORCH_TEST_DIR}/custom_backend/test_custom_backend.py": {
         # Requires "custom_backend" target to be build
@@ -338,6 +299,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_hub.py": None,
     f"{PYTORCH_TEST_DIR}/test_indexing.py": None,
     f"{PYTORCH_TEST_DIR}/test_legacy_vmap.py": None,
+    f"{PYTORCH_TEST_DIR}/test_linalg.py": None,
     f"{PYTORCH_TEST_DIR}/test_masked.py": None,
     f"{PYTORCH_TEST_DIR}/test_maskedtensor.py": None,
     f"{PYTORCH_TEST_DIR}/test_mkldnn.py": None,
@@ -360,6 +322,7 @@ skip_dict = {
     f"{PYTORCH_TEST_DIR}/test_python_dispatch.py": None,
     f"{PYTORCH_TEST_DIR}/test_reductions.py": None,
     f"{PYTORCH_TEST_DIR}/test_scatter_gather_ops.py": None,
+    f"{PYTORCH_TEST_DIR}/test_schema_check.py": None,
     f"{PYTORCH_TEST_DIR}/test_segment_reductions.py": None,
     f"{PYTORCH_TEST_DIR}/test_serialization.py": None,
     f"{PYTORCH_TEST_DIR}/test_shape_ops.py": None,

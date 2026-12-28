@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/ScalarOps.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/BinaryOps.h>
@@ -122,10 +124,6 @@ TORCH_IMPL_FUNC(add_out_xpu)
  const Scalar& alpha,
  const Tensor& output) {
   auto iter = TensorIterator::borrowing_binary_op(output, self, other);
-  if (output.is_same(self) && alpha.isIntegral(false) && !alpha.isSymbolic() &&
-      alpha.equal(1) && xpu::try_packed_add_inplace(iter)) {
-    return;
-  }
   xpu::add_kernel(iter, alpha);
 }
 

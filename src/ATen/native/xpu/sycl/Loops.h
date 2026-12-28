@@ -1152,6 +1152,17 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     }
   }
 
+  if constexpr (
+      traits::arity == 2 &&
+      (std::is_same_v<arg0_t, Half> || std::is_same_v<arg0_t, BFloat16>)) {
+    if (latency_case && iter.ndim() == 1 && numel >= 8 && data[0] == data[1] &&
+        iter.strides(2)[0] == 0 && has_dense_output(iter, sizeof(arg0_t)) &&
+        BroadcastLaunchConfig<func_t, 1, true>::dispatch(
+            iter, f, data, numel)) {
+      return;
+    }
+  }
+
   auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
   launch_legacy_global_range_kernel(
       numel,
