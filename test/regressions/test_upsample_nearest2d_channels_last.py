@@ -14,8 +14,15 @@ class TestNearest2dChannelsLast(TestCase):
     @parametrize("size", [(14, 22), (9, 17), (4, 6)])
     @parametrize(
         "channels,src_offset,dst_offset",
-        [(16, 0, 8), (18, 0, 8), (15, 0, 8), (32, 2, 8), (32, 0, 2),
-         (32, 1, 8), (32, 0, 1)],
+        [
+            (16, 0, 8),
+            (18, 0, 8),
+            (15, 0, 8),
+            (32, 2, 8),
+            (32, 0, 2),
+            (32, 1, 8),
+            (32, 0, 1),
+        ],
     )
     def test_forward(
         self, device, dtype, exact, size, channels, src_offset, dst_offset
