@@ -697,14 +697,12 @@ void commit(sycl::queue& q, fft_descriptor& desc) {
         // SYCL runtime handles concurrent builds of identical source - but the
         // redundant compilation is wasteful and can be improved.
         if (!src_bundle) {
-          src_bundle = C10_XPU_CHECK(
-              syclexp::create_kernel_bundle_from_source(
-                  q.get_context(), syclexp::source_language::sycl, kernel_src));
+          src_bundle = C10_XPU_CHECK(syclexp::create_kernel_bundle_from_source(
+              q.get_context(), syclexp::source_language::sycl, kernel_src));
         }
-        cached = C10_XPU_CHECK(
-            syclexp::build(
-                *src_bundle,
-                syclexp::properties{syclexp::build_options{fft_build_opts}}));
+        cached = C10_XPU_CHECK(syclexp::build(
+            *src_bundle,
+            syclexp::properties{syclexp::build_options{fft_build_opts}}));
         bundle_cache.put(cache_key, *cached);
       }
       desc.exe_bundle[dim][dir_val] = std::move(cached);

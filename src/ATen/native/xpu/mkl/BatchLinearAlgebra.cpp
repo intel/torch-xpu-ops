@@ -32,8 +32,8 @@
 #include <ATen/ops/zeros.h>
 #endif
 
-#include <comm/SYCLContext.h>
 #include <c10/xpu/XPUException.h>
+#include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 #include <oneapi/mkl/lapack.hpp>
 

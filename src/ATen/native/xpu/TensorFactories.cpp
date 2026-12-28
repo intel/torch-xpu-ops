@@ -46,10 +46,9 @@ REGISTER_XPU_DISPATCH(polar_stub, &xpu::polar_kernel);
 TORCH_XPU_API Tensor& zero_xpu_(Tensor& self) {
   void* const ptr = self.mutable_data_ptr();
   if (ptr != nullptr && self.is_non_overlapping_and_dense()) {
-    C10_XPU_CHECK(
-        at::xpu::getCurrentXPUStream(self.device().index())
-            .queue()
-            .memset(ptr, 0, self.numel() * self.dtype().itemsize()));
+    C10_XPU_CHECK(at::xpu::getCurrentXPUStream(self.device().index())
+                      .queue()
+                      .memset(ptr, 0, self.numel() * self.dtype().itemsize()));
     return self;
   }
   return self.fill_(0);

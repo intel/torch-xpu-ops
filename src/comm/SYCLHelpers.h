@@ -300,12 +300,11 @@ struct KernelLaunch<void (*)(Params...)> {
       };
       C10_XPU_CHECK(queue.submit(cgf));
     } else {
-      C10_XPU_CHECK(
-          syclexp::nd_launch(
-              queue,
-              config,
-              kernel,
-              static_cast<Params>(std::forward<Args>(args))...));
+      C10_XPU_CHECK(syclexp::nd_launch(
+          queue,
+          config,
+          kernel,
+          static_cast<Params>(std::forward<Args>(args))...));
     }
   }
 };

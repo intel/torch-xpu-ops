@@ -128,9 +128,8 @@ struct MultiTensorApplyMetadata {
   // Copies the packed metadata to the device and keeps the pinned host block
   // alive until the copy completes.
   void copy_to_device() {
-    C10_XPU_CHECK(
-        getCurrentXPUStream().queue().memcpy(
-            device_.get(), host_.get(), addr_bytes_ + wg_bytes_));
+    C10_XPU_CHECK(getCurrentXPUStream().queue().memcpy(
+        device_.get(), host_.get(), addr_bytes_ + wg_bytes_));
     at::getHostAllocator(at::kXPU)->record_event(
         host_address_meta(),
         host_.get_context(),

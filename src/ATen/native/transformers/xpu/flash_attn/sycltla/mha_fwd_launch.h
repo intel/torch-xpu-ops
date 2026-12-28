@@ -43,8 +43,8 @@
 
 #pragma once
 
-#include <sycltla/mha_common.h>
 #include <c10/xpu/XPUException.h>
+#include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -89,10 +89,9 @@ struct FA2Runner {
         syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<256>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
-    C10_XPU_CHECK(
-        compat::experimental::launch<
-            cutlass::device_kernel<FMHAPrefillKernel>,
-            MhaName<FMHAPrefillKernel>>(policy, queue, params));
+    C10_XPU_CHECK(compat::experimental::launch<
+                  cutlass::device_kernel<FMHAPrefillKernel>,
+                  MhaName<FMHAPrefillKernel>>(policy, queue, params));
   }
 
   void run(
