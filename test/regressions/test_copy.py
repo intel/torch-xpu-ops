@@ -87,24 +87,25 @@ class TestSimpleCopy(TestCase):
 
 @unittest.skipIf(not torch.xpu.is_available(), "XPU not available")
 class TestConvertingCopyVectorized(TestCase):
+    _PAIRS = [
+        (torch.int32, torch.int64),
+        (torch.bool, torch.int64),
+        (torch.bool, torch.float64),
+    ]
+
+    @staticmethod
+    def _make_src(src_dtype, shape):
+        if src_dtype == torch.bool:
+            return torch.randint(
+                0, 256, shape, dtype=torch.uint8, device=xpu_device
+            ).view(torch.bool)
+        return torch.randint(-1000, 1000, shape, dtype=src_dtype, device=xpu_device)
+
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @unittest.skipIf(not hasattr(ProfilerActivity, "XPU"), "XPU profiler not available")
     def test_emits_vectorized_kernel(self):
-        pairs = [
-            (torch.int32, torch.int64),
-            (torch.bool, torch.int64),
-            (torch.bool, torch.float64),
-        ]
-        for src_dtype, dst_dtype in pairs:
-            if src_dtype == torch.bool:
-                src = torch.randint(
-                    0, 256, (1024, 1024), dtype=torch.uint8, device=xpu_device
-                ).view(torch.bool)
-            else:
-                src = torch.randint(
-                    -1000, 1000, (1024, 1024), dtype=src_dtype, device=xpu_device
-                )
-
+        for src_dtype, dst_dtype in self._PAIRS:
+            src = self._make_src(src_dtype, (1024, 1024))
             torch.xpu.synchronize()
             with profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.XPU]
@@ -117,6 +118,25 @@ class TestConvertingCopyVectorized(TestCase):
                 (src_dtype, dst_dtype, names),
             )
             self.assertEqual(dst.cpu(), src.cpu().to(dst_dtype))
+
+    def test_strided_converting_copy(self):
+        for src_dtype, dst_dtype in self._PAIRS:
+            src = self._make_src(src_dtype, (64, 128))
+
+            # Non-dense strided input -> contiguous output.
+            sliced = src[:, ::2]
+            self.assertEqual(sliced.to(dst_dtype).cpu(), sliced.cpu().to(dst_dtype))
+
+            # Contiguous destination with transposed source.
+            transposed = src.t()
+            dst_t = torch.empty(transposed.shape, dtype=dst_dtype, device=xpu_device)
+            dst_t.copy_(transposed)
+            self.assertEqual(dst_t.cpu(), transposed.cpu().to(dst_dtype))
+
+            # Broadcast (stride-0) source -> contiguous destination.
+            dst_b = torch.empty(src.shape, dtype=dst_dtype, device=xpu_device)
+            dst_b.copy_(src[:1].expand_as(dst_b))
+            self.assertEqual(dst_b.cpu(), src[:1].expand_as(dst_b).cpu().to(dst_dtype))
 
 
 instantiate_device_type_tests(TestSimpleCopy, globals(), only_for="xpu", allow_xpu=True)
