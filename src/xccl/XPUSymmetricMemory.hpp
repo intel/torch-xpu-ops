@@ -2,7 +2,6 @@
 
 #include <xccl/Signal.hpp>
 
-#include <ATen/ATen.h>
 #include <sycl/sycl.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
@@ -61,6 +60,7 @@ class XPUSymmetricMemory : public SymmetricMemory {
   void wait_signal(int src_rank, int channel, size_t timeout_ms) override;
 
   int get_rank() override;
+  std::string get_group_name() override;
   int get_world_size() override;
   c10::Device get_device() override;
 

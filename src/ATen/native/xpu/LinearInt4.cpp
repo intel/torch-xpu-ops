@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/div_rtn.h>
 #include <ATen/native/TensorIterator.h>
@@ -15,7 +17,7 @@
 
 #include <ATen/native/xpu/sycl/Dequant_int4.h>
 #include <ATen/native/xpu/sycl/LinearInt4.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty.h>
 
 namespace at::native {
 Tensor _weight_int4pack_mm_xpu(

@@ -85,7 +85,7 @@ void segmented_group_radix_sort_pairs_kernel(
       segmented_group_radix_sort_pairs_func<method_t, key_t, value_t>>(
       num_segments * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_size,
       keys_in,
       keys_out,
@@ -158,7 +158,7 @@ void segmented_radix_sort_pairs_upsweep_kernel(
       segmented_radix_sort_pairs_upsweep_func<method_t, key_t, value_t>>(
       num_segments * num_tiles * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_size,
       keys_in,
       counts,
@@ -195,7 +195,7 @@ void segmented_radix_sort_pairs_scan_kernel(
   sycl_kernel_submit<segmented_radix_sort_pairs_scan_func<method_t>>(
       num_segments * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_size,
       counts,
       num_tiles);
@@ -268,7 +268,7 @@ void segmented_radix_sort_pairs_downsweep_kernel(
       segmented_radix_sort_pairs_downsweep_func<method_t, key_t, value_t>>(
       num_segments * num_tiles * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_size,
       keys_in,
       keys_out,
@@ -493,7 +493,7 @@ inline void group_radix_select_pairs_kernel(
       segmented_group_radix_select_pairs_kernel<method_t, key_t, value_t>>(
       num_segments * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       slm_size,
       keys_in,
       keys_out,

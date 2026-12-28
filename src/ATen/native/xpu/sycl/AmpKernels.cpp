@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
 #include <ATen/native/TensorIterator.h>
@@ -157,7 +159,7 @@ Tensor& amp_update_scale_kernel(
   sycl_kernel_submit<amp_update_scale_ff_kernel>(
       sycl::range<1>(1),
       sycl::range<1>(1),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       current_scale.mutable_data_ptr<float>(),
       growth_tracker.mutable_data_ptr<int>(),

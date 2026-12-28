@@ -62,7 +62,7 @@ void krn_partials_per_segment(
   sycl_kernel_submit<caller>(
       sycl::range<1>((size_t)global_range),
       sycl::range<1>((size_t)group_size),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       ret,
       segment_offsets,
@@ -114,7 +114,7 @@ void krn_partial_segment_offset(
   sycl_kernel_submit<caller>(
       sycl::range<1>((size_t)global_range),
       sycl::range<1>((size_t)group_size),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       ret,
       partials_per_segment,
@@ -246,7 +246,7 @@ void compute_grad_weight_bags(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numel,
       stride,
@@ -350,7 +350,7 @@ void compute_grad_weight(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numel,
       stride,
@@ -447,7 +447,7 @@ void sum_and_scatter(
   sycl_kernel_submit<kfn>(
       global_range,
       local_range,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       stride,
       num_of_partial_segments_ptr,
@@ -528,7 +528,6 @@ Tensor embedding_backward_deterministic_kernel(
   auto segment_offsets = at::empty({numel}, orig_indices.options());
   auto num_of_segments = at::empty({}, orig_indices.options().dtype(kLong));
   auto num_of_segments_ptr = num_of_segments.data_ptr<int64_t>();
-  auto& queue = getCurrentSYCLQueue();
   {
     auto flags = at::empty({numel}, orig_indices.options());
     auto segment_ids = at::empty_like(flags);
@@ -542,7 +541,7 @@ Tensor embedding_backward_deterministic_kernel(
     sycl_kernel_submit<flags_kfn>(
         sycl::range<1>((size_t)flags_global_range),
         sycl::range<1>((size_t)flags_group_size),
-        queue,
+        getCurrentXPUStream(),
         0,
         sorted_indices.const_data_ptr<index_t>(),
         flags_ptr,
@@ -557,7 +556,7 @@ Tensor embedding_backward_deterministic_kernel(
     sycl_kernel_submit<offsets_kfn>(
         sycl::range<1>((size_t)offsets_global_range),
         sycl::range<1>((size_t)offsets_group_size),
-        queue,
+        getCurrentXPUStream(),
         0,
         segment_ids_ptr,
         segment_offsets.data_ptr<index_t>(),
@@ -598,7 +597,7 @@ Tensor embedding_backward_deterministic_kernel(
   sycl_kernel_submit<num_partials_kfn>(
       sycl::range<1>(1),
       sycl::range<1>(1),
-      queue,
+      getCurrentXPUStream(),
       0,
       partials_per_segment.const_data_ptr<index_t>(),
       partials_per_segment_offset.const_data_ptr<index_t>(),

@@ -12,9 +12,10 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/DeformConv2dKernels.h>
-#include <comm/xpu_aten.h>
 #include <torch/library.h>
 namespace at::native::xpu {
 

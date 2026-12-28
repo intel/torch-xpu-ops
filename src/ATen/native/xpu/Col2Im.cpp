@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/div_rtn.h>
 #include <ATen/native/TensorIterator.h>
@@ -16,7 +18,7 @@
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
 
 #include <ATen/ops/col2im_native.h>
-#include <comm/xpu_aten.h>
+#include <ATen/ops/empty_like.h>
 
 namespace at::native {
 

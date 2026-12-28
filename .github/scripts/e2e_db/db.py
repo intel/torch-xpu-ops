@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""CRUD client and CLI for the E2E accuracy and performance PostgreSQL databases.
+
+Supports Create/Upsert (`load`), Read (`query`, `compare`), Update (`update`),
+and Delete (`delete`) against the `accuracy` and `performance` databases.
+
+Connection settings are read from environment variables:
+  E2E_DB_DSN       optional full libpq conninfo / URI override
+  E2E_DB_HOST      host or Unix socket directory (default: /var/run/e2e-db)
+  E2E_DB_PORT      port (default: 5432)
+  E2E_DB_USER      role name (default: e2e_loader)
+  E2E_DB_PASSWORD  role password (required unless E2E_DB_DSN is set)
+"""
+
+import argparse
+import csv
+import datetime
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+DBS = ("accuracy", "performance")
+RUN_TYPES = ("ci", "nightly", "weekly", "acceptance", "on-demand")
+CONNECT_ATTEMPTS = 4
+KEY_COLS = (
+    "run_id",
+    "device_id",
+    "backend_id",
+    "suite_id",
+    "dtype_id",
+    "mode_id",
+    "model_id",
+)
+LOOKUP_FILTERS = (
+    ("device", "device_id", "device"),
+    ("backend", "backend_id", "backend"),
+    ("suite", "suite_id", "suite"),
+    ("dtype", "dtype_id", "dtype"),
+    ("mode", "mode_id", "mode"),
+    ("model", "model_id", "model"),
+)
+ENV_COLS = {
+    "host": [
+        "hostname",
+        "cpu",
+        "gpu",
+        "memory",
+        "disk_root",
+        "disk_home",
+        "disk_opt",
+        "disk_var",
+        "os",
+        "kernel",
+        "compute_runtime",
+        "igc",
+        "l0",
+        "gcc",
+    ],
+    "container": ["name", "os", "compute_runtime", "igc", "l0", "gcc"],
+    "torch": [
+        "name",
+        "version",
+        "commit",
+        "repo",
+        "torchvision",
+        "torchaudio",
+        "torchbench",
+        "transformers",
+        "timm",
+        "pytest",
+    ],
+    "python": ["version"],
+}
+_SAFE_ERRNO_PATTERNS = (
+    ("Read-only file system", "EROFS"),
+    ("Permission denied", "EACCES"),
+    ("No such file or directory", "ENOENT"),
+    ("Connection refused", "ECONNREFUSED"),
+    ("timed out", "ETIMEDOUT"),
+)
+
+
+def _check_db(db):
+    if db not in DBS:
+        raise ValueError(f"unknown database '{db}'; expected one of {DBS}")
+
+
+def _classify_conn_error(exc):
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate:
+        return f"sqlstate {sqlstate}", sqlstate == "57P03" or sqlstate.startswith("08")
+    msg = str(exc)
+    for needle, label in _SAFE_ERRNO_PATTERNS:
+        if needle.lower() in msg.lower():
+            return f"errno {label}", True
+    return "unavailable", True
+
+
+def connect(db, *, psycopg_mod=None, sleep_fn=time.sleep):
+    """Open a connection to `db` with retry and log-safe error reporting."""
+    _check_db(db)
+    if psycopg_mod is None:
+        import psycopg as psycopg_mod
+
+    dsn = os.environ.get("E2E_DB_DSN")
+    kwargs = {
+        "dbname": db,
+        "connect_timeout": 15,
+        "application_name": "e2e_db",
+        "options": "-c statement_timeout=300000",
+    }
+    if not dsn:
+        if "E2E_DB_PASSWORD" not in os.environ:
+            sys.exit(f"{db}: E2E_DB_PASSWORD (or E2E_DB_DSN) is not set")
+        kwargs.update(
+            host=os.environ.get("E2E_DB_HOST") or "/var/run/e2e-db",
+            port=int(os.environ.get("E2E_DB_PORT") or "5432"),
+            user=os.environ.get("E2E_DB_USER") or "e2e_loader",
+            password=os.environ["E2E_DB_PASSWORD"],
+        )
+
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return (
+                psycopg_mod.connect(dsn, **kwargs)
+                if dsn
+                else psycopg_mod.connect(**kwargs)
+            )
+        except psycopg_mod.OperationalError as exc:
+            reason, retryable = _classify_conn_error(exc)
+            if not retryable:
+                sys.exit(f"{db}: connection rejected ({reason})")
+            if attempt == CONNECT_ATTEMPTS:
+                sys.exit(
+                    f"{db}: cannot connect to E2E database after "
+                    f"{attempt} attempts ({reason})"
+                )
+            sleep_fn(15 * attempt)
+
+
+def _run_safely(db, fn, *args, psycopg_mod=None, **kwargs):
+    if psycopg_mod is None:
+        import psycopg as psycopg_mod
+
+    conn = connect(db, psycopg_mod=psycopg_mod)
+    try:
+        return fn(conn, *args, **kwargs)
+    except psycopg_mod.Error as exc:
+        sys.exit(
+            f"{db}: database error {type(exc).__name__} (sqlstate {exc.sqlstate})"
+        )
+    finally:
+        conn.close()
+
+
+def to_int(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def to_float(value):
+    if value is None:
+        return None
+    try:
+        return float(str(value).strip().rstrip("x"))
+    except ValueError:
+        return None
+
+
+def parse_issue_ref(spec):
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)", spec)
+    if not match:
+        raise ValueError(f"invalid issue reference '{spec}'; expected owner/repo#num")
+    return match.group(1), int(match.group(2))
+
+
+def upsert_name(cur, table, name, cache):
+    if table not in {"device", "backend", "suite", "dtype", "mode", "model", "result"}:
+        raise ValueError(f"invalid lookup table '{table}'")
+    key = (table, name)
+    if key not in cache:
+        cur.execute(
+            f"INSERT INTO {table} (name) VALUES (%s) "
+            "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+            (name,),
+        )
+        cache[key] = cur.fetchone()[0]
+    return cache[key]
+
+
+def upsert_env(cur, table, fields):
+    unknown = set(fields) - set(ENV_COLS[table])
+    if unknown:
+        raise ValueError(f"unknown {table} fields in --meta: {sorted(unknown)}")
+    cols = ENV_COLS[table]
+    col_list = ", ".join(cols)
+    placeholders = ", ".join(["%s"] * len(cols))
+    cur.execute(
+        f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) "
+        f"ON CONFLICT ({col_list}) DO UPDATE SET {cols[0]} = EXCLUDED.{cols[0]} "
+        "RETURNING id",
+        [fields.get(c) for c in cols],
+    )
+    return cur.fetchone()[0]
+
+
+def upsert_run(cur, *, run, run_type, started_at=None, run_url=None):
+    cur.execute(
+        "INSERT INTO run (name, type, started_at, url) "
+        "VALUES (%s, %s, COALESCE(%s, now()), %s) "
+        "ON CONFLICT (name) DO UPDATE SET type = EXCLUDED.type, "
+        "started_at = LEAST(run.started_at, EXCLUDED.started_at), "
+        "url = COALESCE(EXCLUDED.url, run.url) RETURNING id",
+        (run, run_type, started_at or None, run_url or None),
+    )
+    return cur.fetchone()[0]
+
+
+def upsert_issue(cur, repo, number, title=None):
+    cur.execute(
+        "INSERT INTO issue (repo, number, title) VALUES (%s, %s, %s) "
+        "ON CONFLICT (repo, number) DO UPDATE SET "
+        "title = COALESCE(EXCLUDED.title, issue.title) RETURNING id",
+        (repo, number, title or None),
+    )
+    return cur.fetchone()[0]
+
+
+def build_values(cur, db, env_ids, row, cache):
+    _check_db(db)
+    values = {
+        **env_ids,
+        "device_id": upsert_name(cur, "device", row["dev"], cache),
+        "backend_id": upsert_name(
+            cur, "backend", row.get("backend") or "inductor", cache
+        ),
+        "suite_id": upsert_name(cur, "suite", row["suite"], cache),
+        "dtype_id": upsert_name(cur, "dtype", row["dtype"], cache),
+        "mode_id": upsert_name(cur, "mode", row["mode"], cache),
+        "model_id": upsert_name(cur, "model", row["name"], cache),
+        "batch_size": to_int(row.get("batch_size")) or None,
+    }
+    status = row.get("status")
+    if status == "0":
+        status = None
+    if db == "accuracy":
+        # suites.py pads missing CSV columns with "0"; fall back to status.
+        acc = row.get("accuracy")
+        result = status if acc in (None, "", "0") else acc
+        values["result_id"] = (
+            upsert_name(cur, "result", result, cache) if result else None
+        )
+    else:
+        values["result_id"] = (
+            upsert_name(cur, "result", status, cache) if status else None
+        )
+        # Failed cases carry 0 placeholders; store NULL instead of bogus timings.
+        failed = status not in (None, "", "pass")
+        inductor = None if failed else to_float(row.get("abs_latency")) or None
+        eager = None if failed else to_float(row.get("eager_latency")) or None
+        speedup = to_float(row.get("speedup"))
+        if eager is None and inductor is not None and speedup:
+            eager = inductor * speedup
+        values["eager_latency"] = eager
+        values["inductor_latency"] = inductor
+    return values
+
+
+# --- Create / Upsert ---
+
+
+def load_csv_dir(input_dir):
+    """Read inductor-*.csv files, grouping rows by scenario and skipping pt2e."""
+    files = sorted(Path(input_dir).rglob("inductor-*.csv"))
+    if not files:
+        raise FileNotFoundError(f"no inductor-*.csv files under {input_dir}")
+    batches = {"accuracy": [], "performance": []}
+    skipped_pt2e = 0
+    for path in files:
+        with open(path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                if row.get("suite") == "pt2e":
+                    skipped_pt2e += 1
+                    continue
+                if row.get("scenario") in batches:
+                    batches[row["scenario"]].append(row)
+    return batches, skipped_pt2e
+
+
+def upsert_cases(
+    conn, db, *, run, run_type, meta, rows, started_at=None, run_url=None
+):
+    """Insert or update a batch of case rows for `run` in `db`."""
+    _check_db(db)
+    with conn, conn.cursor() as cur:
+        cache = {}
+        env_ids = {
+            "run_id": upsert_run(
+                cur,
+                run=run,
+                run_type=run_type,
+                started_at=started_at,
+                run_url=run_url,
+            )
+        }
+        env_ids.update(
+            {
+                f"{table}_id": upsert_env(cur, table, meta.get(table, {}))
+                for table in ENV_COLS
+            }
+        )
+        for row in rows:
+            if row.get("suite") == "pt2e":
+                continue
+            values = build_values(cur, db, env_ids, row, cache)
+            cols = list(values)
+            updates = [c for c in cols if c not in KEY_COLS]
+            placeholders = ", ".join(["%s"] * len(cols))
+            set_list = ", ".join(f"{c} = EXCLUDED.{c}" for c in updates)
+            cur.execute(
+                f"INSERT INTO {db} ({', '.join(cols)}) VALUES ({placeholders}) "
+                f"ON CONFLICT ({', '.join(KEY_COLS)}) DO UPDATE SET "
+                f"{set_list}, created_at = now()",
+                [values[c] for c in cols],
+            )
+    return len(rows)
+
+
+# --- Read / Query ---
+
+
+def _rows_as_dicts(cur):
+    cols = [col.name for col in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def query_runs(conn, db, *, run=None, run_type=None, limit=20):
+    """List runs with case counts in `db`."""
+    _check_db(db)
+    clauses, params = [], []
+    if run:
+        clauses.append("r.name = %s")
+        params.append(run)
+    if run_type:
+        clauses.append("r.type = %s")
+        params.append(run_type)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(limit)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT r.id, r.name AS run, r.type AS run_type, r.started_at, "
+            "r.url AS run_url, count(t.id) AS cases "
+            f"FROM run r LEFT JOIN {db} t ON t.run_id = r.id "
+            f"{where}GROUP BY r.id ORDER BY r.started_at DESC, r.id DESC LIMIT %s",
+            params,
+        )
+        return _rows_as_dicts(cur)
+
+
+def query_cases(
+    conn,
+    db,
+    *,
+    run=None,
+    run_type=None,
+    device=None,
+    backend=None,
+    suite=None,
+    dtype=None,
+    mode=None,
+    model=None,
+    result=None,
+    issue_repo=None,
+    issue_number=None,
+    only_failed=False,
+    limit=200,
+):
+    """Query readable rows from `v_accuracy` or `v_performance`."""
+    _check_db(db)
+    clauses, params = [], []
+    exact = (
+        ("run", run),
+        ("run_type", run_type),
+        ("device", device),
+        ("backend", backend),
+        ("suite", suite),
+        ("dtype", dtype),
+        ("mode", mode),
+        ("model", model),
+        ("result", result),
+        ("issue_repo", issue_repo),
+        ("issue_number", issue_number),
+    )
+    for col, val in exact:
+        if val is not None:
+            clauses.append(f"{col} = %s")
+            params.append(val)
+    if only_failed:
+        clauses.append("result IS DISTINCT FROM 'pass'")
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(limit)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT * FROM v_{db} {where}"
+            "ORDER BY started_at DESC, suite, dtype, mode, model LIMIT %s",
+            params,
+        )
+        return _rows_as_dicts(cur)
+
+
+def _resolve_compare_runs(cur, *, target=None, baseline=None, run_type=None):
+    if target and baseline:
+        cur.execute("SELECT id, name FROM run WHERE name = %s", (target,))
+        t_row = cur.fetchone()
+        if not t_row:
+            raise ValueError(f"target run '{target}' not found")
+        cur.execute("SELECT id, name FROM run WHERE name = %s", (baseline,))
+        b_row = cur.fetchone()
+        if not b_row:
+            raise ValueError(f"baseline run '{baseline}' not found")
+        return t_row, b_row
+    if run_type and not target and not baseline:
+        cur.execute(
+            "SELECT id, name FROM run WHERE type = %s "
+            "ORDER BY started_at DESC, id DESC LIMIT 2",
+            (run_type,),
+        )
+        rows = cur.fetchall()
+        if len(rows) < 2:
+            raise ValueError(f"need at least 2 '{run_type}' runs to compare")
+        return rows[0], rows[1]
+    raise ValueError("specify both --target and --baseline, or --run-type")
+
+
+def compare_runs(
+    conn,
+    db,
+    *,
+    target=None,
+    baseline=None,
+    run_type=None,
+    device=None,
+    backend=None,
+    suite=None,
+    dtype=None,
+    mode=None,
+    model=None,
+    only_diff=False,
+):
+    """Compare two runs side by side in `db`."""
+    _check_db(db)
+    with conn.cursor() as cur:
+        (t_id, t_name), (b_id, b_name) = _resolve_compare_runs(
+            cur, target=target, baseline=baseline, run_type=run_type
+        )
+        clauses, params = [], [t_id, b_id]
+        for val, col in (
+            (device, "dv.name"),
+            (backend, "bk.name"),
+            (suite, "s.name"),
+            (dtype, "d.name"),
+            (mode, "m.name"),
+            (model, "mo.name"),
+        ):
+            if val is not None:
+                clauses.append(f"{col} = %s")
+                params.append(val)
+        if db == "accuracy":
+            metrics = "rb.name AS baseline_result, rt.name AS target_result"
+            if only_diff:
+                clauses.append("rt.name IS DISTINCT FROM rb.name")
+        else:
+            metrics = (
+                "rb.name AS baseline_result, rt.name AS target_result, "
+                "b.inductor_latency AS baseline_latency, "
+                "t.inductor_latency AS target_latency, "
+                "b.inductor_latency / NULLIF(t.inductor_latency, 0) "
+                "AS speedup_vs_baseline"
+            )
+            if only_diff:
+                clauses.append(
+                    "(rt.name IS DISTINCT FROM rb.name "
+                    "OR t.inductor_latency IS DISTINCT FROM b.inductor_latency)"
+                )
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        join_keys = "device_id, backend_id, suite_id, dtype_id, mode_id, model_id"
+        cur.execute(
+            f"WITH t AS (SELECT * FROM {db} WHERE run_id = %s), "
+            f"b AS (SELECT * FROM {db} WHERE run_id = %s) "
+            "SELECT dv.name AS device, bk.name AS backend, s.name AS suite, "
+            f"d.name AS dtype, m.name AS mode, mo.name AS model, {metrics} "
+            f"FROM t FULL OUTER JOIN b USING ({join_keys}) "
+            "JOIN device dv ON dv.id = device_id "
+            "JOIN backend bk ON bk.id = backend_id "
+            "JOIN suite s ON s.id = suite_id "
+            "JOIN dtype d ON d.id = dtype_id "
+            "JOIN mode m ON m.id = mode_id "
+            "JOIN model mo ON mo.id = model_id "
+            "LEFT JOIN result rt ON rt.id = t.result_id "
+            "LEFT JOIN result rb ON rb.id = b.result_id "
+            f"{where}ORDER BY s.name, d.name, m.name, mo.name",
+            params,
+        )
+        return {
+            "target": t_name,
+            "baseline": b_name,
+            "cases": _rows_as_dicts(cur),
+        }
+
+
+# --- Update ---
+
+
+def _case_filter_sql(run, filters):
+    clauses = ["run_id = (SELECT id FROM run WHERE name = %s)"]
+    params = [run]
+    matched = 0
+    for key, fk_col, tbl in LOOKUP_FILTERS:
+        val = filters.get(key)
+        if val is not None:
+            clauses.append(f"{fk_col} = (SELECT id FROM {tbl} WHERE name = %s)")
+            params.append(val)
+            matched += 1
+    if filters.get("result") is not None:
+        clauses.append("result_id = (SELECT id FROM result WHERE name = %s)")
+        params.append(filters["result"])
+        matched += 1
+    return clauses, params, matched
+
+
+def update_run(conn, run, *, run_type=None, started_at=None, run_url=None):
+    """Update metadata fields on an existing `run` record."""
+    sets, params = [], []
+    if run_type is not None:
+        if run_type not in RUN_TYPES:
+            raise ValueError(f"invalid run_type '{run_type}'")
+        sets.append("type = %s")
+        params.append(run_type)
+    if started_at is not None:
+        sets.append("started_at = %s")
+        params.append(started_at)
+    if run_url is not None:
+        sets.append("url = %s")
+        params.append(run_url)
+    if not sets:
+        raise ValueError("no run fields specified to update")
+    params.append(run)
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            f"UPDATE run SET {', '.join(sets)} WHERE name = %s",
+            params,
+        )
+        return cur.rowcount
+
+
+def update_cases(
+    conn,
+    db,
+    *,
+    run,
+    filters=None,
+    all_in_run=False,
+    result=None,
+    batch_size=None,
+    eager_latency=None,
+    inductor_latency=None,
+    issue=None,
+    clear_issue=False,
+):
+    """Update matching case rows in `db` for `run`."""
+    _check_db(db)
+    if issue and clear_issue:
+        raise ValueError("cannot pass both issue and clear_issue")
+    if db != "performance" and (
+        eager_latency is not None or inductor_latency is not None
+    ):
+        raise ValueError("latencies can only be updated in the performance database")
+
+    clauses, where_params, matched = _case_filter_sql(run, filters or {})
+    if matched == 0 and not all_in_run:
+        raise ValueError(
+            "refusing to update an entire run without case filters or --all-in-run"
+        )
+
+    with conn, conn.cursor() as cur:
+        sets, set_params = [], []
+        if result is not None:
+            sets.append("result_id = %s")
+            set_params.append(upsert_name(cur, "result", result, {}))
+        if batch_size is not None:
+            sets.append("batch_size = %s")
+            set_params.append(batch_size)
+        if eager_latency is not None:
+            sets.append("eager_latency = %s")
+            set_params.append(eager_latency)
+        if inductor_latency is not None:
+            sets.append("inductor_latency = %s")
+            set_params.append(inductor_latency)
+        if issue is not None:
+            repo, number, title = issue
+            sets.append("issue_id = %s")
+            set_params.append(upsert_issue(cur, repo, number, title))
+        elif clear_issue:
+            sets.append("issue_id = NULL")
+        if not sets:
+            raise ValueError("no case fields specified to update")
+
+        cur.execute(
+            f"UPDATE {db} SET {', '.join(sets)} WHERE {' AND '.join(clauses)}",
+            set_params + where_params,
+        )
+        return cur.rowcount
+
+
+# --- Delete ---
+
+
+def delete_cases(conn, db, *, run, filters):
+    """Delete filtered case rows in `db` belonging to `run`."""
+    _check_db(db)
+    clauses, params, matched = _case_filter_sql(run, filters or {})
+    if matched == 0:
+        raise ValueError(
+            "refusing to delete without case filters; use --entire-run to delete a run"
+        )
+    with conn, conn.cursor() as cur:
+        cur.execute(f"DELETE FROM {db} WHERE {' AND '.join(clauses)}", params)
+        return cur.rowcount
+
+
+def delete_run(conn, db, run):
+    """Delete all case rows for `run` in `db` and remove the orphaned `run` row."""
+    _check_db(db)
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            f"DELETE FROM {db} t USING run r WHERE t.run_id = r.id AND r.name = %s",
+            (run,),
+        )
+        deleted_cases = cur.rowcount
+        cur.execute(
+            "DELETE FROM run r WHERE r.name = %s "
+            f"AND NOT EXISTS (SELECT 1 FROM {db} t WHERE t.run_id = r.id)",
+            (run,),
+        )
+        deleted_runs = cur.rowcount
+        return deleted_cases, deleted_runs
+
+
+# --- CLI formatting & entrypoint ---
+
+
+def _json_default(obj):
+    if isinstance(obj, datetime.date):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _print_output(data, fmt):
+    if fmt == "json":
+        print(json.dumps(data, indent=2, default=_json_default))
+        return
+    rows = data["cases"] if isinstance(data, dict) and "cases" in data else data
+    if not rows:
+        return
+    headers = list(rows[0])
+    print("\t".join(headers))
+    for row in rows:
+        vals = [
+            ""
+            if row[h] is None
+            else (
+                row[h].isoformat()
+                if isinstance(row[h], datetime.date)
+                else str(row[h])
+            )
+            for h in headers
+        ]
+        print("\t".join(vals))
+
+
+def _add_case_filter_args(parser, *, result_flag="--result"):
+    for flag in ("device", "backend", "suite", "dtype", "mode", "model"):
+        parser.add_argument(f"--{flag}")
+    if result_flag:
+        parser.add_argument(result_flag, dest="filter_result")
+
+
+def _cmd_load(args):
+    meta = json.loads(args.meta.read_text(encoding="utf-8"))
+    try:
+        batches, skipped_pt2e = load_csv_dir(args.input)
+    except FileNotFoundError as exc:
+        sys.exit(str(exc))
+    if skipped_pt2e:
+        print(f"skipped {skipped_pt2e} pt2e rows")
+    for db, rows in batches.items():
+        if rows:
+            try:
+                count = _run_safely(
+                    db,
+                    upsert_cases,
+                    db,
+                    run=args.run,
+                    run_type=args.run_type,
+                    meta=meta,
+                    rows=rows,
+                    started_at=args.started_at,
+                    run_url=args.run_url,
+                )
+            except ValueError as exc:
+                sys.exit(str(exc))
+            print(f"{db}: loaded {count} rows for {args.run_type} run '{args.run}'")
+
+
+def _cmd_query(args):
+    if args.runs:
+        rows = _run_safely(
+            args.db,
+            query_runs,
+            args.db,
+            run=args.run,
+            run_type=args.run_type,
+            limit=args.limit,
+        )
+        _print_output(rows, args.format)
+        return
+    issue_repo, issue_number = (None, None)
+    if args.issue:
+        try:
+            issue_repo, issue_number = parse_issue_ref(args.issue)
+        except ValueError as exc:
+            sys.exit(str(exc))
+    rows = _run_safely(
+        args.db,
+        query_cases,
+        args.db,
+        run=args.run,
+        run_type=args.run_type,
+        device=args.device,
+        backend=args.backend,
+        suite=args.suite,
+        dtype=args.dtype,
+        mode=args.mode,
+        model=args.model,
+        result=args.filter_result,
+        issue_repo=issue_repo,
+        issue_number=issue_number,
+        only_failed=args.only_failed,
+        limit=args.limit,
+    )
+    _print_output(rows, args.format)
+
+
+def _cmd_compare(args):
+    try:
+        data = _run_safely(
+            args.db,
+            compare_runs,
+            args.db,
+            target=args.target,
+            baseline=args.baseline,
+            run_type=args.run_type,
+            device=args.device,
+            backend=args.backend,
+            suite=args.suite,
+            dtype=args.dtype,
+            mode=args.mode,
+            model=args.model,
+            only_diff=args.only_diff,
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    _print_output(data, args.format)
+
+
+def _cmd_update(args):
+    has_run_updates = any(
+        v is not None
+        for v in (args.set_run_type, args.set_started_at, args.set_run_url)
+    )
+    has_case_updates = (
+        any(
+            v is not None
+            for v in (
+                args.result,
+                args.batch_size,
+                args.eager_latency,
+                args.inductor_latency,
+                args.issue,
+            )
+        )
+        or args.clear_issue
+    )
+    if not has_run_updates and not has_case_updates:
+        sys.exit("nothing specified to update")
+
+    target_dbs = DBS if args.db == "all" else (args.db,)
+    if has_run_updates:
+        for db in target_dbs:
+            try:
+                updated = _run_safely(
+                    db,
+                    update_run,
+                    args.run,
+                    run_type=args.set_run_type,
+                    started_at=args.set_started_at,
+                    run_url=args.set_run_url,
+                )
+            except ValueError as exc:
+                sys.exit(str(exc))
+            print(f"{db}: updated {updated} run row(s) for '{args.run}'")
+
+    if has_case_updates:
+        if args.db == "all":
+            sys.exit("specify --db accuracy or --db performance when updating cases")
+        issue_tuple = None
+        if args.issue:
+            try:
+                repo, num = parse_issue_ref(args.issue)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            issue_tuple = (repo, num, args.issue_title)
+        filters = {
+            "device": args.device,
+            "backend": args.backend,
+            "suite": args.suite,
+            "dtype": args.dtype,
+            "mode": args.mode,
+            "model": args.model,
+            "result": args.filter_result,
+        }
+        try:
+            updated = _run_safely(
+                args.db,
+                update_cases,
+                args.db,
+                run=args.run,
+                filters=filters,
+                all_in_run=args.all_in_run,
+                result=args.result,
+                batch_size=args.batch_size,
+                eager_latency=args.eager_latency,
+                inductor_latency=args.inductor_latency,
+                issue=issue_tuple,
+                clear_issue=args.clear_issue,
+            )
+        except ValueError as exc:
+            sys.exit(str(exc))
+        print(f"{args.db}: updated {updated} case row(s) in run '{args.run}'")
+
+
+def _cmd_delete(args):
+    target_dbs = DBS if args.db == "all" else (args.db,)
+    if args.entire_run:
+        for db in target_dbs:
+            cases, runs = _run_safely(db, delete_run, db, args.run)
+            print(
+                f"{db}: deleted {cases} case row(s) and {runs} run row(s) "
+                f"for '{args.run}'"
+            )
+        return
+    if args.db == "all":
+        sys.exit(
+            "specify --db accuracy or --db performance when deleting filtered cases"
+        )
+    filters = {
+        "device": args.device,
+        "backend": args.backend,
+        "suite": args.suite,
+        "dtype": args.dtype,
+        "mode": args.mode,
+        "model": args.model,
+        "result": args.filter_result,
+    }
+    try:
+        deleted = _run_safely(
+            args.db, delete_cases, args.db, run=args.run, filters=filters
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    print(f"{args.db}: deleted {deleted} case row(s) in run '{args.run}'")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_load = sub.add_parser("load", help="create/upsert run and result CSVs")
+    p_load.add_argument("--run", required=True, help="unique run name, e.g. run id")
+    p_load.add_argument("--run-type", required=True, choices=RUN_TYPES)
+    p_load.add_argument("--run-url", help="link to the CI run")
+    p_load.add_argument("--started-at", help="run start time (ISO 8601)")
+    p_load.add_argument("--meta", required=True, type=Path, help="env JSON file")
+    p_load.add_argument(
+        "--input", required=True, type=Path, help="directory with inductor-*.csv"
+    )
+    p_load.set_defaults(func=_cmd_load)
+
+    p_query = sub.add_parser("query", help="read runs or case results")
+    p_query.add_argument("--db", required=True, choices=DBS)
+    p_query.add_argument("--runs", action="store_true", help="list runs instead")
+    p_query.add_argument("--run")
+    p_query.add_argument("--run-type", choices=RUN_TYPES)
+    _add_case_filter_args(p_query)
+    p_query.add_argument("--issue", help="filter by linked issue owner/repo#number")
+    p_query.add_argument("--only-failed", action="store_true")
+    p_query.add_argument("--limit", type=int, default=200)
+    p_query.add_argument("--format", choices=("json", "tsv"), default="json")
+    p_query.set_defaults(func=_cmd_query)
+
+    p_cmp = sub.add_parser("compare", help="compare two runs side by side")
+    p_cmp.add_argument("--db", required=True, choices=DBS)
+    p_cmp.add_argument("--target", help="target run name")
+    p_cmp.add_argument("--baseline", help="baseline run name")
+    p_cmp.add_argument(
+        "--run-type",
+        choices=RUN_TYPES,
+        help="compare latest vs previous run of this type",
+    )
+    _add_case_filter_args(p_cmp, result_flag=None)
+    p_cmp.add_argument("--only-diff", action="store_true")
+    p_cmp.add_argument("--format", choices=("json", "tsv"), default="json")
+    p_cmp.set_defaults(func=_cmd_compare)
+
+    p_upd = sub.add_parser("update", help="update run metadata or case fields")
+    p_upd.add_argument("--db", choices=(*DBS, "all"), default="all")
+    p_upd.add_argument("--run", required=True)
+    p_upd.add_argument("--set-run-type", choices=RUN_TYPES)
+    p_upd.add_argument("--set-started-at")
+    p_upd.add_argument("--set-run-url")
+    _add_case_filter_args(p_upd, result_flag="--where-result")
+    p_upd.add_argument("--all-in-run", action="store_true")
+    p_upd.add_argument("--result", help="new case result value")
+    p_upd.add_argument("--batch-size", type=int)
+    p_upd.add_argument("--eager-latency", type=float)
+    p_upd.add_argument("--inductor-latency", type=float)
+    p_upd.add_argument("--issue", help="link issue owner/repo#number")
+    p_upd.add_argument("--issue-title")
+    p_upd.add_argument("--clear-issue", action="store_true")
+    p_upd.set_defaults(func=_cmd_update)
+
+    p_del = sub.add_parser("delete", help="delete cases or an entire run")
+    p_del.add_argument("--db", choices=(*DBS, "all"), default="all")
+    p_del.add_argument("--run", required=True)
+    p_del.add_argument("--entire-run", action="store_true")
+    _add_case_filter_args(p_del)
+    p_del.set_defaults(func=_cmd_delete)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,12 +12,13 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/op_registration/adaption.h>
 
 #include <ATen/native/xpu/sycl/GridSamplerKernels.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/zeros_like.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

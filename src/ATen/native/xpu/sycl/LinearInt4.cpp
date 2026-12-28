@@ -8,6 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <ATen/native/xpu/sycl/LinearInt4.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
@@ -199,7 +203,6 @@ void linear_int4_kernel(
     int qGroupSize,
     const Tensor& qScaleAndZeros,
     Tensor& C) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   int64_t m = A.size(0);
   int64_t n = C.size(1);
   int64_t k = A.size(1);
@@ -230,7 +233,7 @@ void linear_int4_kernel(
             sycl_kernel_submit<kfn>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 input_data,
                 weight_data,
@@ -249,7 +252,7 @@ void linear_int4_kernel(
             sycl_kernel_submit<kfn>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 input_data,
                 weight_data,
@@ -268,7 +271,7 @@ void linear_int4_kernel(
             sycl_kernel_submit<kfn>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 input_data,
                 weight_data,
@@ -287,7 +290,7 @@ void linear_int4_kernel(
             sycl_kernel_submit<kfn>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 input_data,
                 weight_data,
@@ -306,7 +309,7 @@ void linear_int4_kernel(
             sycl_kernel_submit<kfn>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 input_data,
                 weight_data,

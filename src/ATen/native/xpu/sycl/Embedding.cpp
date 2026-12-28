@@ -8,13 +8,15 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch_v2.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/EmbeddingBackwardKernel.h>
 #include <ATen/native/xpu/sycl/SYCLGroupAlgorithm.h>
 #include <ATen/native/xpu/sycl/pstl/PSTLFunctions.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/DeviceProperties.h>
+#include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/EmbeddingKernels.h>
 namespace at ::native::xpu {
@@ -165,11 +167,10 @@ void embedding_renorm_template(
   const int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   constexpr auto kfn = renorm_kernel<scalar_t, accscalar_t, index_t>;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   sycl_kernel_submit<kfn>(
       work_group_size * num_unique_indices,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       (work_group_size / 8) * sizeof(accscalar_t),
       weights,
       indices,

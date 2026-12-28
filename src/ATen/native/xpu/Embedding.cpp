@@ -8,12 +8,13 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/op_registration/adaption.h>
 
 #include <ATen/ops/embedding_dense_backward_native.h>
 
 #include <ATen/native/xpu/sycl/EmbeddingKernels.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

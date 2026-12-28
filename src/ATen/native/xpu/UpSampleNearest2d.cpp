@@ -8,9 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/UpSampleNearest2dKernels.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/_upsample_nearest_exact2d_backward_native.h>
 #include <ATen/ops/_upsample_nearest_exact2d_native.h>
@@ -47,6 +48,7 @@ TORCH_IMPL_FUNC(upsample_nearest2d_backward_out_xpu)
  std::optional<double> scales_h,
  std::optional<double> scales_w,
  const Tensor& grad_input) {
+  grad_input.zero_();
   xpu::upsample_nearest2d_backward_kernel(
       grad_input,
       grad_output,
@@ -64,6 +66,7 @@ TORCH_IMPL_FUNC(_upsample_nearest_exact2d_backward_out_xpu)
  std::optional<double> scales_h,
  std::optional<double> scales_w,
  const Tensor& grad_input) {
+  grad_input.zero_();
   xpu::upsample_nearest2d_backward_kernel(
       grad_input,
       grad_output,

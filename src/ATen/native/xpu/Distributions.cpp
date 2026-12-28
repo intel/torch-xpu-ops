@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ScalarOps.h>
@@ -22,7 +24,6 @@
 #include <ATen/native/xpu/sycl/Distributions.h>
 #include <ATen/native/xpu/sycl/MultinomialKernel.h>
 #include <ATen/ops/div.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

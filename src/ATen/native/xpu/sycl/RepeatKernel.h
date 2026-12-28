@@ -9,7 +9,7 @@
  */
 
 #pragma once
-#include <ATen/ATen.h>
+#include <ATen/core/Tensor.h>
 namespace at::native::xpu {
 
 TORCH_XPU_API Tensor repeat_interleave_kernel(

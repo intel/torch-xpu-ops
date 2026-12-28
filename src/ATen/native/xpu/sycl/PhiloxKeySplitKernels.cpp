@@ -17,7 +17,6 @@
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Philox4x32.h>
 #include <ATen/native/xpu/sycl/PhiloxKeySplitKernels.h>
-#include <comm/DeviceProperties.h>
 #include <comm/SYCLContext.h>
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -158,7 +157,7 @@ Tensor _philox_key_split_xpu(const Tensor& key, int64_t num_splits) {
   sycl_kernel_submit<philox_key_split_kernel>(
       sycl::range<1>(work_group_num * work_group_size),
       sycl::range<1>(work_group_size),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       key_contig.data_ptr<uint64_t>(),
       output.data_ptr<uint64_t>(),
@@ -193,7 +192,7 @@ Tensor _philox_key_fold_in_xpu(const Tensor& key, int64_t data) {
   sycl_kernel_submit<philox_key_fold_in_kernel>(
       sycl::range<1>(work_group_num * work_group_size),
       sycl::range<1>(work_group_size),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       key_contig.data_ptr<uint64_t>(),
       output.data_ptr<uint64_t>(),
@@ -244,7 +243,7 @@ Tensor _philox_key_fold_in_tensor_xpu(const Tensor& key, const Tensor& data) {
   sycl_kernel_submit<philox_key_fold_in_tensor_kernel>(
       sycl::range<1>(work_group_num * work_group_size),
       sycl::range<1>(work_group_size),
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       key_contig.const_data_ptr<uint64_t>(),
       output.data_ptr<uint64_t>(),

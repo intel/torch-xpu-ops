@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/DistributionTemplates.h>
@@ -15,9 +17,7 @@
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
 #include <ATen/native/xpu/sycl/Philox4x32.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
-#include <comm/DeviceProperties.h>
-#include <comm/Runtime.h>
-#include <comm/xpu_aten.h>
+#include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/DistributionKernels.h>
 

@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/ScalarOps.h>
 #include <ATen/WrapDimUtils.h>
 #include <ATen/core/Tensor.h>
@@ -24,7 +26,6 @@
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/ScanKernels.h>
 #include <ATen/native/xpu/sycl/ReduceMaxValuesKernels.h>
@@ -48,6 +49,7 @@ REGISTER_XPU_DISPATCH(std_var_stub, &xpu::std_var_kernel);
 REGISTER_XPU_DISPATCH(cumsum_stub, &xpu::cumsum_kernel);
 REGISTER_XPU_DISPATCH(cumprod_stub, &xpu::cumprod_kernel);
 REGISTER_XPU_DISPATCH(nansum_stub, &xpu::nansum_kernel);
+REGISTER_XPU_DISPATCH(xor_sum_stub, &xpu::xor_sum_kernel);
 
 void cummax_helper_xpu(
     const Tensor& self,

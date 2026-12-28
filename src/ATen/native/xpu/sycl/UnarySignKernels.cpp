@@ -8,7 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <comm/xpu_aten.h>
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 
 #include <ATen/Dispatch_v2.h>
 #include <ATen/core/Tensor.h>

@@ -21,6 +21,9 @@ DISABLE_SYCL_DEPRECATED_WARNING_BEGIN
 #undef SYCL_DISABLE_FSYCL_SYCLHPP_WARNING
 DISABLE_SYCL_DEPRECATED_WARNING_END
 
+// Must follow the guarded <sycl/sycl.hpp> above; it includes sycl.hpp itself.
+#include <ATen/xpu/XPUContext.h>
+
 namespace syclext = sycl::ext::oneapi;
 namespace syclexp = sycl::ext::oneapi::experimental;
 
@@ -277,11 +280,30 @@ struct KernelLaunch<void (*)(Params...)> {
     static_assert(
         (std::is_convertible_v<Args&&, Params> && ...),
         "Kernel arguments must be implicitly convertible to its parameters");
-    syclexp::nd_launch(
-        queue,
-        config,
-        kernel,
-        static_cast<Params>(std::forward<Args>(args))...);
+    // Free-function `nd_launch` uses eventless submission, which hits a UR
+    // adapter v1 bug on pre-BMG GPUs (excluding PVC, though we omit a separate
+    // PVC check for simplicity) where cache flush is skipped and a subsequent
+    // D2H copy on the copy engine can read stale data
+    // (https://github.com/pytorch/pytorch/issues/208961). Submit via
+    // `queue.submit` (with an event) until the runtime fix lands
+    // (https://github.com/intel/llvm/pull/24155).
+    bool is_pre_xe2 = at::xpu::getCurrentDeviceProperties()->architecture <
+        syclexp::architecture::intel_gpu_bmg_g21;
+    if (is_pre_xe2) {
+      queue.submit([&](sycl::handler& cgh) {
+        syclexp::nd_launch(
+            cgh,
+            config,
+            kernel,
+            static_cast<Params>(std::forward<Args>(args))...);
+      });
+    } else {
+      syclexp::nd_launch(
+          queue,
+          config,
+          kernel,
+          static_cast<Params>(std::forward<Args>(args))...);
+    }
   }
 };
 
@@ -299,23 +321,6 @@ static inline void sycl_kernel_submit(
     ::sycl::queue q,
     size_t slm_sz,
     Kargs... args) {
-#if defined(SYCL_COMPILER_VERSION) && SYCL_COMPILER_VERSION < 20260100
-  sycl::context ctxt = q.get_context();
-  auto exe_bndl =
-      syclexp::get_kernel_bundle<kptr, sycl::bundle_state::executable>(ctxt);
-  sycl::kernel ker = exe_bndl.template ext_oneapi_get_kernel<kptr>();
-  if (slm_sz != 0) {
-    syclexp::launch_config cfg{
-        ::sycl::nd_range<1>(
-            ::sycl::range<1>(global_range), ::sycl::range<1>(local_range)),
-        syclexp::properties{syclexp::work_group_scratch_size(slm_sz)}};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  } else {
-    syclexp::launch_config cfg{::sycl::nd_range<1>(
-        ::sycl::range<1>(global_range), ::sycl::range<1>(local_range))};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  }
-#else
   if (slm_sz != 0) {
     syclexp::launch_config cfg{
         ::sycl::nd_range<1>(
@@ -331,7 +336,6 @@ static inline void sycl_kernel_submit(
         syclexp::kernel_function<kptr>,
         args...);
   }
-#endif
 }
 
 // TODO: unify and remove the if-else for slm_sz
@@ -342,23 +346,6 @@ static inline void sycl_kernel_submit(
     ::sycl::queue q,
     size_t slm_sz,
     Kargs... args) {
-#if defined(SYCL_COMPILER_VERSION) && SYCL_COMPILER_VERSION < 20260100
-  sycl::context ctxt = q.get_context();
-  auto exe_bndl =
-      syclexp::get_kernel_bundle<kptr, sycl::bundle_state::executable>(ctxt);
-  sycl::kernel ker = exe_bndl.template ext_oneapi_get_kernel<kptr>();
-  if (slm_sz != 0) {
-    syclexp::launch_config cfg{
-        ::sycl::nd_range<dim>(
-            ::sycl::range<dim>(global_range), ::sycl::range<dim>(local_range)),
-        syclexp::properties{syclexp::work_group_scratch_size(slm_sz)}};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  } else {
-    syclexp::launch_config cfg{::sycl::nd_range<dim>(
-        ::sycl::range<dim>(global_range), ::sycl::range<dim>(local_range))};
-    KernelLaunch<decltype(kptr)>::launch(q, cfg, ker, args...);
-  }
-#else
   if (slm_sz != 0) {
     syclexp::launch_config cfg{
         ::sycl::nd_range<dim>(global_range, local_range),
@@ -372,7 +359,6 @@ static inline void sycl_kernel_submit(
         syclexp::kernel_function<kptr>,
         args...);
   }
-#endif
 }
 
 #ifdef __SYCL_DEVICE_ONLY__

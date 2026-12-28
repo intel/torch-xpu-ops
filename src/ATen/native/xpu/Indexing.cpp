@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtils.h>
@@ -19,7 +21,6 @@
 
 #include <ATen/native/xpu/sycl/IndexingKernels.h>
 #include <comm/TensorInfo.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_native.h>

@@ -8,11 +8,12 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Array.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/Reduce.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
 #include <comm/TensorOptions.h>
@@ -117,7 +118,7 @@ static inline void weight_norm_reduce(
     sycl_kernel_submit<kptr, 2>(
         cfg.global_size(),
         cfg.group_size(),
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         slm_sz,
         iinfo,
         oinfo,
@@ -212,7 +213,7 @@ static inline void segment_weight_norm(
   sycl_kernel_submit<kptr, 2>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       vinfo,
       ginfo,
@@ -335,7 +336,7 @@ static inline void weight_norm(
   sycl_kernel_submit<kptr, 2>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       vinfo,
       ginfo,
@@ -536,7 +537,7 @@ static inline void weight_norm_backward_reduce(
       sycl_kernel_submit<kptr_first, 2>(
           cfg.global_size(),
           cfg.group_size(),
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           slm_sz,
           iinfo,
           gwinfo,
@@ -546,7 +547,7 @@ static inline void weight_norm_backward_reduce(
       sycl_kernel_submit<kptr_rest, 2>(
           cfg.global_size(),
           cfg.group_size(),
-          getCurrentSYCLQueue(),
+          getCurrentXPUStream(),
           slm_sz,
           iinfo,
           gwinfo,
@@ -671,7 +672,7 @@ static inline void segment_weight_norm_backward(
   sycl_kernel_submit<kptr, 2>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       vinfo,
       ginfo,
@@ -817,7 +818,7 @@ static inline void weight_norm_backward(
   sycl_kernel_submit<kptr, 2>(
       cfg.global_size(),
       cfg.group_size(),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       slm_sz,
       vinfo,
       ginfo,
