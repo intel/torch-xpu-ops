@@ -8,7 +8,9 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-#include <ATen/ATen.h>
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
@@ -61,7 +63,7 @@ void weight_to_int4pack_kernel(
   sycl_kernel_submit<kptr>(
       sycl::range<1>(global_range),
       sycl::range<1>(local_range),
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       weight_packed_data,
       weight_data,

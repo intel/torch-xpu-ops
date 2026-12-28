@@ -8,11 +8,12 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Reduction.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/native/xpu/sycl/LossNLLKernel.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/ops/nll_loss_backward_native.h>
 #include <ATen/ops/nll_loss_forward_native.h>

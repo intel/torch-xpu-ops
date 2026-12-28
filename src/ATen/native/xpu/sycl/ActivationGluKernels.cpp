@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
 #include <ATen/TensorIterator.h>
@@ -123,7 +125,7 @@ void launch_glu_backward_kernel(
   sycl_kernel_submit<glu_backward_kernel<scalar_t, OffsetCalc>>(
       global_size,
       local_size,
-      getCurrentSYCLQueue(),
+      getCurrentXPUStream(),
       0,
       numel,
       gI,

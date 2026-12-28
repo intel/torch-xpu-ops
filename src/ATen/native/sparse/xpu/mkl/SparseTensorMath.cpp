@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/sparse/xpu/mkl/SparseTensorMath.h>
 
 #include <complex>
@@ -43,7 +45,7 @@ Tensor _sspaddmm_mkl_out(
       ? self.to_dense()
       : at::zeros({dim_i, dim_k}, mat2.options());
 
-  auto queue = at::xpu::getCurrentSYCLQueue();
+  auto queue = at::xpu::getCurrentXPUStream().queue();
   oneapi::mkl::sparse::matrix_handle_t handle = nullptr;
   oneapi::mkl::sparse::init_matrix_handle(&handle);
 

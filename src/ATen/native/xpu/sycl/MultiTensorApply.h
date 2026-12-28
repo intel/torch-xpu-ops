@@ -10,10 +10,10 @@
 
 #pragma once
 #include <ATen/ceil_div.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/ScalarType.h>
-#include <comm/xpu_aten.h>
 #include <vector>
 
 #include <ATen/core/CachingHostAllocator.h>
@@ -28,14 +28,17 @@ namespace at::native::xpu {
 
 // Instruction level Parallelism, namely vec size
 static constexpr int64_t kILP = 4;
-static constexpr int64_t kElementPerThread = 128;
+static constexpr int64_t kElementPerThread = 16;
+// Reduction kernels execute work-group barriers and write per-chunk partials,
+// so keep a larger per-work-item grain size to amortize reduction overhead.
+static constexpr int64_t kReduceElementPerThread = 128;
 template <typename T>
 bool is_aligned(T* p) {
   return ((uint64_t)p) % (kILP * sizeof(T)) == 0;
 }
 
 template <typename T, int64_t kILP = kILP>
-void load_store(T* dst, T* src, int dst_offset, int src_offset) {
+void load_store(T* dst, T* src, int64_t dst_offset, int64_t src_offset) {
   using LT = at::native::memory::aligned_vector<T, kILP>;
   ((LT*)dst)[dst_offset] = ((LT*)src)[src_offset];
 }
@@ -43,20 +46,20 @@ void load_store(T* dst, T* src, int dst_offset, int src_offset) {
 template <typename scalar_vals_t, int n>
 struct TLMetaForAddressScalar {
   void* addresses[n];
-  uint32_t numel_to_tensor;
+  int64_t numel_to_tensor;
   scalar_vals_t scalar_vals;
 };
 
 template <int n>
 struct TLMetaForAddress {
   void* addresses[n];
-  uint32_t numel_to_tensor;
+  int64_t numel_to_tensor;
 };
 
 template <int n>
 struct TLFusedMetaForAddress {
   void* addresses[n];
-  uint32_t numel_to_tensor;
+  int64_t numel_to_tensor;
   void* state_steps_addresses;
 };
 
@@ -124,7 +127,7 @@ struct MultiTensorApplyMetadata {
   // Copies the packed metadata to the device and keeps the pinned host block
   // alive until the copy completes.
   void copy_to_device() {
-    getCurrentSYCLQueue().memcpy(
+    getCurrentXPUStream().queue().memcpy(
         device_.get(), host_.get(), addr_bytes_ + wg_bytes_);
     at::getHostAllocator(at::kXPU)->record_event(
         host_address_meta(),
@@ -149,13 +152,15 @@ inline uint64_t count_work_groups(
   return total_wg;
 }
 
-static int64_t multi_tensor_apply_kernel_get_wg_size(int simd) {
+static inline int64_t multi_tensor_apply_kernel_get_wg_size(int simd) {
   return get_group_reduce_group_size(simd);
 }
 
-static int64_t multi_tensor_apply_kernel_get_chunk_size(int simd) {
+static inline int64_t multi_tensor_apply_kernel_get_chunk_size(
+    int simd,
+    int64_t elements_per_thread = kElementPerThread) {
   int64_t max_wg_size = multi_tensor_apply_kernel_get_wg_size(simd);
-  return max_wg_size * kElementPerThread;
+  return max_wg_size * elements_per_thread;
 }
 
 static inline int64_t multi_tensor_apply_fused_kernel_get_wg_size() {
@@ -246,21 +251,17 @@ void launch_multi_tensor_apply_kernel(
     T tlAddressMeta,
     Y tlWGMeta,
     U callable,
-    int num_wg,
+    int64_t num_wg,
+    int64_t chunk_size,
     ArgTypes... args) {
   constexpr int SG_SIZE = CallableSubGroupSize<U>::value;
   static_assert(
       !(fused_kernel && SG_SIZE != -1),
       "fused optimizer kernels do not reduce over a fixed sub-group width");
-  auto& q = getCurrentSYCLQueue();
-  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
-  int64_t max_wg_size = multi_tensor_apply_kernel_get_wg_size(simd);
-  int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
-
-  if constexpr (fused_kernel) {
-    max_wg_size = multi_tensor_apply_fused_kernel_get_wg_size();
-    kChunkSize = multi_tensor_apply_fused_kernel_get_chunk_size();
-  }
+  const int64_t max_wg_size = fused_kernel
+      ? multi_tensor_apply_fused_kernel_get_wg_size()
+      : multi_tensor_apply_kernel_get_wg_size(
+            SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE);
 
   // See MultiTensorApplyCallableWrapper above: fold extra args into a
   // non-variadic, device-copyable callable
@@ -273,9 +274,9 @@ void launch_multi_tensor_apply_kernel(
   sycl_kernel_submit<kfn>(
       sycl::range<1>(num_wg * max_wg_size),
       sycl::range<1>(max_wg_size),
-      q,
+      getCurrentXPUStream(),
       0,
-      kChunkSize,
+      chunk_size,
       tlAddressMeta,
       tlWGMeta,
       wrapped);
@@ -318,22 +319,20 @@ void multi_tensor_apply(
       metadata.work_group_meta(),
       callable,
       metadata.work_group_count(),
+      kChunkSize,
       args...);
 }
 
 template <int depth, typename T, typename... ArgTypes>
-void multi_tensor_apply(
+void multi_tensor_apply_with_chunk_size(
     std::vector<std::vector<at::Tensor>>& tensor_lists,
+    int64_t kChunkSize,
     T callable,
     ArgTypes... args) {
   TORCH_CHECK(
       tensor_lists.size() == depth,
       "Number of tensor lists has to match he depth");
   size_t n_tensors = tensor_lists[0].size();
-
-  constexpr int SG_SIZE = CallableSubGroupSize<T>::value;
-  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
-  int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
 
   MultiTensorApplyMetadata<TLMetaForAddress<depth>> metadata(
       n_tensors, count_work_groups(tensor_lists[0], kChunkSize));
@@ -355,7 +354,20 @@ void multi_tensor_apply(
       metadata.work_group_meta(),
       callable,
       metadata.work_group_count(),
+      kChunkSize,
       args...);
+}
+
+template <int depth, typename T, typename... ArgTypes>
+void multi_tensor_apply(
+    std::vector<std::vector<at::Tensor>>& tensor_lists,
+    T callable,
+    ArgTypes... args) {
+  constexpr int SG_SIZE = CallableSubGroupSize<T>::value;
+  int64_t simd = SG_SIZE == -1 ? at::xpu::getDeviceMaxSubGroupSize() : SG_SIZE;
+  int64_t kChunkSize = multi_tensor_apply_kernel_get_chunk_size(simd);
+  multi_tensor_apply_with_chunk_size<depth>(
+      tensor_lists, kChunkSize, callable, args...);
 }
 
 template <int depth, typename T, typename... ArgTypes>
@@ -392,6 +404,7 @@ void multi_tensor_apply_for_fused_optimizer(
       metadata.work_group_meta(),
       callable,
       metadata.work_group_count(),
+      kChunkSize,
       args...);
 }
 

@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
@@ -15,6 +17,13 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/xpu/sycl/GroupReduceUtils.h>
 #include <comm/SYCLContext.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#include <ATen/ops/sum.h>
+#endif
 
 #include <ATen/native/xpu/sycl/MultiLabelMarginLossKernels.h>
 
@@ -217,7 +226,7 @@ void multilabel_margin_loss_kernel(
               accscalar_t>>(
               local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               output.mutable_data_ptr<scalar_t>(),
               input_.const_data_ptr<scalar_t>(),
@@ -245,7 +254,7 @@ void multilabel_margin_loss_kernel(
                 accscalar_t>>(
                 input.size(0) * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 slm_sz,
                 output_tmp.mutable_data_ptr<scalar_t>(),
                 input_.const_data_ptr<scalar_t>(),
@@ -277,7 +286,7 @@ void multilabel_margin_loss_kernel(
                 accscalar_t>>(
                 input.size(0) * local_size,
                 local_size,
-                getCurrentSYCLQueue(),
+                getCurrentXPUStream(),
                 slm_sz,
                 output.mutable_data_ptr<scalar_t>(),
                 input_.const_data_ptr<scalar_t>(),
@@ -340,7 +349,7 @@ void multilabel_margin_loss_backward_kernel(
               accscalar_t>>(
               local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               grad_input.mutable_data_ptr<scalar_t>(),
               grad_output_.const_data_ptr<scalar_t>(),
@@ -374,7 +383,7 @@ void multilabel_margin_loss_backward_kernel(
               accscalar_t>>(
               grad_input.size(0) * local_size,
               local_size,
-              getCurrentSYCLQueue(),
+              getCurrentXPUStream(),
               slm_sz,
               grad_input.mutable_data_ptr<scalar_t>(),
               grad_output_.const_data_ptr<scalar_t>(),

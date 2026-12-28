@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
 // clang-format off
@@ -29,11 +30,9 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
 
-#include <comm/Runtime.h>
-#include <comm/SYCLHelpers.h>
+#include <comm/SYCLContext.h>
 
 #include <ATen/native/xpu/sycl/DilatedMaxPool2d.h>
-#include <ATen/native/xpu/sycl/MaxPool2dOptimizedDispatch.h>
 
 namespace at::native::xpu {
 
@@ -538,7 +537,6 @@ void launch_max_pool2d_kernel(
     int padW,
     int dilationH,
     int dilationW) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t outputSize = static_cast<int64_t>(numBatch) *
       static_cast<int64_t>(numPlane) * static_cast<int64_t>(outputSizeH) *
       static_cast<int64_t>(outputSizeW);
@@ -572,7 +570,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -599,7 +597,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -626,7 +624,7 @@ void launch_max_pool2d_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             output,
             indices,
             input,
@@ -659,7 +657,7 @@ void launch_max_pool2d_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       output,
       indices,
@@ -760,7 +758,6 @@ void launch_max_pool2d_backward_kernel(
     int pad_w,
     int dilation_h,
     int dilation_w) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t gradInputSize = numBatch * numPlane * gradInputSizeH * gradInputSizeW;
   auto out_cf_c_stride = gradOutputSizeH * gradOutputSizeW;
   auto in_cf_c_stride = gradInputSizeH * gradInputSizeW;
@@ -808,7 +805,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -835,7 +832,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -862,7 +859,7 @@ void launch_max_pool2d_backward_kernel(
             index_t,
             num_wg,
             wg_size,
-            queue,
+            at::xpu::getCurrentXPUStream(),
             gradInput,
             gradOutput,
             indices,
@@ -898,7 +895,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,
@@ -932,7 +929,7 @@ void launch_max_pool2d_backward_kernel(
   sycl_kernel_submit<kptr>(
       cfg.global_size(),
       cfg.group_size(),
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       gradInput,
       gradOutput,
@@ -961,18 +958,6 @@ void max_pool2d_with_indices_kernel(
 
   checkAllSameGPU(__func__, {output_arg, indices_arg, input_arg});
   if (output.numel() == 0) {
-    return;
-  }
-
-  if (max_pool_optimized::forward(
-          input_,
-          output,
-          indices,
-          kernel_size,
-          stride,
-          padding,
-          dilation,
-          ceil_mode)) {
     return;
   }
 
@@ -1123,6 +1108,57 @@ void max_pool2d_with_indices_kernel(
       });
 }
 
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void max_pool2d_mixed_backward_kernel(
+    scalar_t* result,
+    const scalar_t* grad,
+    const int64_t* indices,
+    int count,
+    int channels,
+    int height,
+    int width,
+    int pitch) {
+  const int index =
+      syclext::this_work_item::get_nd_item<1>().get_global_linear_id();
+  if (index >= count)
+    return;
+  const int area = height * width;
+  const int tiles = (height + 3) / 4;
+  const int plane = index / width / tiles;
+  const int row = index / width % tiles * 4;
+  const int col = index % width;
+  const int channel = plane % channels;
+  const int batch_offset = plane / channels * area;
+  float sums[4] = {};
+#pragma unroll
+  for (int dy = -1; dy <= 4; ++dy) {
+#pragma unroll
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (row + dy >= 0 && row + dy < height && col + dx >= 0 &&
+          col + dx < width) {
+        const int pixel = (row + dy) * width + (col + dx);
+        const auto winner = indices[plane * area + pixel];
+#pragma unroll
+        for (int lane = 0; lane < 4; ++lane) {
+          if (dy >= lane - 1 && dy <= lane + 1 && row + lane < height &&
+              winner == (row + lane) * width + col) {
+            sums[lane] += static_cast<float>(
+                grad[(batch_offset + pixel) * pitch + channel]);
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int lane = 0; lane < 4; ++lane) {
+    if (row + lane < height) {
+      result[(batch_offset + (row + lane) * width + col) * channels + channel] =
+          static_cast<scalar_t>(sums[lane]);
+    }
+  }
+}
+
 void max_pool2d_with_indices_backward_kernel(
     const Tensor& gradInput,
     const Tensor& gradOutput_,
@@ -1140,24 +1176,8 @@ void max_pool2d_with_indices_backward_kernel(
   checkAllSameGPU(
       __func__, {gradInput_arg, gradOutput_arg, input_arg, indices_arg});
 
-  if (max_pool_optimized::backward(
-          input_,
-          gradOutput_,
-          indices_,
-          gradInput,
-          kernel_size,
-          stride,
-          padding,
-          dilation,
-          ceil_mode)) {
-    return;
-  }
-
   auto memory_format = input_.suggest_memory_format();
   Tensor input = input_.contiguous(memory_format);
-  Tensor gradOutput = gradOutput_.contiguous(memory_format);
-  Tensor indices = indices_.contiguous(memory_format);
-  gradInput.zero_();
 
   const int kH = c10::safe_conv<int>(kernel_size[0], "int");
   const int kW =
@@ -1184,6 +1204,48 @@ void max_pool2d_with_indices_backward_kernel(
       inputHeight, kH, padH, dH, dilationH, ceil_mode);
   int64_t outputWidth = pooling_output_shape<int64_t>(
       inputWidth, kW, padW, dW, dilationW, ceil_mode);
+
+  if (memory_format == at::MemoryFormat::ChannelsLast && input.dim() == 4 &&
+      input.numel() > 0 && input.numel() <= INT_MAX - 256 && kH == 3 &&
+      kW == 3 && dH == 1 && dW == 1 && padH == 1 && padW == 1 &&
+      dilationH == 1 && dilationW == 1 && indices_.is_contiguous() &&
+      indices_.sizes() == input.sizes() &&
+      gradOutput_.sizes() == input.sizes() &&
+      gradInput.sizes() == input.sizes() &&
+      gradInput.is_contiguous(memory_format) && gradOutput_.stride(1) == 1 &&
+      gradOutput_.stride(3) >= nInputPlane &&
+      gradOutput_.stride(3) <= INT_MAX / (nbatch * inputHeight * inputWidth) &&
+      gradOutput_.stride(2) == inputWidth * gradOutput_.stride(3) &&
+      gradOutput_.stride(0) == inputHeight * gradOutput_.stride(2) &&
+      !gradInput.is_alias_of(gradOutput_) && !gradInput.is_alias_of(indices_) &&
+      (input.scalar_type() == at::kHalf ||
+       input.scalar_type() == at::kBFloat16)) {
+    auto launch = [&]<typename scalar_t>() {
+      const int count =
+          nbatch * nInputPlane * ((inputHeight + 3) / 4) * inputWidth;
+      sycl_kernel_submit<max_pool2d_mixed_backward_kernel<scalar_t>>(
+          (count + 127) / 128 * 128,
+          128,
+          at::xpu::getCurrentXPUStream(),
+          0,
+          gradInput.mutable_data_ptr<scalar_t>(),
+          gradOutput_.const_data_ptr<scalar_t>(),
+          indices_.const_data_ptr<int64_t>(),
+          count,
+          static_cast<int>(nInputPlane),
+          static_cast<int>(inputHeight),
+          static_cast<int>(inputWidth),
+          static_cast<int>(gradOutput_.stride(3)));
+    };
+    if (input.scalar_type() == at::kHalf)
+      launch.template operator()<at::Half>();
+    else
+      launch.template operator()<at::BFloat16>();
+    return;
+  }
+  Tensor gradOutput = gradOutput_.contiguous(memory_format);
+  Tensor indices = indices_.contiguous(memory_format);
+  gradInput.zero_();
 
   const int64_t in_stride_n = input.ndimension() == 4 ? input.stride(-4) : 0;
   const int64_t in_stride_c = input.stride(-3);

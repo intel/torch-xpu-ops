@@ -8,11 +8,12 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/UnfoldBackward.h>
 #include <ATen/native/xpu/sycl/UnfoldBackwardKernels.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 

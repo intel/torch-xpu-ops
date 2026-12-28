@@ -84,6 +84,54 @@ inline const std::string& getVersionString() {
 }
 
 namespace c10d {
+namespace xccl {
+
+// oneCCL's C API never throws: on failure it logs and returns a non-success
+// onecclResult_t (e.g. onecclPluginException). Dropping that value turns a
+// failed collective into a silent no-op whose output buffer is never written,
+// so every oneccl* call must go through C10D_XCCL_CHECK.
+[[noreturn]] inline void throwXcclError(
+    onecclResult_t result,
+    const char* call,
+    onecclComm_t comm,
+    const char* file,
+    int line) {
+  const char* errStr = onecclGetErrorString(result);
+  const char* lastErr = onecclGetLastError(comm);
+  std::string err = c10::str(
+      "XCCL error in: ",
+      file,
+      ":",
+      line,
+      ", ",
+      call,
+      " failed with ",
+      errStr ? errStr : "unknown error",
+      " (code ",
+      static_cast<int>(result),
+      "), oneCCL version ",
+      getVersionString());
+  if (lastErr && lastErr[0] != '\0') {
+    err += c10::str("\nLast error:\n", lastErr);
+  }
+  C10_THROW_ERROR(DistBackendError, err);
+}
+
+} // namespace xccl
+} // namespace c10d
+
+// Throws DistBackendError if a oneCCL call does not return onecclSuccess.
+// `comm` may be nullptr for calls not tied to a communicator.
+#define C10D_XCCL_CHECK(cmd, comm)                      \
+  do {                                                  \
+    onecclResult_t xcclResult_ = (cmd);                 \
+    if (xcclResult_ != onecclSuccess) {                 \
+      ::c10d::xccl::throwXcclError(                     \
+          xcclResult_, #cmd, comm, __FILE__, __LINE__); \
+    }                                                   \
+  } while (0)
+
+namespace c10d {
 
 const std::map<c10d::ReduceOp, onecclRedOp_t> xcclOps = {
     {ReduceOp::MIN, onecclRedOp_t::onecclMin},
@@ -167,11 +215,13 @@ inline xcclRedOpRAII unpackPreMulSum(
       ? preMulSupplement->tensor_factor.const_data_ptr<T>()
       : nullptr;
   T scalar_factor = T(preMulSupplement->double_factor);
-  onecclRedOpCreatePreMulSum(
-      &preMulSum,
-      /*scalar=*/has_tensor ? const_cast<T*>(ptr_factor) : &scalar_factor,
-      dataType,
-      residence,
+  C10D_XCCL_CHECK(
+      onecclRedOpCreatePreMulSum(
+          &preMulSum,
+          /*scalar=*/has_tensor ? const_cast<T*>(ptr_factor) : &scalar_factor,
+          dataType,
+          residence,
+          comm),
       comm);
   return xcclRedOpRAII(preMulSum, comm);
 }
@@ -308,6 +358,21 @@ namespace xccl {
 
 void oneccl_group_start();
 void oneccl_group_end();
+
+// Runs fn inside a oneCCL group. If fn throws, the group is still closed so
+// later collectives are not swallowed by a dangling group, and fn's error is
+// the one reported.
+template <typename Fn>
+void oneccl_group(Fn&& fn) {
+  oneccl_group_start();
+  try {
+    std::forward<Fn>(fn)();
+  } catch (...) {
+    (void)onecclGroupEnd();
+    throw;
+  }
+  oneccl_group_end();
+}
 void onecclAllReduce(
     at::Tensor& input,
     at::Tensor& output,

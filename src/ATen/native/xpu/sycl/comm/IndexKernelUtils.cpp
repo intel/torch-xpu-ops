@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_NO_OPERATORS
+
 #include <ATen/native/xpu/sycl/comm/IndexKernelUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
@@ -71,7 +73,7 @@ void vectorized_gather_kernel_launch(
   sycl_kernel_submit<vectorized_gather_kernel_impl<Alignment, index_t>, 2>(
       global_range,
       local_range,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       out,
       inp,

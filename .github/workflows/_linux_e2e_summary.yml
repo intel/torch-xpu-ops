@@ -11,6 +11,10 @@ on:
         type: string
         default: ''
         description: Python version. Empty uses the `python` entry of .github/ci-config/defaults.yaml
+      device:
+        type: string
+        default: 'BMG'
+        description: Device tag of the reference-run key (BMG for CI; PVC for on-demand PVC runs)
 
 permissions:
   contents: read
@@ -60,7 +64,7 @@ jobs:
             artifact_type="${{ inputs.test_type }}"
           fi
           gh --repo intel/torch-xpu-ops issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee body.txt
-          REFERENCE_RUN_ID="$(cat body.txt |grep "Inductor-${artifact_type}-LTS2" |sed 's/.*: *//' || echo '')"
+          REFERENCE_RUN_ID="$(cat body.txt |grep "Inductor-${artifact_type}-${{ inputs.device }}" |sed 's/.*: *//' || echo '')"
           if [ "${REFERENCE_RUN_ID}" != "" ];then
             gh --repo intel/torch-xpu-ops run download ${REFERENCE_RUN_ID} -p "Inductor-*-XPU-E2E-*"
             find Inductor-*-XPU-E2E-*/ -maxdepth 1 -mindepth 1 -type d |sort -V |\
@@ -92,11 +96,11 @@ jobs:
         if: ${{ endsWith(inputs.test_type, 'ly') && steps.summary.outputs.e2e_result == 1 }}
         run: |
           gh --repo ${GITHUB_REPOSITORY} issue view ${REFERENCE_ISSUE_ID} --json body -q .body 2>&1 |tee new_body.txt 2>&1
-          has_or_not="$(grep -c 'Inductor-${{ inputs.test_type }}-LTS2' new_body.txt || true)"
+          has_or_not="$(grep -c 'Inductor-${{ inputs.test_type }}-${{ inputs.device }}' new_body.txt || true)"
           if [ ${has_or_not} -ne 0 ];then
-            sed -i "s/Inductor-${{ inputs.test_type }}-LTS2:.*/Inductor-${{ inputs.test_type }}-LTS2: ${GITHUB_RUN_ID}/" new_body.txt
+            sed -i "s/Inductor-${{ inputs.test_type }}-${{ inputs.device }}:.*/Inductor-${{ inputs.test_type }}-${{ inputs.device }}: ${GITHUB_RUN_ID}/" new_body.txt
           else
-            echo "Inductor-${{ inputs.test_type }}-LTS2: ${GITHUB_RUN_ID}" |tee -a new_body.txt
+            echo "Inductor-${{ inputs.test_type }}-${{ inputs.device }}: ${GITHUB_RUN_ID}" |tee -a new_body.txt
           fi
           gh --repo ${GITHUB_REPOSITORY} issue edit ${REFERENCE_ISSUE_ID} --body-file new_body.txt
       - name: Add comment for performance outliers

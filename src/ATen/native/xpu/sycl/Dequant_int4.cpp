@@ -8,6 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <ATen/Dispatch.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/Dequant_int4.h>
 #include <comm/SYCLContext.h>
 
@@ -85,8 +89,6 @@ void dequant_int4_kernel(
     Tensor& weight,
     int qGroupSize,
     const Tensor& qScaleAndZeros) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
-
   int constexpr SgSize = 16;
   int constexpr TileK = 1;
   int constexpr TileN = 16;
@@ -115,7 +117,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -131,7 +133,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -147,7 +149,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -167,7 +169,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,
@@ -187,7 +189,7 @@ void dequant_int4_kernel(
             sycl_kernel_submit<kptr>(
                 global_range,
                 local_range,
-                sycl_queue,
+                at::xpu::getCurrentXPUStream(),
                 0,
                 n,
                 k,

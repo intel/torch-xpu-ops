@@ -8,7 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/WrapDimUtils.h>
+#include <ATen/core/Tensor.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/SpectralOpsUtils.h>
 #include <ATen/native/xpu/sycl/FFTKernelFunctor.h>
@@ -17,6 +20,12 @@
 #include <c10/xpu/XPUCachingAllocator.h>
 #include <comm/SYCLContext.h>
 #include <comm/TensorInfo.h>
+
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
 
 #include <mutex>
 #include <optional>
@@ -426,7 +435,7 @@ void KERNEL_NAME(const DFT_FTYPE *in, DFT_FTYPE *out, sycl::local_accessor<DFT_F
 
     twiddle_mult(inReg, twidl, work_items_in_group, group_id, local_id, FACT0, FACT1);
     write_to_slm_nontransposed(inReg, slm, local_id, FACT0, FACT1);
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     #pragma unroll
     for(int i=0;i<NUM_FACT1S;++i) {
@@ -820,7 +829,7 @@ void _fft_with_size_sycl(
   }
 
   Tensor input = input_;
-  auto& queue = at::xpu::getCurrentSYCLQueue();
+  auto& queue = at::xpu::getCurrentXPUStream().queue();
   int64_t batch = checked_signal_sizes[0];
   std::vector<int64_t> mkl_signal_sizes(
       checked_signal_sizes.begin() + 1, checked_signal_sizes.end());
@@ -1074,8 +1083,6 @@ void launch_fft_conjugate_copy_kernel(
     const scalar_t* in_data,
     inp_calc_t ic,
     out_calc_t oc) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
-
   int64_t max_work_group_size = at::xpu::getKernelMaxWorkGroupSize<
       fft_conjugate_copy_kernel_impl<scalar_t, inp_calc_t, out_calc_t>>();
 
@@ -1084,7 +1091,15 @@ void launch_fft_conjugate_copy_kernel(
 
   sycl_kernel_submit<
       fft_conjugate_copy_kernel_impl<scalar_t, inp_calc_t, out_calc_t>>(
-      global_range, local_range, queue, 0, numel, out_data, in_data, ic, oc);
+      global_range,
+      local_range,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      numel,
+      out_data,
+      in_data,
+      ic,
+      oc);
 }
 
 void _fft_fill_with_conjugate_symmetry_xpu(

@@ -12,9 +12,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <ATen/TensorUtils.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/RoiAlignKernels.h>
-#include <comm/xpu_aten.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
 namespace at::native::xpu {
 

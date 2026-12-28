@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
 // clang-format off
@@ -208,7 +210,7 @@ static void launch_scatter_gather_kernel(int64_t N, const func_t& f) {
   sycl_kernel_submit<scatter_gather_elementwise_kernel<func_t>>(
       global_range,
       local_range,
-      at::xpu::getCurrentSYCLQueue(),
+      at::xpu::getCurrentXPUStream(),
       0,
       (int)N,
       f,
