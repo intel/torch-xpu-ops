@@ -85,8 +85,7 @@ struct FA2Runner {
         kSubgroupSize == cute::intel::sg_size,
         "Subgroup size must be consistent with the one used in mha_common.h");
     compat::experimental::kernel_properties kernel_props{
-        syclex::sub_group_size<cute::intel::sg_size>,
-        intelex::grf_size_automatic};
+        syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<256>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
     compat::experimental::launch<
