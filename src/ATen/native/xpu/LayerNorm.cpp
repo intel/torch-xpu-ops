@@ -12,6 +12,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/op_registration/adaption.h>
@@ -57,14 +59,10 @@ namespace native {
       input, normalized_shape, weight, bias);
   auto M = M_N.first;
   auto N = M_N.second;
-  if (normalized_shape.size() == 1) {
-    Tensor y, mean, rstd;
-    if (xpu::try_cached_layer_norm(
-            input, weight, bias, M, N, epsilon, y, mean, rstd)) {
-      return std::make_tuple(std::move(y), std::move(mean), std::move(rstd));
-    }
-  }
-  auto X = input.expect_contiguous();
+  const bool pitched = input.dim() == 2 && normalized_shape.size() == 1 &&
+      input.stride(1) == 1 && input.stride(0) > N && input.numel() > 0;
+  auto X = pitched ? c10::MaybeOwned<Tensor>::borrowed(input)
+                   : input.expect_contiguous();
   auto gamma = weight.expect_contiguous();
   auto beta = bias.expect_contiguous();
 

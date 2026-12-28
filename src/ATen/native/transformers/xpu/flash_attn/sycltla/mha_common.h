@@ -16,22 +16,27 @@
 #include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/XPUGeneratorImpl.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty_like.h>
+#endif
+
 #include <ATen/native/transformers/xpu/flash_attn/flash_api.h>
-#include <ATen/native/transformers/xpu/flash_attn/sycltla/flash_api.h>
 #include <ATen/native/transformers/xpu/flash_attn/utils.h>
+#include <sycltla/flash_api.h>
 
 /**
  * Panic wrapper for unwinding CUTLASS errors
  */
-#define CUTLASS_CHECK(status)                                             \
-  {                                                                       \
-    cutlass::Status error = status;                                       \
-    if (error != cutlass::Status::kSuccess) {                             \
-      std::cerr << "Got cutlass error: " << cutlassGetStatusString(error) \
-                << " at: " << __LINE__ << std::endl;                      \
-      exit(EXIT_FAILURE);                                                 \
-    }                                                                     \
-  }
+#define CUTLASS_CHECK(status)               \
+  do {                                      \
+    cutlass::Status error = (status);       \
+    TORCH_CHECK(                            \
+        error == cutlass::Status::kSuccess, \
+        "Got cutlass error: ",              \
+        cutlassGetStatusString(error));     \
+  } while (0)
 
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_xpu(), #x " must be on XPU")
 
@@ -87,6 +92,8 @@
     }                                                       \
   }()
 
+namespace sycltla::detail {
+
 struct QKV_params {
   using index_t = int64_t;
   // The QKV matrices.
@@ -129,8 +136,6 @@ struct FLASH_FWD_params : public QKV_params {
   int seqlen_kv;
   int head_size_qk;
   int head_size_vo;
-  int seqlen_qo_pad;
-  int seqlen_kv_pad;
 
   bool is_causal;
   float scale;
@@ -144,8 +149,8 @@ struct FLASH_FWD_params : public QKV_params {
   at::PhiloxXpuState philox_args;
 
   // Pointer to the RNG seed and offset.
-  void* rng_seed;
-  void* rng_offset;
+  void* rng_seed = nullptr;
+  void* rng_offset = nullptr;
 
   // Varlen: cumulative sequence lengths [batch + 1] and total packed Q rows.
   int* cu_seqlens_q = nullptr;
@@ -168,12 +173,6 @@ struct FLASH_BWD_params : public FLASH_FWD_params {
 
   // To precompute o*do.
   void* odo_ptr;
-
-  // To reorder P and dP due to slm api not ready.
-  void* pb_ptr;
-
-  // Varlen: total packed K rows (sizes pb_ptr).
-  int total_k = 0;
 
   // The stride between rows of the dO, dQ, dK and dV matrices.
   index_t do_batch_stride;
@@ -200,8 +199,6 @@ inline void set_params_fprop(
     const int seqlen_kv,
     const int head_size_qk,
     const int head_size_vo,
-    const int seqlen_qo_pad,
-    const int seqlen_kv_pad,
     // device pointers
     const at::Tensor& q,
     const at::Tensor& k,
@@ -246,8 +243,6 @@ inline void set_params_fprop(
   params.seqlen_kv = seqlen_kv;
   params.head_size_qk = head_size_qk;
   params.head_size_vo = head_size_vo;
-  params.seqlen_qo_pad = seqlen_qo_pad;
-  params.seqlen_kv_pad = seqlen_kv_pad;
 
   // Other params
   params.is_causal = is_causal;
@@ -270,8 +265,6 @@ inline void set_params_dgrad(
     const int seqlen_kv,
     const int head_size_qk,
     const int head_size_vo,
-    const int seqlen_qo_pad,
-    const int seqlen_kv_pad,
     // device pointers
     const at::Tensor& q,
     const at::Tensor& k,
@@ -285,7 +278,6 @@ inline void set_params_dgrad(
     // temp buffers
     at::Tensor& tensor_odo,
     at::Tensor& tensor_dqaccum,
-    at::Tensor& tensor_pbuff,
     // other params
     float scale,
     float p_dropout,
@@ -300,8 +292,6 @@ inline void set_params_dgrad(
       seqlen_kv,
       head_size_qk,
       head_size_vo,
-      seqlen_qo_pad,
-      seqlen_kv_pad,
       q,
       k,
       v,
@@ -319,7 +309,6 @@ inline void set_params_dgrad(
 
   params.odo_ptr = tensor_odo.data_ptr();
   params.dqaccum_ptr = tensor_dqaccum.data_ptr();
-  params.pb_ptr = tensor_pbuff.data_ptr();
 
   params.do_batch_stride = grad_out.stride(0);
   params.dq_batch_stride = dq.stride(0);
@@ -334,10 +323,6 @@ inline void set_params_dgrad(
   params.dk_row_stride = dk.stride(1);
   params.dv_row_stride = dv.stride(1);
 }
-
-// Backward kernel padding constants.
-constexpr int kBwdMPad = 128;
-constexpr int kBwdNPad = 128;
 
 // same as subgroup size used in the kernel, which is 16 for Xe.
 constexpr int kSubgroupSize = 16;
@@ -357,22 +342,98 @@ constexpr int kSubgroupSize = 16;
 // See: https://github.khronos.org/SPIRV-Registry/extensions/INTEL/
 //      SPV_INTEL_2d_block_io.html#_restrictions
 
+// Max width/pitch in bytes supported by Xe 2D block I/O payload (24-bit).
+constexpr int64_t kBlock2DMaxPitchBytes = 0xFFFFFF;
+
 [[maybe_unused]] static bool is_64_bytes_aligned(const at::Tensor& t) {
   return reinterpret_cast<uintptr_t>(t.data_ptr()) % 64 == 0;
 }
 
-// Ensure tensor satisfies block 2D load 64-byte base address alignment
-// requirement. Tries contiguous() first (may reuse storage), falls back to
+// Check SPV_INTEL_2d_block_io base-address and pitch requirements for dense
+// 4D [B, S, H, D] or varlen 3D [total, H, D] tensors.
+[[maybe_unused]] static bool is_block_2d_compliant(
+    const at::Tensor& t,
+    bool is_varlen,
+    bool allow_broadcast = true) {
+  if (!is_64_bytes_aligned(t)) {
+    return false;
+  }
+  const int64_t elem_size = t.element_size();
+  const int64_t width_bytes = t.size(-1) * elem_size;
+  if (width_bytes < 64 || width_bytes % 4 != 0 ||
+      width_bytes > kBlock2DMaxPitchBytes) {
+    return false;
+  }
+
+  auto valid_offset_stride = [&](int64_t stride_bytes) {
+    return (allow_broadcast ? stride_bytes >= 0 : stride_bytes > 0) &&
+        stride_bytes % 64 == 0;
+  };
+
+  if (is_varlen) {
+    // Shape: [total, H, D]. Each sequence starts at cu_seqlens[b] * row_stride
+    // for arbitrary cu_seqlens[b], so row_stride must be 64-byte aligned.
+    const int64_t row_bytes = t.stride(0) * elem_size;
+    const int64_t head_bytes = t.stride(1) * elem_size;
+    if (row_bytes < width_bytes || row_bytes % 64 != 0 ||
+        row_bytes > kBlock2DMaxPitchBytes) {
+      return false;
+    }
+    if (t.size(1) > 1 && !valid_offset_stride(head_bytes)) {
+      return false;
+    }
+  } else {
+    // Shape: [B, S, H, D].
+    const int64_t batch_bytes = t.stride(0) * elem_size;
+    const int64_t row_bytes = t.stride(1) * elem_size;
+    const int64_t head_bytes = t.stride(2) * elem_size;
+    if (row_bytes < width_bytes || row_bytes % 16 != 0 ||
+        row_bytes > kBlock2DMaxPitchBytes) {
+      return false;
+    }
+    if (t.size(0) > 1 && !valid_offset_stride(batch_bytes)) {
+      return false;
+    }
+    if (t.size(2) > 1 && !valid_offset_stride(head_bytes)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Ensure read-only input tensor satisfies block 2D base address and pitch
+// requirements. Tries contiguous() first (may reuse storage), falls back to
 // clone() which always allocates fresh aligned memory.
 [[maybe_unused]] static at::Tensor ensure_alignment_for_sdpa(
-    const at::Tensor& t) {
-  if (is_64_bytes_aligned(t)) {
+    const at::Tensor& t,
+    bool is_varlen = false) {
+  if (t.numel() == 0 || is_block_2d_compliant(t, is_varlen)) {
     return t;
   }
   at::Tensor out = t.contiguous();
-  if (!is_64_bytes_aligned(out)) {
-    out = out.clone();
+  if (!is_block_2d_compliant(out, is_varlen)) {
+    out = out.clone(at::MemoryFormat::Contiguous);
   }
+  TORCH_CHECK(
+      is_block_2d_compliant(out, is_varlen),
+      "FlashAttentionXPU: tensor violates Xe block 2D alignment or pitch limits");
+  return out;
+}
+
+// Ensure output tensor (out / dq / dk / dv) satisfies block 2D requirements.
+// Allocates a fresh contiguous buffer when non-compliant rather than copying
+// uninitialized output data; callers copy back when !padded.is_same(orig).
+[[maybe_unused]] static at::Tensor ensure_output_alignment_for_sdpa(
+    const at::Tensor& t,
+    bool is_varlen = false) {
+  if (t.numel() == 0 ||
+      is_block_2d_compliant(t, is_varlen, /*allow_broadcast=*/false)) {
+    return t;
+  }
+  at::Tensor out = at::empty_like(t, t.options(), at::MemoryFormat::Contiguous);
+  TORCH_CHECK(
+      is_block_2d_compliant(out, is_varlen, /*allow_broadcast=*/false),
+      "FlashAttentionXPU: output tensor violates Xe block 2D alignment or pitch limits");
   return out;
 }
 
@@ -425,3 +486,5 @@ inline void check_device_architecture(sycl::queue& sycl_queue) {
         "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
   }
 }
+
+} // namespace sycltla::detail

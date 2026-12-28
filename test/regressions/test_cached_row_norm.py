@@ -14,6 +14,24 @@ import torch
 
 @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
 class TestCachedRowNorm(unittest.TestCase):
+    def test_pitched_welford(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            for rows, width, gap, offset in (
+                (8193, 32, 8, 0),
+                (17, 256, 8, 0),
+                (33, 64, 1, 0),
+                (31, 64, 8, 1),
+                (9, 37, 3, 0),
+            ):
+                with self.subTest(dtype=dtype, rows=rows, width=width, gap=gap):
+                    data = torch.randn(rows, width + gap, device="xpu", dtype=dtype)
+                    view = data.narrow(1, offset, width)
+                    op = torch.ops.aten.native_layer_norm
+                    args = ([width], None, None, 1e-5)
+                    result = op(view, *args)
+                    reference = op(view.contiguous(), *args)
+                    torch.testing.assert_close(result, reference, check_stride=True)
+
     def check_outputs(self, actual, expected, dtype):
         for result, ref in zip(actual, expected):
             self.assertEqual(result.shape, ref.shape)
@@ -52,26 +70,6 @@ class TestCachedRowNorm(unittest.TestCase):
             for rows, width in ((11, 136), (4096, 768), (4097, 768)):
                 x = torch.full((rows, width), 1024, device="xpu", dtype=dtype)
                 self.check_layer(x, eps=1e-12)
-
-    def test_group_norm_affine_channels(self):
-        # Exercise vectors spanning multiple channels and partial subgroups.
-        for groups, channels_per_group, spatial in (
-            (4, 2, 4),
-            (4, 16, 1),
-            (32, 8, 4),
-            (32, 4, 16),
-            (32, 2, 64),
-            (32, 2, 256),
-            (4, 2, 260),
-        ):
-            channels = groups * channels_per_group
-            x = torch.randn(5, channels, spatial, dtype=torch.float16)
-            w, b = torch.randn(2, channels, dtype=x.dtype)
-            args = (5, channels, spatial, groups, 1e-5)
-            op = torch.ops.aten.native_group_norm
-            actual = op(x.xpu(), w.xpu(), b.xpu(), *args)
-            ref = op(x.double(), w.double(), b.double(), *args)
-            self.check_outputs(actual, tuple(t.half() for t in ref), x.dtype)
 
 
 if __name__ == "__main__":

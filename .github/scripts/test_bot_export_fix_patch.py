@@ -302,3 +302,16 @@ def test_unparseable_fix_result_is_an_error(tmp_path, space):
 
     assert made == 0
     assert len(errors) == 1 and "unparseable" in errors[0]
+
+
+@pytest.mark.parametrize("bad", ["", "yes", "TRUE", "1"])
+def test_invalid_fix_review_enabled_is_an_error(tmp_path, space, monkeypatch, bad):
+    agent_space, out = space
+    base, branch = make_repo(tmp_path / "repo")
+    write_result(agent_space, tmp_path / "repo", base, branch)
+    monkeypatch.setenv("FIX_REVIEW_ENABLED", bad)
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged) == (0, 0)
+    assert len(errors) == 1 and "FIX_REVIEW_ENABLED" in errors[0]
