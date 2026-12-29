@@ -276,10 +276,10 @@ runs:
     - name: Download Pytorch wheel
       uses: actions/download-artifact@v4
       with:
-        name: Torch-XPU-Wheel-ad51005d40455c1bf80641789908170fc076cb83-52269262283-1
+        name: bisect-search
         github-token: ${{ github.token }}
-        repository: intel-sandbox/torch-xpu-ops-mengfeil
-        run-id: 52269262283
+        repository: intel/torch-xpu-ops
+        run-id: 52421472646
         path: ${{ github.workspace }}/wheels
     - name: Install test target
       shell: bash -xe {0}
