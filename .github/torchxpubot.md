@@ -155,7 +155,7 @@ block human review. Draft PRs wait until the author marks them ready.
 flowchart TD
     PR[Open PR] --> Access{Internal contributor?}
     Access -->|Yes| Auto[Automatic trigger]
-    Access -->|No| Manual[Wait for manual trigger]
+    Access -->|No| Manual["Request triage reviewers & wait for manual trigger"]
     Auto --> Review["in progress: review head commit"]
     Manual --> Review
     Review -->|Blocking findings| Wait["in progress: wait for author"]
@@ -174,6 +174,11 @@ flowchart TD
   adds `in progress` for internal contributors.
   It identifies them by repository role (`triage`, `write`, `maintain`, or
   `admin`), not organization membership.
+- **External PR triage:** For non-draft PRs from external contributors
+  (excluding bots), [`bot_review_label.yml`](workflows/bot_review_label.yml)
+  requests review from the maintainers listed in
+  `external_pr_triage_reviewers` ([`merge_rules.yaml`](merge_rules.yaml)) on
+  `opened` or `ready_for_review` so they can triage and trigger review.
 - **Manual:** Users with `triage` access or higher (and the PR author while the
   PR is `in progress`) can comment `@torchxpubot review`. Anyone with permission
   to label the PR can also add `in progress`.
