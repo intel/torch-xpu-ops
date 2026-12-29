@@ -1094,7 +1094,7 @@ def enrich_failures(job_dir: Path, items: list[tuple[str, str]],
 # 1MB and a bad night has thousands of rows. The artifact keeps all of them.
 REPORT_FAILURE_LIMIT = 100
 SUMMARY_TABLE_HEADER = ["OS", "Category", "Total cases", "Known failures",
-                        "New failures", "New passes", "Result"]
+                       "New failures", "New passes", "Result"]
 PASS_HEADER = ["Category", "Class name", "Test name"]
 
 # What a check publishes per UT job; the report reads the same names.
@@ -1264,7 +1264,8 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
     links: dict[str, str] = {}
     for line in read_lines(known_file) if known_file else []:
         case, *flags = line.split()
-        links.setdefault(case, next((f for f in flags if f.startswith("http")), "-"))
+        url = next((f for f in flags if f.startswith("http")), "")
+        links.setdefault(case, f"[#{url.rsplit('/', 1)[-1]}]({url})" if url else "-")
 
     report = Report(ut_job, category_of=lambda ut, _job: ut)
     for path in inputs:
@@ -1316,6 +1317,11 @@ def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_di
     return 1 if failed else 0
 
 
+def github_repo() -> str:
+    """The repository the skip issues are read from, and their links point to."""
+    return os.environ.get("GITHUB_REPOSITORY") or REPO
+
+
 def fetch_skip_issues(runner: str) -> str:
     """Open skip issues, printed as `ut_known_issues.sh open` does, without needing `gh`."""
     labels = ["skipped", *(["skipped_bmg"] if "bmg" in runner else [])]
@@ -1323,7 +1329,7 @@ def fetch_skip_issues(runner: str) -> str:
     headers = {"Accept": "application/vnd.github+json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    repo = os.environ.get("GITHUB_REPOSITORY") or REPO
+    repo = github_repo()
     chunks = []
     for label in labels:
         page = 1
@@ -1345,14 +1351,15 @@ def issue_cases(ut_job: str, runner: str, out: Path) -> int:
     """`<ut_job>,class,test` lines of open skip issues as `class::test issue <link>` lines."""
     try:
         text = fetch_skip_issues(runner)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         # Without the list nothing is muted, so no failure is hidden.
         warn(f"could not read the open skip issues: {exc}")
         text = ""
     lines = []
+    repo = github_repo()
     for issue, line in KnownIssues.issue_cases(text, rf"^{re.escape(ut_job)},"):
         classname, name = case_fields(line.strip())
-        lines.append(f"{classname}::{name} issue https://github.com/{REPO}/issues/{issue}")
+        lines.append(f"{classname}::{name} issue https://github.com/{repo}/issues/{issue}")
     write_lines(out, lines)
     print(f"{len(lines)} {ut_job} case(s) muted by open skip issues")
     return 0
@@ -1396,7 +1403,7 @@ def render_report(checks_dir: Path, out_dir: Path, title: str = "UT Report") -> 
                             (NEW_PASSES_CSV, pass_rows)):
             # A check artifact is one OS, so the OS is only a column once merged.
             table += [f"| {os_name} {line}" for line in read_lines(job_dir / name)
-                      if line.strip("|").split(" | ")[0].strip() == category]
+                     if line.strip("|").split(" | ")[0].strip() == category]
         if job_dir not in seen_jobs:
             seen_jobs.add(job_dir)
             job = job_dir.name

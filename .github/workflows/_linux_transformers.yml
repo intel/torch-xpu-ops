@@ -152,7 +152,10 @@ jobs:
             torchcodec=$(curl -fsSL https://download.pytorch.org/whl/nightly/xpu/torchcodec/ \
               | sed -nE "s/.*>torchcodec-([0-9.]+dev${torch_date}\+cpu)-.*/\1/p" | head -n 1) || true
           fi
-          [ -n "${torchcodec}" ] || echo "::warning::No torchcodec nightly for torch ${torch_date:-<unknown>}"
+          if [ -n "${torch_date}" ] && [ -z "${torchcodec}" ]; then
+            echo "::error::No torchcodec nightly for torch ${torch_date}"
+            exit 1
+          fi
           echo "torchcodec=${torchcodec}" | tee -a "$GITHUB_OUTPUT"
 
   tests:
@@ -273,12 +276,12 @@ jobs:
         run: |
           pwd
           cd transformers
-          # transformers v5 has no dev-torch extra; `all` covers torch, vision, audio, video, timm and tokenizers.
+          # transformers v5 has no dev-torch extra; `dev` is all + testing + ja + sklearn.
           uv pip install \
             accelerate==${{ env.accelerate }} \
             datasets==${{ env.datasets }} \
             -e . \
-            -e ".[all,testing,sklearn]"
+            -e ".[dev]"
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./

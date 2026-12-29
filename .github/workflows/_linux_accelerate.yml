@@ -123,11 +123,22 @@ jobs:
           python: ${{ inputs.python }}
       - name: Install pytorch and deps
         run: |
-          torch_spec=torch
+          specs=(torch torchvision torchaudio)
           if [ -n "${PYTORCH_VERSION}" ] && [ "${PYTORCH_VERSION}" != "nightly" ]; then
-            torch_spec="torch==${PYTORCH_VERSION}"
+            specs[0]="torch==${PYTORCH_VERSION}"
+            # torchvision/torchaudio nightlies are built for one torch dev date; match it.
+            dev_date=$(printf '%s' "${PYTORCH_VERSION}" | sed -nE 's/.*\.dev([0-9]{8}).*/\1/p')
+            if [ -n "${dev_date}" ]; then
+              for i in 1 2; do
+                pkg=${specs[i]}
+                ver=$(curl -fsSL "https://download.pytorch.org/whl/nightly/xpu/${pkg}/" \
+                  | sed -nE "s/.*>${pkg}-([0-9.]+dev${dev_date}\+[^-]+)-.*/\1/p" | head -n 1) || true
+                [ -n "${ver}" ] || { echo "::error::No ${pkg} nightly for torch ${dev_date}"; exit 1; }
+                specs[i]="${pkg}==${ver}"
+              done
+            fi
           fi
-          uv pip install "${torch_spec}" torchvision torchaudio --pre --index-url https://download.pytorch.org/whl/nightly/xpu
+          uv pip install "${specs[@]}" --pre --index-url https://download.pytorch.org/whl/nightly/xpu
       - name: Prepare Accelerate
         run: |
           cd $WORK_DIR
