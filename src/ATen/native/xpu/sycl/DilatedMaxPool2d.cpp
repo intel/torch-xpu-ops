@@ -28,7 +28,9 @@ DISABLE_RETURN_TYPE_WARNING_BEGIN
 
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
+#include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/NumericLimits.h>
 
 #include <comm/SYCLContext.h>
@@ -944,6 +946,36 @@ void launch_max_pool2d_backward_kernel(
 #endif
 }
 
+namespace {
+using HalfPair = memory::aligned_vector<c10::Half, 2>;
+using IndexPair = memory::aligned_vector<int64_t, 2>;
+
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void max_pool2d_sample_pairs_kernel(
+    const HalfPair* RESTRICT input,
+    HalfPair* RESTRICT output,
+    IndexPair* RESTRICT indices,
+    uint32_t count,
+    uint32_t height,
+    uint32_t width,
+    at::detail::IntDivider<uint32_t> pairs,
+    at::detail::IntDivider<uint32_t> columns,
+    at::detail::IntDivider<uint32_t> rows) {
+  const auto index =
+      syclext::this_work_item::get_nd_item<1>().get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const auto pixel = pairs.divmod(index);
+  const auto row = columns.divmod(pixel.div);
+  const auto batch = rows.divmod(row.div);
+  const int64_t spatial = 2 * (batch.mod * width + row.mod);
+  const auto source = (batch.div * height * width + spatial) * pairs.divisor;
+  output[index] = input[source + pixel.mod];
+  indices[index] = {{spatial, spatial}};
+}
+} // namespace
+
 void max_pool2d_with_indices_kernel(
     const Tensor& input_,
     IntArrayRef kernel_size,
@@ -990,6 +1022,43 @@ void max_pool2d_with_indices_kernel(
 
   const int64_t outputHeight = output.size(-2);
   const int64_t outputWidth = output.size(-1);
+
+  if (kH == 1 && kW == 1 && dH == 2 && dW == 2 && !padH && !padW &&
+      dilationH == 1 && dilationW == 1 && !ceil_mode && input_.dim() == 4 &&
+      memory_format == MemoryFormat::ChannelsLast &&
+      input_.scalar_type() == kHalf && nInputPlane % 2 == 0 &&
+      input_.numel() <= INT_MAX && input_.is_contiguous(memory_format) &&
+      output.is_contiguous(memory_format) &&
+      indices.is_contiguous(memory_format) && !input_.is_alias_of(output) &&
+      !input_.is_alias_of(indices) && !output.is_alias_of(indices) &&
+      reinterpret_cast<uintptr_t>(input.const_data_ptr()) % alignof(HalfPair) ==
+          0 &&
+      reinterpret_cast<uintptr_t>(output.const_data_ptr()) %
+              alignof(HalfPair) ==
+          0 &&
+      reinterpret_cast<uintptr_t>(indices.const_data_ptr()) %
+              alignof(IndexPair) ==
+          0) {
+    constexpr auto kernel = max_pool2d_sample_pairs_kernel;
+    const uint32_t count = output.numel() / 2;
+    const auto group =
+        at::xpu::getKernelMaxWorkGroupSize<kernel>(input.get_device());
+    sycl_kernel_submit<kernel>(
+        ((count + group - 1) / group) * group,
+        group,
+        at::xpu::getCurrentXPUStream(),
+        0,
+        reinterpret_cast<const HalfPair*>(input.const_data_ptr<c10::Half>()),
+        reinterpret_cast<HalfPair*>(output.mutable_data_ptr<c10::Half>()),
+        reinterpret_cast<IndexPair*>(indices.mutable_data_ptr<int64_t>()),
+        count,
+        static_cast<uint32_t>(inputHeight),
+        static_cast<uint32_t>(inputWidth),
+        at::detail::IntDivider<uint32_t>(nInputPlane / 2),
+        at::detail::IntDivider<uint32_t>(outputWidth),
+        at::detail::IntDivider<uint32_t>(outputHeight));
+    return;
+  }
 
   const int64_t in_stride_n = input_.ndimension() == 4 ? input.stride(-4) : 0;
   const int64_t in_stride_c = input.stride(-3);
