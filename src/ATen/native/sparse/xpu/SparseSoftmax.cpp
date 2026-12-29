@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/sparse/ParamUtils.h>
 #include <ATen/native/sparse/SparseStubs.h>
 #include <ATen/native/sparse/xpu/sycl/SparseSoftmaxKernels.h>

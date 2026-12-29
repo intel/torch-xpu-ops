@@ -18,6 +18,8 @@
  * across build targets.
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/xpu/sycl/TensorTopKSbtopkKernel.h>
 #include <ATen/native/xpu/sycl/TensorTopKSbtopkKernelImpl.h>
 #include <ATen/native/xpu/sycl/TensorTopKSingleWgKernel.h>
