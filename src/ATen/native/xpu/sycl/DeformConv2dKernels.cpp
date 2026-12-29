@@ -73,6 +73,8 @@
  *  https://github.com/open-mmlab/mmdetection/blob/master/mmdet/ops/dcn/src/deform_conv_cuda.cpp
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <limits>
 
 #include <comm/Macros.h>

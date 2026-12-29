@@ -96,6 +96,23 @@ def test_passed_exports_a_patch(tmp_path, space):
     assert patches(out)[0].startswith("fix-issue-1-torch-xpu-ops" + os.sep)
 
 
+def test_repo_owned_by_another_uid_still_exports(tmp_path, space, monkeypatch):
+    # The fix job runs as root while the checkout belongs to the runner uid; with
+    # no matching global safe.directory git calls it "dubious ownership" and the
+    # branch looked missing (pytorch/pytorch#209317, run 49194407178).
+    agent_space, out = space
+    base, branch = make_repo(tmp_path / "repo")
+    write_result(agent_space, tmp_path / "repo", base, branch)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged, errors) == (1, 0, [])
+    assert len(patches(out)) == 1
+
+
 def test_passed_missing_base_sha_is_an_error(tmp_path, space):
     agent_space, out = space
     base, branch = make_repo(tmp_path / "repo")
@@ -285,3 +302,16 @@ def test_unparseable_fix_result_is_an_error(tmp_path, space):
 
     assert made == 0
     assert len(errors) == 1 and "unparseable" in errors[0]
+
+
+@pytest.mark.parametrize("bad", ["", "yes", "TRUE", "1"])
+def test_invalid_fix_review_enabled_is_an_error(tmp_path, space, monkeypatch, bad):
+    agent_space, out = space
+    base, branch = make_repo(tmp_path / "repo")
+    write_result(agent_space, tmp_path / "repo", base, branch)
+    monkeypatch.setenv("FIX_REVIEW_ENABLED", bad)
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged) == (0, 0)
+    assert len(errors) == 1 and "FIX_REVIEW_ENABLED" in errors[0]
