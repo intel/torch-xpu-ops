@@ -3,10 +3,10 @@
 #
 # Component acceptance E2E scope: pti (selected from p0, deduplicated).
 # Defines the representative Inductor/Triton inference & training workload set for PTI acceptance:
-# - Intended PTI E2E mode: run with TorchBench/Dynamo `--export-profiler-trace` (`ProfilerActivity.XPU`) once runner flag pass-through is enabled (estimated ~2.0-2.5h with profiler overhead, well within the <= 6.0h cap).
+# - Intended PTI E2E mode: run with TorchBench/Dynamo `--export-profiler-trace` (`ProfilerActivity.XPU`) once runner flag pass-through is enabled (estimated ~2.0-2.5h suite + ~79 min key_models with profiler overhead, well within the <= 6.0h cap).
 #   Note: in `pytorch/benchmarks/dynamo/common.py`, `--export-profiler-trace` is only exercised in `performance` (`latency_experiment` / `speedup_experiment`, which runs a separate post-timing profiling pass so wall-clock latency numbers are unpolluted); `accuracy` (`check_accuracy`) has no profiler integration.
-# - Current runner mode: executes as baseline Inductor/Triton integration sanity (~0.89h unprofiled) until `--export-profiler-trace` is wired into `run_benchmarks`.
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 68
+# - Current runner mode: executes as baseline Inductor/Triton integration sanity (~2.2h unprofiled including key_models) until `--export-profiler-trace` is wired into `run_benchmarks`.
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 80
 # Run with: python .ci/benchmarks/run_scope.py --test-scope pti --target e2e
 configs:
   group1:
@@ -30,11 +30,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 34 (19 inference, 15 training).
+# Model lists per suite and mode. Total models: 40 (25 inference, 15 training).
 models:
   torchbench:
     inference:  # 9 models
@@ -79,3 +80,11 @@ models:
     - BartForCausalLM
     - BertForMaskedLM
     - T5ForConditionalGeneration
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos
