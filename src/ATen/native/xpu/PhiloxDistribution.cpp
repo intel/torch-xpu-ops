@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/PhiloxDistributionKernels.h>
 
@@ -21,6 +23,14 @@ Tensor& _philox_uniform_xpu_(
     double low,
     double high) {
   return xpu::_philox_uniform_xpu_(self, key, low, high);
+}
+
+Tensor& _philox_uniform_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& low,
+    const Tensor& high) {
+  return xpu::_philox_uniform_tensor_xpu_(self, key, low, high);
 }
 
 Tensor& _philox_normal_xpu_(

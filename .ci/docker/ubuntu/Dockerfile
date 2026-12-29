@@ -1,5 +1,5 @@
 # Use explicit version for better reproducibility
-ARG UBUNTU_VERSION=24.04
+ARG UBUNTU_VERSION=26.04
 
 FROM ubuntu:${UBUNTU_VERSION} AS builder
 
@@ -10,8 +10,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC
 
 # Install XPU driver - moved earlier to leverage Docker cache
-ARG GCC_VERSION
-ENV GCC_VERSION=${GCC_VERSION}
 ARG XPU_DRIVER_TYPE
 ENV XPU_DRIVER_TYPE=${XPU_DRIVER_TYPE}
 
