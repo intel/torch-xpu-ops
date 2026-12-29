@@ -1699,6 +1699,99 @@ void launch_gather_backward(const Tensor& grad, const Tensor& out) {
 }
 } // namespace
 
+namespace {
+template <typename scalar_t, int Pack, int Stride>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_channels_last_3x3_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    bool include,
+    at::detail::IntDivider<uint32_t> packs,
+    at::detail::IntDivider<uint32_t> rows,
+    at::detail::IntDivider<uint32_t> columns) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const int pixel = packs.div(index);
+  const int channel = index - pixel * packs.divisor;
+  const int row = columns.div(pixel);
+  const int batch = rows.div(row);
+  const int height = rows.divisor;
+  const int width = columns.divisor;
+  const int top = row - batch * height;
+  const int left = pixel - row * width;
+  const int grad_height = (height - 1) / Stride + 1;
+  const int grad_width = (width - 1) / Stride + 1;
+  const int row_end = sycl::min(grad_height, (top + 1) / Stride + 1);
+  const int col_end = sycl::min(grad_width, (left + 1) / Stride + 1);
+  using Vector = memory::aligned_vector<scalar_t, Pack>;
+  float sums[Pack]{};
+  const int row_start = sycl::max(0, top + Stride - 2) / Stride;
+  const int col_start = sycl::max(0, left + Stride - 2) / Stride;
+  for (int sy = row_start; sy < row_end; ++sy) {
+    const int valid_rows = 3 - (sy == 0) - (sy * Stride == height - 1);
+    for (int sx = col_start; sx < col_end; ++sx) {
+      const int valid_cols = 3 - (sx == 0) - (sx * Stride == width - 1);
+      const int divisor = include ? 9 : valid_rows * valid_cols;
+      const int source = (batch * grad_height + sy) * grad_width + sx;
+      const auto values = reinterpret_cast<const Vector*>(
+          grad)[source * packs.divisor + channel];
+#pragma unroll
+      for (int lane = 0; lane < Pack; ++lane) {
+        sums[lane] += float(scalar_t(float(values.val[lane]) / divisor));
+      }
+    }
+  }
+  Vector result;
+#pragma unroll
+  for (int lane = 0; lane < Pack; ++lane) {
+    result.val[lane] = scalar_t(sums[lane]);
+  }
+  reinterpret_cast<Vector*>(out)[index] = result;
+}
+
+template <typename scalar_t, int Pack, int Stride>
+void launch_channels_last_3x3(
+    const Tensor& grad,
+    const Tensor& out,
+    bool include) {
+  constexpr auto kernel =
+      avg_pool2d_backward_channels_last_3x3_kernel<scalar_t, Pack, Stride>;
+  const int count = out.numel() / Pack;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      include,
+      Divider(out.size(1) / Pack),
+      Divider(out.size(2)),
+      Divider(out.size(3)));
+}
+
+template <typename scalar_t, int Pack>
+void dispatch_channels_last_3x3(
+    const Tensor& grad,
+    const Tensor& out,
+    int stride,
+    bool include) {
+  if (stride == 1) {
+    launch_channels_last_3x3<scalar_t, Pack, 1>(grad, out, include);
+  } else {
+    launch_channels_last_3x3<scalar_t, Pack, 2>(grad, out, include);
+  }
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1778,6 +1871,35 @@ void avg_pool2d_backward_kernel(
       launch_gather_backward<c10::Half>(gradOutput_, gradInput);
     } else {
       launch_gather_backward<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::ChannelsLast && kH == 3 && kW == 3 &&
+      padH == 1 && padW == 1 && dH == dW && (dH == 1 || dH == 2) &&
+      !ceil_mode && !divisor_override && input_.dim() == 4 && input_.numel() &&
+      input_.size(1) % 2 == 0 && gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      canUse32BitIndexMath(gradOutput_) &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      reinterpret_cast<uintptr_t>(gradOutput_.const_data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    const auto launch = [&]<typename scalar_t>() {
+      if (input_.size(1) % 8 == 0) {
+        dispatch_channels_last_3x3<scalar_t, 8>(
+            gradOutput_, gradInput, dH, count_include_pad);
+      } else {
+        dispatch_channels_last_3x3<scalar_t, 2>(
+            gradOutput_, gradInput, dH, count_include_pad);
+      }
+    };
+    if (input_.scalar_type() == kHalf) {
+      launch.template operator()<c10::Half>();
+    } else {
+      launch.template operator()<c10::BFloat16>();
     }
     return;
   }
