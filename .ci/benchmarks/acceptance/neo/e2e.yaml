@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: neo (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 94
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 106
 # Run with: python .ci/benchmarks/run_scope.py --test-scope neo --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 47 (26 inference, 21 training).
+# Model lists per suite and mode. Total models: 53 (32 inference, 21 training).
 models:
   torchbench:
     inference:  # 14 models
@@ -88,3 +89,11 @@ models:
     - BartForCausalLM
     - BertForMaskedLM
     - T5ForConditionalGeneration
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos

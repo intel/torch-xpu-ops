@@ -7,8 +7,10 @@ Overall OMIX bundle acceptance scope formed as the exact deduplicated union of `
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 163 files / ~34,589 cases | 215.4 min (3.59 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 45 inf + 37 trn = 164 tasks | 132.7 min (2.21 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 163 UT files + 164 E2E tasks | **348.1 min (5.80 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 51 inf + 37 trn = 176 tasks | 211.7 min (3.53 h) |
+| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~1.12 h with `key_models` | 163 UT files + 176 E2E tasks | **427.1 min (7.12 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -60,4 +62,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 26 models | 21 models | 94 |
 | `timm_models` | 9 models | 9 models | 36 |
 | `huggingface` | 10 models | 7 models | 34 |
-| **Total** | **45 models** | **37 models** | **164** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **51 models** | **37 models** | **176** |
