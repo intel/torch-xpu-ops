@@ -153,7 +153,10 @@ jobs:
             torchcodec=$(curl -fsSL https://download.pytorch.org/whl/nightly/xpu/torchcodec/ \
               | sed -nE "s/.*>torchcodec-([0-9.]+dev${torch_date}\+cpu)-.*/\1/p" | head -n 1) || true
           fi
-          [ -n "${torchcodec}" ] || echo "::warning::No torchcodec nightly for torch ${torch_date:-<unknown>}"
+          if [ -n "${torch_date}" ] && [ -z "${torchcodec}" ]; then
+            echo "::error::No torchcodec nightly for torch ${torch_date}"
+            exit 1
+          fi
           echo "torchcodec=${torchcodec}" | tee -a "$GITHUB_OUTPUT"
 
   tests:
@@ -273,12 +276,12 @@ jobs:
         run: |
           pwd
           cd transformers
-          # transformers v5 has no dev-torch extra; `all` covers torch, vision, audio, video, timm and tokenizers.
+          # transformers v5 has no dev-torch extra; `dev` is all + testing + ja + sklearn.
           uv pip install \
             accelerate==${{ env.accelerate }} \
             datasets==${{ env.datasets }} \
             -e . \
-            -e ".[all,testing,sklearn]"
+            -e ".[dev]"
           rm -rf logs && mkdir -p logs
           rm -rf reports
           cp ${{ github.workspace }}/torch-xpu-ops/.github/scripts/spec.py ./
@@ -358,7 +361,7 @@ jobs:
           path: ${{ github.workspace }}/transformers/logs
 
   report:
-    needs: [config, tests]
+    needs: tests
     if: ${{ success() || failure() }}
     runs-on: ubuntu-24.04
     steps:
@@ -387,14 +390,9 @@ jobs:
       - name: Print UT report
         if: ${{ ! cancelled() }}
         run: |
-          python torch-xpu-ops/.github/scripts/ut_results.py issue-cases --ut transformers \
-            --runner "${{ needs.config.outputs.runner }}" --out issue_cases.txt
-          # New failures already fail their tests shard; here they only go into the report.
-          python torch-xpu-ops/.github/scripts/ut_results.py junit-check --ut transformers \
-            --runner "${{ needs.config.outputs.runner }}" \
-            --known issue_cases.txt --out ut-ci/check transformers/reports/*.xml || true
+          # The shards already checked their reports (logs/ut-check-*/check); render those.
           python torch-xpu-ops/.github/scripts/ut_results.py summary --title "Transformers UT Report" \
-            --checks ut-ci/check --out ut-ci/report
+            --checks transformers/logs --out ut-ci/report
           cat ut-ci/report/ut_report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload UT report
         if: ${{ ! cancelled() }}
