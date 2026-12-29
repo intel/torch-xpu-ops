@@ -55,16 +55,14 @@ namespace sycltla::detail {
 
 // Declared but not defined here -- explicit specializations are provided by
 // the per-headdim compilation units (mha_fwd_hdim*.cpp).
-template <typename T, int Headdim, bool IS_CAUSAL, bool IS_VARLEN>
+template <typename T, int Headdim, bool IS_CAUSAL>
 void run_mha_fwd_(sycl::queue& queue, FLASH_FWD_params& params);
 
 void run_mha_fwd(sycl::queue& queue, FLASH_FWD_params& params) {
   FP16_SWITCH(params.is_fp16, [&] {
-    BOOL_SWITCH(params.is_causal, IS_CAUSAL, [&] {
-      BOOL_SWITCH(params.is_varlen, IS_VARLEN, [&] {
-        HEADDIM_SWITCH(params.head_size_vo, [&] {
-          run_mha_fwd_<elem_type, Headdim, IS_CAUSAL, IS_VARLEN>(queue, params);
-        });
+    HEADDIM_SWITCH(params.head_size_vo, [&] {
+      BOOL_SWITCH(params.is_causal, IS_CAUSAL, [&] {
+        run_mha_fwd_<elem_type, Headdim, IS_CAUSAL>(queue, params);
       });
     });
   });
