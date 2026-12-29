@@ -1178,6 +1178,44 @@ void max_pool2d_with_indices_kernel(
       });
 }
 
+namespace {
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void max_pool2d_nonoverlap_kernel(
+    const scalar_t* RESTRICT grad,
+    const int64_t* RESTRICT indices,
+    scalar_t* RESTRICT out,
+    uint32_t count,
+    at::detail::IntDivider<uint32_t> channels,
+    at::detail::IntDivider<uint32_t> plane,
+    at::detail::IntDivider<uint32_t> columns) {
+  const auto index =
+      syclext::this_work_item::get_nd_item<1>().get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const auto pixel = channels.divmod(index);
+  const auto batch = plane.divmod(pixel.div);
+  const auto row = columns.divmod(batch.mod);
+  const uint32_t width = 2 * columns.divisor;
+  const uint32_t spatial = 2 * (row.div * width + row.mod);
+  const auto selected = indices
+      [(batch.div * channels.divisor + pixel.mod) * plane.divisor + batch.mod];
+  const auto value = scalar_t(float(grad[index]) + 0.f);
+  auto* block = out +
+      (batch.div * plane.divisor * 4 + spatial) * channels.divisor + pixel.mod;
+#pragma unroll
+  for (int dy = 0; dy < 2; ++dy) {
+#pragma unroll
+    for (int dx = 0; dx < 2; ++dx) {
+      const auto offset = dy * width + dx;
+      block[offset * channels.divisor] =
+          selected == spatial + offset ? value : scalar_t(0);
+    }
+  }
+}
+} // namespace
+
 void max_pool2d_with_indices_backward_kernel(
     const Tensor& gradInput,
     const Tensor& gradOutput_,
@@ -1197,9 +1235,6 @@ void max_pool2d_with_indices_backward_kernel(
 
   auto memory_format = input_.suggest_memory_format();
   Tensor input = input_.contiguous(memory_format);
-  Tensor gradOutput = gradOutput_.contiguous(memory_format);
-  Tensor indices = indices_.contiguous(memory_format);
-  gradInput.zero_();
 
   const int kH = c10::safe_conv<int>(kernel_size[0], "int");
   const int kW =
@@ -1226,6 +1261,52 @@ void max_pool2d_with_indices_backward_kernel(
       inputHeight, kH, padH, dH, dilationH, ceil_mode);
   int64_t outputWidth = pooling_output_shape<int64_t>(
       inputWidth, kW, padW, dW, dilationW, ceil_mode);
+
+  if (kH == 2 && kW == 2 && dH == 2 && dW == 2 && !padH && !padW &&
+      dilationH == 1 && dilationW == 1 && !ceil_mode && input_.dim() == 4 &&
+      inputHeight % 2 == 0 && inputWidth % 2 == 0 && input_.numel() &&
+      input_.numel() <= INT_MAX &&
+      memory_format == MemoryFormat::ChannelsLast &&
+      (input.scalar_type() == kHalf || input.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input.scalar_type() &&
+      gradInput.scalar_type() == input.scalar_type() &&
+      indices_.scalar_type() == kLong &&
+      gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) && indices_.is_contiguous() &&
+      !indices_.is_contiguous(memory_format) &&
+      gradInput.sizes() == input.sizes() &&
+      indices_.sizes() == gradOutput_.sizes() &&
+      gradOutput_.numel() == input.numel() / 4 &&
+      !gradInput.is_alias_of(gradOutput_) && !gradInput.is_alias_of(indices_)) {
+    const auto launch = [&]<typename scalar_t>() {
+      constexpr auto kernel = max_pool2d_nonoverlap_kernel<scalar_t>;
+      const uint32_t count = gradOutput_.numel();
+      const auto group =
+          at::xpu::getKernelMaxWorkGroupSize<kernel>(input.get_device());
+      sycl_kernel_submit<kernel>(
+          ((count + group - 1) / group) * group,
+          group,
+          at::xpu::getCurrentXPUStream(),
+          0,
+          gradOutput_.const_data_ptr<scalar_t>(),
+          indices_.const_data_ptr<int64_t>(),
+          gradInput.mutable_data_ptr<scalar_t>(),
+          count,
+          at::detail::IntDivider<uint32_t>(nInputPlane),
+          at::detail::IntDivider<uint32_t>(outputHeight * outputWidth),
+          at::detail::IntDivider<uint32_t>(outputWidth));
+    };
+    if (input.scalar_type() == kHalf) {
+      launch.template operator()<c10::Half>();
+    } else {
+      launch.template operator()<c10::BFloat16>();
+    }
+    return;
+  }
+
+  Tensor gradOutput = gradOutput_.contiguous(memory_format);
+  Tensor indices = indices_.contiguous(memory_format);
+  gradInput.zero_();
 
   const int64_t in_stride_n = input.ndimension() == 4 ? input.stride(-4) : 0;
   const int64_t in_stride_c = input.stride(-3);
