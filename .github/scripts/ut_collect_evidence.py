@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ut_create_issues import AUTO_ISSUE_MARK, DEDUP_LABELS, parse_cases_block
-from ut_results import EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
+from ut_results import COUNT_CHECK_CLASS, EXPECTED_CASES as CHECK_EXPECTED_CASES, OP_UT_EXPECTED
 
 REPO = os.environ.get("GITHUB_REPOSITORY") or "intel/torch-xpu-ops"
 SERVER = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
@@ -385,22 +385,19 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
     """(complete|truncated|absent, actual, expected).
 
     `absent` means the category never ran - a quiet skip, not an error. The
-    fallback reads category_<cat>.log rather than counting passed+failures,
-    because EXPECTED_CASES counts skipped cases too.
+    fallback counts passes + known failures like the gate; without
+    known_failures.csv (UT-Data only) it counts passes alone.
     """
     rec = read_run_health(root).get(category)
     if rec is not None:
         state = "complete" if rec.get("healthy") else "truncated"
         return state, int(rec.get("actual", 0)), int(rec.get("expected", 0))
 
-    log = find_file(root, f"category_{category}.log")
-    if log is None:
+    if find_file(root, f"category_{category}.log") is None:
         return "absent", 0, EXPECTED_CASES.get(category, 0)
-    actual = 0
-    for line in read_lines(log):
-        m = re.match(r"Test cases:\s*(\d+)", line)
-        if m:
-            actual = int(m.group(1))
+    known = [row for row in read_lines(find_file(root, "known_failures.csv"))
+             if row.strip("| ").split(" | ")[0] == category]
+    actual = len(read_lines(find_file(root, f"passed_{category}.log"))) + len(known)
     expected = EXPECTED_CASES.get(category)
     if not expected:
         return "complete", actual, 0
@@ -420,6 +417,9 @@ def parse_failure_csv(path: Path | None) -> list[Case]:
     for line in read_lines(path):
         parts = line.strip().strip("|").split(" | ")
         if len(parts) < 6:
+            continue
+        # A case-count drop row is covered by H5, not a test case to file.
+        if parts[1].strip() == COUNT_CHECK_CLASS:
             continue
         # Only Message can contain a pipe, so bound it by the fixed columns.
         cases.append(
@@ -1134,7 +1134,8 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
 
     # H6: the CSV is built by grepping ut_failure_list.csv per filtered-log line,
     # so a mismatch means some failures lost their error message.
-    expected_rows = len(read_lines(find_file(root, "new_failures.txt")))
+    expected_rows = len([line for line in read_lines(find_file(root, "new_failures.txt"))
+                         if line.split(",", 2)[1:2] != [COUNT_CHECK_CLASS]])
     if expected_rows and expected_rows != len(cases):
         warn(
             f"{ut_job}: new failure count mismatch: filtered={expected_rows}, "

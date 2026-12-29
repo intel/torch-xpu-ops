@@ -137,6 +137,34 @@ test('external, lookup-error, draft, closed and already labeled PRs do not auto-
   }
 });
 
+test('external non-draft PRs request reviewers from external_pr_triage_reviewers on opened or ready_for_review', async () => {
+  const rulesYaml = fs.readFileSync(`${__dirname}/../merge_rules.yaml`, 'utf8');
+  const makeGh = (data, role) => {
+    const gh = client(data, role);
+    gh.rest.repos.getContent = async () => ({
+      data: { content: Buffer.from(rulesYaml, 'utf8').toString('base64') },
+    });
+    gh.rest.pulls.requestReviewers = async ({ reviewers }) => gh.writes.push(['requestReviewers', reviewers]);
+    return gh;
+  };
+  for (const action of ['opened', 'ready_for_review']) {
+    const gh = makeGh(pr, 'none');
+    await enter({ ...context, payload: { ...context.payload, action } }, gh, { warning() {} });
+    assert.deepEqual(gh.writes, [['requestReviewers', ['EikanWang', 'guangyey']]], action);
+  }
+  // Already requested, synchronize, bots, and lookup errors do not request reviewers.
+  for (const [action, data, role] of [
+    ['ready_for_review', { ...pr, requested_reviewers: [{ login: 'EikanWang' }, { login: 'guangyey' }] }, 'none'],
+    ['synchronize', pr, 'none'],
+    ['opened', { ...pr, user: { login: 'dependabot[bot]', type: 'Bot' } }, 'none'],
+    ['opened', pr, new Error('500')],
+  ]) {
+    const gh = makeGh(data, role);
+    await enter({ ...context, payload: { ...context.payload, action } }, gh, { warning() {} });
+    assert.deepEqual(gh.writes, [], `${action}/${role}`);
+  }
+});
+
 test('queued triggers and dispatches recheck each live gate condition', async () => {
   for (const change of [{ draft: true }, { state: 'closed' }, { labels: [] },
     { labels: [progress, optOut] }, { labels: [progress, ready] }]) {
