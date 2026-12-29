@@ -1792,6 +1792,67 @@ void dispatch_channels_last_3x3(
 }
 } // namespace
 
+namespace {
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_zero_insert_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    int height,
+    int width,
+    at::detail::IntDivider<uint32_t> channels,
+    at::detail::IntDivider<uint32_t> grad_height,
+    at::detail::IntDivider<uint32_t> grad_width) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const int pixel = channels.div(index);
+  const int row = grad_width.div(pixel);
+  const int batch = grad_height.div(row);
+  const int top = 2 * (row - batch * grad_height.divisor);
+  const int left = 2 * (pixel - row * grad_width.divisor);
+  const int step = channels.divisor;
+  const int channel = index - pixel * step;
+  const int pitch = width * step;
+  const int offset = ((batch * height + top) * width + left) * step + channel;
+  out[offset] = grad[index];
+  if (left + 1 < width) {
+    out[offset + step] = scalar_t(0);
+  }
+  if (top + 1 < height) {
+    out[offset + pitch] = scalar_t(0);
+    if (left + 1 < width) {
+      out[offset + pitch + step] = scalar_t(0);
+    }
+  }
+}
+
+template <typename scalar_t>
+void launch_zero_insert(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_zero_insert_kernel<scalar_t>;
+  const int count = grad.numel();
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((int64_t(count) + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      int(out.size(2)),
+      int(out.size(3)),
+      Divider(out.size(1)),
+      Divider(grad.size(2)),
+      Divider(grad.size(3)));
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1900,6 +1961,24 @@ void avg_pool2d_backward_kernel(
       launch.template operator()<c10::Half>();
     } else {
       launch.template operator()<c10::BFloat16>();
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::ChannelsLast && kH == 1 && kW == 1 &&
+      dH == 2 && dW == 2 && !padH && !padW && !ceil_mode && !divisor_override &&
+      input_.dim() == 4 && input_.numel() &&
+      gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      canUse32BitIndexMath(gradOutput_) &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_zero_insert<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_zero_insert<c10::BFloat16>(gradOutput_, gradInput);
     }
     return;
   }
