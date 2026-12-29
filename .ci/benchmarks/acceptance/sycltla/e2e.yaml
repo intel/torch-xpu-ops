@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: sycltla (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 110
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 122
 # Run with: python .ci/benchmarks/run_scope.py --test-scope sycltla --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 55 (32 inference, 23 training).
+# Model lists per suite and mode. Total models: 61 (38 inference, 23 training).
 models:
   torchbench:
     inference:  # 9 models
@@ -96,3 +97,11 @@ models:
     - XGLMForCausalLM
     - XLNetLMHeadModel
     - YituTechConvBert
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos

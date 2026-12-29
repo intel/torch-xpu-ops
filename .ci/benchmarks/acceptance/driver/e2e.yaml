@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: driver (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 130
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 142
 # Run with: python .ci/benchmarks/run_scope.py --test-scope driver --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 65 (36 inference, 29 training).
+# Model lists per suite and mode. Total models: 71 (42 inference, 29 training).
 models:
   torchbench:
     inference:  # 21 models
@@ -106,3 +107,11 @@ models:
     - GoogleFnet
     - T5ForConditionalGeneration
     - XLNetLMHeadModel
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos
