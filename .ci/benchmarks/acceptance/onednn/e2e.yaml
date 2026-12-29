@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: onednn (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 216
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 228
 # Run with: python .ci/benchmarks/run_scope.py --test-scope onednn --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 108 (59 inference, 49 training).
+# Model lists per suite and mode. Total models: 114 (65 inference, 49 training).
 models:
   torchbench:
     inference:  # 28 models
@@ -149,3 +150,11 @@ models:
     - XGLMForCausalLM
     - XLNetLMHeadModel
     - YituTechConvBert
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos
