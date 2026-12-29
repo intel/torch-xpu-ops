@@ -16,6 +16,8 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/Dispatch.h>
 
 #include <ATen/native/im2col_shape_check.h>
