@@ -107,10 +107,10 @@ def find_files(root, pattern):
 
 
 # E2E accuracy/perf metadata may live in columns (legacy schema) or be encoded
-# in the per-suite filename: inductor_<suite>_<dtype>_<mode>_xpu_<scenario>.csv
+# in the per-suite filename: inductor[-_]<suite>[-_]<dtype>[-_]<mode>[-_]xpu[-_]<scenario>.csv
 # (the source filename is also appended as the last column of every row).
 _E2E_FNAME_RX = re.compile(
-    r"inductor_(huggingface|timm_models|torchbench|pt2e)_(.+)_(inference|training)_xpu_(accuracy|performance)")
+    r"inductor[-_](huggingface|timm_models|torchbench|pt2e|key_models)[-_](.+)[-_](inference|training)[-_]xpu[-_](accuracy|performance)")
 
 
 def _e2e_meta(row, path):

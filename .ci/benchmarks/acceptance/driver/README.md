@@ -7,8 +7,10 @@ Overall GPU Driver acceptance scope formed as the exact deduplicated union of `n
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 3 group(s), XPU-only | 101 files / ~2,842 cases | 87.1 min (1.45 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 36 inf + 29 trn = 130 tasks | 106.2 min (1.77 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 101 UT files + 130 E2E tasks | **193.3 min (3.22 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 42 inf + 29 trn = 142 tasks | 185.2 min (3.09 h) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 101 UT files + 142 E2E tasks | **272.3 min (4.54 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -55,4 +57,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 21 models | 17 models | 76 |
 | `timm_models` | 6 models | 6 models | 24 |
 | `huggingface` | 9 models | 6 models | 30 |
-| **Total** | **36 models** | **29 models** | **130** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **42 models** | **29 models** | **142** |
