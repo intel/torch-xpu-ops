@@ -25,7 +25,8 @@ This directory holds single-tier component acceptance scopes (`ut.yml`, `e2e.yam
 
 1. **Zero pure-CPU leakage**: Only XPU/GPU classes (`*XPU`, `*Gpu*`) are selected; pure-CPU test files and `*CPU*` classes are excluded.
 2. **Hierarchical deduplication**: `driver` is the exact deduplicated union of `neo`, `igc`, and `l0`; `omix` is the exact deduplicated union of `driver`, `compiler`, `onemkl`, `oneccl`, and `pti`.
-3. **Contained in PyTorch `p0`**: Every E2E model and active UT selection across all 12 component acceptance scopes is included in `.ci/benchmarks/p0/` (modulo repository known-failure deselections and CPU-only class exclusions).
+3. **Contained in PyTorch `p0` (including `key_models`)**: Every E2E model (including the six `key_models` policies) and active UT selection across all 12 component acceptance scopes is included in `.ci/benchmarks/p0/`, except the `upstream_distributed` / `upstream_inductor` UT files tracked in `p1`/`p2` (modulo repository known-failure deselections and CPU-only class exclusions).
+4. **Key models included**: All 12 component E2E scopes include the six `key_models` LeRobot VLA policies (`bfloat16` inference, 12 tasks per scope).
 
 ## How to Run
 

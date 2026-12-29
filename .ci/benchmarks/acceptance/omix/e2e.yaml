@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: omix (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 164
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 176
 # Run with: python .ci/benchmarks/run_scope.py --test-scope omix --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 82 (45 inference, 37 training).
+# Model lists per suite and mode. Total models: 88 (51 inference, 37 training).
 models:
   torchbench:
     inference:  # 26 models
@@ -123,3 +124,11 @@ models:
     - GPT2ForSequenceClassification
     - T5ForConditionalGeneration
     - XLNetLMHeadModel
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos
