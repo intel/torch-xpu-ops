@@ -499,9 +499,14 @@ void upsample_nearest2d_channels_last_frame(
       !std::is_same_v<index_op_t, NearestExactIndexOp> &&
       (std::is_same_v<scalar_t, c10::Half> ||
        std::is_same_v<scalar_t, c10::BFloat16>)) {
+    using Wide = memory::aligned_vector<scalar_t, 8>;
     using Pair = memory::aligned_vector<scalar_t, 2>;
     const auto addresses =
         reinterpret_cast<uintptr_t>(idata) | reinterpret_cast<uintptr_t>(odata);
+    if (channels % 8 == 0 && addresses % alignof(Wide) == 0) {
+      launch.template operator()<Wide>();
+      return;
+    }
     if (channels % 2 == 0 && addresses % alignof(Pair) == 0) {
       launch.template operator()<Pair>();
       return;
