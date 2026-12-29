@@ -7,8 +7,10 @@ Validates the oneAPI DPC++/SYCL compiler (`icpx`), SYCL runtime (`libsycl`), and
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 107 files / ~30,326 cases | 99.6 min (1.66 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 33 inf + 27 trn = 120 tasks | 107.5 min (1.79 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 120 E2E tasks | **207.0 min (3.45 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 39 inf + 27 trn = 132 tasks | 186.5 min (3.11 h) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 132 E2E tasks | **286.0 min (4.77 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -54,4 +56,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 16 models | 13 models | 58 |
 | `timm_models` | 8 models | 8 models | 32 |
 | `huggingface` | 9 models | 6 models | 30 |
-| **Total** | **33 models** | **27 models** | **120** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **39 models** | **27 models** | **132** |
