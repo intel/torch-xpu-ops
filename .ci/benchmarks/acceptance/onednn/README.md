@@ -7,8 +7,10 @@ Validates Intel oneDNN GPU primitives across eager ATen operators and TorchInduc
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 31 files / ~5,616 cases | 99.9 min (1.67 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 59 inf + 49 trn = 216 tasks | 207.7 min (3.46 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 31 UT files + 216 E2E tasks | **307.6 min (5.13 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 65 inf + 49 trn = 228 tasks | 286.7 min (4.78 h) |
+| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~0.44 h with `key_models` | 31 UT files + 228 E2E tasks | **386.6 min (6.44 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -54,4 +56,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 28 models | 23 models | 102 |
 | `timm_models` | 14 models | 13 models | 54 |
 | `huggingface` | 17 models | 13 models | 60 |
-| **Total** | **59 models** | **49 models** | **216** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **65 models** | **49 models** | **228** |
