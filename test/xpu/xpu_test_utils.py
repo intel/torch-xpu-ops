@@ -330,7 +330,6 @@ _xpu_computation_op_list = [
 
 _ops_without_cuda_support = [
     "histogram",
-    "histogramdd",
 ]
 
 _ops_dtype_different_cuda_support = {
@@ -351,6 +350,7 @@ _cuda_xfail_xpu_pass = [
     ("native_batch_norm", "test_out"),
     ("_refs.mul", "test_python_ref"),
     ("_refs.mul", "test_python_ref_torch_fallback"),
+    ("_refs.mul", "test_python_ref_executor"),
     ("nn.AvgPool2d", "test_memory_format"),
     ("nn.LazyConv2d", "test_memory_format"),
     ("nn.Conv2d", "test_memory_format"),
@@ -364,14 +364,17 @@ _cuda_xfail_xpu_pass = [
     ("_refs.div", "test_python_ref"),
     ("_refs.pow", "test_python_ref"),
     ("_refs.pow", "test_python_ref_torch_fallback"),
+    ("_refs.pow", "test_python_ref_executor"),
     (
         "_refs.div",
         "test_python_ref_torch_fallback",
     ),
     ("_refs.true_divide", "test_python_ref"),
     ("_refs.true_divide", "test_python_ref_torch_fallback"),
+    ("_refs.true_divide", "test_python_ref_executor"),
     ("argsort", "test_non_standard_bool_values"),
     ("sort", "test_non_standard_bool_values"),
+    ("histogramdd", "test_errors"),
 ]
 
 # Additional unscoped (device_type=None) expectedFailure entries that should
