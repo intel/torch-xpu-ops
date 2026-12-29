@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/Distance.h>
 #include <ATen/native/xpu/sycl/DistanceKernels.h>

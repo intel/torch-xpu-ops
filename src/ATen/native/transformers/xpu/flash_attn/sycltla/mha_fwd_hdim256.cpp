@@ -11,9 +11,11 @@
 // Splitting the different head dimensions to different files to speed up
 // compilation. This file is auto-generated. See "generate_kernels.py"
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_fwd_launch.h>
 
-namespace cute {
+namespace sycltla::detail {
 
 template <>
 void run_mha_fwd_<cute::half_t, 256, false, false>(
@@ -43,4 +45,4 @@ void run_mha_fwd_<cute::bfloat16_t, 256, true, false>(
   run_mha_fwd_hdim256<cute::bfloat16_t, true, false>(queue, params);
 }
 
-} // namespace cute
+} // namespace sycltla::detail
