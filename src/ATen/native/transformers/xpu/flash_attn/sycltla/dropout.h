@@ -13,7 +13,7 @@
 #include <sycltla/mha_common.h>
 #include <sycltla/philox.h>
 
-namespace FLASH_NAMESPACE {
+namespace sycltla::detail {
 
 struct Dropout {
   const uint64_t seed, offset;
@@ -29,7 +29,7 @@ struct Dropout {
       const int nheads)
       : seed(seed),
         offset(
-            offset + (bid * nheads + hid) * kSubgroupSize +
+            offset + (uint64_t(bid) * nheads + hid) * kSubgroupSize +
             tid % kSubgroupSize),
         p_dropout_in_uint16_t(p_dropout_in_uint16_t) {}
 
@@ -42,20 +42,20 @@ struct Dropout {
       int block_row_start,
       int block_col_start) {
     // tensor should have shape (8, MMA_M, MMA_N)
-    static_assert(decltype(rank(tensor.layout()))::value == 3);
-    static_assert(decltype(size<0>(tensor.layout()))::value == 8);
+    static_assert(decltype(cute::rank(tensor.layout()))::value == 3);
+    static_assert(decltype(cute::size<0>(tensor.layout()))::value == 8);
     using T = typename Engine::value_type;
     auto encode_dropout = [](bool keep, T val) {
       return keep ? val : (encode_dropout_in_sign_bit ? -val : T(0));
     };
 #pragma unroll
-    for (int m = 0; m < size<1>(tensor); ++m, block_row_start += 1) {
+    for (int m = 0; m < cute::size<1>(tensor); ++m, block_row_start += 1) {
 #pragma unroll
-      for (int n = 0; n < size<2>(tensor); ++n) {
+      for (int n = 0; n < cute::size<2>(tensor); ++n) {
         uint64_t rowcol =
             (uint64_t(block_row_start) << 32) | uint64_t(block_col_start + n);
         at::native::xpu::uint4 random_uint4 =
-            FLASH_NAMESPACE::philox(seed, rowcol, offset);
+            sycltla::detail::philox(seed, rowcol, offset);
         uint16_t(&rnd_16)[8] = reinterpret_cast<uint16_t(&)[8]>(random_uint4);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
@@ -67,4 +67,4 @@ struct Dropout {
   }
 };
 
-} // namespace FLASH_NAMESPACE
+} // namespace sycltla::detail
