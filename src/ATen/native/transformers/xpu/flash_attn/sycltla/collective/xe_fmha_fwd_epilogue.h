@@ -83,41 +83,14 @@ class FMHAFwdEpilogue {
 
   static auto default_tiled_copy_O_helper() {
     using namespace cute;
-    auto default_copy = [&]() {
-      if constexpr (ReduceK{} == _1{})
-        return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
-      else
-        return make_block_2d_copy_D_subtiled(
-            TiledMMAPV{},
-            ReduceFragA{}.tv_layout(),
-            ReduceSGLayout{},
-            TensorO2D{});
-    }();
-    // For 16-bit outputs, pack two values into each d32 block 2D store to
-    // increase bytes per message and avoid the slower d16 store path.
-    using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
-    if constexpr (
-        sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
-      static_assert(
-          DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
-      using D32StoreOp = XE_STORE_2D<
-          32,
-          DefaultStoreOp::AtomHeight,
-          DefaultStoreOp::AtomWidth>;
-      if constexpr (ReduceK{} == _1{}) {
-        return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
-      } else {
-        return make_block_2d_copy_CD_subtiled<ElementO>(
-                   D32StoreOp{},
-                   TiledMMAPV{},
-                   atuple_coshape(ReduceFragA{}.tv_layout()),
-                   ReduceSGLayout{},
-                   TensorO2D{}.stride())
-            .with(TensorO2D{});
-      }
-    } else {
-      return default_copy;
-    }
+    if constexpr (ReduceK{} == _1{})
+      return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
+    else
+      return make_block_2d_copy_D_subtiled(
+          TiledMMAPV{},
+          ReduceFragA{}.tv_layout(),
+          ReduceSGLayout{},
+          TensorO2D{});
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
