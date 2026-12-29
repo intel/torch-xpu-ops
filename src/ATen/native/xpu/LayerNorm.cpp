@@ -12,12 +12,13 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/native/layer_norm.h>
 #include <c10/core/SymIntArrayRef.h>
-#include <comm/xpu_aten.h>
 
 // #ifndef AT_PER_OPERATOR_HEADERS
 // #include <ATen/Functions.h>
@@ -27,6 +28,7 @@
 // #endif
 
 #include <ATen/native/xpu/sycl/LayerNormKernels.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like_native.h>
 #include <ATen/ops/zeros_like_native.h>
 

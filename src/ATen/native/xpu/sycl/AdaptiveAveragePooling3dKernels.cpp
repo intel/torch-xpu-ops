@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <comm/Macros.h>
 // clang-format off
 DISABLE_RETURN_TYPE_WARNING_BEGIN
@@ -134,14 +136,13 @@ void adaptive_avg_pool3d_template(
   int height_group_range = std::max((int)(16L / totalZ), 1);
   while (totalZ > 0) {
     int width_group_range = totalZ > 65535 ? 65535 : totalZ;
-    auto& queue = getCurrentSYCLQueue();
     sycl_kernel_submit<adaptive_avg_pool3d_kernel_impl<scalar_t, accscalar_t>>(
         sycl::range<2>{
             size_t(height_group_range * height_group_size),
             size_t(width_group_range * width_group_size),
         },
         sycl::range<2>{size_t(height_group_size), size_t(width_group_size)},
-        queue,
+        getCurrentXPUStream(),
         0,
         input_data,
         output_data,
@@ -423,7 +424,6 @@ void adaptive_avg_pool3d_backward_atomic_template(
   int height_group_range = std::max((int)(16L / totalZ), 1);
   while (totalZ > 0) {
     int width_group_range = totalZ > 65535 ? 65535 : totalZ;
-    auto& queue = getCurrentSYCLQueue();
     sycl_kernel_submit<
         adaptive_avg_pool3d_backward_atomic_kernel_impl<scalar_t>>(
         sycl::range<2>{
@@ -431,7 +431,7 @@ void adaptive_avg_pool3d_backward_atomic_template(
             size_t(width_group_range * width_group_size),
         },
         sycl::range<2>{size_t(height_group_size), size_t(width_group_size)},
-        queue,
+        getCurrentXPUStream(),
         0,
         gradInput_data,
         gradOutput_data,
@@ -464,7 +464,6 @@ void adaptive_avg_pool3d_backward_template(
   int height_group_range = std::max((int)(16L / totalZ), 1);
   while (totalZ > 0) {
     int width_group_range = totalZ > 65535 ? 65535 : totalZ;
-    auto& queue = getCurrentSYCLQueue();
     sycl_kernel_submit<
         adaptive_avg_pool3d_backward_kernel_impl<scalar_t, accscalar_t>>(
         sycl::range<2>{
@@ -472,7 +471,7 @@ void adaptive_avg_pool3d_backward_template(
             size_t(width_group_range * width_group_size),
         },
         sycl::range<2>{size_t(height_group_size), size_t(width_group_size)},
-        queue,
+        getCurrentXPUStream(),
         0,
         gradInput_data,
         gradOutput_data,

@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #pragma clang diagnostic push
 #pragma GCC diagnostic push
 // Avoid SYCL compiler return-type error
@@ -17,7 +19,6 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/native/xpu/sycl/Atomics.h>
 #include <ATen/xpu/XPUContext.h>
-#include <comm/Runtime.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 #include <comm/TensorInfo.h>
@@ -111,7 +112,6 @@ void histogram_1d_kernel(
     acc_type_device<input_t, kXPU> max_value,
     IndexType total_elements,
     Op get_op) {
-  auto& sycl_queue = at::xpu::getCurrentSYCLQueue();
   using acc_t = acc_type_device<input_t, kXPU>;
 
   constexpr auto kernelFunc = histogram_1d_sub_kernel<
@@ -130,7 +130,7 @@ void histogram_1d_kernel(
   sycl_kernel_submit<kernelFunc>(
       ::sycl::range<1>(total_blocks * wg_size),
       ::sycl::range<1>(wg_size),
-      sycl_queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       a,
       b,

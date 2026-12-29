@@ -93,7 +93,6 @@ template <class T, class InputIt>
 static inline T get_item(InputIt first, InputIt last, T index) {
   RECORD_FUNCTION("get_item_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   T res = -1;
   if (index >= N)
@@ -109,7 +108,7 @@ static inline T get_item(InputIt first, InputIt last, T index) {
   sycl_kernel_submit<get_item_fn<T, InputIt>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       index,
@@ -239,7 +238,6 @@ static inline OutputIt _scan_kernel(
     OutputIt d_first,
     T init) {
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
   const int64_t kss_wgroup_size = at::xpu::getKernelMaxWorkGroupSize<
       ks_scan_kernel_fn<scan_type, InputIt, OutputIt, T>>();
 
@@ -249,7 +247,7 @@ static inline OutputIt _scan_kernel(
     // Kogge-Stone addr algorithm;
     int slm_sz = N * sizeof(T);
     sycl_kernel_submit<ks_scan_kernel_fn<scan_type, InputIt, OutputIt, T>>(
-        N, N, q, slm_sz, first, init, (int64_t)N, d_first);
+        N, N, getCurrentXPUStream(), slm_sz, first, init, (int64_t)N, d_first);
 
     return d_first + N;
   }
@@ -266,7 +264,7 @@ static inline OutputIt _scan_kernel(
       ks_scan_with_carrier_kernel_fn<scan_type, InputIt, OutputIt, T>>(
       ngroups * kssc_wgroup_size,
       kssc_wgroup_size,
-      q,
+      getCurrentXPUStream(),
       slm_sz,
       first,
       init,
@@ -290,7 +288,7 @@ static inline OutputIt _scan_kernel(
   sycl_kernel_submit<scan_accumulate_kernel_fn<OutputIt, T>>(
       ngroups * kssc_wgroup_size,
       kssc_wgroup_size,
-      q,
+      getCurrentXPUStream(),
       sa_slm_sz,
       d_first,
       carry_ptr,
@@ -371,7 +369,6 @@ OutputIt inclusive_scan_if(
     BinaryPredicate p) {
   RECORD_FUNCTION("inclusive_scan_if_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       inclusive_scan_if_kernel_fn<T, InputIt, OutputIt, BinaryPredicate>>();
@@ -380,7 +377,7 @@ OutputIt inclusive_scan_if(
       inclusive_scan_if_kernel_fn<T, InputIt, OutputIt, BinaryPredicate>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       mask_ptr,
@@ -412,7 +409,6 @@ static inline OutputIt reverse_copy(
     OutputIt d_first) {
   RECORD_FUNCTION("copy_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   auto index_options = map_options<index_t>();
 
@@ -430,7 +426,7 @@ static inline OutputIt reverse_copy(
   sycl_kernel_submit<reverse_copy_kernel_fn<index_t, InputIt, OutputIt>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       d_first,
@@ -470,7 +466,6 @@ static inline OutputIt copy_if(
     UnaryPredicate pred) {
   RECORD_FUNCTION("copy_if_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   auto index_options = map_options<index_t>();
 
@@ -485,7 +480,14 @@ static inline OutputIt copy_if(
   int64_t num_groups = (N + wg_size - 1) / wg_size;
   sycl_kernel_submit<
       predict_kernel_fn<index_t, InputIt, OutputIt, UnaryPredicate>>(
-      num_groups * wg_size, wg_size, q, 0, first, pred, gmask_ptr, (int64_t)N);
+      num_groups * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      first,
+      pred,
+      gmask_ptr,
+      (int64_t)N);
 
   // 2. get target positions(with shift -1) using inclusive_scan
   inclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
@@ -497,7 +499,7 @@ static inline OutputIt copy_if(
   sycl_kernel_submit<copy_if_kernel_fn<index_t, InputIt, OutputIt>>(
       num_groups2 * wg_size2,
       wg_size2,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       d_first,
@@ -539,7 +541,6 @@ static inline OutputIt transform(
     UnaryOperation unary_op) {
   RECORD_FUNCTION("transform_unary_xpu", {});
   const auto N = std::distance(first1, last1);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       transform_unary_kernel_fn<output_t, InputIt, OutputIt, UnaryOperation>>();
@@ -548,7 +549,7 @@ static inline OutputIt transform(
       transform_unary_kernel_fn<output_t, InputIt, OutputIt, UnaryOperation>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first1,
       d_first,
@@ -593,7 +594,6 @@ static inline OutputIt transform(
     BinaryOperation binary_op) {
   RECORD_FUNCTION("transform_binary_xpu", {});
   const auto N = std::distance(first1, last1);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size =
       at::xpu::getKernelMaxWorkGroupSize<transform_binary_kernel_fn<
@@ -611,7 +611,7 @@ static inline OutputIt transform(
       BinaryOperation>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first1,
       first2,
@@ -658,7 +658,6 @@ static inline OutputIt transform_first_true(
     BinaryOperation binary_op) {
   RECORD_FUNCTION("transform_first_true", {});
   const auto N = std::distance(first1, last1);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size =
       at::xpu::getKernelMaxWorkGroupSize<transform_first_true_kernel_fn<
@@ -676,7 +675,7 @@ static inline OutputIt transform_first_true(
       BinaryOperation>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first1,
       first2,
@@ -701,13 +700,18 @@ template <class T, class ForwardIt>
 static inline void itoa(ForwardIt first, ForwardIt last, T value) {
   RECORD_FUNCTION("itoa_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size =
       at::xpu::getKernelMaxWorkGroupSize<ito_a_kernel_fn<T, ForwardIt>>();
   int64_t num_groups = (N + wg_size - 1) / wg_size;
   sycl_kernel_submit<ito_a_kernel_fn<T, ForwardIt>>(
-      num_groups * wg_size, wg_size, q, 0, first, value, (int64_t)N);
+      num_groups * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      first,
+      value,
+      (int64_t)N);
 }
 
 template <class T, class InputIt1, class InputIt2, class OutputIt>
@@ -743,7 +747,6 @@ static inline void piecewise_sum(
     OutputIt d_first) {
   RECORD_FUNCTION("piecewise_sum_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       piecewise_kernel_fn<T, InputIt1, InputIt2, OutputIt>>();
@@ -751,7 +754,7 @@ static inline void piecewise_sum(
   sycl_kernel_submit<piecewise_kernel_fn<T, InputIt1, InputIt2, OutputIt>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       last,
@@ -813,7 +816,6 @@ template <typename T, typename index_t, class ForwardIt, class BinaryPredicate>
 ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
   RECORD_FUNCTION("unique_kernel_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   auto options = map_options<T>();
   auto index_options = map_options<index_t>();
@@ -835,7 +837,14 @@ ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
         index_t,
         ForwardIt,
         BinaryPredicate>>(
-        num_groups * wg_size, wg_size, q, 0, first, gmask_ptr, p, (int64_t)N);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        first,
+        gmask_ptr,
+        p,
+        (int64_t)N);
   }
 
   // 2. get target positions with exclusive_scan
@@ -853,7 +862,7 @@ ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
         exclusive_copy_if_kernel_fn<T, index_t, ForwardIt, BinaryPredicate>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         first,
         gmask_ptr,
@@ -870,7 +879,13 @@ ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
         simple_copy_kernel_fn<T, ForwardIt>>();
     int64_t num_groups = (M + wg_size - 1) / wg_size;
     sycl_kernel_submit<simple_copy_kernel_fn<T, ForwardIt>>(
-        num_groups * wg_size, wg_size, q, 0, first, scratchpad_ptr, (int64_t)M);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        first,
+        scratchpad_ptr,
+        (int64_t)M);
   }
 
   return first + M;
@@ -932,7 +947,6 @@ std::tuple<ForwardIt, ZipForwardIt> unique_with_zip(
     BinaryPredicate p) {
   RECORD_FUNCTION("unique_with_zip_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   auto options = map_options<T>();
   auto z_options = map_options<zT>();
@@ -955,7 +969,14 @@ std::tuple<ForwardIt, ZipForwardIt> unique_with_zip(
         index_t,
         ForwardIt,
         BinaryPredicate>>(
-        num_groups * wg_size, wg_size, q, 0, first, gmask_ptr, p, (int64_t)N);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        first,
+        gmask_ptr,
+        p,
+        (int64_t)N);
   }
 
   // 2. get target positions with exclusive_scan
@@ -986,7 +1007,7 @@ std::tuple<ForwardIt, ZipForwardIt> unique_with_zip(
         BinaryPredicate>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         first,
         z_first,
@@ -1008,7 +1029,7 @@ std::tuple<ForwardIt, ZipForwardIt> unique_with_zip(
         simple_copy_with_zip_kernel_fn<T, zT, ForwardIt, ZipForwardIt>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         first,
         z_first,
@@ -1054,7 +1075,6 @@ OutputIt adjacent_difference(
     BinaryOperation op) {
   RECORD_FUNCTION("adjacent_difference", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   Tensor scratchpad;
   OutputIt adiff = d_first;
@@ -1077,7 +1097,14 @@ OutputIt adjacent_difference(
         InputIt,
         OutputIt,
         BinaryOperation>>(
-        num_groups * wg_size, wg_size, q, 0, first, op, adiff, (int64_t)N);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        first,
+        op,
+        adiff,
+        (int64_t)N);
   }
 
   if (is_inplace) {
@@ -1085,7 +1112,13 @@ OutputIt adjacent_difference(
         simple_copy_kernel_fn<output_t, OutputIt>>();
     int64_t num_groups = (N + wg_size - 1) / wg_size;
     sycl_kernel_submit<simple_copy_kernel_fn<output_t, OutputIt>>(
-        num_groups * wg_size, wg_size, q, 0, d_first, adiff, (int64_t)N);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        d_first,
+        adiff,
+        (int64_t)N);
   }
 
   return d_first + N;
@@ -1164,7 +1197,6 @@ OutputIt count_by_segment(
   if (N == 0) {
     return d_first;
   }
-  auto& q = getCurrentSYCLQueue();
 
   auto options = map_options<output_t>();
   auto index_options = map_options<index_t>();
@@ -1186,7 +1218,14 @@ OutputIt count_by_segment(
         index_t,
         InputIt,
         BinaryPredicate>>(
-        num_groups * wg_size, wg_size, q, 0, first, gmask_ptr, p, (int64_t)N);
+        num_groups * wg_size,
+        wg_size,
+        getCurrentXPUStream(),
+        0,
+        first,
+        gmask_ptr,
+        p,
+        (int64_t)N);
   }
 
   // 2. get target positions with inclusive_scan
@@ -1197,7 +1236,7 @@ OutputIt count_by_segment(
   output_t* range_ptr = range.data_ptr<output_t>();
   auto offsets_kfn = CountBySegmentOffsetsKernelFunctor<output_t, index_t>(
       gmask_ptr, tpos_ptr, range_ptr, N);
-  sycl_kernel_submit(sycl::range<1>(N), q, offsets_kfn);
+  sycl_kernel_submit(sycl::range<1>(N), getCurrentXPUStream(), offsets_kfn);
 
   // 3. flush range to every elements of counts
   {
@@ -1207,7 +1246,7 @@ OutputIt count_by_segment(
     sycl_kernel_submit<index_copy_kernel_fn<output_t, index_t, OutputIt>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         d_first,
         range_ptr,
@@ -1327,7 +1366,6 @@ OutputIt lower_bound_tensor(
   RECORD_FUNCTION("lower_bound_tensor_xpu", {});
   // const auto N = std::distance(begin, end);
   const auto val_N = std::distance(values_begin, values_end);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       lower_bound_ten_fn<T, ForwardIt, InputIt, OutputIt>>();
@@ -1335,7 +1373,7 @@ OutputIt lower_bound_tensor(
   sycl_kernel_submit<lower_bound_ten_fn<T, ForwardIt, InputIt, OutputIt>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       begin,
       end,
@@ -1533,7 +1571,6 @@ void vec_copy_kernel_impl(
     ValueType* val,
     ValueType* tmp_val_data,
     const size_t sort_sz) {
-  auto& q = getCurrentSYCLQueue();
   using key_vec_t = at::native::memory::aligned_vector<KeyType, vec_size>;
   using val_vec_t = at::native::memory::aligned_vector<ValueType, vec_size>;
   key_vec_t* key_vec_ptr = reinterpret_cast<key_vec_t*>(key);
@@ -1556,7 +1593,7 @@ void vec_copy_kernel_impl(
       val_vec_t>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       key,
       tmp_key_data,
@@ -1697,7 +1734,6 @@ void merge_sort(
   const size_t optimal_chunk = 4;
 
   const size_t leaf_step = ((sort_sz - 1) / leaf) + 1;
-  auto& q = getCurrentSYCLQueue();
 
   // 1, leaf sort
   {
@@ -1707,7 +1743,7 @@ void merge_sort(
     sycl_kernel_submit<leaf_sort_kernel_fn<KeyType, ValueType, CompFunc>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         key,
         val,
@@ -1748,7 +1784,7 @@ void merge_sort(
     sycl_kernel_submit<merge_sort_kernel_fn<KeyType, ValueType, CompFunc>>(
         num_groups * wg_size,
         wg_size,
-        q,
+        getCurrentXPUStream(),
         0,
         sorted_pair,
         chunk_num_per_sorted,
@@ -1826,13 +1862,18 @@ template <class T, class ForwardIt>
 static inline void iota(ForwardIt first, ForwardIt last, T value) {
   RECORD_FUNCTION("iota_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size =
       at::xpu::getKernelMaxWorkGroupSize<iota_kernel_fn<T, ForwardIt>>();
   int64_t num_groups = (N + wg_size - 1) / wg_size;
   sycl_kernel_submit<iota_kernel_fn<T, ForwardIt>>(
-      num_groups * wg_size, wg_size, q, 0, first, value, (int64_t)N);
+      num_groups * wg_size,
+      wg_size,
+      getCurrentXPUStream(),
+      0,
+      first,
+      value,
+      (int64_t)N);
 }
 
 template <
@@ -1878,7 +1919,6 @@ ForwardIt transform_if(
     Predicate pred) {
   RECORD_FUNCTION("unary_transform_if_with_stencil_xpu", {});
   const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size =
       at::xpu::getKernelMaxWorkGroupSize<unary_transform_if_with_stencil_fn<
@@ -1900,7 +1940,7 @@ ForwardIt transform_if(
       Predicate>>(
       num_groups * wg_size,
       wg_size,
-      q,
+      getCurrentXPUStream(),
       0,
       first,
       stencil,

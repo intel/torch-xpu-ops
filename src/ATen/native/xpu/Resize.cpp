@@ -8,11 +8,13 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/ResizeCommon.h>
 #include <c10/core/Allocator.h>
-#include <comm/xpu_aten.h>
 #include <torch/library.h>
 
 #include <ATen/ops/copy.h>

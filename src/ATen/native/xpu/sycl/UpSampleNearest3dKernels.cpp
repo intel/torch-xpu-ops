@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
 // clang-format off
@@ -89,7 +91,6 @@ void upsample_nearest3d_out_template(
     float height_scale,
     float width_scale,
     index_op_t index_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t work_group_size = at::xpu::getKernelMaxWorkGroupSize<
       upsample_nearest3d_kernel<scalar_t, index_t, index_op_t>>();
   int64_t work_group_num =
@@ -97,7 +98,7 @@ void upsample_nearest3d_out_template(
   sycl_kernel_submit<upsample_nearest3d_kernel<scalar_t, index_t, index_op_t>>(
       work_group_num * work_group_size,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       input,
       dim_b,
@@ -289,7 +290,6 @@ void upsample_nearest3d_backward_template(
     float height_scale,
     float width_scale,
     index_bw_op_t index_bw_op) {
-  auto& queue = at::xpu::getCurrentSYCLQueue();
   int64_t work_group_size =
       at::xpu::getKernelMaxWorkGroupSize<upsample_nearest3d_backward_kernel<
           scalar_t,
@@ -305,7 +305,7 @@ void upsample_nearest3d_backward_template(
       index_bw_op_t>>(
       work_group_num * work_group_size,
       work_group_size,
-      queue,
+      at::xpu::getCurrentXPUStream(),
       0,
       grad_o,
       dim_b,

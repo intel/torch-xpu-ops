@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
 // clang-format off
@@ -125,12 +127,11 @@ void launch_upsample_trilinear3d_kernel(
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
   int num_group = at::ceil_div(n, (int)wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<kptr>(
       sycl::range<1>(num_group * wg_size),
       sycl::range<1>(wg_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       n,
       rdepth,
@@ -316,12 +317,11 @@ void launch_upsample_trilinear3d_backward_kernel(
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<kptr>();
   int num_group = at::ceil_div((int64_t)num_kernels, (int64_t)wg_size);
-  auto queue = getCurrentSYCLQueue();
 
   sycl_kernel_submit<kptr>(
       sycl::range<1>(num_group * wg_size),
       sycl::range<1>(wg_size),
-      queue,
+      getCurrentXPUStream(),
       0,
       num_kernels,
       rdepth,

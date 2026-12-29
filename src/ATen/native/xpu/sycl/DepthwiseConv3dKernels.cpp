@@ -466,7 +466,7 @@ void conv_depthwise_shape_check(
     sycl_kernel_submit<kptr>(                                                  \
         global_range * local_range,                                            \
         local_range,                                                           \
-        getCurrentSYCLQueue(),                                                 \
+        getCurrentXPUStream(),                                                 \
         0,                                                                     \
         input_.packed_accessor32<const scalar_t, 5>(),                         \
         output_.packed_accessor32<scalar_t, 5>(),                              \
@@ -500,7 +500,7 @@ void conv_depthwise_shape_check(
     sycl_kernel_submit<kptr>(                                          \
         global_range * local_range,                                    \
         local_range,                                                   \
-        getCurrentSYCLQueue(),                                         \
+        getCurrentXPUStream(),                                         \
         0,                                                             \
         input_.packed_accessor32<const scalar_t, 5>(),                 \
         output_.packed_accessor32<scalar_t, 5>(),                      \
@@ -626,7 +626,7 @@ Tensor conv_depthwise3d_kernel(
     sycl_kernel_submit<kptr>(                                         \
         global_range * local_range,                                   \
         local_range,                                                  \
-        getCurrentSYCLQueue(),                                        \
+        getCurrentXPUStream(),                                        \
         0,                                                            \
         grad_output_.packed_accessor32<const scalar_t, 5>(),          \
         grad_input_.packed_accessor32<scalar_t, 5>(),                 \
@@ -659,7 +659,7 @@ Tensor conv_depthwise3d_kernel(
     sycl_kernel_submit<kptr>(                                         \
         global_range * local_range,                                   \
         local_range,                                                  \
-        getCurrentSYCLQueue(),                                        \
+        getCurrentXPUStream(),                                        \
         0,                                                            \
         grad_output_.packed_accessor32<const scalar_t, 5>(),          \
         grad_input_.packed_accessor32<scalar_t, 5>(),                 \
@@ -689,7 +689,7 @@ Tensor conv_depthwise3d_kernel(
     sycl_kernel_submit<kptr>(                                          \
         global_range * local_range,                                    \
         local_range,                                                   \
-        getCurrentSYCLQueue(),                                         \
+        getCurrentXPUStream(),                                         \
         slm_sz,                                                        \
         grad_output_.packed_accessor32<const scalar_t, 5>(),           \
         input_.packed_accessor32<const scalar_t, 5>(),                 \
@@ -718,7 +718,7 @@ Tensor conv_depthwise3d_kernel(
     sycl_kernel_submit<kptr>(                                          \
         global_range * local_range,                                    \
         local_range,                                                   \
-        getCurrentSYCLQueue(),                                         \
+        getCurrentXPUStream(),                                         \
         slm_sz,                                                        \
         grad_output_.packed_accessor32<const scalar_t, 5>(),           \
         input_.packed_accessor32<const scalar_t, 5>(),                 \

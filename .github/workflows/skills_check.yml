@@ -1,0 +1,32 @@
+name: Skills Check
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release/*
+    paths:
+      - '.claude/**'
+      - '.github/**'
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skills-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-skills-refs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Run static skills checks
+        run: python3 .github/scripts/check_skills_refs.py
+      - name: Run skills checker unit tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_check_skills_refs.py' -v

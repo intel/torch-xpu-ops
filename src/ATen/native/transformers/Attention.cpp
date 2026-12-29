@@ -10,6 +10,9 @@
 
 // Suppress deprecated-declarations from SYCL runtime headers pulled in
 // transitively via c10/xpu/XPUDeviceProp.h (external Intel oneAPI headers).
+
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 // Suppress sycl.hpp warning about missing -fsycl flag (this is a host-only

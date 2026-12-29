@@ -12,8 +12,10 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <cstdint>
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
+#include <cstdint>
+
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/WrapDimUtilsMulti.h>
@@ -108,7 +110,6 @@ OutputIt max_row(
     T nvalues) {
   RECORD_FUNCTION("max_row_xpu", {});
   const auto N = std::distance(pool_sizes_first, pool_sizes_last);
-  auto& q = getCurrentSYCLQueue();
 
   int64_t wg_size = at::xpu::getKernelMaxWorkGroupSize<
       max_row_kernel<T, InputIt1, InputIt2, OutputIt>>();
@@ -117,7 +118,7 @@ OutputIt max_row(
   sycl_kernel_submit<max_row_kernel<T, InputIt1, InputIt2, OutputIt>>(
       global_range,
       local_range,
-      q,
+      getCurrentXPUStream(),
       0,
       static_cast<int64_t>(N),
       pool_sizes_first,
@@ -487,7 +488,7 @@ void xpu_sparse_coo_softmax(
     sycl_kernel_submit<sparse_coo_softmax_kernel<scalar_t, LogSoftMax>>(
         global_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices.template data_ptr<int64_t>(),
         pool_size,
@@ -620,7 +621,7 @@ void xpu_sparse_coo_softmax_backward(
         sparse_coo_softmax_backward_kernel<scalar_t, LogSoftMax>>(
         global_range,
         local_range,
-        getCurrentSYCLQueue(),
+        getCurrentXPUStream(),
         0,
         sorted_indices.template data_ptr<int64_t>(),
         pool_size,
@@ -697,7 +698,7 @@ Tensor softmax_backward_sparse_xpu_kernel(
 
   AT_DISPATCH_FLOATING_TYPES(grad.scalar_type(), "softmax_backward", [&] {
     xpu_sparse_coo_softmax_backward<scalar_t, false>(
-        grad_input, grad, output, dim_, input_.scalar_type());
+        grad_input, grad, output, dim, input_.scalar_type());
   });
   return grad_input;
 }
@@ -721,7 +722,7 @@ Tensor log_softmax_backward_sparse_xpu_kernel(
 
   AT_DISPATCH_FLOATING_TYPES(grad.scalar_type(), "log_softmax_backward", [&] {
     xpu_sparse_coo_softmax_backward<scalar_t, true>(
-        grad_input, grad, output, dim_, input_.scalar_type());
+        grad_input, grad, output, dim, input_.scalar_type());
   });
   return grad_input;
 }

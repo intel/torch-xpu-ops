@@ -8,8 +8,9 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/ForeachUtils.h>
-#include <comm/xpu_aten.h>
 
 #include <ATen/native/xpu/sycl/AmpKernels.h>
 

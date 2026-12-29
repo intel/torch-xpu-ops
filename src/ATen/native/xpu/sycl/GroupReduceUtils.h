@@ -17,7 +17,6 @@
 #include <ATen/native/xpu/sycl/SharedReduceOps.h>
 #include <comm/SYCLContext.h>
 #include <comm/XPUMathCompat.h>
-#include <comm/xpu_aten.h>
 
 namespace at {
 namespace native {

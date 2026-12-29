@@ -75,6 +75,18 @@ batch_size:
     openai/gpt-oss-20b: 8
 
 
+# XPU-local key: not present in upstream PyTorch benchmarks/dynamo/huggingface.yaml,
+# so keep it when re-syncing from upstream. The upstream HuggingFace harness does
+# not read it; the XPU benchmark runner (.github/scripts/run_benchmarks) forwards
+# it as `--inductor-config emulate_precision_casts=True`, only for inference
+# accuracy runs of the listed models in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance).
+# It makes Inductor match eager autocast rounding semantics (see timm_models.yaml).
+# Workaround for intel/torch-xpu-ops#6293 (fp16, SDPA math decomposition rounding)
+# and #6424 (amp_bf16); remove the entry once those issues are fixed.
+emulate_precision_casts:
+  - openai/whisper-tiny
+
+
 tolerance:
   higher_training:
     - MT5ForConditionalGeneration
@@ -85,6 +97,13 @@ tolerance:
     - GPT2ForSequenceClassification
 
   higher_inference_cpu:
+    - GPT2ForSequenceClassification
+
+  # bf16 inference. The output is 2 logits, and same() allows
+  # 10 * eager's error + tol / 10. When eager's bf16 logits happen to land on the
+  # fp64 ones, compiled logits one bf16 rounding step away (0.0078 for |x| < 2)
+  # fail with 4e-3. 8e-2 allows 0.008 even when eager's error is 0.
+  higher_inference_bf16:
     - GPT2ForSequenceClassification
 
   cosine: []
