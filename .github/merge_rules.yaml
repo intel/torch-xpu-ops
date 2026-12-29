@@ -13,3 +13,8 @@ force_merge_allowlist:
   - guangyey
   - etaf
   - chuanqi129
+
+# Maintainers requested to triage when an external contributor opens a non-draft PR.
+external_pr_triage_reviewers:
+  - EikanWang
+  - guangyey
