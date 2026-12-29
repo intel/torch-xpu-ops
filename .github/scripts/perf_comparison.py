@@ -296,7 +296,8 @@ def generate_summary(output_data: pd.DataFrame, args: argparse.Namespace) -> pd.
         "all": [],
         "huggingface": [],
         "timm_models": [],
-        "torchbench": []
+        "torchbench": [],
+        "key_models": []
     }
 
     comparison_columns = [
@@ -319,7 +320,7 @@ def generate_summary(output_data: pd.DataFrame, args: argparse.Namespace) -> pd.
         )
 
         # Per-category geometric means
-        for category in ["huggingface", "timm_models", "torchbench"]:
+        for category in ["huggingface", "timm_models", "torchbench", "key_models"]:
             category_data = [
                 row[column_name] for _, row in comparison_data.iterrows()
                 if (row[column_name] > 0 and
