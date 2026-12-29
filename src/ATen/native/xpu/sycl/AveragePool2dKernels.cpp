@@ -25,7 +25,9 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
+#include <comm/Macros.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -1519,6 +1521,277 @@ void avg_pool2d_kernel(
   }
 }
 
+namespace {
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_nonoverlap_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    at::detail::IntDivider<uint32_t> blocks_per_row) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int block = item.get_global_linear_id();
+  if (block >= count) {
+    return;
+  }
+  using Row = memory::aligned_vector<scalar_t, 8>;
+  Row values;
+#pragma unroll
+  for (int lane = 0; lane < 4; ++lane) {
+    const scalar_t value = scalar_t(float(grad[block * 4 + lane]) * 0.25f);
+    values.val[2 * lane] = value;
+    values.val[2 * lane + 1] = value;
+  }
+  const int row = blocks_per_row.div(block);
+  const int offset = block + row * blocks_per_row.divisor;
+  auto* rows = reinterpret_cast<Row*>(out);
+  rows[offset] = values;
+  rows[offset + blocks_per_row.divisor] = values;
+}
+
+template <typename scalar_t>
+void launch_nonoverlap_backward(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_nonoverlap_kernel<scalar_t>;
+  const int count = grad.numel() / 4;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      at::detail::IntDivider<uint32_t>(out.size(3) / 8));
+}
+} // namespace
+
+namespace {
+constexpr int kChannelPack = 8;
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_channels_last_2x2_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    at::detail::IntDivider<uint32_t> packs,
+    at::detail::IntDivider<uint32_t> width) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  using Pack = memory::aligned_vector<scalar_t, kChannelPack>;
+  auto values = reinterpret_cast<const Pack*>(grad)[index];
+#pragma unroll
+  for (int lane = 0; lane < kChannelPack; ++lane) {
+    values.val[lane] = scalar_t(float(values.val[lane]) * 0.25f);
+  }
+  const int pixel = packs.div(index);
+  const int row = width.div(pixel);
+  const int pitch = 2 * width.divisor * packs.divisor;
+  const int offset = index + pixel * packs.divisor + row * pitch;
+  auto* dst = reinterpret_cast<Pack*>(out) + offset;
+  dst[0] = values;
+  dst[packs.divisor] = values;
+  dst[pitch] = values;
+  dst[pitch + packs.divisor] = values;
+}
+
+template <typename scalar_t>
+void launch_channels_last_2x2(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel =
+      avg_pool2d_backward_channels_last_2x2_kernel<scalar_t>;
+  const int count = grad.numel() / kChannelPack;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      Divider(out.size(1) / kChannelPack),
+      Divider(out.size(3) / 2));
+}
+} // namespace
+
+namespace {
+constexpr int kGatherWidth = 4;
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_gather_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    int width,
+    at::detail::IntDivider<uint32_t> height,
+    at::detail::IntDivider<uint32_t> tiles) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const int row = tiles.div(index);
+  const int plane_row = height.mod(row);
+  const int start = (index - row * tiles.divisor) * kGatherWidth;
+  float sums[kGatherWidth]{};
+#pragma unroll
+  for (int delta = -1; delta <= 1; ++delta) {
+    const int source_row = plane_row + delta;
+    if (source_row < 0 || source_row >= int(height.divisor)) {
+      continue;
+    }
+    const int rows =
+        source_row == 0 || source_row + 1 == height.divisor ? 2 : 3;
+    float values[kGatherWidth + 2]{};
+#pragma unroll
+    for (int lane = 0; lane < kGatherWidth + 2; ++lane) {
+      const int column = start + lane - 1;
+      if (column >= 0 && column < width) {
+        const int columns = column == 0 || column + 1 == width ? 2 : 3;
+        const float value = float(grad[(row + delta) * width + column]);
+        values[lane] = float(scalar_t(value / (rows * columns)));
+      }
+    }
+#pragma unroll
+    for (int lane = 0; lane < kGatherWidth; ++lane) {
+#pragma unroll
+      for (int offset = 0; offset < 3; ++offset) {
+        sums[lane] += values[lane + offset];
+      }
+    }
+  }
+#pragma unroll
+  for (int lane = 0; lane < kGatherWidth; ++lane) {
+    if (start + lane < width) {
+      out[row * width + start + lane] = scalar_t(sums[lane]);
+    }
+  }
+}
+
+template <typename scalar_t>
+void launch_gather_backward(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_gather_kernel<scalar_t>;
+  const int width = out.size(3);
+  const int tiles = at::ceil_div(width, kGatherWidth);
+  const int count = out.numel() / width * tiles;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      width,
+      Divider(out.size(2)),
+      Divider(tiles));
+}
+} // namespace
+
+namespace {
+template <typename scalar_t, int Pack, int Stride>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_channels_last_3x3_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    bool include,
+    at::detail::IntDivider<uint32_t> packs,
+    at::detail::IntDivider<uint32_t> rows,
+    at::detail::IntDivider<uint32_t> columns) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const int pixel = packs.div(index);
+  const int channel = index - pixel * packs.divisor;
+  const int row = columns.div(pixel);
+  const int batch = rows.div(row);
+  const int height = rows.divisor;
+  const int width = columns.divisor;
+  const int top = row - batch * height;
+  const int left = pixel - row * width;
+  const int grad_height = (height - 1) / Stride + 1;
+  const int grad_width = (width - 1) / Stride + 1;
+  const int row_end = sycl::min(grad_height, (top + 1) / Stride + 1);
+  const int col_end = sycl::min(grad_width, (left + 1) / Stride + 1);
+  using Vector = memory::aligned_vector<scalar_t, Pack>;
+  float sums[Pack]{};
+  const int row_start = sycl::max(0, top + Stride - 2) / Stride;
+  const int col_start = sycl::max(0, left + Stride - 2) / Stride;
+  for (int sy = row_start; sy < row_end; ++sy) {
+    const int valid_rows = 3 - (sy == 0) - (sy * Stride == height - 1);
+    for (int sx = col_start; sx < col_end; ++sx) {
+      const int valid_cols = 3 - (sx == 0) - (sx * Stride == width - 1);
+      const int divisor = include ? 9 : valid_rows * valid_cols;
+      const int source = (batch * grad_height + sy) * grad_width + sx;
+      const auto values = reinterpret_cast<const Vector*>(
+          grad)[source * packs.divisor + channel];
+#pragma unroll
+      for (int lane = 0; lane < Pack; ++lane) {
+        sums[lane] += float(scalar_t(float(values.val[lane]) / divisor));
+      }
+    }
+  }
+  Vector result;
+#pragma unroll
+  for (int lane = 0; lane < Pack; ++lane) {
+    result.val[lane] = scalar_t(sums[lane]);
+  }
+  reinterpret_cast<Vector*>(out)[index] = result;
+}
+
+template <typename scalar_t, int Pack, int Stride>
+void launch_channels_last_3x3(
+    const Tensor& grad,
+    const Tensor& out,
+    bool include) {
+  constexpr auto kernel =
+      avg_pool2d_backward_channels_last_3x3_kernel<scalar_t, Pack, Stride>;
+  const int count = out.numel() / Pack;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      include,
+      Divider(out.size(1) / Pack),
+      Divider(out.size(2)),
+      Divider(out.size(3)));
+}
+
+template <typename scalar_t, int Pack>
+void dispatch_channels_last_3x3(
+    const Tensor& grad,
+    const Tensor& out,
+    int stride,
+    bool include) {
+  if (stride == 1) {
+    launch_channels_last_3x3<scalar_t, Pack, 1>(grad, out, include);
+  } else {
+    launch_channels_last_3x3<scalar_t, Pack, 2>(grad, out, include);
+  }
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1543,6 +1816,93 @@ void avg_pool2d_backward_kernel(
       padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
   const auto memory_format = input_.suggest_memory_format();
+  if (memory_format == MemoryFormat::Contiguous && kH == 2 && kW == 2 &&
+      dH == 2 && dW == 2 && !padH && !padW && !ceil_mode && !divisor_override &&
+      input_.dim() == 4 && input_.numel() && input_.size(2) % 2 == 0 &&
+      input_.size(3) % 8 == 0 && gradOutput_.is_contiguous() &&
+      gradInput.is_contiguous() && gradInput.sizes() == input_.sizes() &&
+      canUse32BitIndexMath(gradInput) &&
+      gradOutput_.numel() == input_.numel() / 4 &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_nonoverlap_backward<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_nonoverlap_backward<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::ChannelsLast && kH == 2 && kW == 2 &&
+      dH == 2 && dW == 2 && !padH && !padW && !ceil_mode && !divisor_override &&
+      input_.dim() == 4 && input_.numel() &&
+      input_.size(1) % kChannelPack == 0 && input_.size(2) % 2 == 0 &&
+      input_.size(3) % 2 == 0 && gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      gradOutput_.numel() == input_.numel() / 4 &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      reinterpret_cast<uintptr_t>(gradOutput_.const_data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_channels_last_2x2<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_channels_last_2x2<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::Contiguous && kH == 3 && kW == 3 &&
+      dH == 1 && dW == 1 && padH == 1 && padW == 1 && !ceil_mode &&
+      !count_include_pad && !divisor_override && input_.dim() == 4 &&
+      input_.numel() && input_.size(2) >= 2 && input_.size(3) >= 2 &&
+      gradOutput_.is_contiguous() && gradInput.is_contiguous() &&
+      gradOutput_.sizes() == input_.sizes() &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_gather_backward<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_gather_backward<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::ChannelsLast && kH == 3 && kW == 3 &&
+      padH == 1 && padW == 1 && dH == dW && (dH == 1 || dH == 2) &&
+      !ceil_mode && !divisor_override && input_.dim() == 4 && input_.numel() &&
+      input_.size(1) % 2 == 0 && gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      canUse32BitIndexMath(gradOutput_) &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      reinterpret_cast<uintptr_t>(gradOutput_.const_data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    const auto launch = [&]<typename scalar_t>() {
+      if (input_.size(1) % 8 == 0) {
+        dispatch_channels_last_3x3<scalar_t, 8>(
+            gradOutput_, gradInput, dH, count_include_pad);
+      } else {
+        dispatch_channels_last_3x3<scalar_t, 2>(
+            gradOutput_, gradInput, dH, count_include_pad);
+      }
+    };
+    if (input_.scalar_type() == kHalf) {
+      launch.template operator()<c10::Half>();
+    } else {
+      launch.template operator()<c10::BFloat16>();
+    }
+    return;
+  }
   const Tensor input = input_.contiguous(memory_format);
   const Tensor gradOutput = gradOutput_.contiguous(memory_format);
 
