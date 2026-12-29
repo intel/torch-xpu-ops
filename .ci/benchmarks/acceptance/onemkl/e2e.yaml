@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # Component acceptance E2E scope: onemkl (selected from p0, deduplicated).
-# Cases = backends x scenario x (mode, dtype) x models. Total cases: 70
+# Cases = backends x scenario x (mode, dtype) x models. Total cases: 82
 # Run with: python .ci/benchmarks/run_scope.py --test-scope onemkl --target e2e
 configs:
   group1:
@@ -26,11 +26,12 @@ configs:
       - huggingface
       - timm_models
       - torchbench
+      - key_models
     scenario:
       - accuracy
       - performance
 
-# Model lists per suite and mode. Total models: 35 (20 inference, 15 training).
+# Model lists per suite and mode. Total models: 41 (26 inference, 15 training).
 models:
   torchbench:
     inference:  # 11 models
@@ -76,3 +77,11 @@ models:
     - BertForMaskedLM
     - GoogleFnet
     - T5ForConditionalGeneration
+  key_models:
+    inference:  # 6 models
+    - MolmoAct2
+    - Pi0.5
+    - SmolVLA
+    - ACT
+    - GR00T
+    - Cosmos

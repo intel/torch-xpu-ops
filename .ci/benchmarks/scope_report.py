@@ -38,7 +38,7 @@ NOTRUN_ACC = {
     "UR_RESULT_ERROR",
 }
 _E2E_FNAME_RX = re.compile(
-    r"inductor[-_](huggingface|timm_models|torchbench|pt2e)[-_](.+)[-_](inference|training)[-_]xpu[-_](accuracy|performance)"
+    r"inductor[-_](huggingface|timm_models|torchbench|pt2e|key_models)[-_](.+)[-_](inference|training)[-_]xpu[-_](accuracy|performance)"
 )
 
 

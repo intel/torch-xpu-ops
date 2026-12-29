@@ -197,7 +197,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
+      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench,key_models'}}
       scenario: accuracy,performance
       test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: target
@@ -256,7 +256,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench'}}
+      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench,key_models'}}
       scenario: accuracy,performance
       test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: baseline
