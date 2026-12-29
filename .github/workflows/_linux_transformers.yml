@@ -5,9 +5,21 @@ on:
     # GMT+8 0:00 Sunday
     - cron: '0 16 * * 6'
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
     branches:
       - main
+      - release/*
+      - gh/*/*/base
     paths:
+      - '.github/actions/ci-config/action.yml'
+      - '.github/actions/print-environment/action.yml'
+      - '.github/actions/setup-python/action.yml'
+      - '.github/scripts/container-user.sh'
+      - '.github/scripts/detect-devices.sh'
       - '.github/scripts/hub_api_cache.py'
       - '.github/scripts/spec.py'
       - '.github/scripts/ut_results.py'
