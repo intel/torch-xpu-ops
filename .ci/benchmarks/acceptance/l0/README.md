@@ -7,8 +7,10 @@ Validates Level Zero loader and runtime APIs (`libze_loader`), immediate/regular
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 15 files / ~539 cases | 5.6 min (0.09 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 24 inf + 20 trn = 88 tasks | 67.4 min (1.12 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 15 UT files + 88 E2E tasks | **73.0 min (1.22 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 30 inf + 20 trn = 100 tasks | 146.4 min (2.44 h) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 15 UT files + 100 E2E tasks | **152.0 min (2.53 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -53,4 +55,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 14 models | 13 models | 54 |
 | `timm_models` | 4 models | 4 models | 16 |
 | `huggingface` | 6 models | 3 models | 18 |
-| **Total** | **24 models** | **20 models** | **88** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **30 models** | **20 models** | **100** |
