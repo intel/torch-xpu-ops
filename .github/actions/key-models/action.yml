@@ -5,7 +5,7 @@ inputs:
   dt:
     required: false
     default: ''
-    description: "Comma-separated float32,bfloat16,float16,amp_bf16,amp_fp16. Empty: bfloat16 for 'p0', all five otherwise"
+    description: "Comma-separated float32,bfloat16,float16,amp_bf16,amp_fp16. Empty uses the test scope defaults (bfloat16 for p0 and component scopes, the other four dtypes for p1, all five for full)"
   scenario:
     required: true
     default: 'performance'
@@ -13,27 +13,36 @@ inputs:
   test_scope:
     required: false
     default: 'full'
-    description: "'p0' runs the short PR protocol (warmup 3, repeats 20); anything else runs warmup 10, repeats 100"
+    description: "Test scope: 'p0', 'p1', 'p2', 'full', '<component>', or 'acceptance/<component>'. Drives key_models dtypes/models; only 'p0' runs the short PR protocol (warmup 3, repeats 20), all other scopes run warmup 10, repeats 100"
 
 runs:
   using: composite
   steps:
     - name: Key Models Test (${{ inputs.dt }} ${{ inputs.scenario }})
       shell: bash -xe {0}
+      env:
+        IN_TEST_SCOPE: ${{ inputs.test_scope }}
+        IN_DT: ${{ inputs.dt }}
+        IN_SCENARIO: ${{ inputs.scenario }}
       run: |
-        dtypes="${{ inputs.dt }}"
-        if [ "${{ inputs.test_scope }}" == "p0" ];then
+        resolved="$(python "${GITHUB_WORKSPACE}/.ci/benchmarks/scope_defs.py" key-models --test-scope "${IN_TEST_SCOPE}")"
+        field() { printf '%s\n' "${resolved}" | sed -n "s/^$1=//p" | head -n 1; }
+        if [ "$(field present)" != "true" ]; then
+          echo "key_models is not part of test scope '${IN_TEST_SCOPE}'; skipping."
+          exit 0
+        fi
+        dtypes="${IN_DT:-$(field dtypes)}"
+        # MODEL_ONLY_NAME (job env) narrows the run to the requested models
+        models="${MODEL_ONLY_NAME:-$(field models)}"
+        if [ "$(field protocol)" == "short" ]; then
           iters=(--warmup 3 --repeats 20 --timeout 1800)
-          dtypes="${dtypes:-bfloat16}"
         else
           iters=(--warmup 10 --repeats 100 --timeout 3600)
-          dtypes="${dtypes:-float32,bfloat16,float16,amp_bf16,amp_fp16}"
         fi
         output_dir="${GITHUB_WORKSPACE}/pytorch/inductor_log/key_models"
         rm -rf "${output_dir}"
-        # MODEL_ONLY_NAME (job env) narrows the run to the requested models
-        python ${GITHUB_WORKSPACE}/.ci/benchmarks/key_models/run_key_models.py \
-          --dtypes "${dtypes}" --scenario "${{ inputs.scenario }}" "${iters[@]}" --output-dir "${output_dir}"
+        python "${GITHUB_WORKSPACE}/.ci/benchmarks/key_models/run_key_models.py" \
+          --models "${models}" --dtypes "${dtypes}" --scenario "${IN_SCENARIO}" "${iters[@]}" --output-dir "${output_dir}"
         if [ -f "${output_dir}/summary.md" ];then
           cat "${output_dir}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
         fi

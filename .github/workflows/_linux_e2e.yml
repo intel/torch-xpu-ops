@@ -180,7 +180,7 @@ jobs:
         with:
           dt: ${{ contains(inputs.test_type, 'ondemand') && inputs.dt || '' }}
           scenario: ${{ inputs.scenario }}
-          test_scope: ${{ contains(github.event_name, 'pull_request') && 'p0' || 'full' }}
+          test_scope: ${{ inputs.test_scope || (contains(github.event_name, 'pull_request') && 'p0' || 'full') }}
 
       - name: Get archieve files
         if: ${{ ! cancelled() }}
