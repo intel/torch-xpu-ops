@@ -8,9 +8,9 @@
 
 """Generate per-headdim kernel instantiation files for XPU flash attention.
 
-Each file provides explicit template specializations for all dtype x causal
-combinations at a given head dimension. This splits heavy template
-instantiation across compilation units to speed up parallel builds.
+Forward files are split by (head_dim x is_causal), matching CUDA FA2's
+mha_fwd_hdim*_causal naming and keeping dense and varlen unified in the same
+kernels (no isVarLen template dimension). Each file instantiates fp16 and bf16.
 
 Usage:
     python generate_kernels.py [-o OUTPUT_DIR]
@@ -46,6 +46,8 @@ PRELUDE = """\
 
 FWD_TEMPLATE = """\
 {prelude}
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_fwd_launch.h>
 
 namespace sycltla::detail {{
@@ -57,6 +59,8 @@ namespace sycltla::detail {{
 
 BWD_TEMPLATE = """\
 {prelude}
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <sycltla/mha_bwd_launch.h>
 
 namespace sycltla::detail {{
@@ -68,10 +72,10 @@ namespace sycltla::detail {{
 
 FWD_SPECIALIZATION = """\
 template <>
-void run_mha_fwd_<{dtype}, {hdim}, {causal}, {varlen}>(
+void run_mha_fwd_<{dtype}, {hdim}, {causal}>(
     sycl::queue& queue,
     FLASH_FWD_params& params) {{
-  run_mha_fwd_hdim{hdim}<{dtype}, {causal}, {varlen}>(queue, params);
+  run_mha_fwd_hdim{hdim}<{dtype}, {causal}>(queue, params);
 }}"""
 
 BWD_SPECIALIZATION = """\
@@ -83,34 +87,32 @@ void run_mha_bwd_<{dtype}, {hdim}, {causal}>(
 }}"""
 
 
-def generate_specializations(template: str, hdim: int, varlen: bool = False) -> str:
-    specs = []
-    for dtype_cpp in DTYPE_MAP.values():
-        for causal in ["false", "true"]:
-            specs.append(
-                template.format(
-                    dtype=dtype_cpp,
-                    hdim=hdim,
-                    causal=causal,
-                    varlen="true" if varlen else "false",
-                )
-            )
-    return "\n\n".join(specs)
+def generate_fwd_file(hdim: int, causal: bool) -> tuple[str, str]:
+    causal_str = "true" if causal else "false"
+    specs = [
+        FWD_SPECIALIZATION.format(dtype=dtype_cpp, hdim=hdim, causal=causal_str)
+        for dtype_cpp in DTYPE_MAP.values()
+    ]
+    body = FWD_TEMPLATE.format(
+        prelude=PRELUDE,
+        specializations="\n\n".join(specs),
+    )
+    causal_tag = "_causal" if causal else ""
+    filename = f"mha_fwd_hdim{hdim}{causal_tag}.cpp"
+    return filename, body
 
 
-def generate_file(direction: str, hdim: int, varlen: bool = False) -> tuple[str, str]:
-    if direction == "fwd":
-        body = FWD_TEMPLATE.format(
-            prelude=PRELUDE,
-            specializations=generate_specializations(FWD_SPECIALIZATION, hdim, varlen),
-        )
-    else:
-        body = BWD_TEMPLATE.format(
-            prelude=PRELUDE,
-            specializations=generate_specializations(BWD_SPECIALIZATION, hdim),
-        )
-    varlen_tag = "varlen_" if varlen else ""
-    filename = f"mha_{direction}_{varlen_tag}hdim{hdim}.cpp"
+def generate_bwd_file(hdim: int) -> tuple[str, str]:
+    specs = [
+        BWD_SPECIALIZATION.format(dtype=dtype_cpp, hdim=hdim, causal=causal)
+        for dtype_cpp in DTYPE_MAP.values()
+        for causal in ["false", "true"]
+    ]
+    body = BWD_TEMPLATE.format(
+        prelude=PRELUDE,
+        specializations="\n\n".join(specs),
+    )
+    filename = f"mha_bwd_hdim{hdim}.cpp"
     return filename, body
 
 
@@ -120,11 +122,16 @@ def main(output_dir: Optional[str]) -> None:
     else:
         out = Path(output_dir)
 
-    for direction, varlen in [("fwd", False), ("fwd", True), ("bwd", False)]:
-        for hdim in HEAD_DIMENSIONS:
-            filename, content = generate_file(direction, hdim, varlen)
+    for hdim in HEAD_DIMENSIONS:
+        for causal in [False, True]:
+            filename, content = generate_fwd_file(hdim, causal)
             (out / filename).write_text(content)
             print(f"  {filename}")
+
+    for hdim in HEAD_DIMENSIONS:
+        filename, content = generate_bwd_file(hdim)
+        (out / filename).write_text(content)
+        print(f"  {filename}")
 
 
 if __name__ == "__main__":
