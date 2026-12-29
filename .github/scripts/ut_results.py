@@ -4,6 +4,9 @@
     report   junit/log reports    -> per-category case logs and a results table
     check    a run's UT artifacts -> new and known failures per job, and a verdict
     summary  the checks of a run  -> one markdown report
+    junit-check  junit reports + issue-cases lines -> a check (Accelerate, Transformers)
+    issue-cases  open skip issues -> `class::test issue <link>` lines of one suite,
+                 so its known failures are tracked by GitHub issues as in the other UTs
 
 The UT job runs `report`; the check job of each UT scope runs `check` and fails
 on a new failure; the report job runs `summary` once for the whole run.
@@ -18,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -316,8 +320,9 @@ def suite_counts(suite: ET.Element) -> tuple[int, int, int, int]:
 class Report:
     """Every case of a UT job, and the per-suite counts behind them."""
 
-    def __init__(self, ut_job: str = "") -> None:
+    def __init__(self, ut_job: str = "", category_of=determine_category) -> None:
         self.ut_job = ut_job
+        self.category_of = category_of
         self.cases: list[Case] = []
         self.summaries: list[SuiteSummary] = []
 
@@ -346,7 +351,7 @@ class Report:
 
     def _add_xml(self, path: Path) -> None:
         ut = path.stem
-        category = determine_category(path.name.split(".")[0], self.ut_job)
+        category = self.category_of(path.name.split(".")[0], self.ut_job)
         for suite in iter_testsuites(path):
             tests, skipped, failures, errors = suite_counts(suite)
             self.summaries.append(SuiteSummary(
@@ -1089,7 +1094,7 @@ def enrich_failures(job_dir: Path, items: list[tuple[str, str]],
 # 1MB and a bad night has thousands of rows. The artifact keeps all of them.
 REPORT_FAILURE_LIMIT = 100
 SUMMARY_TABLE_HEADER = ["OS", "Category", "Total cases", "Known failures",
-                       "New failures", "New passes", "Result"]
+                        "New failures", "New passes", "Result"]
 PASS_HEADER = ["Category", "Class name", "Test name"]
 
 # What a check publishes per UT job; the report reads the same names.
@@ -1247,7 +1252,113 @@ def check_run(artifacts_dir: Path, snapshot_dir: Path, work_dir: Path, out_dir: 
     return 1 if failed else 0
 
 
-def render_report(checks_dir: Path, out_dir: Path) -> int:
+def junit_check(ut_job: str, inputs: list[Path], known_file: Path | None, out_dir: Path,
+                runner: str = "") -> int:
+    """`check` for suites whose junit reports are checked against `issue-cases` lines.
+
+    One category per junit file (its stem). A case listed in `known_file`
+    (`class::test issue <link>`) is known when it fails and a new pass, which
+    does not fail the check, when it passes. Writes `out_dir/<ut_job>/` as
+    `check_run` does, so `summary` renders it.
+    """
+    links: dict[str, str] = {}
+    for line in read_lines(known_file) if known_file else []:
+        case, *flags = line.split()
+        links.setdefault(case, next((f for f in flags if f.startswith("http")), "-"))
+
+    report = Report(ut_job, category_of=lambda ut, _job: ut)
+    for path in inputs:
+        report.add(path)
+    report.dedupe()
+
+    out_job = out_dir / ut_job
+    out_job.mkdir(parents=True, exist_ok=True)
+    verdict = {"ut_job": ut_job, "runner": runner, "os": "linux",
+               "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0), "categories": []}
+    new_rows: list[str] = []
+    known_rows: list[str] = []
+    pass_rows: list[str] = []
+    failed = False
+    for category in sorted({c.category for c in report.cases}):
+        cases = [c for c in report.cases if c.category == category]
+        failures = [c for c in cases if c.status not in ("passed", "skipped")]
+        new = [c for c in failures if f"{c.classname}::{c.name}" not in links]
+        was_known = [c for c in failures if f"{c.classname}::{c.name}" in links]
+        passes = [c for c in cases
+                  if c.status == "passed" and f"{c.classname}::{c.name}" in links]
+        new_rows += [md_row(row) for row in report.failure_rows(new)]
+        known_rows += [f"{md_row(row)} {links[f'{c.classname}::{c.name}']} |"
+                       for c, row in zip(was_known, report.failure_rows(was_known))]
+        pass_rows += [md_row([category, c.classname, c.name, links[f"{c.classname}::{c.name}"]])
+                      for c in passes]
+        if new:
+            result = "failed"
+        elif any(c.status == "passed" for c in cases):
+            result = "passed"
+        else:
+            result = "skipped"
+        failed = failed or result == "failed"
+        verdict["categories"].append({
+            "category": category, "total": len(cases), "known": len(was_known),
+            "new": len(new), "new_passes": len(passes), "passed": result != "failed",
+            "status": result,
+        })
+
+    write_lines(out_job / NEW_FAILURES_TXT, [c.line for c in report.failures
+                                             if f"{c.classname}::{c.name}" not in links])
+    write_lines(out_job / NEW_FAILURES_CSV, new_rows)
+    write_lines(out_job / KNOWN_FAILURES_CSV, known_rows)
+    write_lines(out_job / NEW_PASSES_CSV, pass_rows)
+    (out_job / "verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+    if not verdict["categories"]:
+        print(f"::error::{ut_job}: no junit report carried a test case")
+        return 1
+    return 1 if failed else 0
+
+
+def fetch_skip_issues(runner: str) -> str:
+    """Open skip issues, printed as `ut_known_issues.sh open` does, without needing `gh`."""
+    labels = ["skipped", *(["skipped_bmg"] if "bmg" in runner else [])]
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    repo = os.environ.get("GITHUB_REPOSITORY") or REPO
+    chunks = []
+    for label in labels:
+        page = 1
+        while True:
+            url = (f"https://api.github.com/repos/{repo}/issues?state=open"
+                   f"&labels={label}&per_page=100&page={page}")
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                        timeout=60) as resp:
+                items = json.load(resp)
+            chunks += [f"Issue #{i['number']}: {i['title']}\n{i.get('body') or ''}\n"
+                       for i in items if "pull_request" not in i]
+            if len(items) < 100:
+                break
+            page += 1
+    return "\n".join(chunks)
+
+
+def issue_cases(ut_job: str, runner: str, out: Path) -> int:
+    """`<ut_job>,class,test` lines of open skip issues as `class::test issue <link>` lines."""
+    try:
+        text = fetch_skip_issues(runner)
+    except OSError as exc:
+        # Without the list nothing is muted, so no failure is hidden.
+        warn(f"could not read the open skip issues: {exc}")
+        text = ""
+    lines = []
+    for issue, line in KnownIssues.issue_cases(text, rf"^{re.escape(ut_job)},"):
+        classname, name = case_fields(line.strip())
+        lines.append(f"{classname}::{name} issue https://github.com/{REPO}/issues/{issue}")
+    write_lines(out, lines)
+    print(f"{len(lines)} {ut_job} case(s) muted by open skip issues")
+    return 0
+
+
+def render_report(checks_dir: Path, out_dir: Path, title: str = "UT Report") -> int:
     """One report for a run, from what every check job concluded.
 
     Writes `out_dir/`: ut_report.md, new_failures.csv, known_failures.csv,
@@ -1285,7 +1396,7 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
                             (NEW_PASSES_CSV, pass_rows)):
             # A check artifact is one OS, so the OS is only a column once merged.
             table += [f"| {os_name} {line}" for line in read_lines(job_dir / name)
-                     if line.strip("|").split(" | ")[0].strip() == category]
+                      if line.strip("|").split(" | ")[0].strip() == category]
         if job_dir not in seen_jobs:
             seen_jobs.add(job_dir)
             job = job_dir.name
@@ -1311,7 +1422,7 @@ def render_report(checks_dir: Path, out_dir: Path) -> int:
             body += ["", f"… and {len(table_rows) - len(shown)} more, in the artifact"]
         return ["", *md_details(f"{title} ({len(table_rows)})", body)]
 
-    report = ["## UT Report", "", "### Summary", "",
+    report = [f"## {title}", "", "### Summary", "",
               *md_table(SUMMARY_TABLE_HEADER, rows)]
     report += fold("New failures", new_rows, ["OS", *FAILURE_HEADER])
     report += fold("Known failures", known_rows, ["OS", *FAILURE_HEADER, "Issue"])
@@ -1361,6 +1472,21 @@ def main(argv: list[str] | None = None) -> int:
                             help="downloaded UT-Check artifacts")
     report_run.add_argument("--out", required=True, type=Path,
                             help="where the report is written")
+    report_run.add_argument("--title", default="UT Report")
+
+    junit = commands.add_parser("junit-check",
+                                help="junit reports against a baseline file -> a check dir")
+    junit.add_argument("--ut", required=True, help="UT job name, e.g. transformers")
+    junit.add_argument("--known", type=Path, help="`class::test issue <link>` lines (issue-cases)")
+    junit.add_argument("--out", required=True, type=Path, help="check dir, as `check` writes")
+    junit.add_argument("--runner", default="")
+    junit.add_argument("input_files", nargs="+", type=Path, help="JUnit XML files")
+
+    cases = commands.add_parser("issue-cases",
+                                help="open skip issues -> `class::test issue <link>` lines")
+    cases.add_argument("--ut", required=True, help="category in the issue Cases: block")
+    cases.add_argument("--runner", default="", help="runner label; bmg adds skipped_bmg")
+    cases.add_argument("--out", required=True, type=Path)
 
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(line_buffering=True)
@@ -1376,7 +1502,13 @@ def main(argv: list[str] | None = None) -> int:
         return check_run(args.data, Path(args.known_issues or "."), args.work, args.out,
                          args.pytorch, args.platform)
 
-    return render_report(args.checks, args.out)
+    if args.command == "junit-check":
+        return junit_check(args.ut, args.input_files, args.known, args.out, args.runner)
+
+    if args.command == "issue-cases":
+        return issue_cases(args.ut, args.runner, args.out)
+
+    return render_report(args.checks, args.out, args.title)
 
 
 if __name__ == "__main__":
