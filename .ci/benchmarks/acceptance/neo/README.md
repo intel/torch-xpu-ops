@@ -7,8 +7,10 @@ Validates Intel Graphics Compute Runtime (NEO UMD) command-queue/command-list ba
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 16 files / ~851 cases | 10.2 min (0.17 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 26 inf + 21 trn = 94 tasks | 78.5 min (1.31 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 16 UT files + 94 E2E tasks | **88.7 min (1.48 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 32 inf + 21 trn = 106 tasks | 157.5 min (2.62 h) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 16 UT files + 106 E2E tasks | **167.7 min (2.79 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -53,4 +55,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 14 models | 12 models | 52 |
 | `timm_models` | 5 models | 5 models | 20 |
 | `huggingface` | 7 models | 4 models | 22 |
-| **Total** | **26 models** | **21 models** | **94** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **32 models** | **21 models** | **106** |

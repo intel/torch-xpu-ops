@@ -7,8 +7,10 @@ Validates Intel oneAPI Math Kernel Library (oneMKL) GPU domains: DFT/FFT (`_fft_
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 10 files / ~2,204 cases | 17.6 min (0.29 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 20 inf + 15 trn = 70 tasks | 52.7 min (0.88 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 UT files + 70 E2E tasks | **70.3 min (1.17 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 26 inf + 15 trn = 82 tasks | 131.7 min (2.19 h) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 UT files + 82 E2E tasks | **149.3 min (2.49 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -53,4 +55,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 11 models | 9 models | 40 |
 | `timm_models` | 3 models | 3 models | 12 |
 | `huggingface` | 6 models | 3 models | 18 |
-| **Total** | **20 models** | **15 models** | **70** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **26 models** | **15 models** | **82** |
