@@ -1,3 +1,11 @@
+# Copyright 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+
 # Owner(s): ["module: intel"]
 import torch
 from torch.testing._internal.common_device_type import (
@@ -15,10 +23,21 @@ TOLERANCES = {
 
 
 class TestBicubicRows(TestCase):
+    @parametrize("batch", [48, 49])
+    def test_half_channels_last_batch_boundary(self, device, batch):
+        source = torch.rand(batch, 3, 16, 23, dtype=torch.float16).contiguous(
+            memory_format=torch.channels_last
+        )
+        op = torch.ops.aten.upsample_bicubic2d.default
+        expected = op(source.float(), [15, 17], False).half()
+        actual = op(source.to(device), [15, 17], False)
+        self.assertEqual(actual.cpu(), expected, rtol=1e-3, atol=1e-3)
+
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("channels_last", [False, True])
-    def test_batch_partitions(self, device, dtype, channels_last):
-        source = torch.randn((10, 3, 240, 240), dtype=dtype)
+    @parametrize("batch", [1, 10])
+    def test_batch_partitions(self, device, dtype, channels_last, batch):
+        source = torch.randn((batch, 3, 240, 240), dtype=dtype)
         if channels_last:
             source = source.contiguous(memory_format=torch.channels_last)
         reference = source if dtype == torch.float64 else source.float()
@@ -41,6 +60,8 @@ class TestBicubicRows(TestCase):
         [
             (3, (240, 240, 224, 224), "channels_last"),
             (3, (240, 240, 224, 224), "contiguous"),
+            (3, (240, 240, 223, 223), "channels_last"),
+            (3, (250, 250, 230, 230), "contiguous"),
             (7, (408, 31, 224, 27), "sliced_channels_last"),
             (3, (9, 13, 19, 21), "channels_last"),
             (1, (1, 5, 9, 7), "contiguous"),
@@ -77,8 +98,9 @@ class TestBicubicRows(TestCase):
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("channels_last", [False, True])
-    def test_strided_output(self, device, dtype, channels_last):
-        source = torch.randn(3, 6, 19, 23, dtype=dtype)
+    @parametrize("height", [16, 19])
+    def test_strided_output(self, device, dtype, channels_last, height):
+        source = torch.randn(3, 6, height, 23, dtype=dtype)
         if channels_last:
             source = source.contiguous(memory_format=torch.channels_last)
         source_device = source.to(device)[:, ::2]

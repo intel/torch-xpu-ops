@@ -9,6 +9,7 @@
  */
 
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/xpu/XPUContext.h>
 #include <comm/Macros.h>
 // clang-format off
@@ -167,7 +168,7 @@ static inline accscalar_t bicubic_weighted_sum(
 template <typename scalar_t, typename accscalar_t, typename index_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (sycl::ext::oneapi::experimental::nd_range_kernel<1>))
-void upsample_bicubic2d_kernel(
+void upsample_bicubic2d_row_reuse_kernel(
     GenericPackedTensorAccessor<scalar_t, 4, DefaultPtrTraits, index_t> output,
     GenericPackedTensorAccessor<const scalar_t, 4, DefaultPtrTraits, index_t>
         input,
@@ -289,7 +290,7 @@ void upsample_bicubic2d_kernel(
 }
 
 template <typename scalar_t, typename accscalar_t, typename index_t>
-static void launch_upsample_bicubic2d_out_kernel(
+static void launch_upsample_bicubic2d_row_reuse_kernel(
     GenericPackedTensorAccessor<scalar_t, 4, DefaultPtrTraits, index_t> output,
     GenericPackedTensorAccessor<const scalar_t, 4, DefaultPtrTraits, index_t>
         input,
@@ -300,9 +301,10 @@ static void launch_upsample_bicubic2d_out_kernel(
       at::ceil_div(int64_t(output.size(2)), int64_t(kBicubicRowsPerWorkItem)) *
       output.size(3) * output.size(1);
   const int64_t group_size = at::xpu::getKernelMaxWorkGroupSize<
-      upsample_bicubic2d_kernel<scalar_t, accscalar_t, index_t>>();
+      upsample_bicubic2d_row_reuse_kernel<scalar_t, accscalar_t, index_t>>();
   const bool channels_last = output.stride(1) < output.stride(3);
-  sycl_kernel_submit<upsample_bicubic2d_kernel<scalar_t, accscalar_t, index_t>>(
+  sycl_kernel_submit<
+      upsample_bicubic2d_row_reuse_kernel<scalar_t, accscalar_t, index_t>>(
       at::ceil_div(work_items, group_size) * group_size,
       group_size,
       getCurrentXPUStream(),
@@ -354,13 +356,24 @@ void upsample_bicubic2d_kernel(
         if constexpr (
             std::is_same_v<scalar_t, c10::Half> ||
             std::is_same_v<scalar_t, c10::BFloat16>) {
-          constexpr float max_scale = 1.f + 1.f / (kBicubicRowsPerWorkItem - 1);
-          if (output.numel() && output_height >= kBicubicRowsPerWorkItem &&
-              rheight >= 1 && rheight < max_scale &&
+          // This scale limit is a performance heuristic. The per-tile
+          // consecutive-center check determines whether reuse is valid.
+          constexpr float reuse_scale_threshold =
+              1.f + 1.f / (kBicubicRowsPerWorkItem - 1);
+          constexpr int max_half_channels_last_batch = 48;
+          const bool large_half_channels_last =
+              std::is_same_v<scalar_t, c10::Half> &&
+              output.stride(1) < output.stride(3) &&
+              input.size(0) > max_half_channels_last_batch;
+          if (!large_half_channels_last && output.numel() &&
+              output_height >= kBicubicRowsPerWorkItem && rheight >= 1 &&
+              rheight < reuse_scale_threshold &&
               (input_height != output_height || input_width != output_width) &&
-              canUse32BitIndexMath(input) && canUse32BitIndexMath(output) &&
-              input.numel() < std::numeric_limits<int>::max()) {
-            launch_upsample_bicubic2d_out_kernel<scalar_t, accscalar_t, int>(
+              canUse32BitIndexMath(input) && canUse32BitIndexMath(output)) {
+            launch_upsample_bicubic2d_row_reuse_kernel<
+                scalar_t,
+                accscalar_t,
+                int>(
                 output.packed_accessor32<scalar_t, 4>(),
                 input.packed_accessor32<const scalar_t, 4>(),
                 align_corners,
