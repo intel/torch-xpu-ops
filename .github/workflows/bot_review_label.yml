@@ -72,7 +72,7 @@ jobs:
             }
             if (role === null || pr.user?.type === 'Bot') return;
             if (!['opened', 'ready_for_review'].includes(context.payload.action)) return;
-            const externalReviewers = [];
+            const triageReviewers = [];
             try {
               const { data } = await github.rest.repos.getContent({
                 owner, repo,
@@ -85,14 +85,14 @@ jobs:
                 const s = line.split('#', 1)[0].trim();
                 if (!s) continue;
                 if (s === 'external_pr_triage_reviewers:') inList = true;
-                else if (inList && s.startsWith('- ')) externalReviewers.push(s.slice(2).trim());
+                else if (inList && s.startsWith('- ')) triageReviewers.push(s.slice(2).trim());
                 else if (inList) break;
               }
             } catch (error) {
               if (error.status !== 404) throw error;
             }
             const requested = new Set((pr.requested_reviewers || []).map(r => r.login));
-            const reviewers = externalReviewers.filter(u => u !== username && !requested.has(u));
+            const reviewers = triageReviewers.filter(u => u !== username && !requested.has(u));
             if (reviewers.length === 0) return;
             await github.rest.pulls.requestReviewers({ owner, repo, pull_number: issue_number, reviewers });
 
