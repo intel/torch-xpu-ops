@@ -1567,6 +1567,60 @@ void launch_nonoverlap_backward(const Tensor& grad, const Tensor& out) {
 }
 } // namespace
 
+namespace {
+constexpr int kChannelPack = 8;
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_channels_last_2x2_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    at::detail::IntDivider<uint32_t> packs,
+    at::detail::IntDivider<uint32_t> width) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  using Pack = memory::aligned_vector<scalar_t, kChannelPack>;
+  auto values = reinterpret_cast<const Pack*>(grad)[index];
+#pragma unroll
+  for (int lane = 0; lane < kChannelPack; ++lane) {
+    values.val[lane] = scalar_t(float(values.val[lane]) * 0.25f);
+  }
+  const int pixel = packs.div(index);
+  const int row = width.div(pixel);
+  const int pitch = 2 * width.divisor * packs.divisor;
+  const int offset = index + pixel * packs.divisor + row * pitch;
+  auto* dst = reinterpret_cast<Pack*>(out) + offset;
+  dst[0] = values;
+  dst[packs.divisor] = values;
+  dst[pitch] = values;
+  dst[pitch + packs.divisor] = values;
+}
+
+template <typename scalar_t>
+void launch_channels_last_2x2(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel =
+      avg_pool2d_backward_channels_last_2x2_kernel<scalar_t>;
+  const int count = grad.numel() / kChannelPack;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      Divider(out.size(1) / kChannelPack),
+      Divider(out.size(3) / 2));
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1607,6 +1661,27 @@ void avg_pool2d_backward_kernel(
       launch_nonoverlap_backward<c10::Half>(gradOutput_, gradInput);
     } else {
       launch_nonoverlap_backward<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::ChannelsLast && kH == 2 && kW == 2 &&
+      dH == 2 && dW == 2 && !padH && !padW && !ceil_mode && !divisor_override &&
+      input_.dim() == 4 && input_.numel() &&
+      input_.size(1) % kChannelPack == 0 && input_.size(2) % 2 == 0 &&
+      input_.size(3) % 2 == 0 && gradOutput_.is_contiguous(memory_format) &&
+      gradInput.is_contiguous(memory_format) &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      gradOutput_.numel() == input_.numel() / 4 &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      reinterpret_cast<uintptr_t>(gradOutput_.const_data_ptr()) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_channels_last_2x2<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_channels_last_2x2<c10::BFloat16>(gradOutput_, gradInput);
     }
     return;
   }
