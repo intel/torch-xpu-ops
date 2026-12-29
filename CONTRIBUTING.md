@@ -17,22 +17,59 @@ Thank you for your interest in contributing to this project. Before you begin wr
 
 Once you implement and test your feature or bug-fix, submit a Pull Request to https://github.com/intel/torch-xpu-ops.
 
+## Working with torchxpubot
+
+### Bot commands
+
+Comment `@torchxpubot help` on a PR or issue for the full list.
+
+| Command | What it does |
+|---------|--------------|
+| `@torchxpubot merge` | Lands the PR on its base branch once it is approved and CI passed, then closes it with the `Merged` label. |
+| `@torchxpubot merge -f` | Same, without waiting for CI. |
+| `@torchxpubot revert -m "<reason>"` | Reverts the landed PR on the branch it landed on and reopens it. |
+| `@torchxpubot rebase` | Rebases the PR onto the latest `main`. |
+| `@torchxpubot lint` | Fixes lint errors and pushes the fixes. |
+| `@torchxpubot cherry-pick --onto release/x.xx -c <class>` | Opens a PR that cherry-picks the landed PR onto a release branch. |
+| `@torchxpubot review` | Runs the bot review on the latest commit; see [Bot review before human review](#bot-review-before-human-review). |
+| `@torchxpubot review --skip` | Withdraws automated bot change requests, resolves bot threads, and moves the PR straight to `ready for review`. |
+| `@torchxpubot rerun` | Reruns the full CI. Add `failed` to rerun only failed jobs, or `-b <branch_or_commit>` to run against a PyTorch ref. |
+| `@torchxpubot ut-check` | Analyzes UT results: new failures, relevance, and coverage. |
+| `@torchxpubot fix` | On an issue: reproduces it on an XPU host and attempts a fix. |
+| `@torchxpubot triage` | On an issue: classifies it, detects a reproducer, and applies agent labels. |
+| `@torchxpubot label` | On an issue: applies its labels, type, and priority. Add `--dry-run` to only report them. |
+
+### Bot command permissions
+
+| Command | Who |
+|---------|-----|
+| `help` | Anyone |
+| `merge -f`, `fix` | OWNER, MEMBER |
+| `review --skip` | Users with `write`, `maintain`, or `admin` access |
+| `review` | Users with `triage` access or above, plus the PR author while the PR is `in progress` |
+| Everything else | OWNER, MEMBER, COLLABORATOR |
+
 ### Bot review before human review
 
-Pull Requests go through an automated review by `@torchxpubot` before maintainers are asked to review:
+Draft PRs wait until you mark them ready. For a non-draft PR, check the review labels:
 
-1. Comment `@torchxpubot review` (any org member or collaborator) or add the `in progress` label. The bot reviews the PR and re-reviews on every push.
-2. Once the review finds no blocking issues, the bot moves the PR to `ready for review`. CI does not gate this step; reviewers check CI failures.
-3. The bot then requests reviewers listed in the PR description, e.g. a line `Reviewers: @alice @bob`. You can also request reviewers yourself at any time; the request is not withdrawn or re-sent, so reviewers check for `ready for review` themselves before reviewing.
-4. If a maintainer requests changes, the PR goes back to `in progress` and the bot review runs again.
+| Current review label | What happens next |
+| --- | --- |
+| None, author has triage access or higher | Opening or reopening the PR, pushing a commit, or marking a draft ready starts bot review and adds `in progress`. |
+| None, author has less than triage access | A maintainer starts review by adding `in progress` or commenting `@torchxpubot review`. |
+| `in progress` | The bot reviews the latest commit on each push, when the PR is reopened, or when a draft is marked ready. Blocking issues submit a `REQUEST_CHANGES` review with inline threads on anchored findings (suggestions stay in the review body). |
+| `ready for review` | Human review can begin. Pushes do not restart bot review, even if `in progress` is also present. |
+| `no automated review` | When applied by a user with `write` access or higher, the bot withdraws standing automated change requests, resolves its threads, skips review, and moves the PR to `ready for review`. |
 
-For an urgent PR, comment `@torchxpubot review --skip` (or add `no automated review`) instead: the PR skips the bot review and moves straight to `ready for review`.
+**Human review.** When the bot finds no blocking issues and verifies that its threads are resolved and earlier change requests are dismissed, it submits an `APPROVE` review (excluded from human approval counts) and replaces `in progress` with `ready for review`. Add `Reviewers: @alice @bob` to the PR description to request reviewers at that point. The bot keeps existing requests without resending them, so reviewers should check the label before starting.
 
-The bot review never blocks merging; a merge still needs two maintainer approvals.
+**Re-review.** If you disagree with a bot finding, reply on its inline thread explaining why and comment `@torchxpubot review` (available to collaborators and to the PR author while the PR is `in progress`) to re-evaluate against HEAD without pushing; threads with non-author replies require a maintainer to resolve them before promotion. If a maintainer requests changes, the bot restores `in progress` and waits for your next push or `@torchxpubot review` comment. To restart review on a `ready for review` PR, a maintainer can comment `@torchxpubot review`, or remove `ready for review` and add `in progress`. The bot rejects duplicate commands while a review is queued or running.
 
+**Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` (requires `write` access or higher) to withdraw automated bot change requests, resolve bot threads, and go straight to human review.
+
+CI failures do not prevent `ready for review`; reviewers still check CI. Bot approvals do not count toward human approvals; merging still needs two maintainer approvals.
 
 ## Developing Torch XPU Operators project on XPU
-
 
 To develop on your machine, you need to build this project as a submodule of PyTorch, after installing Intel GPU Driver and oneAPI Base Toolkit Packages.
 Here are some tips:

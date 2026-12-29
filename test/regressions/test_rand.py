@@ -8,6 +8,7 @@
 
 # Owner(s): ["module: intel"]
 import torch
+from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -90,6 +91,14 @@ class TestNullaryDistribution(TestCase):
         self.assertTrue((buf[:start] == sentinel).all())
         self.assertTrue((buf[start + numel :] == sentinel).all())
         self.assertFalse((buf[start : start + numel] == sentinel).any())
+
+    @largeTensorTest("4GB", device="xpu")
+    def test_random_numel_near_int32_max(self):
+        # The last grid-stride step must not wrap a 32-bit index past INT_MAX.
+        numel = (1 << 31) - 4096
+        x = torch.zeros(numel, dtype=torch.uint8, device=xpu_device)
+        x.random_(1, 256)
+        self.assertTrue((x[-4096:] != 0).all())
 
 
 instantiate_parametrized_tests(TestNullaryDistribution)
