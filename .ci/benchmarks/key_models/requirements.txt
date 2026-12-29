@@ -1,0 +1,1 @@
+lerobot[pi,smolvla,molmoact2,groot,cosmos3]==0.7.0
