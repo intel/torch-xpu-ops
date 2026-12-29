@@ -10,8 +10,10 @@ Defines **what to test** to qualify Intel oneAPI Profiling Tools Interface (`pti
 |---|---|---:|---:|
 | **Python Unit Tests (`ut.yml`)** | 1 group (`pti-profiling`), XPU-only (`pytorch` + `xpu_ops`) | 10 files / ~85 cases | 2.7 min (0.05 h) |
 | **Native C++ GTests (Scope Target)** | `pytorch/torch/csrc/profiler/kineto/libkineto/test/xpupti/` (`BUILD_TEST=1`) | 5 GTest binaries | < 1.0 min (< 0.02 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`; `--export-profiler-trace` applies to `performance` runs) | 19 inf + 15 trn = 68 tasks | 53.1 min (0.89 h unprofiled; ~2.0–2.5 h with `--export-profiler-trace`) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 Python UT files + 5 C++ GTests + 68 E2E tasks | **55.8 min (0.93 h current; ~2.1–2.6 h with full trace export)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`; `--export-profiler-trace` applies to `performance` runs) | 25 inf + 15 trn = 80 tasks | 132.1 min (2.20 h unprofiled; ~3.3–3.8 h with `--export-profiler-trace`) |
+| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 10 Python UT files + 5 C++ GTests + 80 E2E tasks | **134.8 min (2.25 h current; ~3.4–3.9 h with full trace export)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -57,9 +59,9 @@ Because this scope defines the complete set of validations required for `pti-gpu
    - Hardware OA/EU metric collection requires `/proc/sys/dev/xe/observation_paranoid=0` (Xe KMD) or `/proc/sys/dev/i915/perf_stream_paranoid=0` (i915 KMD) on the runner host; otherwise `test_scope_profiler` skips hardware counter assertions.
    - *Follow-up enablement*: Configure `dev.xe.observation_paranoid=0` (or `dev.i915.perf_stream_paranoid=0`) on acceptance runners so `scope_profiler` tests execute unskipped.
 3. **Profiler Trace Export in E2E Benchmarks (`e2e.yaml`)**:
-   - The 19 inference and 15 training models in `e2e.yaml` define the representative Inductor/Triton workload set to exercise `XPUPTI` under real model compilation and execution (`--export-profiler-trace` in TorchBench/Dynamo benchmarks).
+   - The 25 inference (19 suite models + 6 `key_models`) and 15 training models in `e2e.yaml` define the representative Inductor/Triton workload set to exercise `XPUPTI` under real model compilation and execution (`--export-profiler-trace` in TorchBench/Dynamo benchmarks).
    - **Scenario note (`performance` vs. `accuracy`)**: In `pytorch/benchmarks/dynamo/common.py`, `--export-profiler-trace` is only hooked into `performance` (`latency_experiment` and `speedup_experiment`, which execute a separate post-timing `maybe_profile` pass to export `<trace>_<model>.json` without polluting wall-clock latency measurements); `accuracy` (`check_accuracy`) has no profiler integration and serves only as model compilation/execution sanity.
-   - *Follow-up enablement*: Plumb an optional profiler-trace flag (e.g., `--export-profiler-trace`) through `run_benchmarks` for `--test-scope pti` (leaving `omix` / `p0` unprofiled so general E2E latency baselines are unaffected). Even with ~2–3x profiler overhead on the `performance` pass, the 68 tasks stay around ~2.0–2.5 h, well inside the `<= 6.0 h` single-GPU cap.
+   - *Follow-up enablement*: Plumb an optional profiler-trace flag (e.g., `--export-profiler-trace`) through `run_benchmarks` for `--test-scope pti` (leaving `omix` / `p0` unprofiled so general E2E latency baselines are unaffected). Even with ~2–3x profiler overhead on the `performance` pass, the 80 tasks stay around ~3.3–3.8 h, well inside the `<= 6.0 h` single-GPU cap.
 4. **Additional Model-Level Profiling Checks (Optional)**:
    - `xpu_ops` `test/profiling/test_llama_profiling.py` (currently in `p1` due to extra `transformers>=5.19` / model-cache dependency) can be promoted into `pti` once runner image dependencies are pre-cached.
 
@@ -70,4 +72,5 @@ Because this scope defines the complete set of validations required for `pti-gpu
 | `torchbench` | 9 models | 8 models | 34 |
 | `timm_models` | 4 models | 4 models | 16 |
 | `huggingface` | 6 models | 3 models | 18 |
-| **Total** | **19 models** | **15 models** | **68** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **25 models** | **15 models** | **80** |

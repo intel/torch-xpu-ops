@@ -29,7 +29,7 @@ The full PyTorch benchmark matrix exceeds the XPU capacity available for every c
 
 ## Basis of each tier
 
-- **p0 (CUDA parity)**: the models and modes tracked for CUDA by the stock PyTorch performance dashboard (HUD), using the suite lists in `pytorch/benchmarks/dynamo/`. XPU results can be compared directly with the corresponding CUDA results.
+- **p0 (CUDA parity)**: the models and modes tracked for CUDA by the stock PyTorch performance dashboard (HUD), using the suite lists in `pytorch/benchmarks/dynamo/`, plus the six `key_models` LeRobot VLA policies (inference only). XPU results can be compared directly with the corresponding CUDA results.
 - **p1 (current PyTorch coverage)**: the same models as p0, evaluated across the precisions exercised by current PyTorch benchmarking (float32, float16, bfloat16, amp_fp16, amp_bf16). Coverage is extended along the dtype axis without increasing the model set.
 - **p2 (legacy PyTorch coverage)**: the models from the legacy PyTorch lists that p0 and p1 do not include (for example `detectron2_*`, `hf_*`, `timm_*`, and quantized QAT models), evaluated with all five precisions per mode.
 
@@ -53,11 +53,11 @@ On-demand runs use `full`, narrowed by the requested suite, dtype, mode, scenari
 
 | Tier | Backends (active) | Precisions per mode | Models (inference / training) | Cases |
 |---|---|---|---|---|
-| p0 | 1 (default) | 1 (inference: bfloat16, training: amp_fp16) | 106 / 88 | 388 |
+| p0 | 1 (default) | 1 (inference: bfloat16, training: amp_fp16) | 112 / 88 | 400 |
 | p1 | 1 (default) | 4 per mode | 106 / 88 | 1552 |
 | p2 | 1 (default) | 5 per mode (all dtypes) | 114 / 109 | 2230 |
 
-A case is one (backend, scenario, precision, model) combination per mode. Scenarios are `accuracy` and `performance`; for example, p0 comprises $1 \times 2 \times 1 \times 106 + 1 \times 2 \times 1 \times 88 = 388$ cases.
+A case is one (backend, scenario, precision, model) combination per mode. Scenarios are `accuracy` and `performance`; for example, p0 comprises $1 \times 2 \times 1 \times 112 + 1 \times 2 \times 1 \times 88 = 400$ cases.
 
 ## Time cost
 
@@ -71,7 +71,7 @@ where $\bar{t}_{\text{case}}$ is the mean time per case, including model load an
 
 | Tier | Cases | Relative cost | Measured wall time |
 |---|---|---|---|
-| p0 | 388 | 1× (baseline) | to measure |
+| p0 | 400 | 1× (baseline) | to measure |
 | p1 | 1552 | 4× p0 | to measure |
 | p2 | 2230 | about 5.7× p0 | to measure |
 
@@ -109,6 +109,7 @@ Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`
 - `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E; legacy `--task-file .../config.yaml` paths fall back to `e2e.yaml`).
 - `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}` when populated (see [acceptance/README.md](acceptance/README.md)).
 - `full`: the union of `p0`, `p1`, and `p2` in order (`p0,p1,p2`).
+- `key_models`: resolved from each scope's `e2e.yaml` by `scope_defs.py key-models --test-scope <scope>` (`p0`/components: `bfloat16`; `p1`: other four dtypes; `full`: all five) and executed separately by `run_scope.py` and the `key-models` action.
 
 The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before E2E runs. After execution, `scope_report.py` validates completion and generates `scope_summary.json`, `scope_summary.md`, and `scope_report.html`.
 
@@ -119,7 +120,7 @@ The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before E2E runs. 
 - `performance`: each model is timed in eager and Inductor mode, each in its own process. One iteration is one fresh `predict_action_chunk` call on the model's first recorded observation (`observations` in `models.yaml`, e.g. LIBERO frames for Pi0.5) or, without one, on a synthetic observation built from the checkpoint's input features; `eager_latency` and `abs_latency` are the median ms per action chunk and `speedup` is their ratio.
 - `accuracy`: eager and Inductor outputs are both compared with a float32 eager golden under the same seeds (Inductor `fallback_random`), after checking that two eager runs agree. The check follows `same()` in the PyTorch dynamo benchmarks: `allclose` with eager first, else the Inductor RMSE to the golden must stay within 3x the eager RMSE plus `tol / 10` (2x for float32 outputs of 1000 elements or more). Every recorded observation and 5 seeds must pass. References are in `.github/ci_expected_accuracy/bmg/inductor_key_models_inference.csv`.
 
-The dtypes match the E2E suites: PR CI runs `bfloat16` with warmup 3 and repeats 20; nightly and weekly run `float32`, `bfloat16`, `float16`, `amp_bf16` and `amp_fp16` with warmup 10 and repeats 100; on-demand runs use the requested `dt`. Results are written as `inductor-key_models-<dtype>-inference-xpu-<scenario>.csv` under `inductor_log/key_models/`, in the same format as the dynamo suites, so the E2E summary, the reference comparison and the E2E database handle them unchanged.
+The dtypes follow the test scopes: `p0` and component acceptance scopes run `bfloat16`; `p1` runs the other four dtypes (`float32`, `float16`, `amp_bf16`, `amp_fp16`); `full` (nightly and weekly) runs all five. Only `p0` (including PR CI) uses the short protocol (warmup 3, repeats 20); other scopes use warmup 10, repeats 100; on-demand runs use the requested `dt`. Results are written as `inductor-key_models-<dtype>-inference-xpu-<scenario>.csv` under `inductor_log/key_models/`, in the same format as the dynamo suites, so the E2E summary, the reference comparison and the E2E database handle them unchanged.
 
 ```bash
 python .ci/benchmarks/key_models/run_key_models.py --models pi05,act --dtypes bfloat16,amp_bf16 \
