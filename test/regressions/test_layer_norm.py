@@ -286,6 +286,24 @@ class TestLayerNormWideRows(TestCase):
         self.assertEqual(actual.cpu().float(), expected, atol=5e-2, rtol=1e-2)
 
 
+class TestLayerNormConstantInput(TestCase):
+    # https://github.com/intel/torch-xpu-ops/issues/6738: merging two partial
+    # Welford results with unequal counts drifted the mean by an ulp. M=4
+    # takes the vectorized kernel, M=4096 with narrow rows the multi-row one.
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("M,max_n", [(4, 4096), (4096, 128)])
+    def test_layer_norm_constant_input_exact(self, device, dtype, M, max_n):
+        bad = []
+        for n in range(4, max_n + 1, 4):
+            x = torch.ones(M, n, device=device, dtype=dtype)
+            out, mean, rstd = torch.ops.aten.native_layer_norm(
+                x, (n,), None, None, 1e-5
+            )
+            if (mean != 1).any().item() or (out != 0).any().item():
+                bad.append(n)
+        self.assertEqual(bad, [])
+
+
 class TestLayerNormGammaBetaBackward(TestCase):
     # N == 1 used to divide by zero in the host-side tile selection; the
     # small-M shapes take the two-stage gamma/beta column reduction.
@@ -447,6 +465,64 @@ class TestRMSNormGammaBackward(TestCase):
             )
 
 
+class TestNormBackwardFusedOverLLC(TestCase):
+    """Cover the fused dX + dgamma/dbeta backward kernel.
+
+    It is only selected once `2 * M * N * sizeof(scalar_t)` reaches the LLC
+    size, so M is derived from the device LLC and made odd so it is never a
+    multiple of the power-of-two `rows_per_wg`. N=64 packs several rows into a
+    sub-group with `num_cols < wg_size`; N=768 leaves some lanes without a
+    column; N=1024 spans several sub-groups per row (SLM row sums) and, for
+    fp32, has `num_cols >= wg_size`.
+    """
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize(
+        "rms_norm,has_weight,has_bias",
+        [
+            (False, True, True),
+            (False, True, False),
+            (False, False, True),
+            (True, True, False),
+        ],
+    )
+    @parametrize("N", [64, 128, 256, 512, 768, 1024])
+    def test_norm_backward_fused_over_llc(
+        self, device, dtype, rms_norm, has_weight, has_bias, N
+    ):
+        llc = torch.xpu.get_device_properties(device).last_level_cache_size
+        M = -(-llc // (2 * N * dtype.itemsize)) | 1
+        torch.manual_seed(0)
+        x = torch.randn(M, N, dtype=dtype)
+        grad = torch.randn(M, N, dtype=dtype)
+        weight = torch.randn(N, dtype=dtype) if has_weight else None
+        bias = torch.randn(N, dtype=dtype) if has_bias else None
+
+        def grads(dev, ref_dtype):
+            x_, w_, b_ = (
+                None if t is None else t.to(dev, ref_dtype).requires_grad_()
+                for t in (x, weight, bias)
+            )
+            if rms_norm:
+                out = nn.functional.rms_norm(x_, (N,), w_)
+            else:
+                out = nn.functional.layer_norm(x_, (N,), w_, b_)
+            inputs = [t for t in (x_, w_, b_) if t is not None]
+            return torch.autograd.grad(out, inputs, grad.to(dev, ref_dtype))
+
+        tol = {torch.float32: 1e-5, torch.float16: 1e-3, torch.bfloat16: 1e-2}[dtype]
+        for actual, expected in zip(grads(device, dtype), grads("cpu", torch.float)):
+            self.assertEqual(
+                actual.cpu().float(),
+                expected,
+                atol=tol * max(expected.abs().max().item(), 1.0),
+                rtol=0,
+            )
+
+
+instantiate_device_type_tests(
+    TestNormBackwardFusedOverLLC, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     TestLayerNormGammaBetaBackward, globals(), only_for="xpu", allow_xpu=True
 )
@@ -467,6 +543,9 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestLayerNormWideRows, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestLayerNormConstantInput, globals(), only_for="xpu", allow_xpu=True
 )
 
 

@@ -38,6 +38,11 @@ namespace xpu {
 using namespace at::xpu;
 using at::detail::Array;
 
+template <typename T>
+inline constexpr bool is_xpu_pair_v = false;
+template <typename T1, typename T2>
+inline constexpr bool is_xpu_pair_v<at::xpu::pair<T1, T2>> = true;
+
 namespace detail {
 
 template <class T, class = void>
@@ -285,6 +290,13 @@ struct ReduceConfig {
   bool vectorize_input = false;
   int input_vec_size = 1;
   int output_vec_size = 1;
+  // Store a work-item's output_vec_size outputs as one explicitly built
+  // vector. Separate stores of 1/2-byte outputs leave dwords partially written
+  // in each store message, which runs several times slower on some platforms,
+  // and output_vec_size depends on the iterator layout, so the compiler cannot
+  // be relied on to vectorize the writes. Set on the host only when the outputs
+  // are dense and vector-aligned (can_vectorize_output_store).
+  bool explicit_vectorize_output = false;
 
   template <typename T, auto* K>
   void set_group_dimension(int64_t dim0, int64_t dim1) {
@@ -980,6 +992,19 @@ struct ReduceOp {
       at::detail::Array<arg_t, output_vec_size> value,
       at::detail::Array<index_t, output_vec_size> base_offset) const {
     assert(final_output);
+    using res_t = std::decay_t<decltype(ops.project(value[0]))>;
+    if constexpr (output_vec_size > 1 && !is_xpu_pair_v<res_t>) {
+      if (config.explicit_vectorize_output) {
+        using vec_t = memory::aligned_vector<out_scalar_t, output_vec_size>;
+        vec_t v;
+#pragma unroll(output_vec_size)
+        for (int i = 0; i < output_vec_size; ++i) {
+          v.val[i] = ops.project(value[i]);
+        }
+        *reinterpret_cast<vec_t*>((char*)dst[0] + base_offset[0]) = v;
+        return;
+      }
+    }
 #pragma unroll(output_vec_size)
     for (int i = 0; i < output_vec_size; ++i) {
       set_results(ops.project(value[i]), base_offset[i]);
@@ -1204,6 +1229,32 @@ int get_output_vec_size(at::TensorIterator& iter) {
   return std::min(vec_size, vt1);
 }
 
+// A work-item's outputs are output_vec_size consecutive indices along output
+// dim 0, starting at a multiple of output_vec_size, and get_output_vec_size
+// makes output_vec_size divide that dim. So they form one aligned vector in
+// memory iff output dim 0 is dense and every output row starts vector-aligned.
+template <typename out_scalar_t>
+bool can_vectorize_output_store(at::TensorIterator& iter, int output_vec_size) {
+  if (output_vec_size == 1 || iter.noutputs() != 1) {
+    return false;
+  }
+  const int64_t vec_bytes = sizeof(out_scalar_t) * output_vec_size;
+  if (reinterpret_cast<uintptr_t>(iter.data_ptr(0)) % vec_bytes != 0) {
+    return false;
+  }
+  const int output_index = iter.num_reduce_dims();
+  const auto strides = iter.strides(0);
+  if (strides[output_index] != (int64_t)sizeof(out_scalar_t)) {
+    return false;
+  }
+  for (int dim = output_index + 1; dim < iter.ndim(); dim++) {
+    if (iter.shape()[dim] > 1 && strides[dim] % vec_bytes != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 struct ReduceKernelEmptyFunctor {
   char operator()() const {
     return 0;
@@ -1377,6 +1428,9 @@ inline void gpu_reduce_kernel(
     } else if (!reduction_on_fastest_striding_dimension) {
       // Case 2: "vectorize along output"
       config.output_vec_size = get_output_vec_size<scalar_t, vt1>(iter);
+      config.explicit_vectorize_output =
+          can_vectorize_output_store<out_scalar_t>(
+              iter, config.output_vec_size);
       dim0 /= config.output_vec_size;
     }
   }
