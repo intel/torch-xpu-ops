@@ -103,7 +103,9 @@ Determine:
 
 ## Step 0: Quick classification
 
-Skip deep analysis if any of these apply:
+Skip deep analysis if any of these apply (for upstream `pytorch/pytorch`
+`DISABLED` test issues, still run Step 3 rule 2 to record `- **Guilty PR:**`
+before exiting, and do not reuse a prior comment that lacks it):
 
 - **Already analyzed by a prior root-cause run.** This
   fast-path only applies when the orchestrator gave you an issue
@@ -275,6 +277,18 @@ See the matched `../../../knowledge/domain/<name>.md` file(s)
 2. **Identify what changed.** For a regression, ask: which component
    changed between the working and broken versions? Root cause
    belongs to the thing that changed, not just where the error fires.
+
+   **For CI DISABLED issues** (upstream `pytorch/pytorch` `DISABLED`
+   tests), you **MUST** find the PR that caused the failure and record
+   it in `## Root Cause` (even on `NEEDS_HUMAN` or when a fix already
+   exists upstream). Check recent git history for the test/OpInfo,
+   failing source, and pin files (`third_party/xpu.txt`,
+   `.ci/docker/ci_commit_pins/triton-xpu.txt`); resolve the commit to
+   its PR number via `git show -s` (`Pull Request resolved:` trailer in
+   `pytorch/pytorch`; `(#N)` subject suffix in `intel/torch-xpu-ops`),
+   wrap upstream PRs in backticks (`` `pytorch/pytorch#NNNNNN` `` —
+   never bare, URL, or link, to avoid backlinks), or write `unknown`
+   with what was checked.
 3. **Check if already fixed upstream.** Search for recent commits
    touching the relevant file(s)/function(s). If a *real* fix
    already exists, report it and do NOT duplicate it. A commit
@@ -367,7 +381,7 @@ list); redesign too large to carry in one fix.
 
 ## Step 6: Sanity check
 
-Before emitting output, confirm all five:
+Before emitting output, confirm all six:
 
 1. **Root cause and fix strategy are consistent** — the fix location
    is where the bug originates, not just where the error fires.
@@ -393,6 +407,10 @@ Before emitting output, confirm all five:
    the claim (weaken to "consistent with", or drop it). Speculation
    that leaks into `fix_strategy` becomes wasted Stage 4 (`implement.md`)
    work.
+6. **Guilty PR recorded (CI DISABLED issues)** — `## Root Cause` has
+   `- **Guilty PR:**` with the PR that caused the failure and what it
+   changed (upstream PR in backticks to avoid backlinks), or `unknown`
+   naming what was checked.
 
 If any check fails, revise before emitting.
 
@@ -439,6 +457,7 @@ upstream commit, PR, or config change that started exercising this path.>
 case, cited as `aten/src/ATen/native/cuda/Foo.cu:LINE-LINE`, and what
 this repo already has versus what is missing. This is the fix strategy.>
 
+- **Guilty PR:** <`pytorch/pytorch#NNNNNN` (`<short_sha>`) — <what changed> | intel/torch-xpu-ops#NNNN (`<short_sha>`) — <what changed> | unknown (<checked>)> *(required for CI DISABLED issues)*
 - **Verdict:** <IMPLEMENTING | NEEDS_HUMAN> — <one-line reason>
 - **Target repo:** <pytorch | torch-xpu-ops | N/A>
 - **Domain:** <root-cause domain>
