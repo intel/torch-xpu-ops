@@ -31,7 +31,9 @@ from scope_defs import (  # noqa: E402
     ACCEPTANCE_COMPONENTS,
     PRIORITY_TIERS,
     expand_scope_tokens,
+    list_e2e_suites,
     resolve_group_name,
+    resolve_key_models_scope,
 )
 import scope_report  # noqa: E402
 
@@ -230,7 +232,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--xml-prefix", default="", help="JUnit XML filename prefix for UT")
     parser.add_argument("--reproduce-log", type=Path, help="Write per-repository UT reproduce commands to this file")
     parser.add_argument("--file-timeout", type=int, default=int(os.environ.get("P0_FILE_TIMEOUT", "14400")))
-    parser.add_argument("--suite", default="", help="E2E suites filter (huggingface,timm_models,torchbench)")
+    parser.add_argument(
+        "--suite",
+        default="",
+        help="E2E suites filter (huggingface,timm_models,torchbench,pt2e,key_models)",
+    )
     parser.add_argument("--scenario", default="", help="E2E scenarios filter (accuracy,performance)")
     parser.add_argument("--dtype", "--dt", dest="dtype", default="", help="E2E dtype filter")
     parser.add_argument("--mode", default="", help="E2E mode filter (inference,training)")
@@ -353,32 +359,96 @@ def main(argv: list[str] | None = None) -> int:
             ran_e2e = True
             stage_e2e_runner(pytorch_root)
             e2e_out.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                sys.executable,
-                "-m",
-                "run_e2e",
-                "--test-scope",
-                ",".join(e2e_scopes),
-                "--device",
-                args.device,
-                "--backend",
-                args.backend,
-            ]
-            if args.suite:
-                cmd += ["--suite", args.suite]
-            if args.dtype:
-                cmd += ["--dtype", args.dtype]
-            if args.mode:
-                cmd += ["--mode", args.mode]
-            if args.scenario:
-                cmd += ["--scenario", args.scenario]
-            if args.model_only:
-                cmd += ["--model-only", args.model_only]
-            if args.task_timeout is not None:
-                cmd += ["--task-timeout", str(args.task_timeout)]
-            e2e_rc = subprocess.run(cmd, cwd=pytorch_root, check=False).returncode
-            if e2e_rc not in (0, 1):
-                return e2e_rc if e2e_rc > 0 else 128 + (-e2e_rc)
+            requested_suites = parse_csv_groups(args.suite)
+            if requested_suites:
+                non_key_suites = [s for s in requested_suites if s != "key_models"]
+                want_key_models = "key_models" in requested_suites
+            else:
+                scope_suites = list_e2e_suites(args.test_scope)
+                non_key_suites = [s for s in scope_suites if s != "key_models"]
+                want_key_models = "key_models" in scope_suites
+            if non_key_suites:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "run_e2e",
+                    "--test-scope",
+                    ",".join(e2e_scopes),
+                    "--device",
+                    args.device,
+                    "--backend",
+                    args.backend,
+                    "--suite",
+                    ",".join(non_key_suites),
+                ]
+                if args.dtype:
+                    cmd += ["--dtype", args.dtype]
+                if args.mode:
+                    cmd += ["--mode", args.mode]
+                if args.scenario:
+                    cmd += ["--scenario", args.scenario]
+                if args.model_only:
+                    cmd += ["--model-only", args.model_only]
+                if args.task_timeout is not None:
+                    cmd += ["--task-timeout", str(args.task_timeout)]
+                e2e_rc = subprocess.run(cmd, cwd=pytorch_root, check=False).returncode
+                if e2e_rc not in (0, 1):
+                    return e2e_rc if e2e_rc > 0 else 128 + (-e2e_rc)
+            if want_key_models:
+                km_scope = resolve_key_models_scope(args.test_scope)
+                if km_scope["present"] != "true":
+                    print(
+                        f"key_models is not part of --test-scope {args.test_scope!r}; skipping",
+                        flush=True,
+                    )
+                else:
+                    requested_dtypes = set(parse_csv_groups(args.dtype))
+                    requested_scenarios = set(parse_csv_groups(args.scenario))
+                    key_dtypes = [
+                        d
+                        for d in km_scope["dtypes"].split(",")
+                        if d and (not requested_dtypes or d in requested_dtypes)
+                    ]
+                    key_scenarios = [
+                        s
+                        for s in km_scope["scenarios"].split(",")
+                        if s and (not requested_scenarios or s in requested_scenarios)
+                    ]
+                    key_models = args.model_only or km_scope["models"]
+                    if key_dtypes and key_scenarios and key_models:
+                        short = km_scope["protocol"] == "short"
+                        warmup, repeats, timeout = (
+                            (3, 20, 1800) if short else (10, 100, 3600)
+                        )
+                        if args.task_timeout is not None:
+                            timeout = args.task_timeout
+                        km_cmd = [
+                            sys.executable,
+                            str(
+                                pytorch_root
+                                / "benchmarks/dynamo/key_models/run_key_models.py"
+                            ),
+                            "--models",
+                            key_models,
+                            "--dtypes",
+                            ",".join(key_dtypes),
+                            "--scenario",
+                            ",".join(key_scenarios),
+                            "--warmup",
+                            str(warmup),
+                            "--repeats",
+                            str(repeats),
+                            "--timeout",
+                            str(timeout),
+                            "--output-dir",
+                            str(e2e_out / "key_models"),
+                        ]
+                        km_rc = subprocess.run(
+                            km_cmd, cwd=pytorch_root, check=False
+                        ).returncode
+                        if km_rc not in (0, 1):
+                            return km_rc if km_rc > 0 else 128 + (-km_rc)
+                        e2e_rc = e2e_rc or km_rc
 
     if not args.no_report and (ran_ut or ran_e2e):
         rep = scope_report.write_scope_reports(
