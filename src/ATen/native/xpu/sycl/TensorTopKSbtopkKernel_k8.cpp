@@ -15,6 +15,8 @@
  * See TensorTopKSbtopkKernelImpl.h for the shared template code.
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/native/xpu/sycl/TensorTopKSbtopkKernelImpl.h>
 
 namespace at::native::xpu {
