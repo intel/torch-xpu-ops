@@ -55,7 +55,7 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "distributed": ("xpu_distributed",),
     "xpu_distributed": ("distributed",),
 }
-E2E_SUITE_ORDER: tuple[str, ...] = ("huggingface", "timm_models", "torchbench", "pt2e")
+E2E_SUITE_ORDER: tuple[str, ...] = ("huggingface", "timm_models", "torchbench", "pt2e", "key_models")
 
 
 def normalize_component(name: str) -> str:
@@ -269,6 +269,122 @@ def resolve_nightly_workflow(
     }
 
 
+def _as_list(value: object, default: list[str] | None = None) -> list[str]:
+    if value is None:
+        return list(default or [])
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    if isinstance(value, str):
+        return [part.strip() for part in value.replace(",", " ").split() if part.strip()]
+    return [str(value)]
+
+
+def _load_e2e_config(path: Path) -> dict[str, object]:
+    if yaml is None:
+        raise ValueError(f"PyYAML is required to resolve {path}")
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected YAML mapping in {path}")
+    return loaded
+
+
+def _scope_e2e_file(sdir: Path) -> Path:
+    e2e = sdir / "e2e.yaml"
+    return e2e if e2e.is_file() else (sdir / "config.yaml")
+
+
+def list_e2e_suites(
+    scope_spec: str,
+    benchmarks_dir: Path = BENCHMARKS_DIR,
+) -> list[str]:
+    """Return ordered E2E suites defined in a scope's e2e.yaml `models` section."""
+    suites: list[str] = []
+    for _, _, sdir in expand_scope_tokens(scope_spec, benchmarks_dir):
+        e2e_file = _scope_e2e_file(sdir)
+        if not e2e_file.is_file():
+            continue
+        cfg = _load_yaml_top_sections(e2e_file)
+        if not isinstance(cfg, dict):
+            continue
+        models = cfg.get("models") or {}
+        if isinstance(models, dict):
+            for suite, value in models.items():
+                if value and str(suite) not in suites:
+                    suites.append(str(suite))
+    ordered = [suite for suite in E2E_SUITE_ORDER if suite in suites]
+    ordered.extend(sorted(set(suites) - set(E2E_SUITE_ORDER)))
+    return ordered
+
+
+def resolve_key_models_scope(
+    scope_spec: str,
+    benchmarks_dir: Path = BENCHMARKS_DIR,
+) -> dict[str, str]:
+    """Resolve key_models suite dtypes/models/scenarios/protocol for a test scope.
+
+    Returns comma-joined `dtypes`, `scenarios`, and `models`, a `present`
+    true/false flag, and `protocol` (`short` only for scope p0, `long` otherwise).
+    """
+    expanded = expand_scope_tokens(scope_spec, benchmarks_dir)
+    dtypes: list[str] = []
+    scenarios: list[str] = []
+    models: list[str] = []
+    present = False
+    for _, _, sdir in expanded:
+        e2e_file = _scope_e2e_file(sdir)
+        if not e2e_file.is_file():
+            continue
+        cfg = _load_e2e_config(e2e_file)
+        top_models = cfg.get("models") or {}
+        if not isinstance(top_models, dict):
+            continue
+        km_models = top_models.get("key_models")
+        if not isinstance(km_models, dict) or not km_models.get("inference"):
+            continue
+        configs = cfg.get("configs") or {}
+        if not isinstance(configs, dict) or not configs:
+            continue
+        default_suite = _as_list(cfg.get("suite"))
+        default_mode = _as_list(cfg.get("mode"), ["training", "inference"])
+        default_dtype = _as_list(cfg.get("dtype"))
+        default_scenario = _as_list(cfg.get("scenario"), ["accuracy", "performance"])
+        for group in configs.values():
+            if not isinstance(group, dict):
+                continue
+            suites = _as_list(group.get("suite"), default_suite)
+            modes = _as_list(group.get("mode"), default_mode)
+            if "key_models" not in suites or "inference" not in modes:
+                continue
+            group_models = group.get("models")
+            models_src = group_models if isinstance(group_models, dict) else top_models
+            group_km = models_src.get("key_models") if isinstance(models_src, dict) else None
+            if not isinstance(group_km, dict):
+                continue
+            inf_models = _as_list(group_km.get("inference"))
+            if not inf_models:
+                continue
+            present = True
+            for dt in _as_list(group.get("dtype"), default_dtype):
+                if dt not in dtypes:
+                    dtypes.append(dt)
+            for scenario in _as_list(group.get("scenario"), default_scenario):
+                if scenario not in scenarios:
+                    scenarios.append(scenario)
+            for model in inf_models:
+                if model not in models:
+                    models.append(model)
+    short = len(expanded) == 1 and expanded[0][1] == "p0"
+    return {
+        "present": "true" if present else "false",
+        "dtypes": ",".join(dtypes),
+        "scenarios": ",".join(scenarios),
+        "models": ",".join(models),
+        "protocol": "short" if short else "long",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -282,6 +398,10 @@ def main(argv: list[str] | None = None) -> int:
     p_nig.add_argument("--test-scope", required=True)
     p_nig.add_argument("--benchmarks-dir", type=Path, default=BENCHMARKS_DIR)
 
+    p_km = sub.add_parser("key-models", help="Resolve key_models dtypes/models/scenarios for a test scope")
+    p_km.add_argument("--test-scope", required=True)
+    p_km.add_argument("--benchmarks-dir", type=Path, default=BENCHMARKS_DIR)
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "acceptance":
@@ -293,6 +413,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ut_json={json.dumps(res['ut_jobs'], separators=(',', ':'))}")
             print(f"suite_json={json.dumps(res['suites'], separators=(',', ':'))}")
             print(f"e2e_scope={res['e2e_scope']}")
+        elif args.cmd == "key-models":
+            res = resolve_key_models_scope(args.test_scope, args.benchmarks_dir)
+            for key, value in res.items():
+                print(f"{key}={value}")
     except (ValueError, FileNotFoundError, _YAML_ERROR) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
