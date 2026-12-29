@@ -1621,6 +1621,84 @@ void launch_channels_last_2x2(const Tensor& grad, const Tensor& out) {
 }
 } // namespace
 
+namespace {
+constexpr int kGatherWidth = 4;
+
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_gather_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    int width,
+    at::detail::IntDivider<uint32_t> height,
+    at::detail::IntDivider<uint32_t> tiles) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int index = item.get_global_linear_id();
+  if (index >= count) {
+    return;
+  }
+  const int row = tiles.div(index);
+  const int plane_row = height.mod(row);
+  const int start = (index - row * tiles.divisor) * kGatherWidth;
+  float sums[kGatherWidth]{};
+#pragma unroll
+  for (int delta = -1; delta <= 1; ++delta) {
+    const int source_row = plane_row + delta;
+    if (source_row < 0 || source_row >= int(height.divisor)) {
+      continue;
+    }
+    const int rows =
+        source_row == 0 || source_row + 1 == height.divisor ? 2 : 3;
+    float values[kGatherWidth + 2]{};
+#pragma unroll
+    for (int lane = 0; lane < kGatherWidth + 2; ++lane) {
+      const int column = start + lane - 1;
+      if (column >= 0 && column < width) {
+        const int columns = column == 0 || column + 1 == width ? 2 : 3;
+        const float value = float(grad[(row + delta) * width + column]);
+        values[lane] = float(scalar_t(value / (rows * columns)));
+      }
+    }
+#pragma unroll
+    for (int lane = 0; lane < kGatherWidth; ++lane) {
+#pragma unroll
+      for (int offset = 0; offset < 3; ++offset) {
+        sums[lane] += values[lane + offset];
+      }
+    }
+  }
+#pragma unroll
+  for (int lane = 0; lane < kGatherWidth; ++lane) {
+    if (start + lane < width) {
+      out[row * width + start + lane] = scalar_t(sums[lane]);
+    }
+  }
+}
+
+template <typename scalar_t>
+void launch_gather_backward(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_gather_kernel<scalar_t>;
+  const int width = out.size(3);
+  const int tiles = at::ceil_div(width, kGatherWidth);
+  const int count = out.numel() / width * tiles;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      width,
+      Divider(out.size(2)),
+      Divider(tiles));
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1682,6 +1760,24 @@ void avg_pool2d_backward_kernel(
       launch_channels_last_2x2<c10::Half>(gradOutput_, gradInput);
     } else {
       launch_channels_last_2x2<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
+  if (memory_format == MemoryFormat::Contiguous && kH == 3 && kW == 3 &&
+      dH == 1 && dW == 1 && padH == 1 && padW == 1 && !ceil_mode &&
+      !count_include_pad && !divisor_override && input_.dim() == 4 &&
+      input_.numel() && input_.size(2) >= 2 && input_.size(3) >= 2 &&
+      gradOutput_.is_contiguous() && gradInput.is_contiguous() &&
+      gradOutput_.sizes() == input_.sizes() &&
+      gradInput.sizes() == input_.sizes() && canUse32BitIndexMath(gradInput) &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_gather_backward<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_gather_backward<c10::BFloat16>(gradOutput_, gradInput);
     }
     return;
   }
