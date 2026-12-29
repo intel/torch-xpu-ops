@@ -107,11 +107,14 @@ Follow the output format below exactly. Apply the truncation rules strictly.
   implausible for the diff, or `totals` missing), state the uncertainty plainly
   in the Recommendation instead of asserting a confident verdict.
 - Do not invent a "Failure Relevance Analysis" for failures that are all clearly
-  unrelated; a one-line grouping is enough.
+  unrelated; a one-line grouping is enough there, but the New Failures table
+  still lists every case.
 
 ## Truncation Rules
 
-- **New failures**: If more than 20, show the first 20, then add:
+- **New failures**: One row per case, never grouped: `@torchxpubot ut-disable`
+  only mutes cases whose row says exactly `Unrelated`. If more than 200, show
+  the first 200, then add:
   `... and N more failure(s). See CI logs for the full list.`
 - **New/modified tests**: If more than 20, show the first 20, then add:
   `... and N more new test(s). See CI logs for the full list.`
@@ -140,7 +143,8 @@ VERDICT: <one sentence — safe to merge or not, and why>
 
 ### Failure Relevance Analysis
 Brief explanation, grouping related failures together. Omit if there are no
-failures or all are trivially unrelated (a one-line note then suffices).
+failures or all are trivially unrelated (a one-line note then suffices; the
+table above still lists every case).
 
 ### New Test Coverage
 This PR adds/modifies **<N>** test(s): <p> passed, <f> failed, <s> skipped, <n> not run.
