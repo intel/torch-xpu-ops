@@ -8,6 +8,8 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_NO_OPERATORS
+
 #include <ATen/native/xpu/sycl/SleepKernels.h>
 #include <c10/xpu/XPUStream.h>
 #include <comm/SYCLHelpers.h>
