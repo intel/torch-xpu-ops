@@ -25,7 +25,9 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
+#include <comm/Macros.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -1519,6 +1521,52 @@ void avg_pool2d_kernel(
   }
 }
 
+namespace {
+template <typename scalar_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_nonoverlap_kernel(
+    const scalar_t* RESTRICT grad,
+    scalar_t* RESTRICT out,
+    int count,
+    at::detail::IntDivider<uint32_t> blocks_per_row) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int block = item.get_global_linear_id();
+  if (block >= count) {
+    return;
+  }
+  using Row = memory::aligned_vector<scalar_t, 8>;
+  Row values;
+#pragma unroll
+  for (int lane = 0; lane < 4; ++lane) {
+    const scalar_t value = scalar_t(float(grad[block * 4 + lane]) * 0.25f);
+    values.val[2 * lane] = value;
+    values.val[2 * lane + 1] = value;
+  }
+  const int row = blocks_per_row.div(block);
+  const int offset = block + row * blocks_per_row.divisor;
+  auto* rows = reinterpret_cast<Row*>(out);
+  rows[offset] = values;
+  rows[offset + blocks_per_row.divisor] = values;
+}
+
+template <typename scalar_t>
+void launch_nonoverlap_backward(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_nonoverlap_kernel<scalar_t>;
+  const int count = grad.numel() / 4;
+  const auto group =
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(grad.get_device());
+  sycl_kernel_submit<kernel>(
+      ((count + group - 1) / group) * group,
+      group,
+      at::xpu::getCurrentXPUStream(),
+      0,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      count,
+      at::detail::IntDivider<uint32_t>(out.size(3) / 8));
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1543,6 +1591,25 @@ void avg_pool2d_backward_kernel(
       padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
   const auto memory_format = input_.suggest_memory_format();
+  if (memory_format == MemoryFormat::Contiguous && kH == 2 && kW == 2 &&
+      dH == 2 && dW == 2 && !padH && !padW && !ceil_mode && !divisor_override &&
+      input_.dim() == 4 && input_.numel() && input_.size(2) % 2 == 0 &&
+      input_.size(3) % 8 == 0 && gradOutput_.is_contiguous() &&
+      gradInput.is_contiguous() && gradInput.sizes() == input_.sizes() &&
+      canUse32BitIndexMath(gradInput) &&
+      gradOutput_.numel() == input_.numel() / 4 &&
+      gradOutput_.scalar_type() == input_.scalar_type() &&
+      gradInput.scalar_type() == input_.scalar_type() &&
+      (input_.scalar_type() == kHalf || input_.scalar_type() == kBFloat16) &&
+      reinterpret_cast<uintptr_t>(gradInput.const_data_ptr()) % 16 == 0 &&
+      !gradOutput_.is_alias_of(gradInput)) {
+    if (input_.scalar_type() == kHalf) {
+      launch_nonoverlap_backward<c10::Half>(gradOutput_, gradInput);
+    } else {
+      launch_nonoverlap_backward<c10::BFloat16>(gradOutput_, gradInput);
+    }
+    return;
+  }
   const Tensor input = input_.contiguous(memory_format);
   const Tensor gradOutput = gradOutput_.contiguous(memory_format);
 
