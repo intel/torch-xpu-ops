@@ -112,6 +112,12 @@ def get_emulate_precision_casts(suite: str) -> frozenset[str]:
     return frozenset(str(m) for m in models)
 
 
+def get_disable_layout_optimization(suite: str) -> frozenset[str]:
+    """Return the models that request torch._inductor.config.layout_optimization=False."""
+    models = _load_suite_yaml(suite).get("disable_layout_optimization") or []
+    return frozenset(str(m) for m in models)
+
+
 @cache
 def get_model_list(suite: str, mode: str, model_only: str | None, scenario: str | None = None) -> list[str]:
     """Retrieve model names from a tier config.yaml, CSV file, string list, or default text file.

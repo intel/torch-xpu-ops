@@ -309,3 +309,11 @@ accuracy:
 
   max_batch_size:
     pytorch_unet: 2
+
+
+# Models where Inductor layout optimization reorders QAT convs to channels_last,
+# changing numerics vs eager NCHW (intel/torch-xpu-ops#6755). Applied to
+# accuracy runs only; the fused fake-quant/observer path is also slower on
+# channels_last (intel/torch-xpu-ops#6972).
+disable_layout_optimization:
+  - resnet50_quantized_qat

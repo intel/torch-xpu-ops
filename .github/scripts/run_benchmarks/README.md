@@ -48,6 +48,8 @@ Models listed in `benchmarks/dynamo/<suite>.yaml` under `skip` (including `devic
 
 Models listed under `emulate_precision_casts` in the same file (XPU-local key, absent upstream) get `--inductor-config emulate_precision_casts=True` for `huggingface` inference accuracy tasks in float16/bfloat16/amp_fp16/amp_bf16 (not float32, training or performance). `timm_models` reads this key in its own upstream harness.
 
+Models listed under `disable_layout_optimization` in the same file get `--inductor-config layout_optimization=False` for accuracy tasks (all dtypes and modes; not performance).
+
 ### Task counting
 
 - Inductor task = suite x dtype x mode x scenario x backend x model.

@@ -19,7 +19,11 @@ from packaging import version
 from . import config
 from .config import BACKEND_FLAGS, TestTask, csv_lock
 from .log import log
-from .tasks import get_emulate_precision_casts, get_torch_version
+from .tasks import (
+    get_disable_layout_optimization,
+    get_emulate_precision_casts,
+    get_torch_version,
+)
 
 # Common leading columns shared by every result CSV; "status" is "pass" or the failure reason.
 CSV_PREFIX = ["dev", "backend", "suite", "dtype", "mode", "name", "scenario", "batch_size", "elapsed", "status"]
@@ -143,6 +147,16 @@ class InductorSuite(BenchmarkSuite):
             else ""
         )
 
+        # Models with Inductor layout-optimization numerics drift (e.g. QAT
+        # convs reordered to channels_last, intel/torch-xpu-ops#6755): disable
+        # layout optimization for accuracy runs only.
+        disable_layout_flag = (
+            "--inductor-config layout_optimization=False"
+            if task.scenario == "accuracy"
+            and task.model in get_disable_layout_optimization(task.suite)
+            else ""
+        )
+
         parts = [
             f"python benchmarks/dynamo/{task.suite}.py",
             f"-d {device}",
@@ -153,6 +167,7 @@ class InductorSuite(BenchmarkSuite):
             f"--only {task.model}" if task.model else "",
             " ".join(backend_flags),
             emulate_casts_flag,
+            disable_layout_flag,
             "--cold-start-latency",
             "-n10",
             f"--timeout={config.task_timeout_seconds}",
