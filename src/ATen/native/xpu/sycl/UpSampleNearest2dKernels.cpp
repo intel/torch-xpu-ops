@@ -9,6 +9,7 @@
  */
 
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
@@ -17,6 +18,7 @@
 #include <ATen/native/xpu/sycl/UpSampleNearest2dKernels.h>
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
+#include <comm/Macros.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
@@ -420,8 +422,8 @@ void upsample_nearest2d_frame(
 template <typename scalar_t, typename index_op_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void upsample_nearest2d_channels_last_kernel(
-    const scalar_t* idata,
-    scalar_t* odata,
+    const scalar_t* RESTRICT idata,
+    scalar_t* RESTRICT odata,
     const size_t channels,
     const size_t height1,
     const size_t width1,
