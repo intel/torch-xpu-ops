@@ -7,8 +7,10 @@ Validates Intel oneAPI Collective Communications Library (oneCCL / `ProcessGroup
 | Dimension | Configuration | Volume | Est. 4-GPU Time |
 |---|---|---:|---:|
 | **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 20 files / ~788 cases | 31.7 min (0.53 h) |
-| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 16 inf + 13 trn = 58 tasks | 11.0 min (0.18 h) |
-| **Total Scope** | Fits within `<= 6.0 h` multi-GPU collective acceptance cap | 20 UT files + 58 E2E tasks | **42.7 min (0.71 h)** |
+| **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 22 inf + 13 trn = 70 tasks | 90.0 min (1.50 h) |
+| **Total Scope** | Fits within `<= 6.0 h` multi-GPU collective acceptance cap | 20 UT files + 70 E2E tasks | **121.7 min (2.03 h)** |
+
+> The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
 ## How to Test
 
@@ -53,4 +55,5 @@ Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case
 | `torchbench` | 7 models | 6 models | 26 |
 | `timm_models` | 3 models | 3 models | 12 |
 | `huggingface` | 6 models | 4 models | 20 |
-| **Total** | **16 models** | **13 models** | **58** |
+| `key_models` | 6 models | — | 12 |
+| **Total** | **22 models** | **13 models** | **70** |
