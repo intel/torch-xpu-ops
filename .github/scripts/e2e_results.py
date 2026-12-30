@@ -3457,36 +3457,6 @@ document.addEventListener('DOMContentLoaded',()=>{
 """
 
 
-def render_pr_regression_comment(acc_cmp: dict, perf_cmp: dict) -> str:
-    """Render concise PR comment when performance regressions (failed or drops) occur."""
-    if not perf_cmp["regressions"]:
-        return ""
-    lines = [
-        "### Performance regressions detected, please check!",
-        "",
-        "| Suite | Dtype | Mode | Model | Inductor T (s) | Inductor B (s) | Ind Ratio (T/B) | Eager T (s) | Eager B (s) | Eager Ratio (T/B) | Status | Message |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|",
-    ]
-    for r in perf_cmp["regressions"]:
-        t_ind_s = (
-            fmt_num(r["t_ind"], 4)
-            if r["t_pass"]
-            else f"🔴 {r['t_res'] or 'null'} [{r['t_sub']}]"
-        )
-        badge = (
-            f"🔴 Failed ({r['t_sub']})"
-            if r["cat"] == "failed"
-            else f"🔴 Drop ({r['trigger']})"
-        )
-        lines.append(
-            f"| `{r['suite']}` | `{r['dtype']}` | `{r['mode']}` | **{r['model']}** "
-            f"| {t_ind_s} | {fmt_num(r['b_ind'], 4)} | {fmt_ratio(r['ind_ratio'])} "
-            f"| {fmt_num(r['t_eag'], 4)} | {fmt_num(r['b_eag'], 4)} | {fmt_ratio(r['eag_ratio'])} "
-            f"| {badge} | {_md_msg(r['msg'])} |"
-        )
-    return "\n".join(lines) + "\n"
-
-
 def run_check_and_report(
     target_dir: Path,
     baseline_dir: Path,
@@ -3568,20 +3538,16 @@ def run_check_and_report(
     (out_root / "e2e-test-result.html").write_text(summary_md, encoding="utf-8")
     (out_root / "e2e_report.html").write_text(html_report, encoding="utf-8")
 
-    # Write compatibility regression markers / PR comment file
+    # Write compatibility regression markers
     acc_reg_file = out_root / "accuracy.regression.html"
     perf_reg_file = out_root / "performance.regression.html"
-    perf_pr_file = out_root / "performance.regression.pr.html"
-    for f in (acc_reg_file, perf_reg_file, perf_pr_file):
+    for f in (acc_reg_file, perf_reg_file):
         f.unlink(missing_ok=True)
 
     if acc_cmp["regressions"]:
         acc_reg_file.write_text(summary_md, encoding="utf-8")
     if perf_cmp["regressions"]:
-        pr_body = render_pr_regression_comment(acc_cmp, perf_cmp)
-        perf_reg_file.write_text(pr_body, encoding="utf-8")
-        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
-            perf_pr_file.write_text(pr_body, encoding="utf-8")
+        perf_reg_file.write_text(summary_md, encoding="utf-8")
 
     acc_failed = len(acc_cmp["regressions"])
     perf_failed = len(perf_cmp["regressions"])
@@ -3653,7 +3619,6 @@ def run_check_and_report(
         with open(gh_out, "a", encoding="utf-8") as fh:
             fh.write("e2e_result=1\n")
             fh.write(f"accuracy_regression={1 if acc_failed > 0 else 0}\n")
-            fh.write(f"performance_regression={1 if perf_failed > 0 else 0}\n")
             fh.write(f"e2e_failed={1 if job_failed else 0}\n")
 
     gh_env = os.environ.get("GITHUB_ENV")

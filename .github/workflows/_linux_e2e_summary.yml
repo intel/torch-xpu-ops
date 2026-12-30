@@ -168,21 +168,6 @@ jobs:
             e2e-test-result.html
             e2e_verdict.json
           retention-days: 14
-      - name: Add comment for performance outliers
-        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork && steps.summary.outputs.performance_regression == 1 }}
-        uses: actions/github-script@v9
-        with:
-          script: |
-            // Read the comment content from a file
-            const fs = require('fs');
-            const commentBody = fs.readFileSync('./performance.regression.pr.html', 'utf8');
-            // Create comment on an issue or PR
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: commentBody
-            });
       - name: Result check
         if: ${{ ! cancelled() }}
         run: |
