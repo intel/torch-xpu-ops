@@ -21,31 +21,57 @@
 #include <ATen/Dispatch.h>
 
 #include <ATen/native/im2col_shape_check.h>
+#include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
-#include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 
 namespace at::native::xpu {
+
+namespace {
+
+bool can_use_32bit_index(
+    int64_t total_threads,
+    int64_t in_numel,
+    int64_t height,
+    int64_t width,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t dilation_h,
+    int64_t dilation_w) {
+  constexpr int64_t kMax32 =
+      static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+  return total_threads <= kMax32 && in_numel <= kMax32 &&
+      height + pad_h <= kMax32 && width + pad_w <= kMax32 &&
+      stride_h <= kMax32 && stride_w <= kMax32 && dilation_h <= kMax32 &&
+      dilation_w <= kMax32;
+}
+
+} // namespace
 
 template <typename T, typename IndexT, bool IsPermuted>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void col2im_ff_kernel(
     const T* in_data,
     const IndexT total_threads,
-    const IndexT channels,
+    const IndexT image_size,
     const IndexT output_height,
     const IndexT output_width,
     const IndexT kernel_h,
     const IndexT kernel_w,
+    const IndexT n_input_plane,
     const IndexT pad_h,
     const IndexT pad_w,
     const IndexT stride_h,
@@ -59,112 +85,72 @@ void col2im_ff_kernel(
     const at::detail::IntDivider<IndexT> div_stride_w,
     const at::detail::IntDivider<IndexT> div_dilation_h,
     const at::detail::IntDivider<IndexT> div_dilation_w,
+    const IndexT col_batch_stride,
+    const int64_t im_batch_stride,
     T* out_data) {
-  auto item = syclext::this_work_item::get_nd_item<1>();
-  const IndexT id = static_cast<IndexT>(item.get_global_id(0));
-  if (id >= total_threads) {
+  auto itemId = syclext::this_work_item::get_nd_item<1>();
+  const size_t gid = itemId.get_global_id(0);
+  if (gid >= static_cast<size_t>(total_threads)) {
     return;
   }
 
+  const IndexT id = static_cast<IndexT>(gid);
   const auto w_dm = div_width.divmod(id);
-  const IndexT w_im = w_dm.mod + pad_w;
   const auto h_dm = div_height.divmod(w_dm.div);
-  const IndexT h_im = h_dm.mod + pad_h;
   const auto c_dm = div_channels.divmod(h_dm.div);
+  const IndexT w_im = w_dm.mod + pad_w;
+  const IndexT h_im = h_dm.mod + pad_h;
   const IndexT c_im = c_dm.mod;
   const IndexT batch_idx = c_dm.div;
 
   const IndexT w_col_start = (w_im < kernel_extent_w)
-      ? static_cast<IndexT>(0)
-      : div_stride_w.div(w_im - kernel_extent_w) + static_cast<IndexT>(1);
+      ? IndexT(0)
+      : div_stride_w.div(w_im - kernel_extent_w) + IndexT(1);
   const IndexT w_col_end =
-      std::min(div_stride_w.div(w_im) + static_cast<IndexT>(1), output_width);
+      std::min<IndexT>(div_stride_w.div(w_im) + IndexT(1), output_width);
   const IndexT h_col_start = (h_im < kernel_extent_h)
-      ? static_cast<IndexT>(0)
-      : div_stride_h.div(h_im - kernel_extent_h) + static_cast<IndexT>(1);
+      ? IndexT(0)
+      : div_stride_h.div(h_im - kernel_extent_h) + IndexT(1);
   const IndexT h_col_end =
-      std::min(div_stride_h.div(h_im) + static_cast<IndexT>(1), output_height);
-
-  const size_t col_channels =
-      static_cast<size_t>(channels) * kernel_h * kernel_w;
-  const size_t num_blocks = static_cast<size_t>(output_height) * output_width;
-  const T* batch_in =
-      in_data + static_cast<size_t>(batch_idx) * col_channels * num_blocks;
+      std::min<IndexT>(div_stride_h.div(h_im) + IndexT(1), output_height);
 
   using acc_t = at::acc_type_device<T, at::kXPU>;
   acc_t val = static_cast<acc_t>(0);
-  const IndexT c_kh_base = c_im * kernel_h;
+
+  const T* batch_in =
+      in_data + static_cast<size_t>(batch_idx) * col_batch_stride;
+  const IndexT c_base = c_im * kernel_h;
   for (IndexT h_col = h_col_start; h_col < h_col_end; ++h_col) {
     const auto hk_dm = div_dilation_h.divmod(h_im - h_col * stride_h);
-    if (hk_dm.mod == static_cast<IndexT>(0)) {
-      const IndexT ck_h_base = (c_kh_base + hk_dm.div) * kernel_w;
-      const IndexT l_h_base = h_col * output_width;
-      for (IndexT w_col = w_col_start; w_col < w_col_end; ++w_col) {
-        const auto wk_dm = div_dilation_w.divmod(w_im - w_col * stride_w);
-        if (wk_dm.mod == static_cast<IndexT>(0)) {
-          const size_t ck_idx = static_cast<size_t>(ck_h_base + wk_dm.div);
-          const size_t l_idx = static_cast<size_t>(l_h_base + w_col);
-          size_t data_col_index;
+    if (hk_dm.mod != IndexT(0)) {
+      continue;
+    }
+    const IndexT h_base = (c_base + hk_dm.div) * kernel_w;
+    for (IndexT w_col = w_col_start; w_col < w_col_end; ++w_col) {
+      const auto wk_dm = div_dilation_w.divmod(w_im - w_col * stride_w);
+      if (wk_dm.mod == IndexT(0)) {
+        const IndexT data_col_index = [&]() {
           if constexpr (IsPermuted) {
-            data_col_index = l_idx * col_channels + ck_idx;
+            return (h_col * output_width + w_col) * n_input_plane +
+                (h_base + wk_dm.div);
           } else {
-            data_col_index = ck_idx * num_blocks + l_idx;
+            return ((h_base + wk_dm.div) * output_height + h_col) *
+                output_width +
+                w_col;
           }
-          val += static_cast<acc_t>(batch_in[data_col_index]);
-        }
+        }();
+        val += static_cast<acc_t>(batch_in[data_col_index]);
       }
     }
   }
-  out_data[id] = static_cast<T>(val);
+  const size_t inner =
+      static_cast<size_t>(id) - static_cast<size_t>(batch_idx) * image_size;
+  out_data[static_cast<size_t>(batch_idx) * im_batch_stride + inner] =
+      static_cast<T>(val);
 }
 
-static bool can_use_32bit_dividers(
-    int64_t batch_size,
-    int64_t channels,
-    int64_t height,
-    int64_t width,
-    int64_t output_height,
-    int64_t output_width,
-    int64_t kernel_h,
-    int64_t kernel_w,
-    int64_t pad_h,
-    int64_t pad_w,
-    int64_t stride_h,
-    int64_t stride_w,
-    int64_t dilation_h,
-    int64_t dilation_w) {
-  // col2im_shape_check guarantees positive height/width/output_height/
-  // output_width/kernel/stride/dilation and non-negative padding.
-  // IntDivider<uint32_t> requires dividends <= INT32_MAX and divisors in
-  // [1, INT32_MAX].
-  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
-  if (batch_size <= 0 || channels <= 0 || output_height > kMaxInt32 ||
-      output_width > kMaxInt32 || kernel_h > kMaxInt32 ||
-      kernel_w > kMaxInt32 || stride_h > kMaxInt32 || stride_w > kMaxInt32 ||
-      dilation_h > kMaxInt32 || dilation_w > kMaxInt32) {
-    return false;
-  }
-  if (height > kMaxInt32 - pad_h || width > kMaxInt32 - pad_w) {
-    return false;
-  }
-  if (kernel_h - 1 > (kMaxInt32 - 1) / dilation_h ||
-      kernel_w - 1 > (kMaxInt32 - 1) / dilation_w) {
-    return false;
-  }
-  if (channels > kMaxInt32 / kernel_h ||
-      channels * kernel_h > kMaxInt32 / kernel_w ||
-      output_height > kMaxInt32 / output_width) {
-    return false;
-  }
-  if (height > kMaxInt32 / width || channels > kMaxInt32 / (height * width) ||
-      batch_size > kMaxInt32 / (channels * height * width)) {
-    return false;
-  }
-  return true;
-}
-
-template <typename T>
-static void col2im_ff_launch(
+template <typename T, typename IndexT, bool IsPermuted>
+static void col2im_kernel_impl(
     const T* data_col,
     const int64_t batch_size,
     const int64_t channels,
@@ -180,74 +166,124 @@ static void col2im_ff_launch(
     const int64_t stride_w,
     const int64_t dilation_h,
     const int64_t dilation_w,
-    const bool is_permuted,
+    const int64_t col_batch_stride,
+    const int64_t im_batch_stride,
     T* data_im) {
-  const int64_t total_threads = batch_size * channels * width * height;
+  const int64_t image_size = channels * width * height;
+  const int64_t total_threads = batch_size * image_size;
   if (total_threads == 0) {
     return;
   }
+
+  const int64_t n_input_plane = channels * kernel_h * kernel_w;
   const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
   const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  auto launch = [&](auto idx_tag, auto perm_tag) {
-    using IndexT = decltype(idx_tag);
+
+  int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
+      col2im_ff_kernel<T, IndexT, IsPermuted>>();
+  int64_t global_range =
+      ((total_threads + local_range - 1) / local_range) * local_range;
+
+  sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
+      ::sycl::range<1>(global_range),
+      ::sycl::range<1>(local_range),
+      at::xpu::getCurrentXPUStream(),
+      0,
+      data_col,
+      static_cast<IndexT>(total_threads),
+      static_cast<IndexT>(image_size),
+      static_cast<IndexT>(output_height),
+      static_cast<IndexT>(output_width),
+      static_cast<IndexT>(kernel_h),
+      static_cast<IndexT>(kernel_w),
+      static_cast<IndexT>(n_input_plane),
+      static_cast<IndexT>(pad_h),
+      static_cast<IndexT>(pad_w),
+      static_cast<IndexT>(stride_h),
+      static_cast<IndexT>(stride_w),
+      static_cast<IndexT>(kernel_extent_h),
+      static_cast<IndexT>(kernel_extent_w),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(width)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(height)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(channels)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(stride_h)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(stride_w)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(dilation_h)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(dilation_w)),
+      static_cast<IndexT>(col_batch_stride),
+      im_batch_stride,
+      data_im);
+}
+
+template <typename T>
+static void col2im_kernel(
+    const T* data_col,
+    const int64_t batch_size,
+    const int64_t channels,
+    const int64_t height,
+    const int64_t width,
+    const int64_t output_height,
+    const int64_t output_width,
+    const int64_t kernel_h,
+    const int64_t kernel_w,
+    const int64_t pad_h,
+    const int64_t pad_w,
+    const int64_t stride_h,
+    const int64_t stride_w,
+    const int64_t dilation_h,
+    const int64_t dilation_w,
+    const int64_t col_batch_stride,
+    const int64_t im_batch_stride,
+    const bool is_permuted,
+    T* data_im) {
+  const int64_t total_threads = batch_size * channels * width * height;
+  const int64_t in_numel = batch_size * col_batch_stride;
+  const bool use_32bit = can_use_32bit_index(
+      total_threads,
+      in_numel,
+      height,
+      width,
+      pad_h,
+      pad_w,
+      stride_h,
+      stride_w,
+      dilation_h,
+      dilation_w);
+  auto dispatch = [&](auto index_tag, auto perm_tag) {
+    using IndexT = decltype(index_tag);
     constexpr bool IsPermuted = decltype(perm_tag)::value;
-    using Divider = at::detail::IntDivider<IndexT>;
-    const int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
-        col2im_ff_kernel<T, IndexT, IsPermuted>>();
-    const int64_t global_range =
-        ((total_threads + local_range - 1) / local_range) * local_range;
-    sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
-        ::sycl::range<1>(global_range),
-        ::sycl::range<1>(local_range),
-        at::xpu::getCurrentXPUStream(),
-        0,
+    col2im_kernel_impl<T, IndexT, IsPermuted>(
         data_col,
-        static_cast<IndexT>(total_threads),
-        static_cast<IndexT>(channels),
-        static_cast<IndexT>(output_height),
-        static_cast<IndexT>(output_width),
-        static_cast<IndexT>(kernel_h),
-        static_cast<IndexT>(kernel_w),
-        static_cast<IndexT>(pad_h),
-        static_cast<IndexT>(pad_w),
-        static_cast<IndexT>(stride_h),
-        static_cast<IndexT>(stride_w),
-        static_cast<IndexT>(kernel_extent_h),
-        static_cast<IndexT>(kernel_extent_w),
-        Divider(static_cast<IndexT>(width)),
-        Divider(static_cast<IndexT>(height)),
-        Divider(static_cast<IndexT>(channels)),
-        Divider(static_cast<IndexT>(stride_h)),
-        Divider(static_cast<IndexT>(stride_w)),
-        Divider(static_cast<IndexT>(dilation_h)),
-        Divider(static_cast<IndexT>(dilation_w)),
+        batch_size,
+        channels,
+        height,
+        width,
+        output_height,
+        output_width,
+        kernel_h,
+        kernel_w,
+        pad_h,
+        pad_w,
+        stride_h,
+        stride_w,
+        dilation_h,
+        dilation_w,
+        col_batch_stride,
+        im_batch_stride,
         data_im);
   };
-  auto dispatch = [&](auto idx_tag) {
+  if (use_32bit) {
     if (is_permuted) {
-      launch(idx_tag, std::true_type{});
+      dispatch(uint32_t{}, std::true_type{});
     } else {
-      launch(idx_tag, std::false_type{});
+      dispatch(uint32_t{}, std::false_type{});
     }
-  };
-  if (can_use_32bit_dividers(
-          batch_size,
-          channels,
-          height,
-          width,
-          output_height,
-          output_width,
-          kernel_h,
-          kernel_w,
-          pad_h,
-          pad_w,
-          stride_h,
-          stride_w,
-          dilation_h,
-          dilation_w)) {
-    dispatch(uint32_t{});
   } else {
-    dispatch(int64_t{});
+    if (is_permuted) {
+      dispatch(int64_t{}, std::true_type{});
+    } else {
+      dispatch(int64_t{}, std::false_type{});
+    }
   }
 }
 
@@ -673,18 +709,22 @@ void col2im_kernel(
       output_size.size() == 2,
       "It is expected output_size equals to 2, but got size ",
       output_size.size());
+
   TORCH_CHECK(
       kernel_size.size() == 2,
       "It is expected kernel_size equals to 2, but got size ",
       kernel_size.size());
+
   TORCH_CHECK(
       dilation.size() == 2,
       "It is expected dilation equals to 2, but got size ",
       dilation.size());
+
   TORCH_CHECK(
       padding.size() == 2,
       "It is expected padding equals to 2, but got size ",
       padding.size());
+
   TORCH_CHECK(
       stride.size() == 2,
       "It is expected stride equals to 2, but got size ",
@@ -777,8 +817,13 @@ void col2im_kernel(
                           (dilation_width * (kernel_width - 1) + 1)) /
                 stride_width +
             1;
+        const int64_t col_batch_stride =
+            batch_size > 1 ? input.stride(0) : n_input_plane * num_blocks;
+        const int64_t im_batch_stride = batch_size > 1
+            ? output.stride(0)
+            : n_output_plane * output_height * output_width;
 
-        col2im_ff_launch<scalar_t>(
+        col2im_kernel<scalar_t>(
             input.const_data_ptr<scalar_t>(),
             batch_size,
             n_output_plane,
@@ -794,6 +839,8 @@ void col2im_kernel(
             stride_width,
             dilation_height,
             dilation_width,
+            col_batch_stride,
+            im_batch_stride,
             is_permuted,
             output.data_ptr<scalar_t>());
 
