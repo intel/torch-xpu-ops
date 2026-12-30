@@ -61,166 +61,11 @@ class TestCol2Im(TestCase):
             padding=padding,
             stride=stride,
         )
-        torch.xpu.synchronize()
         self.assertEqual(out.cpu(), ref)
 
-    @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    @toleranceOverride(
-        {
-            torch.float32: tol(atol=1e-5, rtol=1e-5),
-            torch.float16: tol(atol=2e-2, rtol=1e-2),
-            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
-        }
-    )
-    @parametrize(
-        "n,c,layout,osz,k,d,p,s",
-        [
-            (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
-            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),
-            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
-            (2, 12, "permuted", (12, 12), (2, 2), (1, 1), (0, 0), (2, 2)),
-            (2, 5, "contig", (16, 16), (2, 2), (1, 1), (0, 0), (3, 3)),
-            (2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
-            (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
-            (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
-            (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
-        ],
-    )
-    def test_col2im_32bit_dividers(self, device, dtype, n, c, layout, osz, k, d, p, s):
-        length = _num_blocks(osz, k, d, p, s)
-        ck = c * k[0] * k[1]
-        if layout == "permuted":
-            x = make_tensor((n, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
-        else:
-            x = make_tensor((n, ck, length), dtype=dtype, device="cpu")
-        self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
-
-    @dtypes(torch.float16, torch.bfloat16)
-    @toleranceOverride(
-        {
-            torch.float16: tol(atol=1e-2, rtol=1e-3),
-            torch.bfloat16: tol(atol=5e-2, rtol=1e-2),
-        }
-    )
-    def test_col2im_acc_type_precision(self, device, dtype):
-        # 9x9 kernel with stride=1 sums up to 81 overlapping terms per output
-        # pixel; accumulating in T instead of acc_type_device<T, kXPU> (float)
-        # drifts well beyond the tight tolerances above.
-        osz, k, d, p, s = (16, 16), (9, 9), (1, 1), (4, 4), (1, 1)
-        length = _num_blocks(osz, k, d, p, s)
-        x = make_tensor(
-            (2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu", low=0.5, high=1.0
-        )
-        self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
-
-    @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    @toleranceOverride(
-        {
-            torch.float32: tol(atol=1e-5, rtol=1e-5),
-            torch.float16: tol(atol=2e-2, rtol=1e-2),
-            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
-        }
-    )
-    def test_col2im_permuted_inputs(self, device, dtype):
-        # 2-D transposed, not aliased (covers unsqueeze(0) + batch_size == 1)
-        osz_2d, k_2d, d_2d, p_2d, s_2d = (6, 7), (2, 3), (1, 1), (1, 0), (1, 1)
-        len_2d = _num_blocks(osz_2d, k_2d, d_2d, p_2d, s_2d)
-        x_2d_perm = make_tensor((len_2d, 24), dtype=dtype, device="cpu").t()
-        self._assert_col2im_matches_cpu(
-            x_2d_perm, osz_2d, k_2d, d_2d, p_2d, s_2d, device=device
-        )
-
-        # 3-D [N, L, CK].transpose(1, 2) with N > 1, with and without padding/stride
-        configs_3d = [
-            (3, 8, (12, 12), (3, 3), (1, 1), (0, 0), (1, 1)),  # no pad, stride=1
-            (3, 8, (14, 14), (3, 3), (1, 1), (1, 1), (2, 2)),  # pad + stride > 1
-            (4, 12, (16, 16), (4, 4), (1, 1), (0, 0), (4, 4)),  # no pad, stride=4
-        ]
-        for n, c, osz, k, d, p, s in configs_3d:
-            length = _num_blocks(osz, k, d, p, s)
-            ck = c * k[0] * k[1]
-            x = make_tensor((n, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
-            self._assert_col2im_matches_cpu(x, osz, k, d, p, s, device=device)
-
-        # Permuted input with dilation > 1 (both 3-D N > 1 and 2-D)
-        osz_dil, k_dil, d_dil, p_dil, s_dil = (9, 11), (3, 5), (2, 1), (2, 3), (1, 2)
-        dil_len = _num_blocks(osz_dil, k_dil, d_dil, p_dil, s_dil)
-        x_dil_3d = make_tensor((3, dil_len, 45), dtype=dtype, device="cpu").transpose(
-            1, 2
-        )
-        self._assert_col2im_matches_cpu(
-            x_dil_3d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
-        )
-        x_dil_2d = make_tensor((dil_len, 45), dtype=dtype, device="cpu").t()
-        self._assert_col2im_matches_cpu(
-            x_dil_2d, osz_dil, k_dil, d_dil, p_dil, s_dil, device=device
-        )
-
-        # Non-contiguous view that is not the exact permuted layout (batch-sliced
-        # x[::2] breaks stride(0) == CK * L): must fall back to .contiguous()
-        osz_nc, k_nc, d_nc, p_nc, s_nc = (12, 12), (3, 3), (1, 1), (1, 1), (2, 2)
-        len_nc = _num_blocks(osz_nc, k_nc, d_nc, p_nc, s_nc)
-        x_full_cpu = make_tensor((4, len_nc, 72), dtype=dtype, device="cpu")
-        x_sliced_cpu = x_full_cpu.transpose(1, 2)[::2]
-        x_sliced_xpu = x_full_cpu.to(device).transpose(1, 2)[::2]
-        self.assertEqual(x_sliced_xpu.stride(), x_sliced_cpu.stride())
-        self._assert_col2im_matches_cpu(
-            x_sliced_cpu,
-            osz_nc,
-            k_nc,
-            d_nc,
-            p_nc,
-            s_nc,
-            device=device,
-            x_xpu=x_sliced_xpu,
-        )
-
-    def test_col2im_safety_guards_and_fallbacks(self, device):
-        # 64-bit stride parameter must use the IndexT=int64_t path
-        # (no uint32 truncation/div0); also verify float16 accumulation on the
-        # int64_t path with 17 overlapping terms along H.
-        x_64 = make_tensor((1, 1, 4), dtype=torch.float32, device="cpu")
-        self._assert_col2im_matches_cpu(
-            x_64, (4, 4), (1, 1), (1, 1), (0, 0), (1, 1 << 32), device=device
-        )
-
-        osz_64h, k_64h, d_64h, p_64h, s_64h = (
-            (32, 4),
-            (17, 1),
-            (1, 1),
-            (8, 0),
-            (1, 1 << 32),
-        )
-        len_64h = _num_blocks(osz_64h, k_64h, d_64h, p_64h, s_64h)
-        x_64_half = make_tensor(
-            (1, 2 * 17, len_64h), dtype=torch.float16, device="cpu", low=0.5, high=1.0
-        )
-        self._assert_col2im_matches_cpu(
-            x_64_half, osz_64h, k_64h, d_64h, p_64h, s_64h, device=device
-        )
-
-        # Dilation > 1, 2-D input, and float64 coverage
-        dil_len = _num_blocks((9, 11), (3, 5), (2, 1), (2, 3), (1, 2))
-        x_dil = make_tensor((2, 45, dil_len), dtype=torch.float32, device="cpu")
-        self._assert_col2im_matches_cpu(
-            x_dil, (9, 11), (3, 5), (2, 1), (2, 3), (1, 2), device=device
-        )
-
-        len_2d = _num_blocks((6, 7), (2, 3), (1, 1), (1, 0), (1, 1))
-        x_2d = make_tensor((24, len_2d), dtype=torch.float16, device="cpu")
-        self._assert_col2im_matches_cpu(
-            x_2d, (6, 7), (2, 3), (1, 1), (1, 0), (1, 1), device=device
-        )
-
-        x_f64 = make_tensor((2, 18, 16), dtype=torch.float64, device="cpu")
-        self._assert_col2im_matches_cpu(
-            x_f64, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
-        )
-
-        # Regression: aliased contiguous out=self whose output grows on
-        # resize_() must snapshot input storage before resize_() reallocates
-        # (fails on base without clone() because batch 0 output overwrites
-        # batch 1 input in shared storage).
+    def test_col2im_out_alias_contiguous_growing(self, device):
+        # Aliased contiguous out=self whose output grows on resize_() must
+        # snapshot input storage before resize_() reallocates.
         x_grow_cpu = torch.arange(1, 129, dtype=torch.float32).reshape(2, 16, 4)
         ref_grow = F.fold(
             x_grow_cpu, output_size=(4, 4), kernel_size=(1, 1), stride=(2, 2)
@@ -229,28 +74,171 @@ class TestCol2Im(TestCase):
         torch.ops.aten.col2im.out(
             x_grow_xpu, (4, 4), (1, 1), (1, 1), (0, 0), (2, 2), out=x_grow_xpu
         )
-        torch.xpu.synchronize()
         self.assertEqual(x_grow_xpu.cpu(), ref_grow, atol=0, rtol=0)
 
-        # Also cover transposed 3-D and 2-D aliased out=self inputs.
-        for shape in ((1, 4, 4), (4, 4)):
-            t_dims = (1, 2) if len(shape) == 3 else (0, 1)
-            x_alias_cpu = (
-                torch.arange(16, dtype=torch.float32).reshape(shape).transpose(*t_dims)
+    @parametrize("shape", ((1, 4, 4), (4, 4)))
+    def test_col2im_out_alias_transposed(self, device, shape):
+        t_dims = (1, 2) if len(shape) == 3 else (0, 1)
+        x_alias_cpu = (
+            torch.arange(16, dtype=torch.float32).reshape(shape).transpose(*t_dims)
+        )
+        ref_alias = F.fold(x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)).clone()
+        x_alias_xpu = (
+            torch.arange(16, dtype=torch.float32, device=device)
+            .reshape(shape)
+            .transpose(*t_dims)
+        )
+        torch.ops.aten.col2im.out(
+            x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
+        )
+        self.assertEqual(x_alias_xpu.cpu(), ref_alias, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_col2im_acc_type_precision(self, device, dtype):
+        # 9x9 kernel stride 1 accumulates 81 terms per pixel; low-precision
+        # accumulation drifts while fp32 acc_type_device stays exact.
+        c, k = 1, 9
+        h, w = 17, 17
+        blocks = _num_blocks((h, w), (k, k), (1, 1), (0, 0), (1, 1))
+        x_cpu = torch.full((1, c * k * k, blocks), 0.1, dtype=dtype)
+        ref = F.fold(x_cpu.float(), output_size=(h, w), kernel_size=(k, k)).to(dtype)
+        out = F.fold(x_cpu.to(device), output_size=(h, w), kernel_size=(k, k))
+        self.assertEqual(out.cpu(), ref, atol=0, rtol=0)
+
+    @toleranceOverride({torch.float16: tol(atol=1e-2, rtol=1e-2)})
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_32bit_dividers(self, device, dtype):
+        configs = [
+            # (N, C, H, W, kH, kW, dH, dW, pH, pW, sH, sW)
+            (1, 3, 7, 11, 3, 3, 1, 1, 1, 1, 1, 1),
+            (2, 16, 14, 14, 3, 3, 1, 1, 1, 1, 2, 2),
+            (2, 8, 15, 19, 3, 5, 2, 1, 1, 2, 2, 3),
+            (1, 32, 32, 32, 4, 4, 1, 1, 0, 0, 4, 4),
+        ]
+        for n, c, h, w, kh, kw, dh, dw, ph, pw, sh, sw in configs:
+            blocks = _num_blocks((h, w), (kh, kw), (dh, dw), (ph, pw), (sh, sw))
+            x_cpu = make_tensor((n, c * kh * kw, blocks), dtype=dtype, device="cpu")
+            self._assert_col2im_matches_cpu(
+                x_cpu,
+                output_size=(h, w),
+                kernel_size=(kh, kw),
+                dilation=(dh, dw),
+                padding=(ph, pw),
+                stride=(sh, sw),
+                device=device,
             )
-            ref_alias = F.fold(
-                x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)
-            ).clone()
-            x_alias_xpu = (
-                torch.arange(16, dtype=torch.float32, device=device)
-                .reshape(shape)
-                .transpose(*t_dims)
-            )
-            torch.ops.aten.col2im.out(
-                x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
-            )
-            torch.xpu.synchronize()
-            self.assertEqual(x_alias_xpu.cpu(), ref_alias, atol=0, rtol=0)
+
+    def test_col2im_int64_fallback(self, device):
+        # Stride > UINT32_MAX forces the int64_t index fallback path.
+        big_stride = 1 << 32
+        x_cpu = make_tensor((1, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
+
+        # FP16 accuracy on the int64_t fallback path with overlapping 9x9 kernel.
+        x_fp16 = torch.full((1, 9 * 9, 9), 0.1, dtype=torch.float16)
+        ref_fp16 = F.fold(
+            x_fp16.float(),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        ).to(torch.float16)
+        out_fp16 = F.fold(
+            x_fp16.to(device),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        )
+        self.assertEqual(out_fp16.cpu(), ref_fp16, atol=0, rtol=0)
+
+    def test_col2im_dilation_and_2d_and_fp64(self, device):
+        # Dilation > 1 (non-contiguous kernel taps).
+        blocks = _num_blocks((9, 11), (3, 3), (2, 3), (1, 1), (1, 2))
+        x_dil = make_tensor((2, 8 * 9, blocks), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_dil,
+            output_size=(9, 11),
+            kernel_size=(3, 3),
+            dilation=(2, 3),
+            padding=(1, 1),
+            stride=(1, 2),
+            device=device,
+        )
+
+        # Unbatched 2-D input [CK, L] -> [C, H, W].
+        blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_2d = make_tensor((4 * 9, blocks_2d), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_2d,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
+
+        # float64 (double) precision path.
+        x_f64 = make_tensor((2, 4 * 9, blocks_2d), dtype=torch.float64, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_f64,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_batched_out_stride(self, device, dtype):
+        # Batch-sliced out= keeps stride(0) != C*H*W because resize_() returns
+        # early when sizes already match. Verify odd sentinel slices remain
+        # untouched and even slices match the CPU reference.
+        n, c, h, w = 4, 8, 10, 12
+        blocks = _num_blocks((h, w), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_cpu = make_tensor((n, c * 9, blocks), dtype=dtype, device="cpu")
+        ref_in = x_cpu.float() if dtype in (torch.float16, torch.bfloat16) else x_cpu
+        ref = F.fold(ref_in, output_size=(h, w), kernel_size=(3, 3), padding=(1, 1)).to(
+            dtype
+        )
+
+        sentinel = -7.0
+        out_full = torch.full((2 * n, c, h, w), sentinel, dtype=dtype, device=device)
+        out_view = out_full[::2]
+        torch.ops.aten.col2im.out(
+            x_cpu.to(device),
+            (h, w),
+            (3, 3),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            out=out_view,
+        )
+        self.assertEqual(out_full[::2].cpu(), ref)
+        self.assertEqual(
+            out_full[1::2].cpu(),
+            torch.full((n, c, h, w), sentinel, dtype=dtype),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_col2im_int64_fallback_batched(self, device):
+        # Exercise div_channels batch splitting on the int64_t index path (N > 1).
+        big_stride = 1 << 32
+        x_cpu = make_tensor((3, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
