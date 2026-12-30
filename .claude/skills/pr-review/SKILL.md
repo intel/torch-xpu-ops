@@ -134,7 +134,7 @@ A single line of code can have deep cross-cutting implications: a missing device
 
 The review checklist is large. **Spawn sub-agents** to investigate whether checklist items apply: read surrounding code, check upstream PyTorch implementation for parity, or verify tests exist. Spawn them in parallel for independent areas.
 
-Whenever you spawn a review sub-agent, pass it the diff (or diff file path), the path to [review-checklist.md](references/review-checklist.md), and any applicable `REVIEW.md` paths. For large diffs (over 350 changed lines, matching the checklist's Scope threshold, or when tool output is persisted to disk), spawn a dedicated checklist sub-agent to read [review-checklist.md](references/review-checklist.md) in full and check every applicable **(Blocking)** section and item against the diff, returning `file:line` evidence.
+Whenever you spawn a review sub-agent, pass it the diff (or diff file path), the path to [review-checklist.md](references/review-checklist.md), and any applicable `REVIEW.md` paths.
 
 ## Maintainer Comments
 
@@ -167,15 +167,17 @@ Any directory may contain a REVIEW.md whose rules apply to every changed file un
 
 ## Review Workflow
 
+Complete Steps 1–3 (full diff, upstream semantics, and every applicable **(Blocking)** rule in [review-checklist.md](references/review-checklist.md)) **before** fetching PR comments, maintainer reviews, or earlier bot reviews in Step 4, so an early blocker never causes you to skim the diff or checklist.
+
 ### Step 1: Understand Context
 
 Before reviewing, build understanding of what the PR touches and why:
 1. Identify the purpose of the change from title/description/issue
 2. Group changes by type (new code, tests, config, docs)
 3. Note the scope of changes (files affected, lines changed)
-4. Spawn sub-agents to read the unchanged code surrounding each significantly changed file to understand existing patterns and infrastructure
+4. Read the unchanged code surrounding each significantly changed file (or spawn sub-agents) to understand existing patterns and infrastructure
 5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above)
-6. Read [review-checklist.md](references/review-checklist.md) in full (open the file; do not rely on memory, because checklist rules change over time)
+6. Read [review-checklist.md](references/review-checklist.md) in full unless it is already provided in your system prompt (do not skim partial line ranges or rely on memory, because checklist rules change over time)
 
 ### Step 2: Verify Upstream Semantics
 
@@ -189,7 +191,7 @@ Use `gh api` or spawn a sub-agent to fetch the upstream file content. Do NOT pro
 
 ### Step 3: Deep Review
 
-Do NOT proceed to Step 5 (Formulate Review) until [review-checklist.md](references/review-checklist.md) has been read in this session and every applicable **(Blocking)** section and item has been evaluated against the full diff — even if you already found another blocking issue (such as an unaddressed maintainer comment) or HEAD has not changed since an earlier review. For large diffs (over 350 changed lines or persisted tool output), run the dedicated checklist sub-agent described in "Using sub-agents".
+Do NOT proceed to Step 5 (Formulate Review) until the full diff and [review-checklist.md](references/review-checklist.md) have been read in full and every applicable **(Blocking)** section and item has been evaluated against every changed line — even if you find another blocking issue (such as an unaddressed maintainer comment) or HEAD has not changed since an earlier review.
 
 Go through **every changed line** in the diff and evaluate it against [review-checklist.md](references/review-checklist.md) and any applicable `REVIEW.md` files identified in Step 1.
 
@@ -201,9 +203,10 @@ Focus your review on:
 - **Readability and maintainability:** Code clarity, structure, project conventions, Intel GPU terminology, and the checklist's code quality items.
 - **Tests and infrastructure:** Test quality and coverage (tests that cannot fail or do not verify what they claim, flakiness, unexplained deleted or skipped tests), test/CI infrastructure changes, and the checklist's Test Coverage items.
 
-### Step 4: Check Backward Compatibility
+### Step 4: Check Backward Compatibility & PR Conversation
 
-Evaluate BC implications per [bc-guidelines.md](references/bc-guidelines.md). For non-trivial BC questions, spawn a sub-agent to search for existing callers of the modified API.
+1. Evaluate BC implications per [bc-guidelines.md](references/bc-guidelines.md). For non-trivial BC questions, spawn a sub-agent to search for existing callers of the modified API.
+2. Fetch PR comments, reviews, and earlier automated reviews, then apply "Maintainer Comments" and "Re-reviews converge" to reconcile your code findings with prior rounds and maintainer feedback.
 
 ### Step 5: Formulate Review
 
