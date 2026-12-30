@@ -3,6 +3,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { test } = require('node:test');
 
 const {
@@ -227,4 +228,47 @@ test('change requests, dismissals, permission failures, stacks, and stale-head s
   const staleGh = makeGithub({ ...stackOpts, prs: { 11: () => ({ ...prs[11], head: { sha: calls++ === 0 ? sha2 : 'c'.repeat(40) } }) } });
   assert.equal((await postMergeAuthorizationStatus(staleGh, core, { ...repo, prNumber: 11 })).skipped, true);
   assert.ok(!staleGh.writes.some(([k]) => k === 'status'));
+});
+
+test('merge_authorization workflows and bot.yml Check Reviews share bot_merge_auth.js', async () => {
+  const workspace = path.resolve(__dirname, '../..');
+  const mergeAuthWf = fs.readFileSync(`${__dirname}/../workflows/merge_authorization.yml`, 'utf8');
+  const captureWf = fs.readFileSync(`${__dirname}/../workflows/merge_authorization_capture.yml`, 'utf8');
+  const botWf = fs.readFileSync(`${__dirname}/../workflows/bot.yml`, 'utf8');
+  const runStep = (yaml, marker) => {
+    const script = yaml.split(marker)[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
+    return new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require', script);
+  };
+  assert.match(captureWf, /pull_request_review:\s+types: \[submitted, dismissed\]/);
+  assert.match(captureWf, /permissions: \{\}/);
+  assert.match(mergeAuthWf, /pull_request_target:\s+types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft, edited\]/);
+  assert.match(mergeAuthWf, /workflows: \["merge-authorization capture"\]/);
+  assert.match(mergeAuthWf, /statuses: write/);
+  assert.doesNotMatch(mergeAuthWf, /MERGE_TOKEN/);
+  assert.match(botWf, /\['bot-review', 'merge-authorization'\]\.includes\(s\.context\)/);
+  assert.match(botWf, /workflow_id: 'merge_authorization\.yml'/);
+
+  const pr = { number: 42, state: 'open', user: { login: 'author' }, head: { sha }, changed_files: 1 };
+  const gh = makeGithub({
+    prs: { 42: pr }, filesByPr: { 42: [{ filename: 'src/a.cpp', additions: 3, deletions: 1 }] },
+    roles: { alice: 'write', torchxpubot: 'write' },
+    reviewsByPr: { 42: [{ user: { login: 'torchxpubot' }, state: 'APPROVED' }, { user: { login: 'alice' }, state: 'APPROVED' }] },
+  });
+  await runStep(mergeAuthWf, '- name: Evaluate merge authorization')(
+    { repo, eventName: 'workflow_run', runId: 555, serverUrl: 'https://github.com', payload: { repository: { default_branch: 'main' } } },
+    gh, { warning() {}, setFailed(m) { throw new Error(m); } },
+    { env: { GITHUB_WORKSPACE: workspace, RUN_TITLE: 'merge-authorization PR 42', DISPATCH_PR: '' } }, require,
+  );
+  const st = gh.writes.find(([k]) => k === 'status');
+  assert.equal(st[1].context, STATUS_CONTEXT);
+  assert.equal(st[1].state, 'failure');
+
+  const outputs = {}, failures = [];
+  await runStep(botWf.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42'), '- name: Check Reviews')(
+    { repo, payload: { repository: { default_branch: 'main' } } },
+    gh, { setOutput: (k, v) => { outputs[k] = v; }, setFailed: m => failures.push(m), warning() {} },
+    { env: { GITHUB_WORKSPACE: workspace, STACK: JSON.stringify([[42, sha]]), FORCE: 'false', ACTOR: 'alice' } }, require,
+  );
+  assert.equal(outputs.approved_by, JSON.stringify({ 42: ['alice'] }));
+  assert.match(failures[0], /Not enough approvals \(1\/2\)/);
 });
