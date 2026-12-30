@@ -20,16 +20,16 @@ external_pr_triage_reviewers:
   - guangyey
 
 # Tiered merge authorization (read from default branch).
-# Default requires 2 eligible human approvals; deterministic low-complexity PRs
-# require 1 human approval once `bot-review` passes on the current head SHA.
+# Default requires 2 eligible human approvals. Low-complexity docs start in
+# report-only mode (`low_complexity_required_approvals: 2`) until classifications
+# are validated on real PRs, then can be lowered to 1 with a valid passing
+# `bot-review` on the current head SHA.
 default_required_approvals: 2
-low_complexity_required_approvals: 1
+low_complexity_required_approvals: 2
 low_complexity_max_loc: 200
 low_complexity_paths:
-  - "*.md"
-  - "docs/**"
-  - "test/xpu/skip_list_*.py"
-  - "test/xpu/extended/skip_list_*.py"
+  - "README.md"
+  - "docs/**/*.md"
 sensitive_paths:
   - ".github/**"
   - ".claude/**"
@@ -38,3 +38,9 @@ sensitive_paths:
   - "cmake/**"
   - "tools/**"
   - "**/CMakeLists.txt"
+  - "**/CLAUDE.md"
+  - "**/AGENTS.md"
+  - "**/SECURITY.md"
+  - "**/CONTRIBUTING.md"
+  - "**/CODE_OF_CONDUCT.md"
+  - "**/CODEOWNERS"
