@@ -153,6 +153,10 @@ class InductorSuite(BenchmarkSuite):
             f"--only {task.model}" if task.model else "",
             " ".join(backend_flags),
             emulate_casts_flag,
+            # Leave a small memory headroom for kernel launch resources; without
+            # it a near-limit allocation can succeed and leave ~0 device memory
+            # free, making the following kernel launch fail with UR 40.
+            "--per_process_memory_fraction 0.97",
             "--cold-start-latency",
             "-n10",
             f"--timeout={config.task_timeout_seconds}",
