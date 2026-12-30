@@ -51,7 +51,7 @@ SKIPPED_MODELS = (
 )
 DTYPES = ("float32", "bfloat16", "float16", "amp_bf16", "amp_fp16")
 MODES = ("training", "inference")
-SUITES = ("huggingface", "timm_models", "torchbench")
+SUITES = ("huggingface", "timm_models", "torchbench", "key_models")
 
 ACC_SUBS = ["pass", "not_run", "crash", "timeout", "not_pass"]
 PF_SUBS = ["pass", "not_run", "crash", "timeout", "failed"]
@@ -79,7 +79,7 @@ E2E_CRASH_RE = re.compile(
 )
 
 _FNAME_RX = re.compile(
-    r"inductor(?:_|-)(?:results-)?(huggingface|timm_models|torchbench|pt2e)"
+    r"inductor(?:_|-)(?:results-)?(huggingface|timm_models|torchbench|pt2e|key_models)"
     r"[_-](float32|bfloat16|float16|amp_bf16|amp_fp16|int8)"
     r"[_-](inference|training)[_-](xpu|cpu|cuda)"
     r"(?:[_-][^-_]+)?[_-](accuracy|performance)\.csv$",
@@ -665,7 +665,8 @@ def load_saved_accuracy_ref(
         return saved
     for path in sorted(ref_dir.glob("inductor_*.csv")):
         m = re.match(
-            r"^inductor_(huggingface|timm_models|torchbench)_(inference|training)\.csv$",
+            r"^inductor_(huggingface|timm_models|torchbench|key_models)"
+            r"_(inference|training)\.csv$",
             path.name,
         )
         if not m:
