@@ -223,15 +223,42 @@ function mergeExecutions(stageAPath, stageBPath) {
   }];
 }
 
+const FEEDBACK_TEMPLATE = 'bot-review-feedback.yml';
+
+function feedbackUrl({ owner, repo, pull_number, sha, jobUrl = '' } = {}, finding = {}) {
+  if (!owner || !repo || !pull_number || !sha) return '';
+  const loc = finding.path
+    ? (!finding.unanchored && finding.line ? `${finding.path}:${finding.line}` : finding.path)
+    : '';
+  const excerpt = String(finding.message || '').replace(/\s+/g, ' ').trim();
+  const shortExcerpt = excerpt.length > 200 ? `${excerpt.slice(0, 197).trimEnd()}...` : excerpt;
+  const titleLoc = loc.length > 60 ? `...${loc.slice(-57)}` : loc;
+  const params = new URLSearchParams({
+    template: FEEDBACK_TEMPLATE,
+    title: `[bot-review-feedback] PR #${pull_number}${titleLoc ? ` (${titleLoc})` : ''}`,
+    pr: `https://github.com/${owner}/${repo}/pull/${pull_number}`,
+    commit: sha,
+  });
+  if (jobUrl) params.set('review_run', jobUrl);
+  if (loc) params.set('location', loc);
+  if (shortExcerpt) params.set('finding', shortExcerpt);
+  const query = params.toString().replaceAll('(', '%28').replaceAll(')', '%29');
+  return `https://github.com/${owner}/${repo}/issues/new?${query}`;
+}
+
 function inlineFinding(f) {
   return f.severity === 'blocking' && !f.unanchored && !f.body_only && !f.discussion;
 }
 
-function inlineComments(findings) {
-  return findings.filter(inlineFinding).map(f => ({
-    path: f.path, line: f.line, side: f.removed ? 'LEFT' : 'RIGHT',
-    body: defuseBotCommands(marked(BLOCKING_MARK, contained(f.message)).join('\n')),
-  }));
+function inlineComments(findings, meta) {
+  return findings.filter(inlineFinding).map(f => {
+    const url = feedbackUrl(meta, f);
+    const footer = url ? `\n\n<sub>[Report this finding](${url})</sub>` : '';
+    return {
+      path: f.path, line: f.line, side: f.removed ? 'LEFT' : 'RIGHT',
+      body: defuseBotCommands(marked(BLOCKING_MARK, contained(f.message)).join('\n') + footer),
+    };
+  });
 }
 
 function contained(text) {
@@ -259,7 +286,7 @@ function permalink(owner, repo, sha, finding) {
   return `https://github.com/${owner}/${repo}/blob/${sha}/${encoded}#L${finding.line}`;
 }
 
-function findingBlocks(owner, repo, sha, prNumber, findings, mark = '') {
+function findingBlocks(owner, repo, sha, prNumber, findings, mark = '', jobUrl = '') {
   const lines = [];
   for (let i = 0; i < findings.length; i++) {
     const f = findings[i];
@@ -270,6 +297,8 @@ function findingBlocks(owner, repo, sha, prNumber, findings, mark = '') {
     else if (f.path) lines.push('`' + f.path.replace(/[`\x00-\x1f\x7f]/g, encodeURIComponent) + '`', '');
     lines.push(...msgLines, '');
     if (f.discussion) lines.push(`Previous discussion: ${f.discussion}`, '');
+    const url = feedbackUrl({ owner, repo, pull_number: prNumber, sha, jobUrl }, f);
+    if (url) lines.push(`<sub>[Report this finding](${url})</sub>`, '');
   }
   return lines;
 }
@@ -298,10 +327,10 @@ function composeReviewBody({
     if (nInline) {
       lines.push(`${BLOCKING_MARK} ${count(nInline, 'blocking finding')} ${nInline === 1 ? 'is' : 'are'} attached to the code below.`, '');
     }
-    lines.push(...findingBlocks(owner, repo, sha, pull_number, inBody.slice(0, keepBody), BLOCKING_MARK));
+    lines.push(...findingBlocks(owner, repo, sha, pull_number, inBody.slice(0, keepBody), BLOCKING_MARK, jobUrl));
     if (keepFolded) {
       lines.push('<details>', `<summary>${FOLDED_MARK} ${count(keepFolded, 'non-blocking finding')}</summary>`, '');
-      lines.push(...findingBlocks(owner, repo, sha, pull_number, folded.slice(0, keepFolded)));
+      lines.push(...findingBlocks(owner, repo, sha, pull_number, folded.slice(0, keepFolded), '', jobUrl));
       lines.push('</details>', '');
     }
     const omitted = (inBody.length - keepBody) + (folded.length - keepFolded);
@@ -322,7 +351,7 @@ function composeReviewBody({
 
 module.exports = {
   formatDiffForStageB, sanitizeVerdict, mergeExecutions, inlineComments, composeReviewBody,
-  defuseBotCommands, neutralize, MAX_MESSAGE, MARKER, PREFIX, VERDICTS,
+  feedbackUrl, defuseBotCommands, neutralize, MAX_MESSAGE, MARKER, PREFIX, VERDICTS,
 };
 
 if (require.main === module) {

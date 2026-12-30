@@ -8,7 +8,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const {
   sanitizeVerdict, formatDiffForStageB, mergeExecutions,
-  composeReviewBody, inlineComments,
+  composeReviewBody, inlineComments, feedbackUrl,
 } = require('./bot_review_verdict');
 
 const sha = 'a'.repeat(40);
@@ -258,4 +258,42 @@ test('only new anchored blockers open threads; all other findings stay in the bo
     verdict: 'changes_requested', summary, findings, inline: true });
   assert.ok(!body.includes(finding.message));
   for (const f of findings.slice(2)) assert.ok(body.includes(f.message));
+});
+
+test('inline blockers and folded suggestions include prefilled Report this finding links matching the issue form', () => {
+  const form = fs.readFileSync(`${__dirname}/../ISSUE_TEMPLATE/bot-review-feedback.yml`, 'utf8');
+  assert.match(form, /labels:\s*\["bot-review-feedback"\]/);
+  for (const id of ['pr', 'commit', 'review_run', 'location', 'finding', 'feedback_type', 'details']) {
+    assert.match(form, new RegExp(`\\bid: ${id}\\b`));
+  }
+
+  const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/9001/job/1';
+  const meta = { owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, jobUrl };
+  const blocker = { path: 'src/foo(bar).cpp', line: 11, severity: 'blocking', message: 'Use int64 (avoid overflow).' };
+  const suggestion = { path: 'a.cpp', line: 10, severity: 'non_blocking', message: 'Prefer const ref.' };
+  const unanchored = { path: 'a.cpp', unanchored: true, severity: 'blocking', message: 'Missing test. ' + 'x'.repeat(300) };
+
+  const [inline] = inlineComments([blocker], meta);
+  const inlineMatch = /\[Report this finding\]\((https:\/\/[^)\s]+)\)/.exec(inline.body);
+  assert.ok(inlineMatch, inline.body);
+  assert.ok(!inlineMatch[1].includes('(') && !inlineMatch[1].includes(')'));
+  const inlineUrl = new URL(inlineMatch[1]);
+  assert.equal(inlineUrl.pathname, '/intel/torch-xpu-ops/issues/new');
+  assert.equal(inlineUrl.searchParams.get('template'), 'bot-review-feedback.yml');
+  assert.equal(inlineUrl.searchParams.get('pr'), 'https://github.com/intel/torch-xpu-ops/pull/42');
+  assert.equal(inlineUrl.searchParams.get('commit'), sha);
+  assert.equal(inlineUrl.searchParams.get('review_run'), jobUrl);
+  assert.equal(inlineUrl.searchParams.get('location'), 'src/foo(bar).cpp:11');
+  assert.equal(inlineUrl.searchParams.get('finding'), blocker.message);
+
+  const body = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: [blocker, unanchored, suggestion], inline: true,
+  });
+  const bodyLinks = [...body.matchAll(/\[Report this finding\]\((https:\/\/[^)\s]+)\)/g)].map(m => new URL(m[1]));
+  assert.equal(bodyLinks.length, 2);
+  assert.equal(bodyLinks[0].searchParams.get('location'), 'a.cpp');
+  assert.ok(bodyLinks[0].searchParams.get('finding').length <= 200);
+  assert.equal(bodyLinks[1].searchParams.get('location'), 'a.cpp:10');
+  assert.equal(bodyLinks[1].searchParams.get('finding'), 'Prefer const ref.');
+  assert.equal(feedbackUrl({}, blocker), '');
 });
