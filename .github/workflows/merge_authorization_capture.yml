@@ -1,0 +1,24 @@
+# Copyright 2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+
+name: merge-authorization capture
+run-name: merge-authorization PR ${{ github.event.pull_request.number }}
+
+# `pull_request_review` gets read-only permissions on fork PRs. This run only
+# records the PR number in its title; merge_authorization.yml re-checks all
+# reviews, permissions, files and statuses live from the default branch.
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  capture:
+    if: >-
+      github.repository_owner == 'intel' &&
+      (github.event.action == 'dismissed' || github.event.review.state != 'commented')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Review ${{ github.event.action }} on PR ${{ github.event.pull_request.number }}"
