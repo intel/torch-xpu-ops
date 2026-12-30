@@ -784,11 +784,9 @@ jobs:
                   if (c.status !== 'completed') pending.push(`${tag}${c.name}`);
                   else if (!acceptable.has(c.conclusion)) failedChecks.push(`${tag}${c.name}: ${c.conclusion}`);
                 }
-                // `bot-review` is gate-only; `merge-authorization` is enforced live by Check Reviews.
+                // `bot-review` records the bot review gate for promotion only; it never blocks merging.
                 for (const s of statuses.data.statuses) {
-                  if (!['bot-review', 'merge-authorization'].includes(s.context) && s.state !== 'success') {
-                    failedStatuses.push(`${tag}${s.context}: ${s.state}`);
-                  }
+                  if (s.context !== 'bot-review' && s.state !== 'success') failedStatuses.push(`${tag}${s.context}: ${s.state}`);
                 }
               }
             }
@@ -1492,20 +1490,6 @@ jobs:
             });
             if (!complete) return core.setFailed('Review incomplete; check the findings and rerun.');
             if (ready) core.setOutput('status_id', status.id);
-
-      - name: Refresh merge authorization
-        if: always() && needs.review.outputs.head_sha != ''
-        continue-on-error: true
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.MERGE_TOKEN }}
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              ...context.repo,
-              workflow_id: 'merge_authorization.yml',
-              ref: context.payload.repository.default_branch,
-              inputs: { pr_number: String(${{ needs.parse-command.outputs.pr_number }}) },
-            }).catch(e => core.warning(`Could not dispatch merge_authorization.yml: ${e.message}`));
 
       - name: "Verify: AI review succeeded"
         if: always()
