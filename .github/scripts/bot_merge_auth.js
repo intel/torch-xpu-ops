@@ -10,9 +10,12 @@ const IN_PROGRESS_LABEL = 'in progress';
 const APPROVER_ROLES = new Set(['write', 'maintain', 'admin']);
 const BLOCKER_ROLES = new Set(['triage', 'write', 'maintain', 'admin']);
 
+// Fail-closed sensitive-path floor; `.github/merge_rules.yaml` `sensitive_paths`
+// can only extend this list, never weaken it.
 const DEFAULT_SENSITIVE = [
-  '.github/**', '.claude/**', '.ci/**', 'src/**', 'cmake/**', 'tools/**', '**/CMakeLists.txt',
-  '**/CLAUDE.md', '**/AGENTS.md', '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md', '**/CODEOWNERS',
+  '**/.github/**', '**/.claude/**', '**/.ci/**', 'src/**', 'cmake/**', 'tools/**', '**/CMakeLists.txt',
+  '**/CLAUDE.md', '**/AGENTS.md', '**/REVIEW.md', '**/SKILL.md',
+  '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md', '**/CODEOWNERS',
 ];
 
 function stripQuotes(s) {
@@ -137,7 +140,11 @@ function hasValidBotApproval(pr, reviews, statuses) {
   if (botReviews.some(r => r.state === 'CHANGES_REQUESTED')) return false;
   const latest = botReviews.at(-1);
   if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
-  return (statuses || []).some(s => s.context === BOT_REVIEW_CONTEXT && s.state === 'success');
+  // Expects getCombinedStatusForRef().statuses (latest per context) or
+  // listCommitStatusesForRef() (newest-first): inspect only the newest entry
+  // so a later failure overrides an earlier success.
+  const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
+  return botStatus?.state === 'success' && (!botStatus.creator || botStatus.creator.login === BOT_LOGIN);
 }
 
 module.exports = {
