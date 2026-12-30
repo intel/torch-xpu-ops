@@ -1,12 +1,18 @@
 // Copyright 2026 Intel Corporation
 // Licensed under the Apache License, Version 2.0
 
-const STATUS_CONTEXT = 'merge-authorization';
 const BOT_REVIEW_CONTEXT = 'bot-review';
 const BOT_LOGIN = 'torchxpubot';
-const WRITE_ROLES = new Set(['write', 'maintain', 'admin']);
+const BOT_REVIEW_MARKER = '<!-- bot:review -->';
+const OPT_OUT_LABEL = 'no automated review';
+const IN_PROGRESS_LABEL = 'in progress';
+
+const APPROVER_ROLES = new Set(['write', 'maintain', 'admin']);
+const BLOCKER_ROLES = new Set(['triage', 'write', 'maintain', 'admin']);
+
 const DEFAULT_SENSITIVE = [
   '.github/**', '.claude/**', '.ci/**', 'src/**', 'cmake/**', 'tools/**', '**/CMakeLists.txt',
+  '**/CLAUDE.md', '**/AGENTS.md', '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md', '**/CODEOWNERS',
 ];
 
 function stripQuotes(s) {
@@ -14,6 +20,8 @@ function stripQuotes(s) {
     ? s.slice(1, -1) : s;
 }
 
+// Parse the flat YAML subset used by `.github/merge_rules.yaml`:
+// top-level `key: scalar` and `key:\n  - item` lists with `#` comments.
 function parseMergeRules(text) {
   const lists = {};
   const scalars = {};
@@ -37,21 +45,24 @@ function parseMergeRules(text) {
     return Number.isSafeInteger(n) && n >= min ? n : fallback;
   };
   const defaultReq = intOf('default_required_approvals', 2, 2);
-  const lowReq = Math.min(defaultReq, intOf('low_complexity_required_approvals', 1, 1));
+  // Fail closed: omitted or malformed low_complexity_required_approvals stays at defaultReq.
+  const lowReq = Math.min(defaultReq, intOf('low_complexity_required_approvals', defaultReq, 1));
+  const sensitive = [...new Set([...DEFAULT_SENSITIVE, ...(lists.sensitive_paths || [])])];
   return {
     forceMergeAllowlist: new Set((lists.force_merge_allowlist || []).map(u => u.toLowerCase())),
     defaultRequiredApprovals: defaultReq,
     lowComplexityRequiredApprovals: lowReq,
     lowComplexityMaxLoc: intOf('low_complexity_max_loc', 200, 0),
     lowComplexityPaths: lists.low_complexity_paths || [],
-    sensitivePaths: lists.sensitive_paths?.length ? lists.sensitive_paths : DEFAULT_SENSITIVE,
+    sensitivePaths: sensitive,
   };
 }
 
 function globToRegExp(pattern) {
   let re = '^';
   for (let i = 0; i < pattern.length; i++) {
-    if (pattern.startsWith('**/', i)) { re += '(?:[^/]+/)*'; i += 2; }
+    if (pattern.startsWith('/**/', i)) { re += '/(?:[^/]+/)*'; i += 3; }
+    else if (pattern.startsWith('**/', i)) { re += '(?:[^/]+/)*'; i += 2; }
     else if (pattern.startsWith('/**', i)) { re += '/.*'; i += 2; }
     else if (pattern.startsWith('**', i)) { re += '.*'; i += 1; }
     else if (pattern[i] === '*') re += '[^/]*';
@@ -63,7 +74,7 @@ function globToRegExp(pattern) {
 
 function matchesAny(filePath, regexes) {
   const norm = String(filePath || '').replace(/^\.\//, '');
-  if (!norm || norm.startsWith('/') || norm.split('/').includes('..')) return false;
+  if (!norm || norm.startsWith('/') || norm.includes('\\') || norm.split('/').includes('..')) return false;
   return regexes.some(re => re.test(norm));
 }
 
@@ -93,29 +104,40 @@ function isBotUser(user) {
   return !login || login === BOT_LOGIN || user?.type === 'Bot' || login.endsWith('[bot]');
 }
 
-function isMaintainer(perm) {
-  if (typeof perm === 'string') return WRITE_ROLES.has(perm);
-  return WRITE_ROLES.has(perm?.role_name) || WRITE_ROLES.has(perm?.permission);
+function isBotReview(review) {
+  return review?.user?.login === BOT_LOGIN && (review?.body || '').includes(BOT_REVIEW_MARKER);
 }
 
-function formatDescription({ authorized, changesRequested, approvals, required, complexity, botReviewClean }) {
-  const list = users => users.map(u => `@${u}`).join(', ');
-  let text;
-  if (changesRequested.length) {
-    text = `Blocked by unresolved change request(s): ${list(changesRequested)}`;
-  } else if (authorized) {
-    const tag = complexity.tier === 'low' && botReviewClean ? ' (low-complexity + clean bot-review)' : '';
-    text = `Authorized${tag}: ${approvals.length}/${required} human approval${required === 1 ? '' : 's'} (${list(approvals)})`;
-  } else if (complexity.tier === 'low' && botReviewClean) {
-    text = `Low-complexity PR + clean bot-review: needs ${required} human approval (${approvals.length}/${required})`;
-  } else if (complexity.tier === 'low') {
-    const who = approvals.length ? `: ${list(approvals)}` : '';
-    text = `Needs ${required} human approvals (${approvals.length}/${required}${who}), or 1 after bot-review passes`;
-  } else {
-    const who = approvals.length ? `: ${list(approvals)}` : '';
-    text = `Needs ${required} human approvals (${approvals.length}/${required}${who}); bot/author votes excluded`;
-  }
-  return text.length > 140 ? `${text.slice(0, 137)}...` : text;
+function hasLabel(pr, name) {
+  return (pr?.labels || []).some(l => (typeof l === 'string' ? l : l?.name) === name);
+}
+
+function roleMatches(perm, roles) {
+  if (typeof perm === 'string') return roles.has(perm);
+  return roles.has(perm?.role_name) || roles.has(perm?.permission);
+}
+
+function canApprove(perm) {
+  return roleMatches(perm, APPROVER_ROLES);
+}
+
+function canBlockChangesRequested(perm) {
+  return perm === 'unknown' || roleMatches(perm, BLOCKER_ROLES);
+}
+
+// Low-complexity tiering requires an active, structured `torchxpubot` approval
+// and passing `bot-review` status on the current head SHA; opt-out (`skip`),
+// demotion back to `in progress`, dismissed bot approvals, drafts, and
+// bot-authored PRs never qualify.
+function hasValidBotApproval(pr, reviews, statuses) {
+  const sha = pr?.head?.sha;
+  if (!sha || pr?.state !== 'open' || pr?.draft || isBotUser(pr?.user)) return false;
+  if (hasLabel(pr, OPT_OUT_LABEL) || hasLabel(pr, IN_PROGRESS_LABEL)) return false;
+  const botReviews = (reviews || []).filter(isBotReview);
+  if (botReviews.some(r => r.state === 'CHANGES_REQUESTED')) return false;
+  const latest = botReviews.at(-1);
+  if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
+  return (statuses || []).some(s => s.context === BOT_REVIEW_CONTEXT && s.state === 'success');
 }
 
 async function loadRules(github, { owner, repo, ref }) {
@@ -161,9 +183,9 @@ async function evaluatePullRequest(github, core, {
   for (const r of latestByUser.values()) {
     const login = r.user.login;
     const perm = await permOf(login);
-    if (r.state === 'CHANGES_REQUESTED' && (isMaintainer(perm) || perm === 'unknown')) {
+    if (r.state === 'CHANGES_REQUESTED' && canBlockChangesRequested(perm)) {
       changesRequested.push(login);
-    } else if (r.state === 'APPROVED' && isMaintainer(perm) && !isBotUser(r.user) && login.toLowerCase() !== author) {
+    } else if (r.state === 'APPROVED' && canApprove(perm) && !isBotUser(r.user) && login.toLowerCase() !== author) {
       approvals.push(login);
     }
   }
@@ -174,26 +196,37 @@ async function evaluatePullRequest(github, core, {
   } catch (error) {
     core.warning(`could not list files for #${prNumber}, using default tier: ${error.message}`);
   }
-  let botReviewClean = false;
-  if (complexity.tier === 'low' && livePr.head?.sha) {
+  let statuses = [];
+  if (complexity.tier === 'low' && livePr.state === 'open' && !livePr.draft && !isBotUser(livePr.user) &&
+      !hasLabel(livePr, OPT_OUT_LABEL) && !hasLabel(livePr, IN_PROGRESS_LABEL) && livePr.head?.sha) {
     try {
       const { data } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: livePr.head.sha });
-      botReviewClean = (data.statuses || []).some(s => s.context === BOT_REVIEW_CONTEXT && s.state === 'success');
+      statuses = data.statuses || [];
     } catch (error) {
       core.warning(`could not read commit status for #${prNumber}: ${error.message}`);
     }
   }
+  const botReviewClean = complexity.tier === 'low' && hasValidBotApproval(livePr, reviews, statuses);
   const required = complexity.tier === 'low' && botReviewClean
     ? rules.lowComplexityRequiredApprovals : rules.defaultRequiredApprovals;
+  // Preserves existing emergency `merge -f` exception (#6883), separate from
+  // low-complexity tiering and still blocked by any unresolved change request.
   const forceSatisfied = Boolean(
     force && rules.forceMergeAllowlist.has(actor.toLowerCase()) &&
       approvals.some(u => rules.forceMergeAllowlist.has(u.toLowerCase())),
   );
-  const authorized = changesRequested.length === 0 && (approvals.length >= required || forceSatisfied);
-  const description = formatDescription({ authorized, changesRequested, approvals, required, complexity, botReviewClean });
+  const authorized = livePr.state === 'open' && !livePr.draft &&
+    changesRequested.length === 0 && (approvals.length >= required || forceSatisfied);
+  if (typeof core?.info === 'function') {
+    core.info(
+      `#${prNumber} merge-auth: tier=${complexity.tier} loc=${complexity.totalLoc} ` +
+      `botReviewClean=${botReviewClean} approvals=${approvals.length}/${required} ` +
+      `changesRequested=${changesRequested.length}`,
+    );
+  }
   return {
     pr: livePr, approvals, changesRequested, required, complexity, botReviewClean,
-    forceSatisfied, authorized, description,
+    forceSatisfied, authorized,
   };
 }
 
@@ -203,10 +236,20 @@ async function evaluateStack(github, core, { owner, repo, stack, force = false, 
   const approvedBy = {};
   const blocked = [];
   const missing = [];
-  for (const [n] of stack) {
+  const stale = [];
+  for (const [n, expectedSha] of stack) {
     const res = await evaluatePullRequest(github, core, {
       owner, repo, prNumber: n, rules, force, actor, permissionOf,
     });
+    if (res.pr.state !== 'open') {
+      stale.push(`#${n} is ${res.pr.state}`);
+    } else if (res.pr.draft) {
+      stale.push(`#${n} is a draft`);
+    } else if (!expectedSha || res.pr.head?.sha !== expectedSha) {
+      const exp = String(expectedSha || 'missing').slice(0, 7);
+      const got = String(res.pr.head?.sha || 'missing').slice(0, 7);
+      stale.push(`#${n} head changed (${exp} -> ${got})`);
+    }
     approvedBy[n] = res.approvals;
     if (res.changesRequested.length) {
       const who = res.changesRequested.map(u => `@${u}`).join(', ');
@@ -217,39 +260,28 @@ async function evaluateStack(github, core, { owner, repo, stack, force = false, 
     }
   }
   const errors = [];
+  if (stale.length) {
+    errors.push(`Merge aborted because PR state changed during authorization (${stale.join('; ')}). Please rerun the merge command.`);
+  }
   if (blocked.length) {
     errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
   }
   if (missing.length) {
     const forceHint = force
       ? ' (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist`)' : '';
+    const tierRule = rules.lowComplexityRequiredApprovals < rules.defaultRequiredApprovals
+      ? `ordinary PRs need ${rules.defaultRequiredApprovals}, low-complexity PRs in \`.github/merge_rules.yaml\` need ${rules.lowComplexityRequiredApprovals} with a valid passing \`bot-review\`.`
+      : `at least ${rules.defaultRequiredApprovals} eligible human maintainer approvals are required.`;
     errors.push(
-      `Not enough approvals (${missing.join(', ')}). Eligible human maintainer approvals (excluding bots and PR author) are required${forceHint}; ` +
-      'ordinary PRs need 2, low-complexity PRs in `.github/merge_rules.yaml` need 1 with a passing `bot-review`.',
+      `Not enough approvals (${missing.join(', ')}). Eligible human maintainer approvals (excluding bots and PR author) are required${forceHint}; ${tierRule}`,
     );
   }
-  return { approvedBy, blocked, missing, errors };
-}
-
-async function postMergeAuthorizationStatus(github, core, { owner, repo, prNumber, defaultBranch = 'main', targetUrl = '' }) {
-  const pr = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
-  if (pr.state !== 'open') return { skipped: true };
-  const sha = pr.head.sha;
-  const rules = await loadRules(github, { owner, repo, ref: defaultBranch });
-  const res = await evaluatePullRequest(github, core, { owner, repo, prNumber, pr, rules });
-  const live = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
-  if (live.state !== 'open' || live.head.sha !== sha) return { skipped: true };
-  await github.rest.repos.createCommitStatus({
-    owner, repo, sha, context: STATUS_CONTEXT,
-    state: res.authorized ? 'success' : 'failure',
-    description: res.description,
-    ...(targetUrl ? { target_url: targetUrl } : {}),
-  });
-  return res;
+  return { approvedBy, blocked, missing, stale, errors };
 }
 
 module.exports = {
-  STATUS_CONTEXT, BOT_REVIEW_CONTEXT, parseMergeRules, globToRegExp,
-  classifyComplexity, isBotUser, isMaintainer, formatDescription,
-  loadRules, evaluatePullRequest, evaluateStack, postMergeAuthorizationStatus,
+  BOT_REVIEW_CONTEXT, BOT_REVIEW_MARKER, OPT_OUT_LABEL, IN_PROGRESS_LABEL,
+  parseMergeRules, globToRegExp, classifyComplexity,
+  isBotUser, isBotReview, hasLabel, canApprove, canBlockChangesRequested, hasValidBotApproval,
+  loadRules, evaluatePullRequest, evaluateStack,
 };
