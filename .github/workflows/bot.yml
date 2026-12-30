@@ -432,8 +432,7 @@ jobs:
                 const target = { ...context.repo, pull_number: issueNumber, per_page: 100 };
                 const reviews = await github.paginate(github.rest.pulls.listReviews, target);
                 const last = reviews.findLast(r => r.user?.login === 'torchxpubot' && r.commit_id === reviewHead &&
-                  r.state === 'CHANGES_REQUESTED' &&
-                  (r.body?.startsWith('<!-- bot:review -->') || /^(?:> Replying to [^\n]+\n\n)?\*\*Bot review:/.test(r.body || '')));
+                  r.state === 'CHANGES_REQUESTED' && r.body?.startsWith('<!-- bot:review -->'));
                 if (last) {
                   // A failed publication or model run must remain retryable.
                   const { data } = await github.rest.repos.getCombinedStatusForRef({ ...context.repo, ref: reviewHead });
