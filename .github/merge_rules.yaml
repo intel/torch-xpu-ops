@@ -18,3 +18,23 @@ force_merge_allowlist:
 external_pr_triage_reviewers:
   - EikanWang
   - guangyey
+
+# Tiered merge authorization (read from default branch).
+# Default requires 2 eligible human approvals; deterministic low-complexity PRs
+# require 1 human approval once `bot-review` passes on the current head SHA.
+default_required_approvals: 2
+low_complexity_required_approvals: 1
+low_complexity_max_loc: 200
+low_complexity_paths:
+  - "*.md"
+  - "docs/**"
+  - "test/xpu/skip_list_*.py"
+  - "test/xpu/extended/skip_list_*.py"
+sensitive_paths:
+  - ".github/**"
+  - ".claude/**"
+  - ".ci/**"
+  - "src/**"
+  - "cmake/**"
+  - "tools/**"
+  - "**/CMakeLists.txt"
