@@ -225,12 +225,12 @@ function mergeExecutions(stageAPath, stageBPath) {
 
 const FEEDBACK_TEMPLATE = 'bot-review-feedback.yml';
 
-function feedbackUrl({ owner, repo, pull_number, sha, jobUrl = '' } = {}, finding = {}) {
+function feedbackUrl({ owner, repo, pull_number, sha, jobUrl = '' } = {}, finding = {}, { includeExcerpt = true } = {}) {
   if (!owner || !repo || !pull_number || !sha) return '';
   const loc = finding.path
     ? (!finding.unanchored && finding.line ? `${finding.path}:${finding.line}` : finding.path)
     : '';
-  const excerpt = String(finding.message || '').replace(/\s+/g, ' ').trim();
+  const excerpt = includeExcerpt ? String(finding.message || '').replace(/\s+/g, ' ').trim() : '';
   const shortExcerpt = excerpt.length > 200 ? `${excerpt.slice(0, 197).trimEnd()}...` : excerpt;
   const titleLoc = loc.length > 60 ? `...${loc.slice(-57)}` : loc;
   const params = new URLSearchParams({
@@ -286,7 +286,7 @@ function permalink(owner, repo, sha, finding) {
   return `https://github.com/${owner}/${repo}/blob/${sha}/${encoded}#L${finding.line}`;
 }
 
-function findingBlocks(owner, repo, sha, prNumber, findings, mark = '', jobUrl = '') {
+function findingBlocks(owner, repo, sha, prNumber, findings, mark = '', jobUrl = '', feedbackMode = 'full') {
   const lines = [];
   for (let i = 0; i < findings.length; i++) {
     const f = findings[i];
@@ -297,8 +297,13 @@ function findingBlocks(owner, repo, sha, prNumber, findings, mark = '', jobUrl =
     else if (f.path) lines.push('`' + f.path.replace(/[`\x00-\x1f\x7f]/g, encodeURIComponent) + '`', '');
     lines.push(...msgLines, '');
     if (f.discussion) lines.push(`Previous discussion: ${f.discussion}`, '');
-    const url = feedbackUrl({ owner, repo, pull_number: prNumber, sha, jobUrl }, f);
-    if (url) lines.push(`<sub>[Report this finding](${url})</sub>`, '');
+    if (feedbackMode !== 'none') {
+      const url = feedbackUrl(
+        { owner, repo, pull_number: prNumber, sha, jobUrl }, f,
+        { includeExcerpt: feedbackMode === 'full' },
+      );
+      if (url) lines.push(`<sub>[Report this finding](${url})</sub>`, '');
+    }
   }
   return lines;
 }
@@ -314,6 +319,10 @@ function composeReviewBody({
 
   let keepBody = inBody.length;
   let keepFolded = folded.length;
+  let bodyLinkMode = keepBody ? 'full' : 'none';
+  let foldedLinkMode = keepFolded ? 'full' : 'none';
+  let allowFooterFeedback = Boolean(owner && repo && pull_number && sha);
+  let footerFeedback = false;
   while (true) {
     const lines = [MARKER];
     if (header) lines.push(header.trimEnd(), '');
@@ -327,14 +336,17 @@ function composeReviewBody({
     if (nInline) {
       lines.push(`${BLOCKING_MARK} ${count(nInline, 'blocking finding')} ${nInline === 1 ? 'is' : 'are'} attached to the code below.`, '');
     }
-    lines.push(...findingBlocks(owner, repo, sha, pull_number, inBody.slice(0, keepBody), BLOCKING_MARK, jobUrl));
+    lines.push(...findingBlocks(owner, repo, sha, pull_number, inBody.slice(0, keepBody), BLOCKING_MARK, jobUrl, bodyLinkMode));
     if (keepFolded) {
       lines.push('<details>', `<summary>${FOLDED_MARK} ${count(keepFolded, 'non-blocking finding')}</summary>`, '');
-      lines.push(...findingBlocks(owner, repo, sha, pull_number, folded.slice(0, keepFolded), '', jobUrl));
+      lines.push(...findingBlocks(owner, repo, sha, pull_number, folded.slice(0, keepFolded), '', jobUrl, foldedLinkMode));
       lines.push('</details>', '');
     }
     const omitted = (inBody.length - keepBody) + (folded.length - keepFolded);
-    if (omitted) lines.push(`${count(omitted, 'more finding')} omitted due to GitHub body size limit.`, '');
+    if (omitted) {
+      const fullHint = jobUrl ? ` (see the [\`review\` job](${jobUrl}) for full output)` : '';
+      lines.push(`${count(omitted, 'more finding')} omitted due to GitHub body size limit${fullHint}.`, '');
+    }
     if (verdict === 'changes_requested') {
       const mention = author ? `@${author}, address` : 'Please address';
       lines.push(`${mention} the requested changes and push; the review re-runs while the PR is \`in progress\`.`, '');
@@ -342,10 +354,21 @@ function composeReviewBody({
     const safeBody = defuseBotCommands(lines.join('\n').trimEnd());
     const pushBack = nInline || blocking.some(f => f.discussion) ? `${PUSH_BACK} ` : '';
     const jobLink = jobUrl ? ` [\`review\` job](${jobUrl}).` : '';
-    const full = `${safeBody}\n\n<sub>${pushBack}This review is AI-generated.${jobLink}</sub>`;
-    if (full.length <= MAX_BODY || keepBody + keepFolded === 0) return full;
-    if (keepFolded) keepFolded--;
-    else keepBody--;
+    const feedbackFooter = footerFeedback
+      ? ` [Report feedback](${feedbackUrl({ owner, repo, pull_number, sha, jobUrl }, {}, { includeExcerpt: false })}).`
+      : '';
+    const full = `${safeBody}\n\n<sub>${pushBack}This review is AI-generated.${jobLink}${feedbackFooter}</sub>`;
+    if (full.length <= MAX_BODY) return full;
+    // Degrade auxiliary feedback links before dropping any findings, and drop
+    // folded non-blocking suggestions before dropping blocking findings.
+    if (foldedLinkMode === 'full') foldedLinkMode = 'compact';
+    else if (bodyLinkMode === 'full') bodyLinkMode = 'compact';
+    else if (foldedLinkMode === 'compact') { foldedLinkMode = 'none'; footerFeedback = allowFooterFeedback; }
+    else if (bodyLinkMode === 'compact') { bodyLinkMode = 'none'; footerFeedback = allowFooterFeedback; }
+    else if (footerFeedback) { footerFeedback = false; allowFooterFeedback = false; }
+    else if (keepFolded) keepFolded--;
+    else if (keepBody) keepBody--;
+    else return full;
   }
 }
 
