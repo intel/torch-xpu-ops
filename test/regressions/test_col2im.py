@@ -175,6 +175,28 @@ class TestCol2Im(TestCase):
             x_xpu=x_sliced_xpu,
         )
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_channel_first_h_tiling(self, device, dtype):
+        # Large channel-first spatial sizes where K * L exceeds SLM / hw_threads
+        # (and for FP32 64x64 3x3/s1 even exceeds 128 KB full SLM), exercising
+        # zero-halo H-tiling across both stride=1 and stride=2 with partial tail
+        # row tiles.
+        for osz, k, p, s in (
+            ((64, 64), (3, 3), (1, 1), (1, 1)),
+            ((68, 48), (3, 3), (1, 1), (2, 2)),
+            ((80, 32), (5, 5), (2, 2), (1, 1)),
+        ):
+            length = _num_blocks(osz, k, (1, 1), p, s)
+            x = make_tensor((2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu")
+            self._assert_col2im_matches_cpu(x, osz, k, (1, 1), p, s, device=device)
+
     def test_col2im_safety_guards_and_fallbacks(self, device):
         # Unaligned channel-first length (24 B, not 16 B multiple) must fall back
         x_unaligned = make_tensor((1, 2, 3), dtype=torch.float32, device="cpu")
