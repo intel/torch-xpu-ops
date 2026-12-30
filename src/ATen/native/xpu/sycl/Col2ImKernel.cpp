@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace at::native::xpu {
 
@@ -57,7 +58,7 @@ bool can_use_32bit_index(
 
 } // namespace
 
-template <typename T, typename IndexT>
+template <typename T, typename IndexT, bool IsPermuted>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void col2im_ff_kernel(
     const T* in_data,
@@ -67,6 +68,7 @@ void col2im_ff_kernel(
     const IndexT output_width,
     const IndexT kernel_h,
     const IndexT kernel_w,
+    const IndexT n_input_plane,
     const IndexT pad_h,
     const IndexT pad_w,
     const IndexT stride_h,
@@ -124,9 +126,16 @@ void col2im_ff_kernel(
     for (IndexT w_col = w_col_start; w_col < w_col_end; ++w_col) {
       const auto wk_dm = div_dilation_w.divmod(w_im - w_col * stride_w);
       if (wk_dm.mod == IndexT(0)) {
-        const IndexT data_col_index =
-            ((h_base + wk_dm.div) * output_height + h_col) * output_width +
-            w_col;
+        const IndexT data_col_index = [&]() {
+          if constexpr (IsPermuted) {
+            return (h_col * output_width + w_col) * n_input_plane +
+                (h_base + wk_dm.div);
+          } else {
+            return ((h_base + wk_dm.div) * output_height + h_col) *
+                output_width +
+                w_col;
+          }
+        }();
         val += static_cast<acc_t>(batch_in[data_col_index]);
       }
     }
@@ -137,7 +146,7 @@ void col2im_ff_kernel(
       static_cast<T>(val);
 }
 
-template <typename T, typename IndexT>
+template <typename T, typename IndexT, bool IsPermuted>
 static void col2im_kernel_impl(
     const T* data_col,
     const int64_t batch_size,
@@ -163,15 +172,16 @@ static void col2im_kernel_impl(
     return;
   }
 
+  const int64_t n_input_plane = channels * kernel_h * kernel_w;
   const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
   const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
 
-  int64_t local_range =
-      at::xpu::getKernelMaxWorkGroupSize<col2im_ff_kernel<T, IndexT>>();
+  int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
+      col2im_ff_kernel<T, IndexT, IsPermuted>>();
   int64_t global_range =
       ((total_threads + local_range - 1) / local_range) * local_range;
 
-  sycl_kernel_submit<col2im_ff_kernel<T, IndexT>>(
+  sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
       ::sycl::range<1>(global_range),
       ::sycl::range<1>(local_range),
       at::xpu::getCurrentXPUStream(),
@@ -183,6 +193,7 @@ static void col2im_kernel_impl(
       static_cast<IndexT>(output_width),
       static_cast<IndexT>(kernel_h),
       static_cast<IndexT>(kernel_w),
+      static_cast<IndexT>(n_input_plane),
       static_cast<IndexT>(pad_h),
       static_cast<IndexT>(pad_w),
       static_cast<IndexT>(stride_h),
@@ -220,21 +231,25 @@ static void col2im_kernel(
     const int64_t dilation_w,
     const int64_t col_batch_stride,
     const int64_t im_batch_stride,
+    const bool is_permuted,
     T* data_im) {
   const int64_t total_threads = batch_size * channels * width * height;
   const int64_t in_numel = batch_size * col_batch_stride;
-  if (can_use_32bit_index(
-          total_threads,
-          in_numel,
-          height,
-          width,
-          pad_h,
-          pad_w,
-          stride_h,
-          stride_w,
-          dilation_h,
-          dilation_w)) {
-    col2im_kernel_impl<T, uint32_t>(
+  const bool use_32bit = can_use_32bit_index(
+      total_threads,
+      in_numel,
+      height,
+      width,
+      pad_h,
+      pad_w,
+      stride_h,
+      stride_w,
+      dilation_h,
+      dilation_w);
+  auto dispatch = [&](auto index_tag, auto perm_tag) {
+    using IndexT = decltype(index_tag);
+    constexpr bool IsPermuted = decltype(perm_tag)::value;
+    col2im_kernel_impl<T, IndexT, IsPermuted>(
         data_col,
         batch_size,
         channels,
@@ -253,26 +268,19 @@ static void col2im_kernel(
         col_batch_stride,
         im_batch_stride,
         data_im);
+  };
+  if (use_32bit) {
+    if (is_permuted) {
+      dispatch(uint32_t{}, std::true_type{});
+    } else {
+      dispatch(uint32_t{}, std::false_type{});
+    }
   } else {
-    col2im_kernel_impl<T, int64_t>(
-        data_col,
-        batch_size,
-        channels,
-        height,
-        width,
-        output_height,
-        output_width,
-        kernel_h,
-        kernel_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        dilation_h,
-        dilation_w,
-        col_batch_stride,
-        im_batch_stride,
-        data_im);
+    if (is_permuted) {
+      dispatch(int64_t{}, std::true_type{});
+    } else {
+      dispatch(int64_t{}, std::false_type{});
+    }
   }
 }
 
@@ -334,21 +342,31 @@ void col2im_kernel(
       stride_height,
       stride_width);
 
+  bool batched_input = true;
   // Snapshot aliased input (e.g. contiguous out=self whose output grows on
-  // resize_()) before output.resize_() can overwrite its storage.
+  // resize_()) before unsqueeze()/output.resize_() can overwrite its storage.
   Tensor input = output.is_alias_of(input_)
       ? input_.clone(at::MemoryFormat::Contiguous)
-      : input_.contiguous();
-
-  bool batched_input = true;
+      : input_;
   if (input.dim() == 2) {
     batched_input = false;
-    input = input.view({1, input.size(0), input.size(1)});
+    input = input.unsqueeze(0);
   }
 
   auto batch_size = input.size(0);
   auto n_input_plane = input.size(1);
+  auto num_blocks = input.size(2);
   auto n_output_plane = n_input_plane / (kernel_width * kernel_height);
+
+  bool is_permuted = false;
+  if (!input.is_contiguous()) {
+    if (input.stride(1) == 1 && input.stride(2) == n_input_plane &&
+        (batch_size == 1 || input.stride(0) == n_input_plane * num_blocks)) {
+      is_permuted = true;
+    } else {
+      input = input.contiguous();
+    }
+  }
 
   output.resize_({batch_size, n_output_plane, output_height, output_width});
 
@@ -368,7 +386,7 @@ void col2im_kernel(
                 stride_width +
             1;
         const int64_t col_batch_stride =
-            batch_size > 1 ? input.stride(0) : n_input_plane * input.size(2);
+            batch_size > 1 ? input.stride(0) : n_input_plane * num_blocks;
         const int64_t im_batch_stride = batch_size > 1
             ? output.stride(0)
             : n_output_plane * output_height * output_width;
@@ -391,6 +409,7 @@ void col2im_kernel(
             dilation_width,
             col_batch_stride,
             im_batch_stride,
+            is_permuted,
             output.data_ptr<scalar_t>());
 
         if (!batched_input) {
