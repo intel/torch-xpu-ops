@@ -16,6 +16,8 @@
  * https://github.com/BVLC/caffe/blob/master/src/caffe/layers/conv_layer.cu)
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 
 #include <ATen/native/im2col_shape_check.h>
@@ -53,7 +55,8 @@ void col2im_ff_kernel(
     return;
   }
 
-  T val = static_cast<T>(0);
+  using acc_t = at::acc_type_device<T, at::kXPU>;
+  acc_t val = static_cast<acc_t>(0);
   const int64_t w_im = id % width + pad_w;
   const int64_t h_im = (id / width) % height + pad_h;
   const int64_t c_im = id / (width * height);
@@ -79,7 +82,7 @@ void col2im_ff_kernel(
              h_col) *
                 output_width +
             w_col;
-        val += in_ptr[data_col_index];
+        val += static_cast<acc_t>(in_ptr[data_col_index]);
       }
     }
   }
@@ -193,7 +196,11 @@ void col2im_kernel(
       stride_height,
       stride_width);
 
-  Tensor input = input_.contiguous();
+  // Snapshot aliased input (e.g. contiguous out=self whose output grows on
+  // resize_()) before output.resize_() can overwrite its storage.
+  Tensor input = output.is_alias_of(input_)
+      ? input_.clone(at::MemoryFormat::Contiguous)
+      : input_.contiguous();
 
   bool batched_input = true;
   if (input.dim() == 2) {
