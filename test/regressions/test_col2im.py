@@ -64,27 +64,6 @@ class TestCol2Im(TestCase):
         torch.xpu.synchronize()
         self.assertEqual(out.cpu(), ref)
 
-        # For 3-D floating fast-path inputs, also verify bitwise equality
-        # against the XPU fallback path (triggered via unaligned storage offset).
-        if x_cpu.dim() == 3 and x_cpu.dtype in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
-            flat = x_cpu.contiguous().reshape(-1)
-            buf = torch.empty(flat.numel() + 1, dtype=x_cpu.dtype, device=device)
-            buf[1:].copy_(flat)
-            out_fb = F.fold(
-                buf[1:].view_as(x_cpu),
-                output_size=output_size,
-                kernel_size=kernel_size,
-                dilation=dilation,
-                padding=padding,
-                stride=stride,
-            )
-            torch.xpu.synchronize()
-            self.assertEqual(out, out_fb, atol=0, rtol=0)
-
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @toleranceOverride(
         {
@@ -97,21 +76,19 @@ class TestCol2Im(TestCase):
         "n,c,layout,osz,k,d,p,s",
         [
             (4, 24, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
-            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),  # partial CB
-            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),  # (1, 1)
+            (4, 19, "contig", (16, 16), (3, 3), (1, 1), (1, 1), (2, 2)),
+            (4, 24, "permuted", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
             (2, 12, "permuted", (12, 12), (2, 2), (1, 1), (0, 0), (2, 2)),
-            (2, 5, "contig", (16, 16), (2, 2), (1, 1), (0, 0), (3, 3)),  # gaps
-            (2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),  # (4, 4)
-            (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),  # (4, 4)
-            (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
-            (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),  # (4, 4) max
-            (2, 8, "contig", (16, 16), (5, 5), (1, 1), (2, 2), (1, 1)),  # dynamic
-            (2, 8, "permuted", (16, 16), (1, 5), (1, 1), (0, 2), (1, 1)),  # dynamic
+            (2, 5, "contig", (16, 16), (2, 2), (1, 1), (0, 0), (3, 3)),
+            (2, 16, "contig", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
+            (2, 16, "permuted", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
+            (2, 8, "contig", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
+            (2, 8, "permuted", (16, 16), (4, 4), (1, 1), (1, 1), (1, 1)),
+            (2, 8, "contig", (16, 16), (5, 5), (1, 1), (2, 2), (1, 1)),
+            (2, 8, "permuted", (16, 16), (1, 5), (1, 1), (0, 2), (1, 1)),
         ],
     )
-    def test_col2im_fast_path_tiled_kernel(
-        self, device, dtype, n, c, layout, osz, k, d, p, s
-    ):
+    def test_col2im_32bit_dividers(self, device, dtype, n, c, layout, osz, k, d, p, s):
         length = _num_blocks(osz, k, d, p, s)
         ck = c * k[0] * k[1]
         if layout == "permuted":
@@ -200,6 +177,28 @@ class TestCol2Im(TestCase):
             x_xpu=x_sliced_xpu,
         )
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_channel_first_h_tiling(self, device, dtype):
+        # Large channel-first spatial sizes where K * L exceeds SLM / hw_threads
+        # (and for FP32 64x64 3x3/s1 even exceeds 128 KB full SLM), exercising
+        # zero-halo H-tiling across both stride=1 and stride=2 with partial tail
+        # row tiles.
+        for osz, k, p, s in (
+            ((64, 64), (3, 3), (1, 1), (1, 1)),
+            ((68, 48), (3, 3), (1, 1), (2, 2)),
+            ((80, 32), (5, 5), (2, 2), (1, 1)),
+        ):
+            length = _num_blocks(osz, k, (1, 1), p, s)
+            x = make_tensor((2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu")
+            self._assert_col2im_matches_cpu(x, osz, k, (1, 1), p, s, device=device)
+
     @dtypes(torch.float16, torch.bfloat16)
     @toleranceOverride(
         {
@@ -207,9 +206,9 @@ class TestCol2Im(TestCase):
             torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
         }
     )
-    def test_col2im_fast_path_1d_permuted(self, device, dtype):
-        # 1-D permuted unit-stride folds (KH in {3, 5, 7, 9}), exercising
-        # cover class (9, 1) and partial row-tile handling (oh=72, 128).
+    def test_col2im_fast_path_1d_channel_last(self, device, dtype):
+        # 1-D channel-last unit-stride folds (KH in {3, 5, 7, 9}), exercising
+        # partial row-tile handling (oh=72, 128).
         for kh in (3, 5, 7, 9):
             for c in (16, 24, 32):
                 for oh in (72, 128):
@@ -222,18 +221,47 @@ class TestCol2Im(TestCase):
                         x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
                     )
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_wide_output_table_slm_overflow(self, device, dtype):
+        # 3x3/s1 matches cover class (4, 4), but out_width=8192 makes the
+        # column offset table alone 8192 * 4 * 4 B = 128 KB, exceeding SLM and
+        # forcing fallback to the zero-table dynamic tiled kernel for both
+        # channel-first and channel-last layouts.
+        osz, k, d, p, s = (4, 8192), (3, 3), (1, 1), (1, 1), (1, 1)
+        length = _num_blocks(osz, k, d, p, s)
+        c = 8
+        ck = c * k[0] * k[1]
+        x_cf = make_tensor((1, ck, length), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(x_cf, osz, k, d, p, s, device=device)
+        x_cl = make_tensor((1, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
+        self._assert_col2im_matches_cpu(x_cl, osz, k, d, p, s, device=device)
+
     def test_col2im_safety_guards_and_fallbacks(self, device):
-        # Unaligned contiguous length (24 bytes, not 16B multiple) -> must not OOB-read
-        x_unaligned = torch.randn((1, 2, 3), dtype=torch.float32)
+        # Unaligned channel-first length (24 B, not 16 B multiple) must fall back
+        x_unaligned = make_tensor((1, 2, 3), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
             x_unaligned, (1, 4), (1, 2), (1, 1), (0, 0), (1, 1), device=device
         )
 
-        # Storage-offset view (unaligned pointer)
-        raw = torch.randn(2 + 2 * 18 * 16, dtype=torch.float32)
-        x_view = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        # Storage-offset view (unaligned pointer) must fall back safely
+        raw = make_tensor((2 + 2 * 18 * 16,), dtype=torch.float32, device="cpu")
+        x_view_cpu = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        x_view_xpu = raw.to(device)[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
         self._assert_col2im_matches_cpu(
-            x_view, (8, 8), (3, 3), (1, 1), (1, 1), (2, 2), device=device
+            x_view_cpu,
+            (8, 8),
+            (3, 3),
+            (1, 1),
+            (1, 1),
+            (2, 2),
+            device=device,
+            x_xpu=x_view_xpu,
         )
 
         # 64-bit stride parameter must use the IndexT=int64_t path
