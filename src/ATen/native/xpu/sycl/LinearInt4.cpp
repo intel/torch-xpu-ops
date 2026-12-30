@@ -147,8 +147,9 @@ void linear_int4_kernel_(
         for (int iu = 0; iu < Unroll; iu++) {
           const uint8_t* tmps8 =
               reinterpret_cast<const uint8_t*>(bptr + sg_id * TileK2 / 2);
-          int scale_offset = sg_id * TileK2 / blocksize * ld_scale_zp;
-          int zp_offset = sg_id * TileK2 / blocksize * ld_scale_zp;
+          int scale_offset =
+              (iu * GroupK2 + sg_id * TileK2) / blocksize * ld_scale_zp;
+          int zp_offset = scale_offset;
           scalar_t scale = *(sptr + scale_offset);
           scalar_t zero_point = *(zptr + zp_offset);
 #pragma unroll
@@ -161,18 +162,20 @@ void linear_int4_kernel_(
             tmpAcc += static_cast<float>(tmpAmulB[0]);
             tmpAcc += static_cast<float>(tmpAmulB[1]);
           }
-          sptr += (GroupK2 / blocksize) * ld_scale_zp;
-          zptr += (GroupK2 / blocksize) * ld_scale_zp;
           aptr += GroupK2;
           bptr += GroupK2 / 2;
         }
+        sptr += (GroupK2 * Unroll / blocksize) * ld_scale_zp;
+        zptr += (GroupK2 * Unroll / blocksize) * ld_scale_zp;
       }
     }
     if (i + SgSize * 2 <= k) {
+      int tail_start = i;
       for (; i < k; i += SgSize * 2) {
         uint8_t tmps8 = *(bptr + sg_id);
 
-        int scale_zp_offset = (sg_id * 2 / blocksize) * ld_scale_zp;
+        int scale_zp_offset =
+            (i - tail_start + sg_id * 2) / blocksize * ld_scale_zp;
         scalar_t scale = *(sptr + scale_zp_offset);
         scalar_t zero_point = *(zptr + scale_zp_offset);
 
@@ -183,8 +186,6 @@ void linear_int4_kernel_(
         scalarx2_t tmpAmulB = tmpA * (tmpB * scale + zero_point);
         tmpAcc += static_cast<float>(tmpAmulB[0]);
         tmpAcc += static_cast<float>(tmpAmulB[1]);
-        sptr += (SgSize * 2 / blocksize) * ld_scale_zp;
-        zptr += (SgSize * 2 / blocksize) * ld_scale_zp;
         aptr += SgSize * 2;
         bptr += SgSize * 2 / 2;
       }
