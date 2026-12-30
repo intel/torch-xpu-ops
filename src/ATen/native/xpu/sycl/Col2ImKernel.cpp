@@ -193,7 +193,11 @@ void col2im_kernel(
       stride_height,
       stride_width);
 
-  Tensor input = input_.contiguous();
+  // Snapshot aliased input (e.g. contiguous out=self whose output grows on
+  // resize_()) before output.resize_() can overwrite its storage.
+  Tensor input = output.is_alias_of(input_)
+      ? input_.clone(at::MemoryFormat::Contiguous)
+      : input_.contiguous();
 
   bool batched_input = true;
   if (input.dim() == 2) {
