@@ -197,6 +197,28 @@ class TestCol2Im(TestCase):
             x = make_tensor((2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu")
             self._assert_col2im_matches_cpu(x, osz, k, (1, 1), p, s, device=device)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_fast_path_1d_channel_last(self, device, dtype):
+        # 1-D channel-last unit-stride folds (KH in {3, 5, 7, 9}), exercising
+        # partial row-tile handling (oh=72, 128).
+        for kh in (3, 5, 7, 9):
+            for c in (16, 24, 32):
+                for oh in (72, 128):
+                    pad = (kh // 2, 0)
+                    length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+                    x = make_tensor(
+                        (2, length, c * kh), dtype=dtype, device="cpu"
+                    ).transpose(1, 2)
+                    self._assert_col2im_matches_cpu(
+                        x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
+                    )
+
     def test_col2im_safety_guards_and_fallbacks(self, device):
         # Unaligned channel-first length (24 B, not 16 B multiple) must fall back
         x_unaligned = make_tensor((1, 2, 3), dtype=torch.float32, device="cpu")
