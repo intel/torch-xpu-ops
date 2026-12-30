@@ -1,0 +1,248 @@
+# Copyright 2020-2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+
+# Owner(s): ["module: intel"]
+
+import torch
+import torch.nn.functional as F
+from torch.testing import make_tensor
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+    tol,
+    toleranceOverride,
+)
+from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
+
+
+def _num_blocks(output_size, kernel_size, dilation, padding, stride):
+    bh = (
+        output_size[0] + 2 * padding[0] - dilation[0] * (kernel_size[0] - 1) - 1
+    ) // stride[0] + 1
+    bw = (
+        output_size[1] + 2 * padding[1] - dilation[1] * (kernel_size[1] - 1) - 1
+    ) // stride[1] + 1
+    return bh * bw
+
+
+class TestCol2Im(TestCase):
+    def _assert_col2im_matches_cpu(
+        self,
+        x_cpu,
+        output_size,
+        kernel_size,
+        dilation=(1, 1),
+        padding=(0, 0),
+        stride=(1, 1),
+        device="xpu",
+        x_xpu=None,
+    ):
+        ref_input = (
+            x_cpu.float() if x_cpu.dtype in (torch.float16, torch.bfloat16) else x_cpu
+        )
+        ref = F.fold(
+            ref_input,
+            output_size=output_size,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=padding,
+            stride=stride,
+        ).to(x_cpu.dtype)
+        out = F.fold(
+            x_cpu.to(device) if x_xpu is None else x_xpu,
+            output_size=output_size,
+            kernel_size=kernel_size,
+            dilation=dilation,
+            padding=padding,
+            stride=stride,
+        )
+        self.assertEqual(out.cpu(), ref)
+
+    def test_col2im_out_alias_contiguous_growing(self, device):
+        # Aliased contiguous out=self whose output grows on resize_() must
+        # snapshot input storage before resize_() reallocates.
+        x_grow_cpu = torch.arange(1, 129, dtype=torch.float32).reshape(2, 16, 4)
+        ref_grow = F.fold(
+            x_grow_cpu, output_size=(4, 4), kernel_size=(1, 1), stride=(2, 2)
+        ).clone()
+        x_grow_xpu = x_grow_cpu.to(device)
+        torch.ops.aten.col2im.out(
+            x_grow_xpu, (4, 4), (1, 1), (1, 1), (0, 0), (2, 2), out=x_grow_xpu
+        )
+        self.assertEqual(x_grow_xpu.cpu(), ref_grow, atol=0, rtol=0)
+
+    @parametrize("shape", ((1, 4, 4), (4, 4)))
+    def test_col2im_out_alias_transposed(self, device, shape):
+        t_dims = (1, 2) if len(shape) == 3 else (0, 1)
+        x_alias_cpu = (
+            torch.arange(16, dtype=torch.float32).reshape(shape).transpose(*t_dims)
+        )
+        ref_alias = F.fold(x_alias_cpu, output_size=(2, 2), kernel_size=(1, 1)).clone()
+        x_alias_xpu = (
+            torch.arange(16, dtype=torch.float32, device=device)
+            .reshape(shape)
+            .transpose(*t_dims)
+        )
+        torch.ops.aten.col2im.out(
+            x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
+        )
+        self.assertEqual(x_alias_xpu.cpu(), ref_alias, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_col2im_acc_type_precision(self, device, dtype):
+        # 9x9 kernel stride 1 accumulates 81 terms per pixel; low-precision
+        # accumulation drifts while fp32 acc_type_device stays exact.
+        c, k = 1, 9
+        h, w = 17, 17
+        blocks = _num_blocks((h, w), (k, k), (1, 1), (0, 0), (1, 1))
+        x_cpu = torch.full((1, c * k * k, blocks), 0.1, dtype=dtype)
+        ref = F.fold(x_cpu.float(), output_size=(h, w), kernel_size=(k, k)).to(dtype)
+        out = F.fold(x_cpu.to(device), output_size=(h, w), kernel_size=(k, k))
+        self.assertEqual(out.cpu(), ref, atol=0, rtol=0)
+
+    @toleranceOverride({torch.float16: tol(atol=1e-2, rtol=1e-2)})
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_32bit_dividers(self, device, dtype):
+        configs = [
+            # (N, C, H, W, kH, kW, dH, dW, pH, pW, sH, sW)
+            (1, 3, 7, 11, 3, 3, 1, 1, 1, 1, 1, 1),
+            (2, 16, 14, 14, 3, 3, 1, 1, 1, 1, 2, 2),
+            (2, 8, 15, 19, 3, 5, 2, 1, 1, 2, 2, 3),
+            (1, 32, 32, 32, 4, 4, 1, 1, 0, 0, 4, 4),
+        ]
+        for n, c, h, w, kh, kw, dh, dw, ph, pw, sh, sw in configs:
+            blocks = _num_blocks((h, w), (kh, kw), (dh, dw), (ph, pw), (sh, sw))
+            x_cpu = make_tensor((n, c * kh * kw, blocks), dtype=dtype, device="cpu")
+            self._assert_col2im_matches_cpu(
+                x_cpu,
+                output_size=(h, w),
+                kernel_size=(kh, kw),
+                dilation=(dh, dw),
+                padding=(ph, pw),
+                stride=(sh, sw),
+                device=device,
+            )
+
+    def test_col2im_int64_fallback(self, device):
+        # Stride > UINT32_MAX forces the int64_t index fallback path.
+        big_stride = 1 << 32
+        x_cpu = make_tensor((1, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
+
+        # FP16 accuracy on the int64_t fallback path with overlapping 9x9 kernel.
+        x_fp16 = torch.full((1, 9 * 9, 9), 0.1, dtype=torch.float16)
+        ref_fp16 = F.fold(
+            x_fp16.float(),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        ).to(torch.float16)
+        out_fp16 = F.fold(
+            x_fp16.to(device),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        )
+        self.assertEqual(out_fp16.cpu(), ref_fp16, atol=0, rtol=0)
+
+    def test_col2im_dilation_and_2d_and_fp64(self, device):
+        # Dilation > 1 (non-contiguous kernel taps).
+        blocks = _num_blocks((9, 11), (3, 3), (2, 3), (1, 1), (1, 2))
+        x_dil = make_tensor((2, 8 * 9, blocks), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_dil,
+            output_size=(9, 11),
+            kernel_size=(3, 3),
+            dilation=(2, 3),
+            padding=(1, 1),
+            stride=(1, 2),
+            device=device,
+        )
+
+        # Unbatched 2-D input [CK, L] -> [C, H, W].
+        blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_2d = make_tensor((4 * 9, blocks_2d), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_2d,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
+
+        # float64 (double) precision path.
+        x_f64 = make_tensor((2, 4 * 9, blocks_2d), dtype=torch.float64, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_f64,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_batched_out_stride(self, device, dtype):
+        # Batch-sliced out= keeps stride(0) != C*H*W because resize_() returns
+        # early when sizes already match. Verify odd sentinel slices remain
+        # untouched and even slices match the CPU reference.
+        n, c, h, w = 4, 8, 10, 12
+        blocks = _num_blocks((h, w), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_cpu = make_tensor((n, c * 9, blocks), dtype=dtype, device="cpu")
+        ref_in = x_cpu.float() if dtype in (torch.float16, torch.bfloat16) else x_cpu
+        ref = F.fold(ref_in, output_size=(h, w), kernel_size=(3, 3), padding=(1, 1)).to(
+            dtype
+        )
+
+        sentinel = -7.0
+        out_full = torch.full((2 * n, c, h, w), sentinel, dtype=dtype, device=device)
+        out_view = out_full[::2]
+        torch.ops.aten.col2im.out(
+            x_cpu.to(device),
+            (h, w),
+            (3, 3),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            out=out_view,
+        )
+        self.assertEqual(out_full[::2].cpu(), ref)
+        self.assertEqual(
+            out_full[1::2].cpu(),
+            torch.full((n, c, h, w), sentinel, dtype=dtype),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_col2im_int64_fallback_batched(self, device):
+        # Exercise div_channels batch splitting on the int64_t index path (N > 1).
+        big_stride = 1 << 32
+        x_cpu = make_tensor((3, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
+
+
+instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
+
+
+if __name__ == "__main__":
+    run_tests()
