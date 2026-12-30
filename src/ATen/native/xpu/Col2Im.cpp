@@ -8,6 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/div_rtn.h>
 #include <ATen/native/TensorIterator.h>
@@ -15,8 +16,13 @@
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#include <ATen/NativeFunctions.h>
+#else
 #include <ATen/ops/col2im_native.h>
-#include <ATen/ops/empty_like.h>
+#include <ATen/ops/empty.h>
+#endif
 
 namespace at::native {
 
@@ -48,7 +54,7 @@ Tensor col2im_xpu(
   std::optional<Device> common_device = std::nullopt;
   c10::impl::check_and_update_common_device(
       common_device, self, "xpu::col2im", "self");
-  Tensor output = at::empty_like(self);
+  Tensor output = at::empty({0}, self.options());
   at::native::xpu::col2im_kernel(
       output, self, output_size, kernel_size, dilation, padding, stride);
   return output;
