@@ -53,6 +53,12 @@ test('classifyComplexity allows only narrow docs paths and rejects policy files,
     ['CODE_OF_CONDUCT.md', [f('CODE_OF_CONDUCT.md')], 1],
     ['policy file inside docs', [f('docs/SECURITY.md')], 1],
     ['agent guide inside docs', [f('docs/sub/CLAUDE.md')], 1],
+    ['nested .claude skill inside docs', [f('docs/.claude/skills/x/SKILL.md')], 1],
+    ['nested .claude agent inside docs', [f('docs/.claude/agents/a.md')], 1],
+    ['nested .github inside docs', [f('docs/.github/copilot-instructions.md')], 1],
+    ['nested .ci inside docs', [f('docs/.ci/README.md')], 1],
+    ['REVIEW.md inside docs', [f('docs/REVIEW.md')], 1],
+    ['SKILL.md inside docs', [f('docs/sub/SKILL.md')], 1],
     ['non-md asset inside docs', [f('docs/torch_xpu_ops.jpg')], 1],
     ['skip list common', [f('test/xpu/skip_list_common.py')], 1],
     ['skip list extended', [f('test/xpu/extended/skip_list_win_bmg.py')], 1],
@@ -114,4 +120,16 @@ test('hasValidBotApproval requires active marked bot approval + status on curren
   assert.equal(hasValidBotApproval(pr, [{ ...okReview, body: 'manual approve' }], okStatus), false);
   assert.equal(hasValidBotApproval(pr, [{ ...okReview, state: 'CHANGES_REQUESTED' }, okReview], okStatus), false);
   assert.equal(hasValidBotApproval(pr, [okReview], [{ context: 'bot-review', state: 'failure' }]), false);
+  // Newest-first status history: a newer failure overrides an earlier success.
+  assert.equal(hasValidBotApproval(pr, [okReview], [
+    { context: 'bot-review', state: 'failure' },
+    { context: 'bot-review', state: 'success' },
+  ]), false);
+  // When status creator is present, only torchxpubot is trusted.
+  assert.equal(hasValidBotApproval(pr, [okReview], [
+    { context: 'bot-review', state: 'success', creator: { login: 'other-bot' } },
+  ]), false);
+  assert.equal(hasValidBotApproval(pr, [okReview], [
+    { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' } },
+  ]), true);
 });
