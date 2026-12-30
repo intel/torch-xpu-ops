@@ -163,59 +163,6 @@ static bool can_use_32bit_dividers(
   return true;
 }
 
-template <typename T, typename IndexT, bool IsPermuted>
-static void launch_col2im_ff(
-    const T* data_col,
-    const int64_t total_threads,
-    const int64_t channels,
-    const int64_t height,
-    const int64_t width,
-    const int64_t output_height,
-    const int64_t output_width,
-    const int64_t kernel_h,
-    const int64_t kernel_w,
-    const int64_t pad_h,
-    const int64_t pad_w,
-    const int64_t stride_h,
-    const int64_t stride_w,
-    const int64_t dilation_h,
-    const int64_t dilation_w,
-    T* data_im) {
-  using Divider = at::detail::IntDivider<IndexT>;
-  const int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
-      col2im_ff_kernel<T, IndexT, IsPermuted>>();
-  const int64_t global_range =
-      ((total_threads + local_range - 1) / local_range) * local_range;
-  const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
-  const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
-  sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
-      ::sycl::range<1>(global_range),
-      ::sycl::range<1>(local_range),
-      at::xpu::getCurrentXPUStream(),
-      0,
-      data_col,
-      static_cast<IndexT>(total_threads),
-      static_cast<IndexT>(channels),
-      static_cast<IndexT>(output_height),
-      static_cast<IndexT>(output_width),
-      static_cast<IndexT>(kernel_h),
-      static_cast<IndexT>(kernel_w),
-      static_cast<IndexT>(pad_h),
-      static_cast<IndexT>(pad_w),
-      static_cast<IndexT>(stride_h),
-      static_cast<IndexT>(stride_w),
-      static_cast<IndexT>(kernel_extent_h),
-      static_cast<IndexT>(kernel_extent_w),
-      Divider(static_cast<IndexT>(width)),
-      Divider(static_cast<IndexT>(height)),
-      Divider(static_cast<IndexT>(channels)),
-      Divider(static_cast<IndexT>(stride_h)),
-      Divider(static_cast<IndexT>(stride_w)),
-      Divider(static_cast<IndexT>(dilation_h)),
-      Divider(static_cast<IndexT>(dilation_w)),
-      data_im);
-}
-
 template <typename T>
 static void col2im_ff_launch(
     const T* data_col,
@@ -239,44 +186,48 @@ static void col2im_ff_launch(
   if (total_threads == 0) {
     return;
   }
-  auto dispatch = [&](auto idx_tag) {
+  const int64_t kernel_extent_h = (kernel_h - 1) * dilation_h + 1;
+  const int64_t kernel_extent_w = (kernel_w - 1) * dilation_w + 1;
+  auto launch = [&](auto idx_tag, auto perm_tag) {
     using IndexT = decltype(idx_tag);
+    constexpr bool IsPermuted = decltype(perm_tag)::value;
+    using Divider = at::detail::IntDivider<IndexT>;
+    const int64_t local_range = at::xpu::getKernelMaxWorkGroupSize<
+        col2im_ff_kernel<T, IndexT, IsPermuted>>();
+    const int64_t global_range =
+        ((total_threads + local_range - 1) / local_range) * local_range;
+    sycl_kernel_submit<col2im_ff_kernel<T, IndexT, IsPermuted>>(
+        ::sycl::range<1>(global_range),
+        ::sycl::range<1>(local_range),
+        at::xpu::getCurrentXPUStream(),
+        0,
+        data_col,
+        static_cast<IndexT>(total_threads),
+        static_cast<IndexT>(channels),
+        static_cast<IndexT>(output_height),
+        static_cast<IndexT>(output_width),
+        static_cast<IndexT>(kernel_h),
+        static_cast<IndexT>(kernel_w),
+        static_cast<IndexT>(pad_h),
+        static_cast<IndexT>(pad_w),
+        static_cast<IndexT>(stride_h),
+        static_cast<IndexT>(stride_w),
+        static_cast<IndexT>(kernel_extent_h),
+        static_cast<IndexT>(kernel_extent_w),
+        Divider(static_cast<IndexT>(width)),
+        Divider(static_cast<IndexT>(height)),
+        Divider(static_cast<IndexT>(channels)),
+        Divider(static_cast<IndexT>(stride_h)),
+        Divider(static_cast<IndexT>(stride_w)),
+        Divider(static_cast<IndexT>(dilation_h)),
+        Divider(static_cast<IndexT>(dilation_w)),
+        data_im);
+  };
+  auto dispatch = [&](auto idx_tag) {
     if (is_permuted) {
-      launch_col2im_ff<T, IndexT, true>(
-          data_col,
-          total_threads,
-          channels,
-          height,
-          width,
-          output_height,
-          output_width,
-          kernel_h,
-          kernel_w,
-          pad_h,
-          pad_w,
-          stride_h,
-          stride_w,
-          dilation_h,
-          dilation_w,
-          data_im);
+      launch(idx_tag, std::true_type{});
     } else {
-      launch_col2im_ff<T, IndexT, false>(
-          data_col,
-          total_threads,
-          channels,
-          height,
-          width,
-          output_height,
-          output_width,
-          kernel_h,
-          kernel_w,
-          pad_h,
-          pad_w,
-          stride_h,
-          stride_w,
-          dilation_h,
-          dilation_w,
-          data_im);
+      launch(idx_tag, std::false_type{});
     }
   };
   if (can_use_32bit_dividers(
