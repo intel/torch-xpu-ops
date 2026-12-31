@@ -457,6 +457,38 @@ async function evaluateStack(github, core, { owner, repo, stack, force = false, 
   return { approvedBy, blocked, missing, stale, errors };
 }
 
+// Best-effort display-only sync for `GL/approved`, `GL/human`, `GL/superseded`.
+async function syncGreenlightLabels(github, core, { owner, repo, pull_number, targetLabel, expectedSha, trigger }) {
+  const all = Object.values(GL_LABELS);
+  const issue = { owner, repo, issue_number: pull_number };
+  try {
+    const pr = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
+    if (pr.state !== 'open' || !expectedSha || pr.head?.sha !== expectedSha) return;
+    const current = new Set((pr.labels || []).map(l => l.name));
+    if (trigger) {
+      if (!current.has(GL_LABELS.approved)) return;
+      if (trigger === 'synchronize') {
+        const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 });
+        const latest = reviews.findLast(isBotReview);
+        if (latest?.commit_id === expectedSha && latest.state === 'APPROVED' && latest.body.includes(greenlightMarker(expectedSha))) return;
+      } else if (!current.has(trigger)) return;
+    }
+    if (targetLabel === GL_LABELS.approved && (pr.draft || hasRevertedLabel(pr) || current.has(OPT_OUT_LABEL))) return;
+    for (const label of all) {
+      if (label !== targetLabel && current.has(label)) {
+        await github.rest.issues.removeLabel({ ...issue, name: label }).catch(e => {
+          if (e.status !== 404) core.warning(`could not remove ${label} on #${pull_number}: ${e.message}`);
+        });
+      }
+    }
+    if (targetLabel && !current.has(targetLabel)) {
+      await github.rest.issues.addLabels({ ...issue, labels: [targetLabel] });
+    }
+  } catch (error) {
+    core.warning(`could not sync GreenLight labels on #${pull_number}: ${error.message}`);
+  }
+}
+
 module.exports = {
   greenlightPublication,
   BOT_REVIEW_CONTEXT, BOT_REVIEW_MARKER, OPT_OUT_LABEL, IN_PROGRESS_LABEL,
@@ -464,5 +496,5 @@ module.exports = {
   globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
   canApprove, canBlockChangesRequested, authorEligibleForGreenlight,
   checkGreenlightEligibility, hasValidGreenlightApproval,
-  loadRules, hasRevertHistory, liveGreenlightCheck, evaluatePullRequest, evaluateStack,
+  loadRules, hasRevertHistory, liveGreenlightCheck, evaluatePullRequest, evaluateStack, syncGreenlightLabels,
 };

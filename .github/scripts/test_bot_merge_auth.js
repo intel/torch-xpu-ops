@@ -3,13 +3,14 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { test } = require('node:test');
 
 const {
   BOT_REVIEW_MARKER, GL_LABELS, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
   isBotUser, isBotReview, canApprove, canBlockChangesRequested,
   checkGreenlightEligibility, hasValidGreenlightApproval: validApproval, greenlightPublication,
-  evaluatePullRequest, evaluateStack,
+  evaluatePullRequest, evaluateStack, syncGreenlightLabels,
 } = require('./bot_merge_auth');
 
 const rulesYaml = fs.readFileSync(`${__dirname}/../merge_rules.yaml`, 'utf8');
@@ -338,7 +339,7 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
   assert.equal(p2External.authorized, false);
 });
 
-test('triage blocking, dismissals, stack SHA checks, and merge -f behave safely', async () => {
+test('triage blocking, dismissals, stack SHA checks, merge -f, and syncGreenlightLabels behave safely', async () => {
   const sha2 = 'b'.repeat(40);
   const prs = {
     10: { number: 10, state: 'open', draft: false, user: { login: 'dev', type: 'User' }, head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }] },
@@ -387,4 +388,89 @@ test('triage blocking, dismissals, stack SHA checks, and merge -f behave safely'
   // Stack aborts if any PR head changed, became draft, or closed.
   const moved = await evaluateStack(makeGithub(stackOpts), core, { ...repo, stack: [[10, 'c'.repeat(40)], [11, sha2]], force: true, actor: 'EikanWang' });
   assert.match(moved.errors[0], /#10 head changed/);
+
+  // syncGreenlightLabels removes stale sibling GL/* label and applies target label.
+  const labelGh = makeGithub({ prs });
+  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, expectedSha: sha, targetLabel: GL_LABELS.approved });
+  assert.deepEqual(labelGh.writes, []);
+  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, expectedSha: sha2, targetLabel: GL_LABELS.approved });
+  assert.deepEqual(labelGh.writes, [['removeLabel', 11, GL_LABELS.human], ['addLabels', 11, [GL_LABELS.approved]]]);
+});
+
+test('bot.yml Check Reviews, GreenLight pre-check, and bot_review_label.yml gl-supersede work end-to-end', async () => {
+  const workspace = path.resolve(__dirname, '../..');
+  const botWf = fs.readFileSync(`${__dirname}/../workflows/bot.yml`, 'utf8');
+  const labelWf = fs.readFileSync(`${__dirname}/../workflows/bot_review_label.yml`, 'utf8');
+  assert.match(botWf, /\.claude\/skills\/greenlight-review\/SKILL\.md/);
+  assert.match(botWf, /--sanitize \/tmp\/pr-files\.json .*\/tmp\/greenlight-precheck\.json/);
+  assert.match(botWf, /- name: Sync GreenLight display labels/);
+  assert.match(labelWf, /\n  gl-supersede:/);
+
+  const script = botWf.split('- name: Check Reviews')[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
+  const runCheckReviews = new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require',
+    script.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42'));
+  const invoke = async (gh, { stack = [[42, sha]], force = false, actor = 'alice' } = {}) => {
+    const outputs = {}, failures = [];
+    await runCheckReviews(
+      { repo, payload: { repository: { default_branch: 'main' } } },
+      gh, { setOutput: (k, v) => { outputs[k] = v; }, setFailed: m => failures.push(m), warning() {}, info() {} },
+      { env: { GITHUB_WORKSPACE: workspace, STACK: JSON.stringify(stack), FORCE: String(force), ACTOR: actor } }, require,
+    );
+    return { outputs, failures };
+  };
+
+  const pr = {
+    number: 42, state: 'open', draft: false, user: { login: 'dev', type: 'User' },
+    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.approved }],
+  };
+  const glReview = {
+    id: 77,
+    user: { login: 'torchxpubot' },
+    body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
+    commit_id: sha, state: 'APPROVED',
+  };
+  const baseOpts = {
+    prs: { 42: pr }, filesByPr: { 42: [textFile('src/a.cpp', 3, 1)] },
+    roles: { dev: 'write', alice: 'write', triager: 'triage', torchxpubot: 'write' },
+    reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
+    statusesBySha: { [sha]: [success] },
+  };
+
+  // Shadow mode (default): still fails with 1/2 approvals even with GL marker + label.
+  const shadow = await invoke(makeGithub(baseOpts));
+  assert.equal(shadow.outputs.approved_by, JSON.stringify({ 42: ['alice'] }));
+  assert.match(shadow.failures[0], /Not enough approvals \(1\/2\)/);
+
+  // Phase 1 mode: passes with 1 human approval + head-pinned GL marker.
+  const p1 = await invoke(makeGithub({ ...baseOpts, rules: phase1RulesYaml }));
+  assert.deepEqual(p1.failures, []);
+
+  // Phase 2 mode: passes with 0 human approvals, still blocks if triage requested changes or head moved.
+  const p2Opts = { ...baseOpts, rules: phase2RulesYaml, reviewsByPr: { 42: [glReview] } };
+  const changedMode = await invoke(makeGithub(p2Opts));
+  assert.match(changedMode.failures[0], /Not enough approvals \(0\/2\)/);
+  p2Opts.statusesBySha = { [sha]: [phase2Success] };
+  const p2 = await invoke(makeGithub(p2Opts));
+  assert.deepEqual(p2.failures, []);
+  const p2Blocked = await invoke(makeGithub({
+    ...p2Opts,
+    reviewsByPr: { 42: [glReview, { user: { login: 'triager' }, state: 'CHANGES_REQUESTED' }] },
+  }));
+  assert.match(p2Blocked.failures[0], /@triager/);
+  const stale = await invoke(makeGithub({ ...baseOpts, rules: phase2RulesYaml }), { stack: [[42, 'd'.repeat(40)]] });
+  assert.match(stale.failures[0], /#42 head changed/);
+
+  // gl-supersede swaps GL/approved -> GL/superseded on push/opt-out/demote/revert.
+  const supScript = labelWf.split('\n  gl-supersede:')[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
+  const runSupersede = new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require', supScript);
+  const supGh = makeGithub({ prs: { 42: pr } });
+  await runSupersede(
+    { repo, payload: { pull_request: pr, action: 'synchronize' } }, supGh, { warning() {} },
+    { env: { GITHUB_WORKSPACE: workspace } }, require,
+  );
+  assert.deepEqual(supGh.writes, [['removeLabel', 42, GL_LABELS.approved], ['addLabels', 42, [GL_LABELS.superseded]]]);
+  const delayed = makeGithub(baseOpts);
+  await runSupersede({ repo, payload: { pull_request: pr, action: 'synchronize' } }, delayed, { warning() {} },
+    { env: { GITHUB_WORKSPACE: workspace } }, require);
+  assert.deepEqual(delayed.writes, []);
 });

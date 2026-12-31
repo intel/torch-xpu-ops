@@ -603,6 +603,7 @@ jobs:
       && needs.parse-command.outputs.authorized == 'true'
     permissions:
       checks: read
+      contents: read
       issues: read
       pull-requests: read
       statuses: read
@@ -702,6 +703,13 @@ jobs:
             core.setOutput('stack', JSON.stringify(stack));
             core.setOutput('ghstack_prs', JSON.stringify(ordered));
 
+      - name: Checkout merge rules helpers
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+
       - name: Check Reviews
         id: reviews
         uses: actions/github-script@v9
@@ -712,94 +720,19 @@ jobs:
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
+            const { evaluateStack } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const stack = JSON.parse(process.env.STACK);
-            const writePermissions = new Set(['write', 'admin']);
-            const force = process.env.FORCE === 'true';
-            const actor = process.env.ACTOR;
-            const permissions = new Map();
-            // Fail closed: an unknown permission cannot approve but still blocks on a change request.
-            const permissionOf = async (username) => {
-              if (!permissions.has(username)) {
-                permissions.set(username, await github.rest.repos.getCollaboratorPermissionLevel({
-                  owner: context.repo.owner, repo: context.repo.repo, username
-                }).then(
-                  r => r.data.permission,
-                  e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; }));
-              }
-              return permissions.get(username);
-            };
-            const forceMergeAllowlist = new Set();
-            if (force) {
-              try {
-                const { data } = await github.rest.repos.getContent({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  path: '.github/merge_rules.yaml',
-                  ref: context.payload.repository.default_branch,
-                });
-                const text = Buffer.from(data.content, 'base64').toString('utf8');
-                let inList = false;
-                for (const line of text.split('\n')) {
-                  const s = line.split('#', 1)[0].trim();
-                  if (!s) continue;
-                  if (s === 'force_merge_allowlist:') inList = true;
-                  else if (inList && s.startsWith('- ')) forceMergeAllowlist.add(s.slice(2).trim());
-                  else if (inList) break;
-                }
-              } catch (error) {
-                if (error.status !== 404) throw error;
-              }
-            }
-            const canSingleForceMerge = force && forceMergeAllowlist.has(actor);
-            const missing = [];
-            const blocked = [];
-            const approvedBy = {};
-            for (const [n] of stack) {
-              const reviews = await github.paginate(
-                github.rest.pulls.listReviews,
-                { owner: context.repo.owner, repo: context.repo.repo, pull_number: n }
-              );
-              const latestByUser = new Map();
-              for (const r of reviews) {
-                if (r.state === 'COMMENTED' || r.state === 'PENDING' || !r.user?.login) continue;
-                latestByUser.set(r.user.login, r);
-              }
-              const changesRequested = [];
-              const approvals = [];
-              for (const [login, r] of latestByUser) {
-                const perm = await permissionOf(login);
-                if (r.state === 'CHANGES_REQUESTED' && (writePermissions.has(perm) || perm === 'unknown')) {
-                  changesRequested.push(login);
-                } else if (r.state === 'APPROVED' && writePermissions.has(perm) && login !== 'torchxpubot') {
-                  approvals.push(login);
-                }
-              }
-              if (changesRequested.length > 0) {
-                const who = changesRequested.map(u => `@${u}`).join(', ');
-                blocked.push(stack.length > 1 ? `#${n}: ${who}` : who);
-              }
-              approvedBy[n] = approvals;
-              const hasForceApprover = canSingleForceMerge && approvals.some(u => forceMergeAllowlist.has(u));
-              if (approvals.length < 2 && !hasForceApprover) {
-                missing.push(stack.length > 1 ? `#${n}: ${approvals.length}/2` : `${approvals.length}/2`);
-              }
-            }
+            const { approvedBy, errors } = await evaluateStack(github, core, {
+              ...context.repo,
+              stack: JSON.parse(process.env.STACK),
+              force: process.env.FORCE === 'true',
+              actor: process.env.ACTOR,
+              defaultBranch: context.payload.repository.default_branch,
+            });
             core.setOutput('approved_by', JSON.stringify(approvedBy));
-            const errors = [];
-            if (blocked.length > 0) {
-              errors.push(`Merge blocked by unresolved change requests (${blocked.join('; ')}). Resolve or dismiss them before merging.`);
-            }
-            if (missing.length > 0) {
-              const rule = force
-                ? 'At least 2 approvals from human reviewers with write access or above (or 1 for `merge -f` when both the triggering user and an approver are in `force_merge_allowlist` in `.github/merge_rules.yaml`) are required to merge.'
-                : 'At least 2 approvals from human reviewers with write access or above are required to merge.';
-              errors.push(`Not enough approvals (${missing.join(', ')}). ${rule}`);
-            }
             if (errors.length > 0) {
               await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: prNumber,
-                body: errors.join('\n')
+                ...context.repo, issue_number: prNumber, body: errors.join('\n'),
               });
               core.setFailed(errors.join(' '));
             }
@@ -1227,6 +1160,7 @@ jobs:
     outputs:
       head_sha: ${{ steps.head.outputs.sha }}
       thread_digest: ${{ steps.threads.outputs.digest }}
+      greenlight_mode: ${{ steps.gl-precheck.outputs.mode }}
       started_at: ${{ steps.head.outputs.started_at }}
     steps:
       - name: Checkout repository
@@ -1260,6 +1194,32 @@ jobs:
             const open = threads.filter(t => !t.isResolved);
             require('fs').writeFileSync('/tmp/bot-threads.json', JSON.stringify(open));
             core.setOutput('digest', post.threadDigest(open));
+
+      - name: GreenLight deterministic pre-check
+        id: gl-precheck
+        env:
+          REVIEW_SHA: ${{ steps.head.outputs.sha }}
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs');
+            const auth = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
+            const prNumber = ${{ needs.parse-command.outputs.pr_number }};
+            let res;
+            try {
+              const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: prNumber })).data;
+              const rules = auth.parseMergeRules(fs.readFileSync('.github/merge_rules.yaml', 'utf8'));
+              core.setOutput('mode', rules.greenlightMode);
+              const files = JSON.parse(fs.readFileSync('/tmp/pr-files.json', 'utf8'));
+              res = pr.head?.sha !== process.env.REVIEW_SHA ? { eligible: false, reason: 'head_moved' }
+                : await auth.liveGreenlightCheck(github, core, { ...context.repo, prNumber, pr, rules, files });
+            } catch (error) {
+              core.warning(`GreenLight pre-check unavailable: ${error.message}`);
+              res = { eligible: false, reason: 'review_error' };
+            }
+            core.info(`GreenLight pre-check: ${res.reason}`);
+            fs.writeFileSync('/tmp/greenlight-precheck.json', JSON.stringify(res));
+            core.setOutput('eligible', String(res.eligible));
 
       # Two stages (matching PyTorch's hardened PR review):
       # Stage A runs `/pr-review` as pure Markdown; Stage B maps it into
@@ -1295,9 +1255,13 @@ jobs:
             check its replies and HEAD and state its exact id, resolution and reason:
             fixed, still_present, accepted_explanation, downgraded, or unverified.
             Identify repeated blocking findings by that id, never by proximity alone.
-            End with exactly one plain line: BOT_VERDICT: <recommendation>
+            End the review with this plain line: BOT_VERDICT: <recommendation>
             Replace <recommendation> with approve, request_changes or needs_discussion.
             Use request_changes for any blocking issue.
+            Read /tmp/greenlight-precheck.json as data. Unless "eligible" is true,
+            stop at BOT_VERDICT. Otherwise evaluate .claude/skills/greenlight-review/SKILL.md
+            and append exactly one more line immediately after BOT_VERDICT:
+            BOT_GREENLIGHT: LAND <trivial_class> or BOT_GREENLIGHT: NO_LAND <reason>
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
@@ -1342,15 +1306,15 @@ jobs:
             --max-turns 30
             --allowedTools Read
             --disallowedTools Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**)
-            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings","previous_findings"],"properties":{"verdict":{"type":"string","enum":["ready_for_human_review","changes_requested"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","message"],"properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["blocking","non_blocking"]},"message":{"type":"string"},"previous_thread_id":{"type":"string"}}}},"previous_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["thread_id","resolution","reason"],"properties":{"thread_id":{"type":"string"},"resolution":{"type":"string","enum":["fixed","still_present","accepted_explanation","downgraded","unverified"]},"reason":{"type":"string"}}}}}}'
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings","previous_findings"],"properties":{"verdict":{"type":"string","enum":["ready_for_human_review","changes_requested"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","message"],"properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["blocking","non_blocking"]},"message":{"type":"string"},"previous_thread_id":{"type":"string"}}}},"previous_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["thread_id","resolution","reason"],"properties":{"thread_id":{"type":"string"},"resolution":{"type":"string","enum":["fixed","still_present","accepted_explanation","downgraded","unverified"]},"reason":{"type":"string"}}}},"greenlight":{"type":"object","additionalProperties":false,"required":["status","reason","summary"],"properties":{"status":{"type":"string","enum":["LAND","NO_LAND"]},"reason":{"type":"string"},"trivial_class":{"type":"string"},"summary":{"type":"string"}}}}}'
           prompt: |
             You are Stage B of the automated review of PR #${{ needs.parse-command.outputs.pr_number }}
             in ${{ github.repository }}.
 
-            Read /tmp/stage-a-review.md, /tmp/pr-files.txt, /tmp/pr-diff.txt, and
-            /tmp/bot-threads.json, then return ONLY the structured JSON result. Do
-            not review the PR again, add problems Stage A did not raise, or soften
-            any it did.
+            Read /tmp/stage-a-review.md, /tmp/pr-files.txt, /tmp/pr-diff.txt,
+            /tmp/bot-threads.json, and /tmp/greenlight-precheck.json, then return
+            ONLY the structured JSON result. Do not review the PR again, add
+            problems Stage A did not raise, or soften any it did.
 
             - `verdict`: "changes_requested" for Request Changes or any defect
               that must be fixed before approval; otherwise "ready_for_human_review".
@@ -1362,6 +1326,11 @@ jobs:
               reason into `previous_findings` (use "unverified" if not assessed).
               Link each `still_present` thread to a `blocking` finding via
               `previous_thread_id`. Never invent thread ids.
+            - `greenlight`: map Stage A's `BOT_GREENLIGHT` decision (`status`,
+              `reason`, `trivial_class` when `LAND`, concise 1-sentence `summary`).
+              For LAND set `reason` to `clean` and copy the exact Stage A class.
+              If `/tmp/greenlight-precheck.json` has `"eligible": false` or Stage A
+              emitted `NO_LAND` or omitted `BOT_GREENLIGHT`, set `status` to `"NO_LAND"`.
             - When available, set `path` from /tmp/pr-files.txt and 1-based `line`
               from `[line N]` (or `[deleted line N]` for removed files) in
               /tmp/pr-diff.txt; omit location if no anchor fits.
@@ -1393,7 +1362,7 @@ jobs:
           elif [ -n "$STAGE_B_EXEC" ] && [ -f "$STAGE_B_EXEC" ]; then
             jq -c '[.[] | select(type == "object" and .type == "result")] | last | .structured_output // empty' "$STAGE_B_EXEC" > /tmp/stage-b-structured.json
           fi
-          node .github/scripts/bot_review_verdict.js --sanitize /tmp/pr-files.json /tmp/stage-b-structured.json review-output/verdict.json "$STAGE_OUTCOME" /tmp/stage-a-review.md
+          node .github/scripts/bot_review_verdict.js --sanitize /tmp/pr-files.json /tmp/stage-b-structured.json review-output/verdict.json "$STAGE_OUTCOME" /tmp/stage-a-review.md /tmp/greenlight-precheck.json
           node .github/scripts/bot_review_verdict.js --merge-exec /tmp/stage-a-execution.json "$STAGE_B_EXEC" review-output/execution.json
           for out in review-output/execution.json review-output/verdict.json; do
             while IFS= read -r secret; do
@@ -1513,6 +1482,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           THREAD_DIGEST: ${{ needs.review.outputs.thread_digest }}
+          REVIEW_MODE: ${{ needs.review.outputs.greenlight_mode }}
           REVIEW_SHA: ${{ needs.review.outputs.head_sha }}
           STARTED_AT: ${{ needs.review.outputs.started_at }}
         with:
@@ -1545,6 +1515,14 @@ jobs:
             const ready = valid && data.verdict === 'ready_for_human_review';
 
             if (!inGate || pr.head.sha !== sha) return;
+            let greenlight;
+            if (ready && data.greenlight) {
+              const auth = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
+              greenlight = await auth.greenlightPublication(github, core, {
+                owner, repo, prNumber: issue_number, pr, ref: context.payload.repository?.default_branch || 'main',
+                reviewMode: process.env.REVIEW_MODE, verdict: data.greenlight,
+              });
+            }
             const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
             const published = !result || data.status === 'model_error' ? { status: 'incomplete' } : await postReview(github, core, {
               owner, repo, pull_number: issue_number, sha, pr, header, jobUrl,
@@ -1552,16 +1530,43 @@ jobs:
               findings: data.findings, previous_findings: data.previous_findings,
               expectedDigest: process.env.THREAD_DIGEST || '',
               runId: context.runId ? [context.runId, startedAt].filter(Boolean).join(':') : '',
+              greenlight,
             });
             if (['stale', 'retracted'].includes(published.status)) return;
             const complete = valid && ['published', 'comment'].includes(published.status);
+            const glReview = complete && greenlight?.land && published.event === 'APPROVE' && published.reviewId;
+            if (data.greenlight) core.info(`GreenLight: ${JSON.stringify({
+              pr: issue_number, sha, mode: greenlight?.mode, reason: greenlight?.reason || data.greenlight.reason, class: data.greenlight.trivial_class,
+              verdict: data.greenlight.status, reviewId: glReview || null, publication: published.status,
+            })}`);
             const { data: status } = await github.rest.repos.createCommitStatus({
               owner, repo, sha, context: 'bot-review', target_url: jobUrl,
               state: complete && ready ? 'success' : 'failure',
-              description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})`
+              description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})` +
+                (glReview ? ` GL ${greenlight.mode} review ${glReview}` : '')
             });
             if (!complete) return core.setFailed('Review incomplete; check the findings and rerun.');
             if (ready) core.setOutput('status_id', status.id);
+            if (glReview) core.setOutput('greenlight_label', 'GL/approved');
+            else if (greenlight?.mode && greenlight.mode !== 'shadow' && !['ineligible', 'not_evaluated'].includes(greenlight.reason)) {
+              core.setOutput('greenlight_label', 'GL/human');
+            } else if (labels.includes('GL/approved')) core.setOutput('greenlight_label', 'GL/superseded');
+
+      - name: Sync GreenLight display labels
+        if: steps.post.outputs.greenlight_label != ''
+        continue-on-error: true
+        uses: actions/github-script@v9
+        env:
+          GL_LABEL: ${{ steps.post.outputs.greenlight_label }}
+          REVIEW_SHA: ${{ needs.review.outputs.head_sha }}
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { syncGreenlightLabels } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
+            await syncGreenlightLabels(github, core, {
+              ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }},
+              targetLabel: process.env.GL_LABEL, expectedSha: process.env.REVIEW_SHA,
+            });
 
       - name: "Verify: AI review succeeded"
         if: always()
