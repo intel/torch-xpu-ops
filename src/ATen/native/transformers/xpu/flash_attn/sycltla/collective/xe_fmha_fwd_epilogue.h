@@ -19,15 +19,11 @@
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/algorithm/tensor_algorithms.hpp>
 
-#include <flash_attention_v2/collective/copy_block_slm.hpp>
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 #include <sycl/sycl.hpp>
 #include <limits>
 #include <numbers>
 
-namespace cutlass::fmha::collective {
-
-using namespace cute;
+namespace sycltla::fmha::collective {
 
 template <
     class CollectiveMainloop, // Attention mainloop
@@ -42,12 +38,13 @@ class FMHAFwdEpilogue {
   using TiledMMAPV = typename CollectiveMainloop::TiledMMAPV;
   using TileShapePV = decltype(TiledMMAPV{}.tile_mnk());
   using TileShapeO = TileShapeO_;
-  using SGPerWG = decltype(product(
-      take<1, 4>(shape(typename TiledMMAPV::ThrLayoutVMNK{}))));
+  using SGPerWG = decltype(cute::product(
+      cute::take<1, 4>(cute::shape(typename TiledMMAPV::ThrLayoutVMNK{}))));
 
   using TensorO = TensorO_;
-  using TensorO2D =
-      decltype(TensorO_{}(append<rank_v<TensorO_>>(make_coord(_, _), 0)));
+  using TensorO2D = decltype(TensorO_{}(cute::append<cute::rank_v<TensorO_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
   using ElementO = typename TensorO_::value_type;
 
   using FragA = typename CollectiveMainloop::FragA;
@@ -56,42 +53,78 @@ class FMHAFwdEpilogue {
 
   // Split k-reduced tiles between participating subgroups.
   // Assumption: the A tile is contiguous.
-  using ReduceK = decltype(size<3>(typename TiledMMAPV::ThrLayoutVMNK{}));
+  using ReduceK = decltype(cute::size<3>(typename TiledMMAPV::ThrLayoutVMNK{}));
 
   static auto reduce_sg_v_helper() {
+    using namespace cute;
     constexpr auto v_total_sg = get<1>(SGTileShapeA{}) / intel::_SGSize{};
     constexpr auto v_avail_sg = ReduceK{} / ReduceSGQ{};
     return Int < (v_total_sg > v_avail_sg) ? cute::gcd(v_total_sg, v_avail_sg)
                                            : v_total_sg > {};
   }
 
-  using SGTileShapeA = decltype(atuple_coshape(FragA{}.tv_layout()));
-  using ReduceSGQ = decltype(cute::gcd(get<0>(SGTileShapeA{}), ReduceK{}));
+  using SGTileShapeA = decltype(cute::atuple_coshape(FragA{}.tv_layout()));
+  using ReduceSGQ =
+      decltype(cute::gcd(cute::get<0>(SGTileShapeA{}), ReduceK{}));
   using ReduceSGV = decltype(reduce_sg_v_helper());
   using ReduceSGLayout =
-      decltype(make_identity_layout(Shape<ReduceSGQ, ReduceSGV>{}));
+      decltype(cute::make_identity_layout(cute::Shape<ReduceSGQ, ReduceSGV>{}));
 
-  using SGTileShapeO =
-      decltype(shape_div(take<0, 2>(SGTileShapeA{}), shape(ReduceSGLayout{})));
+  using SGTileShapeO = decltype(cute::shape_div(
+      cute::take<0, 2>(SGTileShapeA{}),
+      cute::shape(ReduceSGLayout{})));
 
-  using ReduceFragA = decltype(make_subgroup_tensor<ElementA>(
-      make_layout(select<1, 0>(SGTileShapeO{}), Stride<E<1>, E<0>>{})));
-  using ReduceFragARow = decltype(reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
+  using ReduceFragA =
+      decltype(cute::make_subgroup_tensor<ElementA>(cute::make_layout(
+          cute::select<1, 0>(SGTileShapeO{}),
+          cute::Stride<cute::E<1>, cute::E<0>>{})));
+  using ReduceFragARow =
+      decltype(cute::reduce<1>(ReduceFragA{}, sycl::plus<void>{}));
 
   static auto default_tiled_copy_O_helper() {
-    if constexpr (ReduceK{} == _1{})
-      return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
-    else
-      return make_block_2d_copy_D_subtiled(
-          TiledMMAPV{},
-          ReduceFragA{}.tv_layout(),
-          ReduceSGLayout{},
-          TensorO2D{});
+    using namespace cute;
+    auto default_copy = [&]() {
+      if constexpr (ReduceK{} == _1{})
+        return make_block_2d_copy_D(TiledMMAPV{}, TensorO2D{});
+      else
+        return make_block_2d_copy_D_subtiled(
+            TiledMMAPV{},
+            ReduceFragA{}.tv_layout(),
+            ReduceSGLayout{},
+            TensorO2D{});
+    }();
+    // For 16-bit outputs, pack two values into each d32 block 2D store to
+    // increase bytes per message and avoid the slower d16 store path.
+    using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    if constexpr (
+        sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
+      static_assert(
+          DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
+      using D32StoreOp = XE_STORE_2D<
+          32,
+          DefaultStoreOp::AtomHeight,
+          DefaultStoreOp::AtomWidth>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, TensorO2D{});
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+                   D32StoreOp{},
+                   TiledMMAPV{},
+                   atuple_coshape(ReduceFragA{}.tv_layout()),
+                   ReduceSGLayout{},
+                   TensorO2D{}.stride())
+            .with(TensorO2D{});
+      }
+    } else {
+      return default_copy;
+    }
   }
 
   using DefaultTiledCopyO = decltype(default_tiled_copy_O_helper());
-  using TiledCopyO =
-      conditional_t<is_void_v<TiledCopyO_>, DefaultTiledCopyO, TiledCopyO_>;
+  using TiledCopyO = cute::conditional_t<
+      cute::is_void_v<TiledCopyO_>,
+      DefaultTiledCopyO,
+      TiledCopyO_>;
 
   struct Arguments {
     float rp_dropout;
@@ -102,19 +135,20 @@ class FMHAFwdEpilogue {
   // Shared memory storage
   // Note sum/max tiles are padded to 16 elements, due to limitations in CuTe
   // block load infrastructure.
-  using AlignedSGTileA_Q =
-      C<((size<0>(SGTileShapeA{}) + intel::sg_size - 1) / intel::sg_size) *
-        intel::sg_size>;
+  using AlignedSGTileA_Q = cute::C<
+      ((cute::size<0>(SGTileShapeA{}) + cute::intel::sg_size - 1) /
+       cute::intel::sg_size) *
+      cute::intel::sg_size>;
 
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
+    cute::array<ElementA, cute::size(SGTileShapeA{}) * SGPerWG{}> a_data;
     cute::array<ElementA, AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data,
         a_max_data;
   };
 
-  using SharedStorage = conditional_t<
-      (ReduceK{} > _1{}),
+  using SharedStorage = cute::conditional_t<
+      (ReduceK{} > cute::_1{}),
       SharedStorageReduceK,
       SharedStorageNone>;
 
@@ -145,10 +179,9 @@ class FMHAFwdEpilogue {
       FragARow& tA_sum, // Softmax row-wise sum accumulator
       QVCoord blk_qv, // WG tile indices: (q,v)
       int thr_id, // Work-item ID
-      float* pLSE, // Global LSE Ptr
+      float* pLSE, // Global LSE Ptr (nullptr skips LSE computation and store)
       const std::tuple<int, int64_t, int, int, int>&
-          metadata_for_lse, // Metadata for LSE to calculate offset
-      bool is_dropout // Whether dropout is enabled
+          metadata_for_lse // Metadata for LSE to calculate offset
   ) {
     using namespace cute;
     using ElementA = typename FragA::element_type;
@@ -172,8 +205,9 @@ class FMHAFwdEpilogue {
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++) {
       rA(i) *= broadcast<0>(rA_sum, rA, i);
-      if (is_dropout)
+      if constexpr (CollectiveMainloop::IsDropout) {
         rA(i) *= params.rp_dropout;
+      }
     }
 
     /* Tile output */
@@ -191,34 +225,36 @@ class FMHAFwdEpilogue {
     reorder(rA, tOrO);
     copy(copy_o, tOrO, tOgO);
 
-    /* Calculate the LSE*/
-    auto [blk_q, lse_base, seq_len_qo, tile_row_idx, rows_of_maxima] =
-        metadata_for_lse;
-    int blk_q_coord = get<0>(blk_qv);
-    size_t lse_offset = lse_base + // start of this (batch, head) row
-        blk_q_coord * blk_q; // shift to the particular tile
-    size_t seq_coord = blk_q_coord * blk_q + tile_row_idx;
+    /* Calculate and store LSE when requested */
+    if (pLSE != nullptr) {
+      auto [blk_q, lse_base, seq_len_qo, tile_row_idx, rows_of_maxima] =
+          metadata_for_lse;
+      int blk_q_coord = get<0>(blk_qv);
+      size_t lse_offset = lse_base + // start of this (batch, head) row
+          blk_q_coord * blk_q; // shift to the particular tile
+      size_t seq_coord = blk_q_coord * blk_q + tile_row_idx;
 
-    // There is an implicit mapping that lane_id 0 will map to the first row
-    // maxima
-    auto sg = compat::get_nd_item<1>().get_sub_group();
-    int lane_id = static_cast<int>(sg.get_local_linear_id());
+      // There is an implicit mapping that lane_id 0 will map to the first row
+      // maxima
+      auto sg = compat::get_nd_item<1>().get_sub_group();
+      int lane_id = static_cast<int>(sg.get_local_linear_id());
 
-    if (tile_row_idx != -1 && seq_coord < seq_len_qo &&
-        (tile_row_idx % rows_of_maxima) ==
-            lane_id) { // only 1 lane contain the correct row maxima for that
-                       // particular row
-      // The softmax scale was multiplied by log2(e) in the mainloop
-      // Multiply by ln(2) == 1/log2(e) to restore the value
-      tA_max[0] = tA_max[0] * std::numbers::ln2_v<float>;
-      // A zero softmax sum means the row is fully masked. Write +inf, matching
-      // upstream FA2's fully-masked path. This is a sentinel, not the
-      // mathematical value: log(0) is -inf, but the backward evaluates
-      // exp(S - LSE), which collapses to zero for +inf and blows up to NaN for
-      // -inf.
-      *(pLSE + lse_offset + tile_row_idx) = non_reciprocal_rAsum == 0
-          ? std::numeric_limits<float>::infinity()
-          : tA_max[0] + logf(non_reciprocal_rAsum);
+      if (tile_row_idx != -1 && seq_coord < seq_len_qo &&
+          (tile_row_idx % rows_of_maxima) ==
+              lane_id) { // only 1 lane contain the correct row maxima for that
+                         // particular row
+        // The softmax scale was multiplied by log2(e) in the mainloop
+        // Multiply by ln(2) == 1/log2(e) to restore the value
+        tA_max[0] = tA_max[0] * std::numbers::ln2_v<float>;
+        // A zero softmax sum means the row is fully masked. Write +inf,
+        // matching upstream FA2's fully-masked path. This is a sentinel, not
+        // the mathematical value: log(0) is -inf, but the backward evaluates
+        // exp(S - LSE), which collapses to zero for +inf and blows up to NaN
+        // for -inf.
+        *(pLSE + lse_offset + tile_row_idx) = non_reciprocal_rAsum == 0
+            ? std::numeric_limits<float>::infinity()
+            : tA_max[0] + logf(non_reciprocal_rAsum);
+      }
     }
   }
 
@@ -232,11 +268,18 @@ class FMHAFwdEpilogue {
       FragARow& tA_sum, // Softmax row-wise sum accumulator
       int thr_id) { // Work-item ID
 
+    using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
     if constexpr (ReduceK{} == _1{}) {
+      (void)tA_max;
+      (void)thr_id;
       return std::make_tuple(tArA, tA_sum, true);
     } else {
+      static_assert(
+          ReduceK{} == _1{},
+          "ReduceK > 1 cross-subgroup SLM reduction is currently disabled");
+#if 0
       /* Identify A tile ID and k block for this subgroup. */
       auto thr_vak = group<1, 3>(TiledMMAPV{}.get_thr_layout_vmnk())
                          .get_flat_coord(assert_uniform(
@@ -357,8 +400,9 @@ class FMHAFwdEpilogue {
         }
       }
       return std::make_tuple(rA, rA_sum, active);
+#endif
     }
   }
 };
 
-} // namespace cutlass::fmha::collective
+} // namespace sycltla::fmha::collective

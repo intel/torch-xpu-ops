@@ -18,27 +18,25 @@
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/atom/mma_atom.hpp>
 
-#include <flash_attention_v2/collective/fmha_fusion.hpp>
 #include <numbers>
 
 #include <sycltla/dropout.h>
 
-namespace cutlass::fmha {
+namespace sycltla::fmha {
 
 template <int Stages>
 class XeDefault {}; // Default FMHA mainloop, P in registers.
 
-}; // namespace cutlass::fmha
+} // namespace sycltla::fmha
 
-namespace cutlass::fmha::collective {
-
-using namespace cute;
+namespace sycltla::fmha::collective {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <
     class DispatchPolicy_,
     bool CausalMask_,
+    bool IsDropout_,
     class TiledMMAQK_, // Tiling for Q*K GEMM
     class TiledMMAPV_, // Tiling for P*V GEMM
     int VTiles_, // # of tiles in V dimension
@@ -59,6 +57,7 @@ struct FMHAFwdMainloop {
 template <
     int Stages,
     bool CausalMask_,
+    bool IsDropout_,
     class TiledMMAQK_,
     class TiledMMAPV_,
     int VTiles_,
@@ -71,6 +70,7 @@ template <
 struct FMHAFwdMainloop<
     XeDefault<Stages>,
     CausalMask_,
+    IsDropout_,
     TiledMMAQK_,
     TiledMMAPV_,
     VTiles_,
@@ -89,31 +89,34 @@ struct FMHAFwdMainloop<
   using TileShapePV = decltype(TiledMMAPV{}.tile_mnk());
   static constexpr int VTiles = VTiles_;
   using SubgroupLayoutQK = decltype(TiledMMAQK{}.get_atom_layout_mnk());
-  using SGPerWG = decltype(product(
-      take<1, 4>(shape(typename TiledMMAQK::ThrLayoutVMNK{}))));
+  using SGPerWG = decltype(cute::product(
+      cute::take<1, 4>(cute::shape(typename TiledMMAQK::ThrLayoutVMNK{}))));
 
   using TensorQ = TensorQ_;
   using TensorK = TensorK_;
   using TensorV = TensorV_;
 
-  using TensorQ2D =
-      decltype(TensorQ_{}(append<rank_v<TensorQ_>>(make_coord(_, _), 0)));
-  using TensorK2D =
-      decltype(TensorK_{}(append<rank_v<TensorK_>>(make_coord(_, _), 0)));
-  using TensorV2D =
-      decltype(TensorV_{}(append<rank_v<TensorV_>>(make_coord(_, _), 0)));
+  using TensorQ2D = decltype(TensorQ_{}(cute::append<cute::rank_v<TensorQ_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
+  using TensorK2D = decltype(TensorK_{}(cute::append<cute::rank_v<TensorK_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
+  using TensorV2D = decltype(TensorV_{}(cute::append<cute::rank_v<TensorV_>>(
+      cute::make_coord(cute::_, cute::_),
+      0)));
 
-  using TiledCopyQ = conditional_t<
-      is_void_v<TiledCopyQ_>,
-      decltype(make_block_2d_copy_A(TiledMMAQK{}, TensorQ2D{})),
+  using TiledCopyQ = cute::conditional_t<
+      cute::is_void_v<TiledCopyQ_>,
+      decltype(cute::make_block_2d_copy_A(TiledMMAQK{}, TensorQ2D{})),
       TiledCopyQ_>;
-  using TiledCopyK = conditional_t<
-      is_void_v<TiledCopyK_>,
-      decltype(make_block_2d_copy_B(TiledMMAQK{}, TensorK2D{})),
+  using TiledCopyK = cute::conditional_t<
+      cute::is_void_v<TiledCopyK_>,
+      decltype(cute::make_block_2d_copy_B(TiledMMAQK{}, TensorK2D{})),
       TiledCopyK_>;
-  using TiledCopyV = conditional_t<
-      is_void_v<TiledCopyV_>,
-      decltype(make_block_2d_copy_B(TiledMMAPV{}, TensorV2D{})),
+  using TiledCopyV = cute::conditional_t<
+      cute::is_void_v<TiledCopyV_>,
+      decltype(cute::make_block_2d_copy_B(TiledMMAPV{}, TensorV2D{})),
       TiledCopyV_>;
   // TODO: static_asserts on TiledMMAPV here...
 
@@ -129,19 +132,20 @@ struct FMHAFwdMainloop<
   //
   template <typename TiledMMA>
   using FragC = decltype(TiledMMA{}.get_slice(0).partition_sg_fragment_C(
-      make_identity_tensor(select<0, 1>(TiledMMA{}.tile_mnk()))));
+      cute::make_identity_tensor(cute::select<0, 1>(TiledMMA{}.tile_mnk()))));
 
   using FragS = FragC<TiledMMAQK>;
-  using FragSRow = decltype(reduce<1>(FragS{}, sycl::plus<void>{}));
+  using FragSRow = decltype(cute::reduce<1>(FragS{}, sycl::plus<void>{}));
   using ElementS = typename TiledMMAQK::ValTypeD;
 
   using SingleFragA = FragC<TiledMMAPV>; // (atom val,q',v')
   using FragA =
-      expand_sg_fragment_t<SingleFragA, 1, VTiles>; // (atom val,q',v',VV)
-  using FragARow = decltype(reduce<1>(FragA{}, sycl::plus<void>{}));
+      cute::expand_sg_fragment_t<SingleFragA, 1, VTiles>; // (atom val,q',v',VV)
+  using FragARow = decltype(cute::reduce<1>(FragA{}, sycl::plus<void>{}));
   using ElementA = typename TiledMMAPV::ValTypeD;
 
   static constexpr bool CausalMask = CausalMask_;
+  static constexpr bool IsDropout = IsDropout_;
 
   // User-facing arguments
   struct Arguments {
@@ -210,13 +214,12 @@ struct FMHAFwdMainloop<
       int seq_len,
       int seq_len_qo,
       int seq_len_kv,
-      int l_coord,
       // For LSE
       int& tile_row_idx,
       const int& rows_of_maxima,
-      // For dropout
-      bool is_dropout,
-      FLASH_NAMESPACE::Dropout& dropout) {
+      // For dropout (unused when IsDropout == false)
+      sycltla::detail::Dropout* dropout) {
+    using namespace cute;
     using namespace sycl::ext::oneapi::this_work_item;
 
     // Short dimension names:
@@ -395,28 +398,29 @@ struct FMHAFwdMainloop<
        * same XE_DPAS m8×n16 atomic block, each lane owns the same 8 elements
        * within a given atomic block, so the generated mask matches.
        */
-      static_assert(size<0>(typename TiledMMAQK::AtomShape_MNK{}) == 8);
-      int block_row_id = get<0>(cS_thread(0)) / 8;
-      int block_col_id = get<1>(cS_thread(0)) / intel::sg_size;
-      if (params.p_ptr != nullptr) {
-        // Store the S matrix for debug purposes.
-        auto rP_drop = make_fragment_like(tSrS);
-        cute::copy(tSrS, rP_drop);
-        dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
-            rP_drop, block_row_id, block_col_id);
-        float* p_ptr = params.p_ptr;
-        for (int i = 0; i < rP_drop.size(); ++i) {
-          auto row_idx = get<0>(cS_thread(i));
-          auto col_idx = get<1>(cS_thread(i));
-          if (row_idx < seq_len_qo && col_idx < seq_len_kv) {
-            int idx = row_idx * params.p_row_stride + col_idx;
-            p_ptr[idx] = rP_drop(i);
+      if constexpr (IsDropout) {
+        static_assert(size<0>(typename TiledMMAQK::AtomShape_MNK{}) == 8);
+        int block_row_id = get<0>(cS_thread(0)) / 8;
+        int block_col_id = get<1>(cS_thread(0)) / intel::sg_size;
+        if (params.p_ptr != nullptr) {
+          // Store the S matrix for debug purposes.
+          auto rP_drop = make_fragment_like(tSrS);
+          cute::copy(tSrS, rP_drop);
+          dropout->template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
+              rP_drop, block_row_id, block_col_id);
+          float* p_ptr = params.p_ptr;
+          for (int i = 0; i < rP_drop.size(); ++i) {
+            auto row_idx = get<0>(cS_thread(i));
+            auto col_idx = get<1>(cS_thread(i));
+            if (row_idx < seq_len_qo && col_idx < seq_len_kv) {
+              int64_t idx = int64_t(row_idx) * params.p_row_stride + col_idx;
+              p_ptr[idx] = rP_drop(i);
+            }
           }
         }
-      }
-
-      if (is_dropout) {
-        dropout.apply_dropout(tSrS, block_row_id, block_col_id);
+        dropout->apply_dropout(tSrS, block_row_id, block_col_id);
+      } else {
+        (void)dropout;
       }
 
       reorder(tSrS, tArP);
@@ -460,6 +464,7 @@ struct FMHAFwdMainloop<
       int thr_id,
       const int& rows_of_maxima,
       int& tile_row_idx) {
+    using namespace cute;
     clear(tArA);
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
     clear(tA_sum);
@@ -481,6 +486,7 @@ struct FMHAFwdMainloop<
       const ThrMMA& thr_mma_pv,
       const int& rows_of_maxima,
       int& tile_row_idx) {
+    using namespace cute;
     auto sg = compat::get_nd_item<1>().get_sub_group();
     int lane_id = static_cast<int>(sg.get_local_linear_id());
     auto coord_tensor = make_identity_tensor(tile_shape_PV);
@@ -502,6 +508,7 @@ struct FMHAFwdMainloop<
       FragSRow& tS_max, // Softmax row-wise max accumulator
       FragSRow& tS_sum // Softmax row-wise sum accumulator
   ) {
+    using namespace cute;
     /* Compute row-wise maxima for this block */
     auto tS_bmax = reduce<1>(tS, sycl::maximum{});
 
@@ -540,8 +547,9 @@ struct FMHAFwdMainloop<
 
 template <typename SGLayoutQK>
 CUTLASS_HOST_DEVICE constexpr auto get_sg_layout_pv(SGLayoutQK const&) {
+  using namespace cute;
   return make_layout(
       get<0>(SGLayoutQK{}), Layout<_1, _0>{}, get<1>(SGLayoutQK{}));
 }
 
-} // namespace cutlass::fmha::collective
+} // namespace sycltla::fmha::collective

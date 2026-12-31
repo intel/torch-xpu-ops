@@ -14,12 +14,13 @@
 #include <cutlass/fast_math.h>
 #include <cutlass/kernel_hardware_info.h>
 
-namespace cutlass::fmha::kernel {
+namespace sycltla::fmha::kernel {
 
+template <bool CausalMask = false>
 struct XeFMHAIndividualTileScheduler {
   struct Params {
-    dim3 grid;
-    FastDivmod divmod_num_heads;
+    cutlass::dim3 grid;
+    cutlass::FastDivmod divmod_num_heads;
   };
 
   bool valid_ = true;
@@ -31,19 +32,29 @@ struct XeFMHAIndividualTileScheduler {
   template <class ProblemShape, class TileShape>
   static Params to_underlying_arguments(
       ProblemShape const& shape,
-      KernelHardwareInfo,
+      cutlass::KernelHardwareInfo,
       TileShape const& tile_shape) {
     using namespace cute;
 
-    dim3 grid(
-        size(ceil_div(shape.head_size_vo, get<1>(tile_shape))), // V
-        size(ceil_div(shape.seq_len_qo, get<0>(tile_shape))), // Q
-        size(shape.batch * shape.num_heads_q)); // (h,b) -- split later
+    int const v_tiles =
+        int(size(ceil_div(shape.head_size_vo, get<1>(tile_shape))));
+    int const q_tiles =
+        int(size(ceil_div(shape.seq_len_qo, get<0>(tile_shape))));
+    int const bh = int(size(shape.batch * shape.num_heads_q));
+    cutlass::dim3 grid;
+    if constexpr (CausalMask) {
+      // Group all heads for the same Q tile adjacent for wave-level load
+      // balancing under causal mask.
+      grid = cutlass::dim3(v_tiles, bh, q_tiles);
+    } else {
+      // Keep Q tiles of the same head adjacent for KV L2 locality.
+      grid = cutlass::dim3(v_tiles, q_tiles, bh);
+    }
     return Params{grid, {shape.num_heads_q}};
   }
 
   template <int Num_SGs>
-  static dim3 get_grid_shape(Params const& params) {
+  static cutlass::dim3 get_grid_shape(Params const& params) {
     return params.grid;
   }
 
@@ -55,10 +66,19 @@ struct XeFMHAIndividualTileScheduler {
   CUTLASS_DEVICE
   auto get_block_coord() {
     using namespace cute;
-    int idx_b = BlockIdxZ();
-    int head;
-    params.divmod_num_heads(idx_b, head, idx_b);
-    return make_coord(BlockIdxY(), BlockIdxX(), head, idx_b);
+    if constexpr (CausalMask) {
+      int idx_b = BlockIdxY();
+      int head;
+      params.divmod_num_heads(idx_b, head, idx_b);
+      // Reverse Q dispatch: launch heaviest causal Q tiles first.
+      int q_tile = params.grid.z - 1 - BlockIdxZ();
+      return make_coord(q_tile, BlockIdxX(), head, idx_b);
+    } else {
+      int idx_b = BlockIdxZ();
+      int head;
+      params.divmod_num_heads(idx_b, head, idx_b);
+      return make_coord(BlockIdxY(), BlockIdxX(), head, idx_b);
+    }
   }
 
   CUTLASS_DEVICE
@@ -68,4 +88,4 @@ struct XeFMHAIndividualTileScheduler {
   }
 };
 
-} // namespace cutlass::fmha::kernel
+} // namespace sycltla::fmha::kernel

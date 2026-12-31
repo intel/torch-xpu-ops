@@ -92,6 +92,22 @@ class TestNullaryDistribution(TestCase):
         self.assertTrue((buf[start + numel :] == sentinel).all())
         self.assertFalse((buf[start : start + numel] == sentinel).any())
 
+    @parametrize("rows", [7, 131071])
+    def test_bernoulli_scalar_strided(self, rows):
+        # A padded row exercises the offset calculator with the same iteration
+        # order as the contiguous output. Check both draws and RNG advancement.
+        buf = torch.full((rows, 9), 2, dtype=torch.uint8, device=xpu_device)
+        view = buf[:, 1:-1]
+        ref = torch.empty(view.shape, dtype=view.dtype, device=xpu_device)
+        gen = torch.Generator(device=xpu_device)
+        ref.bernoulli_(0.5, generator=gen.manual_seed(1234))
+        state = gen.get_state()
+        view.bernoulli_(0.5, generator=gen.manual_seed(1234))
+        self.assertEqual(gen.get_state(), state)
+        self.assertEqual(view, ref)
+        self.assertTrue((buf[:, 0] == 2).all())
+        self.assertTrue((buf[:, -1] == 2).all())
+
     @largeTensorTest("4GB", device="xpu")
     def test_random_numel_near_int32_max(self):
         # The last grid-stride step must not wrap a 32-bit index past INT_MAX.

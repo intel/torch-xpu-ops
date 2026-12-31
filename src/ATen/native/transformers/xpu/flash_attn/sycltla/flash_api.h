@@ -118,40 +118,4 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_varlen_bwd(
     const at::Tensor philox_seed,
     const at::Tensor philox_offset);
 
-// Deprecated: Use mha_fwd instead.
-std::tuple<
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    at::Tensor,
-    c10::SymInt,
-    c10::SymInt,
-    at::Tensor,
-    at::Tensor>
-flash_attention_forward_sycltla(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const double dropout,
-    const bool is_causal,
-    const float scale);
-
-// Deprecated: Use mha_bwd instead.
-std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_attention_backward_sycltla(
-    const at::Tensor& grad_out,
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
-    const at::Tensor& out,
-    const at::Tensor& logsumexp,
-    const at::Tensor& cumulative_sequence_length_q,
-    const at::Tensor& cumulative_sequence_length_k,
-    const int64_t max_seqlen_batch_q,
-    const int64_t max_seqlen_batch_k,
-    const double dropout,
-    const bool is_causal,
-    const at::Tensor& philox_seed,
-    const at::Tensor& philox_offset,
-    const float scale);
-
 } // namespace sycltla
