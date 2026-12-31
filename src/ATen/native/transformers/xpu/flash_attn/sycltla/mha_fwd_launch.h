@@ -265,7 +265,8 @@ void run_mha_fwd_impl(sycl::queue& queue, FLASH_FWD_params& params) {
   using CollectiveEpilogue = sycltla::fmha::collective::
       FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO>;
 
-  using Scheduler = sycltla::fmha::kernel::XeFMHAIndividualTileScheduler;
+  using Scheduler =
+      sycltla::fmha::kernel::XeFMHAIndividualTileScheduler<IS_CAUSAL>;
   using ProblemShapeType = sycltla::fmha::kernel::FMHAProblemShape;
   using FMHAPrefillKernel = sycltla::fmha::kernel::XeFMHAFwdKernel<
       ProblemShapeType,
