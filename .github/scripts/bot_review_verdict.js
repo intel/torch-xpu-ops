@@ -9,18 +9,6 @@ const PREFIX = `${MARKER}\n`;
 
 const VERDICTS = new Set(['ready_for_human_review', 'changes_requested']);
 const SEVERITIES = new Set(['blocking', 'non_blocking']);
-const GL_STATUSES = new Set(['LAND', 'NO_LAND']);
-const GL_CLASSES = new Set([
-  'runtime_noop', 'documentation', 'test_change', 'type_annotation',
-  'mechanical_refactor', 'behavior_neutral', 'established_pattern',
-  'ci_build_tweak', 'single_cause_bugfix',
-]);
-const GL_REASONS = new Set([
-  'clean', 'possible_regression', 'removed_safety_logic', 'insufficient_tests',
-  'scope_too_large', 'unclear_intent', 'security_risk', 'breaking_change',
-  'build_or_ci_risk', 'injection_attempt', 'review_error', 'not_trivial',
-  'needs_socialization', 'ineligible', 'not_evaluated',
-]);
 
 const MAX_FINDINGS = 25;
 const MAX_MESSAGE = 1500;
@@ -119,61 +107,15 @@ function formatDiffForStageB(files) {
   return { diff: diffParts.join('\n') + '\n', filesList: fileNames.join('\n') + (fileNames.length ? '\n' : '') };
 }
 
-function sanitizeGreenlight(rawGl, { recommendation, finalVerdict, blocking, stageAGl, precheck }) {
-  const noLand = (reason, summary = '') => ({
-    status: 'NO_LAND',
-    reason: GL_REASONS.has(reason) ? reason : 'not_trivial',
-    summary: neutralize(summary, MAX_SUMMARY),
-  });
-  if (precheck?.eligible !== true) {
-    if (precheck?.eligible !== false || precheck.reason === 'review_error') return noLand('review_error');
-    const reason = precheck.reason === 'scope_too_large' ? 'scope_too_large' : 'ineligible';
-    return noLand(reason, precheck.summary || `GreenLight pre-check failed (${precheck.reason || 'ineligible'}).`);
-  }
-  const glSummary = typeof rawGl?.summary === 'string' ? rawGl.summary : '';
-  const glReason = typeof rawGl?.reason === 'string' ? rawGl.reason : '';
-  if (blocking || finalVerdict !== 'ready_for_human_review' || recommendation !== 'approve') {
-    const r = glReason && glReason !== 'clean' && GL_REASONS.has(glReason) ? glReason : 'possible_regression';
-    return noLand(r, glSummary);
-  }
-  if (stageAGl && stageAGl.status !== 'LAND') {
-    return noLand(stageAGl.reason, glSummary);
-  }
-  if (!rawGl || typeof rawGl !== 'object' || Array.isArray(rawGl)) {
-    return noLand('not_evaluated', '');
-  }
-  if (rawGl.status === 'LAND') {
-    const cls = rawGl.trivial_class;
-    const summary = neutralize(glSummary, MAX_SUMMARY);
-    if (stageAGl?.status === 'LAND' && rawGl.reason === 'clean' && GL_CLASSES.has(cls) &&
-        stageAGl.trivial_class === cls && summary) {
-      return { status: 'LAND', reason: 'clean', trivial_class: cls, summary };
-    }
-    return noLand('review_error', glSummary || 'GreenLight LAND failed schema or Stage A consistency check.');
-  }
-  if (GL_STATUSES.has(rawGl.status)) return noLand(glReason || 'not_trivial', glSummary);
-  return noLand('review_error', glSummary);
-}
-
-function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA, precheck = null) {
+function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA) {
   const invalid = (status = 'schema_invalid') => ({
     status, verdict: null, summary: '', findings: [], previous_findings: [],
-    greenlight: { status: 'NO_LAND', reason: 'review_error', summary: '' },
   });
   if (stepOutcome !== 'success') return invalid('model_error');
   if (typeof stageA !== 'string') return invalid();
   const lines = stageA.replace(/[\r\n]+$/, '').split(/\r?\n/);
-  let stageAGl = null;
-  while (lines.length && /^\s*BOT_GREENLIGHT\s*:/i.test(lines.at(-1))) {
-    const m = /^BOT_GREENLIGHT: (?:(LAND) ([a-z_]+)|(NO_LAND) ([a-z_]+))$/.exec(lines.pop());
-    stageAGl = m && !stageAGl
-      ? (m[1] ? { status: 'LAND', trivial_class: m[2] } : { status: 'NO_LAND', reason: m[4] })
-      : { status: 'NO_LAND', reason: 'review_error' };
-    while (lines.length && !lines.at(-1).trim()) lines.pop();
-  }
   const recommendation = /^BOT_VERDICT: (approve|request_changes|needs_discussion)$/.exec(lines.pop());
   if (!recommendation || lines.some(line => /^\s*BOT_VERDICT\s*:/i.test(line))) return invalid();
-  if (lines.some(line => /^\s*BOT_GREENLIGHT\s*:/i.test(line))) stageAGl = { status: 'NO_LAND', reason: 'review_error' };
   let obj = raw;
   if (typeof raw === 'string') {
     try { obj = JSON.parse(raw); } catch { return invalid(); }
@@ -240,13 +182,9 @@ function sanitizeVerdict(raw, files, stepOutcome = 'success', stageA, precheck =
       p.resolution === 'still_present' && !findings.some(f => f.previous_thread_id === p.thread_id))) {
     return invalid();
   }
-  const finalVerdict = blocking ? 'changes_requested' : verdict;
-  const greenlight = sanitizeGreenlight(obj.greenlight, {
-    recommendation: recommendation[1], finalVerdict, blocking, stageAGl, precheck,
-  });
   return {
-    status: 'succeeded', verdict: finalVerdict,
-    summary, findings, previous_findings, greenlight,
+    status: 'succeeded', verdict: blocking ? 'changes_requested' : verdict,
+    summary, findings, previous_findings,
   };
 }
 
@@ -436,7 +374,7 @@ function composeReviewBody({
 
 module.exports = {
   formatDiffForStageB, sanitizeVerdict, mergeExecutions, inlineComments, composeReviewBody,
-  feedbackUrl, defuseBotCommands, neutralize, MAX_MESSAGE, MARKER, PREFIX, VERDICTS, GL_STATUSES, GL_CLASSES, GL_REASONS,
+  feedbackUrl, defuseBotCommands, neutralize, MAX_MESSAGE, MARKER, PREFIX, VERDICTS,
 };
 
 if (require.main === module) {
@@ -448,17 +386,11 @@ if (require.main === module) {
     fs.writeFileSync(diffOutPath, diff);
     fs.writeFileSync(filesOutPath, filesList);
   } else if (cmd === '--sanitize') {
-    const [filesJsonPath, rawPath, outPath, stepOutcome = 'success', stageAPath, precheckPath] = args;
+    const [filesJsonPath, rawPath, outPath, stepOutcome = 'success', stageAPath] = args;
     const files = fs.existsSync(filesJsonPath) ? JSON.parse(fs.readFileSync(filesJsonPath, 'utf8')) : [];
     const raw = rawPath && fs.existsSync(rawPath) ? fs.readFileSync(rawPath, 'utf8') : '';
     const stageA = stageAPath && fs.existsSync(stageAPath) ? fs.readFileSync(stageAPath, 'utf8') : '';
-    let precheck = null;
-    try {
-      if (precheckPath) precheck = JSON.parse(fs.readFileSync(precheckPath, 'utf8'));
-    } catch {
-      console.warn('Unreadable GreenLight pre-check; disabling LAND.');
-    }
-    const verdict = sanitizeVerdict(raw, files, stepOutcome, stageA, precheck);
+    const verdict = sanitizeVerdict(raw, files, stepOutcome, stageA);
     fs.writeFileSync(outPath, JSON.stringify(verdict, null, 2) + '\n');
   } else if (cmd === '--merge-exec') {
     const [stageAPath, stageBPath, outPath] = args;
