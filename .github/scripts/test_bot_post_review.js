@@ -1117,9 +1117,18 @@ test('postReview stamps head-pinned GreenLight LAND marker only on APPROVE revie
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
     pr: { state: 'open', draft: false, head: { sha }, user: { login: 'dev' }, labels: [{ name: 'in progress' }] },
     verdict: 'ready_for_human_review', summary: 'Clean docs fix.', findings: [],
-    runId: '999:2026-12-31T00:00:00Z', greenlightLand: true,
+    runId: '999:2026-12-31T00:00:00Z', greenlight: { mode: 'phase1', land: true, required: 1, ordinary: 2, reason: 'clean' },
   });
   assert.equal(out.event, 'APPROVE');
+  assert.match(calls[0].body, /Human approvals required: 1/);
+  await postReview(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    pr: (await github.rest.pulls.get()).data, verdict: 'ready_for_human_review', summary: 'Clean docs fix.',
+    greenlight: { mode: 'shadow', land: false, required: 2, ordinary: 2, reason: 'clean' },
+  });
+  assert.equal(calls[1].event, 'APPROVE');
+  assert.match(calls[1].body, /would LAND .*Human approvals required: 2/);
+  assert.doesNotMatch(calls[1].body, /bot:greenlight:LAND/);
   assert.match(calls[0].body, new RegExp(`^<!-- bot:review -->\\n<!-- bot:review-run:[^\\n]+-->\\n<!-- bot:greenlight:LAND:${sha} -->\\n`));
 
   // If APPROVE returns 422 and falls back to COMMENT, the GreenLight LAND marker is omitted.
@@ -1133,8 +1142,9 @@ test('postReview stamps head-pinned GreenLight LAND marker only on APPROVE revie
     owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
     pr: { state: 'open', draft: false, head: { sha }, user: { login: 'dev' }, labels: [{ name: 'in progress' }] },
     verdict: 'ready_for_human_review', summary: 'Clean docs fix.', findings: [],
-    greenlightLand: true,
+    greenlight: { mode: 'phase1', land: true, required: 1, ordinary: 2, reason: 'clean' },
   });
   assert.equal(fb.event, 'COMMENT');
+  assert.match(fbCalls[1].body, /publication_fallback.*Human approvals required: 2/);
   assert.ok(!fbCalls[1].body.includes('bot:greenlight:LAND:'));
 });

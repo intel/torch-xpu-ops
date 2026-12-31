@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const {
   BOT_REVIEW_MARKER, GL_LABELS, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
   isBotUser, isBotReview, canApprove, canBlockChangesRequested,
-  checkGreenlightEligibility, hasValidGreenlightApproval,
+  checkGreenlightEligibility, hasValidGreenlightApproval: validApproval, greenlightPublication,
   evaluatePullRequest, evaluateStack,
 } = require('./bot_merge_auth');
 
@@ -17,7 +17,8 @@ const phase1RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenli
 const phase2RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenlight_mode: phase2');
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const sha = 'a'.repeat(40);
-const success = { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' }, description: 'No blocking issues GL review 77' };
+const success = { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' }, description: 'No blocking issues GL phase1 review 77' };
+const phase2Success = { ...success, description: 'No blocking issues GL phase2 review 77' };
 
 function makeGithub({
   prs = {}, reviewsByPr = {}, filesByPr = {}, statusesBySha = {}, roles = {},
@@ -166,6 +167,7 @@ test('role helpers separate approver eligibility from change-request blocking', 
 });
 
 test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* labels, and tolerates earlier dismissed bot rounds', () => {
+  const hasValidGreenlightApproval = (pr, reviews, statuses) => validApproval(pr, reviews, statuses, 'phase1');
   const pr = {
     state: 'open', draft: false, user: { login: 'author', type: 'User' },
     head: { sha }, labels: [{ name: 'ready for review' }],
@@ -184,6 +186,8 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
   const okStatus = [success];
 
   assert.equal(hasValidGreenlightApproval(pr, [glReview], okStatus), true);
+  for (const mode of ['shadow', 'phase2', undefined]) assert.equal(validApproval(pr, [glReview], okStatus, mode), false);
+  assert.equal(validApproval(pr, [glReview], [phase2Success], 'phase2'), true);
   // Prior bot CHANGES_REQUESTED (e.g., round 1) followed by current head GL approval succeeds.
   assert.equal(hasValidGreenlightApproval(pr, [
     { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nfix`, commit_id: '0'.repeat(40), state: 'DISMISSED' },
@@ -208,7 +212,7 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
   assert.equal(hasValidGreenlightApproval(pr, [glReview], [
     { ...success, creator: { login: 'other-bot' } },
   ]), false);
-  for (const description of ['No blocking issues', 'No blocking issues GL review 78']) {
+  for (const description of ['No blocking issues', 'No blocking issues GL review 77', 'No blocking issues GL phase1 review 78']) {
     assert.equal(hasValidGreenlightApproval(pr, [glReview], [{ ...success, description }, success]), false);
   }
 });
@@ -230,16 +234,22 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
   const infos = [];
   const core = { warning() {}, info: m => infos.push(m) };
 
-  // Shadow mode (repo default): records GL approval in telemetry, still requires 2 human approvals.
+  const publication = (rules, reviewMode) => greenlightPublication(makeGithub({ rules, roles, filesByPr: { 42: files } }), core,
+    { ...repo, prNumber: 42, pr: basePr, ref: 'main', reviewMode, verdict: { status: 'LAND' } });
+  assert.equal((await publication(rulesYaml, 'shadow')).land, false);
+  assert.equal((await publication(phase1RulesYaml, 'shadow')).reason, 'mode_changed');
+  assert.equal((await publication(phase2RulesYaml, 'phase1')).reason, 'mode_changed');
+  assert.equal((await publication(phase1RulesYaml, 'phase1')).required, 1);
+  assert.equal((await publication(phase2RulesYaml, 'phase2')).required, 0);
   const shadow = await evaluatePullRequest(makeGithub({
     prs: { 42: basePr }, filesByPr: { 42: files }, roles,
     reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
     statusesBySha: statuses,
   }), core, { ...repo, prNumber: 42, rules: parseMergeRules(rulesYaml) });
-  assert.equal(shadow.greenlightApproved, true);
+  assert.equal(shadow.greenlightApproved, false);
   assert.equal(shadow.required, 2);
   assert.equal(shadow.authorized, false);
-  assert.match(infos[0], /glMode=shadow.*glApproved=true.*approvals=1\/2/);
+  assert.match(infos[0], /glMode=shadow.*glApproved=false.*approvals=1\/2/);
 
   // Phase 1: GL-approved PR needs 1 human approval; plain bot approval + manual GL/approved label still needs 2.
   const rulesP1 = parseMergeRules(phase1RulesYaml);
@@ -265,6 +275,7 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
 
   // Phase 2: GL-approved PR passes with 0 human approvals, but historical `Reverted` event still blocks GL permanently.
   const rulesP2 = parseMergeRules(phase2RulesYaml);
+  statuses[sha] = [phase2Success];
   const p2Ok = await evaluatePullRequest(makeGithub({
     prs: { 42: basePr }, filesByPr: { 42: files }, roles,
     reviewsByPr: { 42: [glReview] }, statusesBySha: statuses,

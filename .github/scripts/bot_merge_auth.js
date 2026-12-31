@@ -196,7 +196,8 @@ function checkGreenlightEligibility(pr, authorPerm, files, expectedCount, rules)
 // Land-time verification of a GreenLight approval. `GL/*` labels are display-only
 // and deliberately ignored here: only an active `torchxpubot` APPROVED review
 // carrying the exact `head.sha` LAND marker plus passing `bot-review` status counts.
-function hasValidGreenlightApproval(pr, reviews, statuses) {
+function hasValidGreenlightApproval(pr, reviews, statuses, mode) {
+  if (!GL_MODES.has(mode) || mode === 'shadow') return false;
   const sha = pr?.head?.sha;
   if (!sha || pr?.state !== 'open' || pr?.draft || isBotUser(pr?.user)) return false;
   if (hasLabel(pr, OPT_OUT_LABEL) || hasLabel(pr, IN_PROGRESS_LABEL) || hasRevertedLabel(pr)) return false;
@@ -207,7 +208,7 @@ function hasValidGreenlightApproval(pr, reviews, statuses) {
   // A successful issue-comment fallback must not revive an earlier approval on the same SHA.
   const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
   return botStatus?.state === 'success' && botStatus.creator?.login === BOT_LOGIN &&
-    Number.isSafeInteger(latest.id) && botStatus.description?.endsWith(` GL review ${latest.id}`) === true;
+    Number.isSafeInteger(latest.id) && botStatus.description?.endsWith(` GL ${mode} review ${latest.id}`) === true;
 }
 
 async function loadRules(github, { owner, repo, ref }) {
@@ -271,6 +272,24 @@ async function liveGreenlightCheck(github, core, { owner, repo, prNumber, pr, ru
   }
 }
 
+// The mode comes from the trusted pre-check job output, not from the model verdict.
+async function greenlightPublication(github, core, { owner, repo, prNumber, pr, ref, reviewMode, verdict }) {
+  let rules;
+  try {
+    rules = await loadRules(github, { owner, repo, ref });
+  } catch (error) {
+    core.warning(`GreenLight rules unavailable: ${error.message}`);
+    return { reason: 'review_error' };
+  }
+  const mode = rules.greenlightMode;
+  const base = { mode, ordinary: rules.defaultRequiredApprovals };
+  if (reviewMode !== mode) return { ...base, reason: 'mode_changed' };
+  if (verdict?.status !== 'LAND') return { ...base, reason: verdict?.reason || 'not_evaluated' };
+  const pre = await liveGreenlightCheck(github, core, { owner, repo, prNumber, pr, rules });
+  if (!pre.eligible) return { ...base, reason: pre.reason };
+  return { ...base, reason: 'clean', land: mode !== 'shadow', required: greenlightRequiredApprovals(rules) };
+}
+
 async function allThreadsResolved(github, core, owner, repo, number) {
   let cursor = null;
   try {
@@ -320,7 +339,7 @@ async function evaluatePullRequest(github, core, {
     owner, repo, prNumber, pr: livePr, rules, permissionOf: permOf,
   });
   let statuses = [];
-  if (greenlight.eligible && !hasLabel(livePr, IN_PROGRESS_LABEL) && livePr.head?.sha) {
+  if (rules.greenlightMode !== 'shadow' && greenlight.eligible && !hasLabel(livePr, IN_PROGRESS_LABEL) && livePr.head?.sha) {
     try {
       // Combined statuses can omit creator. Individual statuses are newest first.
       for await (const { data } of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef, {
@@ -332,7 +351,8 @@ async function evaluatePullRequest(github, core, {
       core.warning(`could not read commit status for #${prNumber}: ${error.message}`);
     }
   }
-  let greenlightApproved = greenlight.eligible && !changesRequested.length && hasValidGreenlightApproval(livePr, reviews, statuses);
+  let greenlightApproved = greenlight.eligible && !changesRequested.length &&
+    hasValidGreenlightApproval(livePr, reviews, statuses, rules.greenlightMode);
   if (greenlightApproved && rules.greenlightMode === 'phase2' && !await allThreadsResolved(github, core, owner, repo, prNumber)) {
     greenlight = { ...greenlight, eligible: false, reason: 'threads_not_resolved' };
     greenlightApproved = false;
@@ -408,6 +428,7 @@ async function evaluateStack(github, core, { owner, repo, stack, force = false, 
 }
 
 module.exports = {
+  greenlightPublication,
   BOT_REVIEW_CONTEXT, BOT_REVIEW_MARKER, OPT_OUT_LABEL, IN_PROGRESS_LABEL,
   GL_LABELS, GL_MODES, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
   globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
