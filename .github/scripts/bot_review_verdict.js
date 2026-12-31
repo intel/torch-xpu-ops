@@ -88,6 +88,7 @@ function formatDiffForStageB(files) {
     fileNames.push(file.filename);
     const removed = file.status === 'removed';
     diffParts.push(`=== ${file.filename} (${file.status || 'modified'}) ===`);
+    if (file.previous_filename) diffParts.push(`Previous path: ${file.previous_filename}`);
     if (!file.patch) {
       diffParts.push('(no text diff)');
       continue;

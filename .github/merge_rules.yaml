@@ -21,12 +21,14 @@ external_pr_triage_reviewers:
 
 # Tiered merge authorization & GreenLight (read from default branch).
 # Modes:
-# - shadow: evaluate & label/log GL only; all PRs still require default approvals (2).
+# - shadow: display observations only; never issue an active GL approval.
 # - phase1: GL-approved PRs require 1 additional human approval (ordinary PRs need 2).
 # - phase2: GL-approved PRs require 0 human approvals (CI + no change requests still apply).
 default_required_approvals: 2
 greenlight_mode: shadow
 greenlight_max_loc: 2000
+# UTF-8 bytes of the numbered diff supplied to the reviewer, including context.
+greenlight_max_bytes: 500000
 greenlight_max_files: 200
 greenlight_author_min_role: write
 sensitive_paths:
