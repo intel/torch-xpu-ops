@@ -7,16 +7,34 @@ const BOT_REVIEW_MARKER = '<!-- bot:review -->';
 const OPT_OUT_LABEL = 'no automated review';
 const IN_PROGRESS_LABEL = 'in progress';
 
+const GL_LABELS = Object.freeze({
+  approved: 'GL/approved',
+  human: 'GL/human',
+  superseded: 'GL/superseded',
+});
+const GL_MODES = new Set(['shadow', 'phase1', 'phase2']);
+
 const APPROVER_ROLES = new Set(['write', 'maintain', 'admin']);
 const BLOCKER_ROLES = new Set(['triage', 'write', 'maintain', 'admin']);
+const AUTHOR_ROLE_TIERS = Object.freeze({
+  write: new Set(['write', 'maintain', 'admin']),
+  maintain: new Set(['maintain', 'admin']),
+  admin: new Set(['admin']),
+});
 
 // Fail-closed sensitive-path floor; `.github/merge_rules.yaml` `sensitive_paths`
 // can only extend this list, never weaken it.
 const DEFAULT_SENSITIVE = [
-  '**/.github/**', '**/.claude/**', '**/.ci/**', 'src/**', 'cmake/**', 'tools/**', '**/CMakeLists.txt',
+  '**/.github/**', '**/.claude/**', '**/.agents/**', '**/.ci/**',
+  'cmake/**', 'tools/**', '**/CMakeLists.txt',
   '**/CLAUDE.md', '**/AGENTS.md', '**/REVIEW.md', '**/SKILL.md',
-  '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md', '**/CODEOWNERS',
+  '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md',
+  '**/CODEOWNERS', '**/OWNERSHIP.yaml',
 ];
+
+function greenlightMarker(sha) {
+  return `<!-- bot:greenlight:LAND:${sha} -->`;
+}
 
 function stripQuotes(s) {
   return s.length >= 2 && ((s[0] === '"' && s.at(-1) === '"') || (s[0] === "'" && s.at(-1) === "'"))
@@ -48,20 +66,30 @@ function parseMergeRules(text) {
     return Number.isSafeInteger(n) && n >= min ? n : fallback;
   };
   const defaultReq = intOf('default_required_approvals', 2, 2);
-  // Fail closed: omitted or malformed low_complexity_required_approvals stays at defaultReq.
-  const lowReq = Math.min(defaultReq, intOf('low_complexity_required_approvals', defaultReq, 1));
+  const rawMode = (scalars.greenlight_mode || '').toLowerCase();
+  // Fail closed: omitted or unknown mode stays in `shadow` (full human approvals).
+  const greenlightMode = GL_MODES.has(rawMode) ? rawMode : 'shadow';
+  const rawMinRole = (scalars.greenlight_author_min_role || '').toLowerCase();
+  const greenlightAuthorMinRole = Object.hasOwn(AUTHOR_ROLE_TIERS, rawMinRole) ? rawMinRole : 'write';
   const sensitive = [...new Set([...DEFAULT_SENSITIVE, ...(lists.sensitive_paths || [])])];
   return {
     forceMergeAllowlist: new Set((lists.force_merge_allowlist || []).map(u => u.toLowerCase())),
     defaultRequiredApprovals: defaultReq,
-    lowComplexityRequiredApprovals: lowReq,
-    lowComplexityMaxLoc: intOf('low_complexity_max_loc', 200, 0),
-    lowComplexityPaths: lists.low_complexity_paths || [],
+    greenlightMode,
+    greenlightMaxLoc: intOf('greenlight_max_loc', 2000, 0),
+    greenlightMaxFiles: intOf('greenlight_max_files', 200, 0),
+    greenlightAuthorMinRole,
     sensitivePaths: sensitive,
   };
 }
 
-function globToRegExp(pattern) {
+function greenlightRequiredApprovals(rules) {
+  if (rules.greenlightMode === 'phase2') return 0;
+  if (rules.greenlightMode === 'phase1') return Math.min(1, rules.defaultRequiredApprovals);
+  return rules.defaultRequiredApprovals;
+}
+
+function globToRegExp(pattern, { caseInsensitive = false } = {}) {
   let re = '^';
   for (let i = 0; i < pattern.length; i++) {
     if (pattern.startsWith('/**/', i)) { re += '/(?:[^/]+/)*'; i += 3; }
@@ -72,34 +100,18 @@ function globToRegExp(pattern) {
     else if (pattern[i] === '?') re += '[^/]';
     else re += pattern[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`${re}$`);
+  return new RegExp(`${re}$`, caseInsensitive ? 'i' : '');
+}
+
+function normalizePath(filePath) {
+  const norm = String(filePath || '').replace(/^\.\//, '');
+  if (!norm || norm.startsWith('/') || norm.includes('\\') || norm.split('/').includes('..')) return '';
+  return norm;
 }
 
 function matchesAny(filePath, regexes) {
-  const norm = String(filePath || '').replace(/^\.\//, '');
-  if (!norm || norm.startsWith('/') || norm.includes('\\') || norm.split('/').includes('..')) return false;
-  return regexes.some(re => re.test(norm));
-}
-
-function classifyComplexity(files, expectedCount, rules) {
-  if (!Array.isArray(files) || !files.length) return { tier: 'default', totalLoc: 0 };
-  if (expectedCount != null && files.length !== expectedCount) return { tier: 'default', totalLoc: 0 };
-  if (!rules.lowComplexityPaths.length || rules.lowComplexityMaxLoc <= 0) return { tier: 'default', totalLoc: 0 };
-  const allow = rules.lowComplexityPaths.map(globToRegExp);
-  const deny = rules.sensitivePaths.map(globToRegExp);
-  let totalLoc = 0;
-  for (const f of files) {
-    if (!f?.filename) return { tier: 'default', totalLoc };
-    const touched = [f.filename, f.previous_filename].filter(Boolean);
-    for (const p of touched) {
-      if (matchesAny(p, deny) || !matchesAny(p, allow)) return { tier: 'default', totalLoc };
-    }
-    const delta = Number.isFinite(f.additions) && Number.isFinite(f.deletions) ? f.additions + f.deletions : Number.NaN;
-    if (!Number.isFinite(delta) || delta < 0) return { tier: 'default', totalLoc };
-    totalLoc += delta;
-    if (totalLoc > rules.lowComplexityMaxLoc) return { tier: 'default', totalLoc };
-  }
-  return { tier: 'low', totalLoc };
+  const norm = normalizePath(filePath);
+  return Boolean(norm) && regexes.some(re => re.test(norm));
 }
 
 function isBotUser(user) {
@@ -115,6 +127,15 @@ function hasLabel(pr, name) {
   return (pr?.labels || []).some(l => (typeof l === 'string' ? l : l?.name) === name);
 }
 
+function isRevertLabelName(name) {
+  const s = String(name || '');
+  return /^reverted$/i.test(s) || /^MergedX\d+$/i.test(s);
+}
+
+function hasRevertedLabel(pr) {
+  return (pr?.labels || []).some(l => isRevertLabelName(typeof l === 'string' ? l : l?.name));
+}
+
 function roleMatches(perm, roles) {
   if (typeof perm === 'string') return roles.has(perm);
   return roles.has(perm?.role_name) || roles.has(perm?.permission);
@@ -128,27 +149,71 @@ function canBlockChangesRequested(perm) {
   return perm === 'unknown' || roleMatches(perm, BLOCKER_ROLES);
 }
 
-// Low-complexity tiering requires an active, structured `torchxpubot` approval
-// and passing `bot-review` status on the current head SHA; opt-out (`skip`),
-// demotion back to `in progress`, dismissed bot approvals, drafts, and
-// bot-authored PRs never qualify.
-function hasValidBotApproval(pr, reviews, statuses) {
+function authorEligibleForGreenlight(user, perm, minRole = 'write') {
+  if (isBotUser(user)) return false;
+  if (user?.type && user.type !== 'User') return false;
+  return roleMatches(perm, AUTHOR_ROLE_TIERS[minRole] || APPROVER_ROLES);
+}
+
+// Deterministic GreenLight pre-checks (run before AI evaluation and re-verified
+// at publication and merge time). Fails closed on any unreadable/truncated input.
+function checkGreenlightEligibility(pr, authorPerm, files, expectedCount, rules) {
+  const fail = (reason, extra = {}) => ({ eligible: false, reason, totalLoc: 0, fileCount: 0, ...extra });
+  if (!pr || pr.state !== 'open') return fail('pr_not_open');
+  if (pr.draft) return fail('draft_pr');
+  if (!authorEligibleForGreenlight(pr.user, authorPerm, rules.greenlightAuthorMinRole)) {
+    return fail('untrusted_author');
+  }
+  if (hasRevertedLabel(pr)) return fail('reverted_pr');
+  if (hasLabel(pr, OPT_OUT_LABEL)) return fail('opted_out');
+  if (!Array.isArray(files) || !files.length) return fail('no_files');
+  if (expectedCount != null && files.length !== expectedCount) return fail('truncated_files', { fileCount: files.length });
+  if (rules.greenlightMaxFiles <= 0 || files.length > rules.greenlightMaxFiles) {
+    return fail('scope_too_large', { fileCount: files.length });
+  }
+  if (rules.greenlightMaxLoc <= 0) return fail('scope_too_large', { fileCount: files.length });
+  // Case-insensitive deny regexes fail closed on case-insensitive checkouts too.
+  const deny = rules.sensitivePaths.map(p => globToRegExp(p, { caseInsensitive: true }));
+  let totalLoc = 0;
+  for (const f of files) {
+    if (!f?.filename) return fail('invalid_file', { totalLoc, fileCount: files.length });
+    const touched = [f.filename, f.previous_filename].filter(Boolean);
+    for (const p of touched) {
+      if (!normalizePath(p) || matchesAny(p, deny)) {
+        return fail('sensitive_path', { totalLoc, fileCount: files.length, path: p });
+      }
+    }
+    const delta = Number.isFinite(f.additions) && Number.isFinite(f.deletions) ? f.additions + f.deletions : Number.NaN;
+    if (!Number.isFinite(delta) || delta < 0) return fail('invalid_loc', { totalLoc, fileCount: files.length });
+    totalLoc += delta;
+    if (totalLoc > rules.greenlightMaxLoc) {
+      return fail('scope_too_large', { totalLoc, fileCount: files.length });
+    }
+  }
+  return { eligible: true, reason: 'eligible', totalLoc, fileCount: files.length };
+}
+
+// Land-time verification of a GreenLight approval. `GL/*` labels are display-only
+// and deliberately ignored here: only an active `torchxpubot` APPROVED review
+// carrying the exact `head.sha` LAND marker plus passing `bot-review` status counts.
+function hasValidGreenlightApproval(pr, reviews, statuses) {
   const sha = pr?.head?.sha;
   if (!sha || pr?.state !== 'open' || pr?.draft || isBotUser(pr?.user)) return false;
-  if (hasLabel(pr, OPT_OUT_LABEL) || hasLabel(pr, IN_PROGRESS_LABEL)) return false;
+  if (hasLabel(pr, OPT_OUT_LABEL) || hasLabel(pr, IN_PROGRESS_LABEL) || hasRevertedLabel(pr)) return false;
   const botReviews = (reviews || []).filter(isBotReview);
-  if (botReviews.some(r => r.state === 'CHANGES_REQUESTED')) return false;
   const latest = botReviews.at(-1);
   if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
-  // Expects getCombinedStatusForRef().statuses (latest per context) or
-  // listCommitStatusesForRef() (newest-first): inspect only the newest entry
-  // so a later failure overrides an earlier success.
+  if (!(latest.body || '').includes(greenlightMarker(sha))) return false;
+  // Inspect only the newest `bot-review` entry (supports both getCombinedStatusForRef
+  // and newest-first listCommitStatusesForRef) so a later failure overrides an earlier success.
   const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
   return botStatus?.state === 'success' && (!botStatus.creator || botStatus.creator.login === BOT_LOGIN);
 }
 
 module.exports = {
   BOT_REVIEW_CONTEXT, BOT_REVIEW_MARKER, OPT_OUT_LABEL, IN_PROGRESS_LABEL,
-  parseMergeRules, globToRegExp, classifyComplexity,
-  isBotUser, isBotReview, hasLabel, canApprove, canBlockChangesRequested, hasValidBotApproval,
+  GL_LABELS, GL_MODES, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
+  globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
+  canApprove, canBlockChangesRequested, authorEligibleForGreenlight,
+  checkGreenlightEligibility, hasValidGreenlightApproval,
 };
