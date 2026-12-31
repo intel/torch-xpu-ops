@@ -439,10 +439,11 @@ test('retrying review-post after a failed status write reuses the review and emi
     }),
   };
   const outputs = [];
-  const env = { env: { REVIEW_SHA: sha, STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
+  const env = { env: { REVIEW_SHA: sha, REVIEW_INPUT: 'b'.repeat(64), STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
   const loader = name => name === 'fs' ? files : require(name);
   const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {} };
   await assert.rejects(post({ ...context, runId: 9001 }, github, core, env, loader), { status: 500 });
+  assert.match(created[0].body, /<!-- bot:input:b{64} -->/);
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, []);
   failStatus = false;
