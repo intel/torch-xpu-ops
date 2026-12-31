@@ -246,7 +246,7 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
   header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '',
-  greenlightLand = false,
+  greenlight,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -276,7 +276,7 @@ async function postReview(github, core, {
   const artifactHash = safeRunId ? crypto.createHash('sha256')
     .update(JSON.stringify({
       verdict, summary, findings, previous_findings, expectedDigest: expectedDigest ?? null, inGate,
-      ...(greenlightLand ? { greenlightLand: true } : {}),
+      greenlight,
     }))
     .digest('hex').slice(0, 16) : '';
   const runTag = safeRunId ? `<!-- bot:review-run:${safeRunId}:${sha}:${artifactHash} -->` : '';
@@ -363,9 +363,18 @@ async function postReview(github, core, {
       owner, repo, pull_number, sha, verdict, summary, findings: annotated,
       inline, header, jobUrl, inGate, author,
     });
-    const glTag = allowGreenlight && greenlightLand && wantEvent === 'APPROVE'
-      ? `<!-- bot:greenlight:LAND:${sha} -->\n` : '';
-    const tags = (runTag ? `${runTag}\n` : '') + glTag;
+    const land = allowGreenlight && wantEvent === 'APPROVE' && greenlight?.land &&
+      ['phase1', 'phase2'].includes(greenlight.mode);
+    let tags = runTag ? `${runTag}\n` : '';
+    if (land) tags += `<!-- bot:greenlight:LAND:${sha} -->\n`;
+    if (greenlight && clean && inGate) {
+      const decision = land ? 'LAND' : greenlight.mode === 'shadow' && greenlight.required != null
+        ? 'would LAND (observation only)' : 'no approval reduction';
+      const required = land ? greenlight.required : greenlight.ordinary;
+      const reason = greenlight.land && !land ? 'publication_fallback' : greenlight.reason;
+      tags += `**GreenLight (${greenlight.mode || 'unavailable'}):** ${decision} (${reason}). ` +
+        `Human approvals required: ${required ?? 'standard policy'} (rechecked at merge).\n\n`;
+    }
     return tags ? `${PREFIX}${tags}${body.slice(PREFIX.length)}` : body;
   };
 
