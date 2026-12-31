@@ -34,6 +34,12 @@ TORCH_XPU_API Tensor& _philox_normal_xpu_(
     double mean,
     double stddev);
 
+TORCH_XPU_API Tensor& _philox_normal_tensor_xpu_(
+    Tensor& self,
+    const Tensor& key,
+    const Tensor& mean,
+    const Tensor& std);
+
 TORCH_XPU_API Tensor& _philox_randint_xpu_(
     Tensor& self,
     const Tensor& key,
