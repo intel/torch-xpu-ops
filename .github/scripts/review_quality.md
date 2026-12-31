@@ -40,3 +40,22 @@ without reliable provenance. Evidence entries need `revision`, `created`, `updat
 `reverted` for verified reverts, otherwise `revised` for post-review fixes (include
 final head), otherwise `merged`. Inspect group sizes and pins before replay. Only
 text patches are supported. Keep the manifest and its digest for both policies.
+
+## Read-only replay
+
+Node 22+, `AWS_REGION` and an inference-only `AWS_BEARER_TOKEN_BEDROCK` are
+required. `--invoke` sends the sample to Bedrock and incurs charges. No GitHub
+token, checkout, tools or live context. This is a controlled two-stage prompt
+comparison, not the interactive production agent. Use reviewed, self-contained
+policy text (e.g. two versions of the review checklist). Pin a versioned Converse
+model in `model.json`: `{"model":"MODEL_ID","usdPerMillion":{"input":1,"output":5}}`.
+Replace illustrative flat rates with actual USD prices or omit `usdPerMillion`
+for unknown cost. Retain the config, policies and evaluator commit alongside results.
+
+```sh
+node bot_review_replay.js sample.json model.json old.md --invoke > old.json
+node bot_review_replay.js sample.json model.json new.md --invoke > new.json
+```
+
+Transport failures abort the run. Invalid verdicts remain null. GL observations
+are experimental model output only, never a merge authorization.
