@@ -13,6 +13,7 @@ const {
 
 const rulesYaml = fs.readFileSync(`${__dirname}/../merge_rules.yaml`, 'utf8');
 const sha = 'a'.repeat(40);
+const success = { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' }, description: 'No blocking issues GL review 77' };
 
 test('parseMergeRules parses GreenLight settings and fails closed to shadow/2 approvals', () => {
   const rules = parseMergeRules(rulesYaml);
@@ -112,6 +113,7 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     head: { sha }, labels: [{ name: 'ready for review' }],
   };
   const glReview = {
+    id: 77,
     user: { login: 'torchxpubot' },
     body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
     commit_id: sha, state: 'APPROVED',
@@ -121,7 +123,7 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     body: `${BOT_REVIEW_MARKER}\nok`,
     commit_id: sha, state: 'APPROVED',
   };
-  const okStatus = [{ context: 'bot-review', state: 'success' }];
+  const okStatus = [success];
 
   assert.equal(hasValidGreenlightApproval(pr, [glReview], okStatus), true);
   // Prior bot CHANGES_REQUESTED (e.g., round 1) followed by current head GL approval succeeds.
@@ -146,9 +148,9 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     { context: 'bot-review', state: 'failure' }, { context: 'bot-review', state: 'success' },
   ]), false);
   assert.equal(hasValidGreenlightApproval(pr, [glReview], [
-    { context: 'bot-review', state: 'success', creator: { login: 'other-bot' } },
+    { ...success, creator: { login: 'other-bot' } },
   ]), false);
-  assert.equal(hasValidGreenlightApproval(pr, [glReview], [
-    { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' } },
-  ]), true);
+  for (const description of ['No blocking issues', 'No blocking issues GL review 78']) {
+    assert.equal(hasValidGreenlightApproval(pr, [glReview], [{ ...success, description }, success]), false);
+  }
 });
