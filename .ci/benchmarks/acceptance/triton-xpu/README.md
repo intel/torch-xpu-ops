@@ -6,9 +6,9 @@ Validates Intel XPU Backend for Triton codegen and TorchInductor lowering, inclu
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 32 files / ~5,093 cases | 195.7 min (3.26 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 32 files / ~5,093 cases | 193.5 min (3.23 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 53 inf + 36 trn = 178 tasks | 220.4 min (3.67 h) |
-| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~0.94 h with `key_models` | 32 UT files + 178 E2E tasks | **416.1 min (6.94 h)** |
+| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~0.90 h with `key_models` | 32 UT files + 178 E2E tasks | **413.9 min (6.90 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -45,7 +45,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `triton-core` | 17 | 1,817 | 72.3 min |
-| `triton-inductor` | 15 | 3,276 | 123.4 min |
+| `triton-inductor` | 15 | 3,276 | 121.2 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
