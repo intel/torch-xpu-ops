@@ -20,6 +20,7 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/xpu/sycl/BatchKernel.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
@@ -355,6 +356,164 @@ inline void loop_scan_kernel_func(LSConfig_ cfg_) {
   }
 }
 
+template <typename ScalarT>
+constexpr int loop_scan_vec_size() {
+  using T = std::remove_const_t<ScalarT>;
+  if constexpr (sizeof(T) == 2) {
+    return 8;
+  } else if constexpr (sizeof(T) == 4 || sizeof(T) == 1) {
+    return 4;
+  } else {
+    return 1;
+  }
+}
+
+template <
+    int VecSize,
+    typename InT,
+    typename OutT,
+    typename T,
+    typename BinaryFunction>
+inline void loop_scan_vec_tiles(
+    const sycl::sub_group& sg,
+    uint32_t lane,
+    const InT* in_row,
+    OutT* out_row,
+    int64_t problem,
+    BinaryFunction func,
+    T& carry,
+    int64_t& base) {
+  using InVecT = at::native::memory::aligned_vector<InT, VecSize>;
+  using OutVecT = at::native::memory::aligned_vector<OutT, VecSize>;
+  constexpr int64_t sg_size = 32;
+  constexpr int64_t tile = sg_size * VecSize;
+
+  for (; base + tile <= problem; base += tile) {
+    const int64_t off = base + lane * VecSize;
+    InVecT v = *reinterpret_cast<const InVecT*>(in_row + off);
+    T acc[VecSize];
+    acc[0] = static_cast<T>(v[0]);
+#pragma unroll
+    for (int k = 1; k < VecSize; ++k) {
+      acc[k] = func(acc[k - 1], static_cast<T>(v[k]));
+    }
+
+    T incl = acc[VecSize - 1];
+#pragma unroll
+    for (uint32_t offset = 1; offset < sg_size; offset <<= 1) {
+      T tmp = sycl::shift_group_right(sg, incl, offset);
+      if (lane >= offset) {
+        incl = func(tmp, incl);
+      }
+    }
+
+    T excl = sycl::shift_group_right(sg, incl, 1);
+    T lane_off = (lane == 0) ? carry : func(carry, excl);
+
+    OutVecT vo;
+#pragma unroll
+    for (int k = 0; k < VecSize; ++k) {
+      vo[k] = static_cast<OutT>(func(lane_off, acc[k]));
+    }
+    *reinterpret_cast<OutVecT*>(out_row + off) = vo;
+
+    T tile_total = sycl::group_broadcast(sg, incl, sg_size - 1);
+    carry = func(carry, tile_total);
+  }
+}
+
+template <typename LSConfig_, int VecSize, bool TrivialOffCal = false>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<32>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+inline void loop_scan_vec_kernel_func(LSConfig_ cfg_) {
+  static_assert(TrivialOffCal);
+  static_assert(VecSize > 1);
+  using T = typename LSConfig_::arg_t;
+  using InT = std::remove_const_t<typename LSConfig_::InputInfoType::scalar_t>;
+  using OutT = typename LSConfig_::OutputInfoType::scalar_t;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const auto sg = item.get_sub_group();
+  const uint32_t lane = sg.get_local_id()[0];
+  constexpr int64_t sg_size = 32;
+  const int64_t sgs_per_wg = item.get_local_range(0) / sg_size;
+  const int64_t sg_id = item.get_group(0) * sgs_per_wg + sg.get_group_id()[0];
+  const int64_t total_sgs = item.get_group_range(0) * sgs_per_wg;
+
+  for (int64_t batch = sg_id; batch < int64_t(cfg_.batch_);
+       batch += total_sgs) {
+    const InT* in_row = cfg_.input_.data + batch * cfg_.problem_;
+    OutT* out_row = cfg_.output_.data + batch * cfg_.problem_;
+    T carry = cfg_.init_;
+    int64_t base = 0;
+    loop_scan_vec_tiles<VecSize>(
+        sg,
+        lane,
+        in_row,
+        out_row,
+        int64_t(cfg_.problem_),
+        cfg_.func_,
+        carry,
+        base);
+  }
+}
+
+template <typename LSConfig_, int VecSize, bool TrivialOffCal = false>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<32>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+inline void loop_scan_vec_tail_kernel_func(LSConfig_ cfg_) {
+  static_assert(TrivialOffCal);
+  static_assert(VecSize > 1);
+  using T = typename LSConfig_::arg_t;
+  using InT = std::remove_const_t<typename LSConfig_::InputInfoType::scalar_t>;
+  using OutT = typename LSConfig_::OutputInfoType::scalar_t;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const auto sg = item.get_sub_group();
+  const uint32_t lane = sg.get_local_id()[0];
+  constexpr int64_t sg_size = 32;
+  const int64_t sgs_per_wg = item.get_local_range(0) / sg_size;
+  const int64_t sg_id = item.get_group(0) * sgs_per_wg + sg.get_group_id()[0];
+  const int64_t total_sgs = item.get_group_range(0) * sgs_per_wg;
+
+  for (int64_t batch = sg_id; batch < int64_t(cfg_.batch_);
+       batch += total_sgs) {
+    const InT* in_row = cfg_.input_.data + batch * cfg_.problem_;
+    OutT* out_row = cfg_.output_.data + batch * cfg_.problem_;
+    T carry = cfg_.init_;
+    int64_t base = 0;
+    loop_scan_vec_tiles<VecSize>(
+        sg,
+        lane,
+        in_row,
+        out_row,
+        int64_t(cfg_.problem_),
+        cfg_.func_,
+        carry,
+        base);
+
+    for (; base < int64_t(cfg_.problem_); base += sg_size) {
+      const int64_t ix = base + lane;
+      T val = cfg_.init_;
+      if (ix < int64_t(cfg_.problem_)) {
+        val = static_cast<T>(in_row[ix]);
+      }
+#pragma unroll
+      for (uint32_t offset = 1; offset < sg_size; offset <<= 1) {
+        T tmp = sycl::shift_group_right(sg, val, offset);
+        if (lane >= offset) {
+          val = cfg_.func_(tmp, val);
+        }
+      }
+      val = cfg_.func_(carry, val);
+      if (ix < int64_t(cfg_.problem_)) {
+        out_row[ix] = static_cast<OutT>(val);
+      }
+      carry = sycl::group_broadcast(sg, val, sg_size - 1);
+    }
+  }
+}
+
 template <typename LSConfig_, bool TrivialOffCal = false>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
 inline void loop_scan_with_indices_kernel_func(LSConfig_ cfg_) {
@@ -407,6 +566,39 @@ static inline void launch_loop_scan(const LSConfig& cfg) {
   constexpr int64_t wg_size = 256;
   const int64_t group_num =
       xpuKernelLoopGroupRange(int64_t(cfg.batch_) * sg_size, wg_size);
+
+  using InT = std::remove_const_t<typename LSConfig::InputInfoType::scalar_t>;
+  using OutT = typename LSConfig::OutputInfoType::scalar_t;
+  constexpr int VecSize = loop_scan_vec_size<InT>();
+
+  if constexpr (VecSize > 1 && sizeof(InT) == sizeof(OutT)) {
+    constexpr size_t align_bytes = sizeof(InT) * VecSize;
+    const bool can_vectorize = cfg.problem_ >= size_t(sg_size * VecSize) &&
+        (cfg.problem_ % VecSize == 0) &&
+        (reinterpret_cast<uintptr_t>(cfg.input_.data) % align_bytes == 0) &&
+        (reinterpret_cast<uintptr_t>(cfg.output_.data) % align_bytes == 0);
+    if (can_vectorize) {
+      if (cfg.problem_ % size_t(sg_size * VecSize) == 0) {
+        sycl_kernel_submit<
+            loop_scan_vec_kernel_func<LSConfig, VecSize, TrivialOffCal>>(
+            sycl::range<1>(group_num * wg_size),
+            sycl::range<1>(wg_size),
+            queue,
+            0,
+            cfg);
+      } else {
+        sycl_kernel_submit<
+            loop_scan_vec_tail_kernel_func<LSConfig, VecSize, TrivialOffCal>>(
+            sycl::range<1>(group_num * wg_size),
+            sycl::range<1>(wg_size),
+            queue,
+            0,
+            cfg);
+      }
+      return;
+    }
+  }
+
   sycl_kernel_submit<loop_scan_kernel_func<LSConfig, TrivialOffCal>>(
       sycl::range<1>(group_num * wg_size),
       sycl::range<1>(wg_size),
