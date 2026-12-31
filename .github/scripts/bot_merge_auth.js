@@ -204,10 +204,50 @@ function hasValidGreenlightApproval(pr, reviews, statuses) {
   const latest = botReviews.at(-1);
   if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
   if (!(latest.body || '').includes(greenlightMarker(sha))) return false;
-  // Inspect only the newest `bot-review` entry (supports both getCombinedStatusForRef
-  // and newest-first listCommitStatusesForRef) so a later failure overrides an earlier success.
+  // A successful issue-comment fallback must not revive an earlier approval on the same SHA.
   const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
-  return botStatus?.state === 'success' && (!botStatus.creator || botStatus.creator.login === BOT_LOGIN);
+  return botStatus?.state === 'success' && botStatus.creator?.login === BOT_LOGIN &&
+    Number.isSafeInteger(latest.id) && botStatus.description?.endsWith(` GL review ${latest.id}`) === true;
+}
+
+async function loadRules(github, { owner, repo, ref }) {
+  try {
+    const { data } = await github.rest.repos.getContent({ owner, repo, path: '.github/merge_rules.yaml', ref });
+    return parseMergeRules(Buffer.from(data.content, 'base64').toString('utf8'));
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    return parseMergeRules('greenlight_max_files: 0');
+  }
+}
+
+function makePermissionCache(github, core, { owner, repo }) {
+  const cache = new Map();
+  // Fail closed: unknown permission cannot approve or qualify for GL, still blocks on CHANGES_REQUESTED.
+  return async (username) => {
+    const key = username.toLowerCase();
+    if (!cache.has(key)) {
+      cache.set(key, await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
+        r => ({ permission: r.data.permission, role_name: r.data.role_name }),
+        e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; },
+      ));
+    }
+    return cache.get(key);
+  };
+}
+
+// Reverted PRs are permanently excluded from GreenLight even if the `Reverted` label is removed.
+async function hasRevertHistory(github, core, { owner, repo, prNumber, pr }) {
+  if (hasRevertedLabel(pr)) return true;
+  if (typeof github?.rest?.issues?.listEvents !== 'function') return true;
+  try {
+    const events = await github.paginate(github.rest.issues.listEvents, {
+      owner, repo, issue_number: prNumber, per_page: 100,
+    });
+    return events.some(e => e.event === 'labeled' && isRevertLabelName(e.label?.name));
+  } catch (error) {
+    core.warning(`could not read issue events for #${prNumber}, failing closed for GreenLight: ${error.message}`);
+    return true;
+  }
 }
 
 module.exports = {
@@ -215,5 +255,5 @@ module.exports = {
   GL_LABELS, GL_MODES, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
   globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
   canApprove, canBlockChangesRequested, authorEligibleForGreenlight,
-  checkGreenlightEligibility, hasValidGreenlightApproval,
+  checkGreenlightEligibility, hasValidGreenlightApproval, loadRules, makePermissionCache, hasRevertHistory,
 };
