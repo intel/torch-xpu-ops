@@ -57,6 +57,10 @@ jobs:
       image_performance: ${{ steps.ci-config.outputs.performance_image }}
       container_options: ${{ steps.ci-config.outputs.container_options }}
       container_options_sysfs: ${{ steps.ci-config.outputs.container_options_sysfs }}
+      ut_json: ${{ steps.ci-scope.outputs.ut_json }}
+      dist_json: ${{ steps.ci-scope.outputs.dist_json }}
+      suite_json: ${{ steps.ci-scope.outputs.suite_json }}
+      e2e_scope: ${{ steps.ci-scope.outputs.e2e_scope }}
     steps:
       - name: Resolve PR context
         id: pr-context
@@ -271,6 +275,11 @@ jobs:
             echo "pytorch=${pytorch}"
             echo "e2e_test_type=${e2e_test_type}"
           } | tee -a "$GITHUB_OUTPUT"
+      - name: Resolve CI test scope
+        if: ${{ !cancelled() }}
+        id: ci-scope
+        run: |
+          python3 ./torch-xpu-ops/.ci/benchmarks/scope_defs.py ci | tee -a "$GITHUB_OUTPUT"
 
   pr-sanity-checks:
     if: ${{ github.repository_owner == 'intel' && github.event_name == 'pull_request' }}
@@ -381,7 +390,10 @@ jobs:
 
   linux-ut:
     needs: [linux-build, reproducer-test, preci-lint-check]
-    if: ${{ needs.preci-lint-check.outputs.skip_all != 'true' && needs.preci-lint-check.outputs.skip_ut != 'true' }}
+    if: >-
+      ${{ needs.preci-lint-check.outputs.skip_all != 'true'
+      && needs.preci-lint-check.outputs.skip_ut != 'true'
+      && needs.preci-lint-check.outputs.ut_json != '[]' }}
     secrets: inherit
     permissions:
       actions: read
@@ -391,7 +403,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ut_name: [op_ut,basic,xpu_profiling]
+        ut_name: ${{ fromJSON(needs.preci-lint-check.outputs.ut_json) }}
     uses: ./.github/workflows/_linux_ut.yml
     with:
       runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
@@ -403,7 +415,10 @@ jobs:
 
   linux-distributed:
     needs: [linux-build, reproducer-test, preci-lint-check]
-    if: ${{ needs.preci-lint-check.outputs.skip_all != 'true' && needs.preci-lint-check.outputs.skip_distributed != 'true' }}
+    if: >-
+      ${{ needs.preci-lint-check.outputs.skip_all != 'true'
+      && needs.preci-lint-check.outputs.skip_distributed != 'true'
+      && needs.preci-lint-check.outputs.dist_json != '[]' }}
     secrets: inherit
     permissions:
       actions: read
@@ -413,7 +428,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ut_name: [xpu_distributed]
+        ut_name: ${{ fromJSON(needs.preci-lint-check.outputs.dist_json) }}
     uses: ./.github/workflows/_linux_ut.yml
     with:
       runner: ${{ needs.preci-lint-check.outputs.runner_ut }}
@@ -426,12 +441,15 @@ jobs:
   linux-e2e:
     name: linux-e2e
     needs: [linux-build, reproducer-test, preci-lint-check]
-    if: ${{ needs.preci-lint-check.outputs.skip_all != 'true' && needs.preci-lint-check.outputs.skip_e2e != 'true' }}
+    if: >-
+      ${{ needs.preci-lint-check.outputs.skip_all != 'true'
+      && needs.preci-lint-check.outputs.skip_e2e != 'true'
+      && needs.preci-lint-check.outputs.suite_json != '[]' }}
     secrets: inherit
     strategy:
       fail-fast: false
       matrix:
-        suite: [huggingface, timm_models, torchbench, key_models]
+        suite: ${{ fromJSON(needs.preci-lint-check.outputs.suite_json) }}
         scenario: [accuracy, performance]
     uses: ./.github/workflows/_linux_e2e.yml
     with:
@@ -443,6 +461,7 @@ jobs:
       torch_xpu_ops: ${{ needs.preci-lint-check.outputs.torch_xpu_ops }}
       suite: ${{ matrix.suite }}
       scenario: ${{ matrix.scenario }}
+      test_scope: ${{ needs.preci-lint-check.outputs.e2e_scope }}
 
   windows-build:
     name: windows-build

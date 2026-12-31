@@ -129,10 +129,10 @@ jobs:
           e2e_scope=""
           if [ "${EVENT}" == "schedule" ]; then
             case "${SCHEDULE}" in
-              "10 13 * * 0-4") test_type="build-nightly" ;;
-              "30 13 * * 0-4") test_type="wheel-nightly" ;;
-              "10 16 * * 5")   test_type="build-weekly" ;;
-              "30 16 * * 5")   test_type="wheel-weekly" ;;
+              "10 13 * * 0-4") test_type="build-nightly"; sched_scope="p0,p1" ;;
+              "30 13 * * 0-4") test_type="wheel-nightly"; sched_scope="p0,p1" ;;
+              "10 16 * * 5")   test_type="build-weekly";  sched_scope="full" ;;
+              "30 16 * * 5")   test_type="wheel-weekly";  sched_scope="full" ;;
               *) echo "No such scheduler: ${SCHEDULE}"; exit 1 ;;
             esac
             if [[ "${test_type}" == build-* ]]; then
@@ -140,16 +140,10 @@ jobs:
             else
               pytorch="nightly_wheel"; torch_xpu_ops="pinned"
             fi
-            ut_list="basic,op_ut,skipped_ut,xpu_profiling,xpu_distributed"
-            # weekly also runs the upstream UT scopes
-            if [[ "${test_type}" == *-weekly ]]; then
-              ut_list+=",upstream_distributed,upstream_inductor,upstream_default"
-            fi
-            if [[ "${test_type}" == "wheel-weekly" ]]; then
-              ut_list+=",xpu_distributed_weekly"
-            fi
-            ut="$(to_json "${ut_list}")"
-            suite="$(to_json huggingface,timm_models,torchbench,key_models)"
+            resolved="$(python3 .ci/benchmarks/scope_defs.py nightly --test-scope "${sched_scope}")"
+            ut="$(grep '^ut_json=' <<< "${resolved}" | cut -d= -f2-)"
+            suite="$(grep '^suite_json=' <<< "${resolved}" | cut -d= -f2-)"
+            e2e_scope="$(grep '^e2e_scope=' <<< "${resolved}" | cut -d= -f2-)"
             scenario="$(to_json accuracy,performance)"
             triton=""; python=""
             run_microbench=false; run_windows=true
