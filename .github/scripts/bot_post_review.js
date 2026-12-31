@@ -69,12 +69,8 @@ function isInGatePR(pr, sha) {
   return isCurrentPR(pr, sha) && !pr.draft && hasLabel(pr, IN_PROGRESS) && !hasLabel(pr, READY);
 }
 
-// Match both structured bot reviews (MARKER) and legacy #6884 bot reviews without MARKER.
-const LEGACY_BOT_REVIEW_RE = /^(?:> Replying to [^\n]+\n\n)?\*\*Bot review:/;
-
 function isBotReview(review) {
-  const body = review?.body || '';
-  return review?.user?.login === BOT_LOGIN && (body.includes(MARKER) || LEGACY_BOT_REVIEW_RE.test(body));
+  return review?.user?.login === BOT_LOGIN && (review?.body || '').includes(MARKER);
 }
 
 function threadDigest(open) {
