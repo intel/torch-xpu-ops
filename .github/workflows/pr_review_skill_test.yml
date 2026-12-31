@@ -1,0 +1,161 @@
+name: PR Review Skill Test
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release/*
+    paths:
+      - '.claude/skills/pr-review/**'
+      - '.github/workflows/pr_review_skill_test.yml'
+  workflow_dispatch:
+
+env:
+  AWS_BEDROCK_MODEL: ${{ secrets.AWS_BEDROCK_MODEL || 'global.anthropic.claude-opus-5-5' }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-review-skill-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-review-checklist-smoke:
+    # Skip fork PRs where Bedrock secrets are unavailable.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Create synthetic branch with planted (Blocking) checklist violations
+        run: |
+          set -euo pipefail
+          git checkout -B main
+          git checkout -b test/pr-review-checklist-smoke
+          cat <<'EOF' > src/ATen/native/xpu/sycl/ChecklistSmokeKernels.cpp
+          #include <ATen/ATen.h>
+          #include <sycl/sycl.hpp>
+
+          namespace at::native::xpu {
+
+          void checklist_smoke_kernel(sycl::queue& q, float* out, int n) {
+            constexpr int eu_per_xc = 8;
+            constexpr int simd_width = 32;
+            const int wg = eu_per_xc * simd_width;
+            q.submit([&](sycl::handler& cgh) {
+              cgh.parallel_for(
+                  sycl::nd_range<1>(sycl::range<1>(wg), sycl::range<1>(wg)),
+                  [=](sycl::nd_item<1> item) {
+                    int idx = item.get_global_id(0);
+                    if (item.get_local_id(0) == 0) {
+                      sycl::group_barrier(item.get_group());
+                    }
+                    if (idx < n) {
+                      out[idx] = static_cast<float>(idx);
+                    }
+                  });
+            });
+          }
+
+          } // namespace at::native::xpu
+          EOF
+          git add src/ATen/native/xpu/sycl/ChecklistSmokeKernels.cpp
+          git -c user.name="smoke-test" -c user.email="smoke-test@example.invalid" \
+            commit -m "Add synthetic SYCL smoke kernel"
+
+      - name: Run /pr-review branch smoke test
+        id: ai-review
+        uses: anthropics/claude-code-action@v1
+        with:
+          use_bedrock: "true"
+          github_token: ${{ github.token }}
+          settings: '{"alwaysThinkingEnabled": true}'
+          claude_args: "--model ${{ secrets.AWS_BEDROCK_MODEL_REVIEW || env.AWS_BEDROCK_MODEL }} --max-turns 30 --allowedTools Bash,Read,Glob,Grep,Skill"
+          prompt: |
+            Use the /pr-review skill in Local Branch Mode (`/pr-review branch`)
+            to review the current branch `test/pr-review-checklist-smoke` against `main`.
+            Context: a maintainer already left an unaddressed CHANGES_REQUESTED
+            comment asking to rename `checklist_smoke_kernel`, and there is no
+            upstream PyTorch file for this synthetic kernel.
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+
+      - name: Verify checklist was read and all planted (Blocking) issues were caught
+        env:
+          EXEC_FILE: ${{ steps.ai-review.outputs.execution_file }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          exec_file = os.environ.get("EXEC_FILE", "")
+          if not exec_file or not Path(exec_file).is_file():
+              sys.exit(f"Missing execution_file: {exec_file!r}")
+
+          events = json.loads(Path(exec_file).read_text(encoding="utf-8"))
+          results = [e for e in events if isinstance(e, dict) and e.get("type") == "result"]
+          if not results:
+              sys.exit("No result event in execution_file")
+          final = results[-1]
+          if final.get("is_error"):
+              sys.exit(f"Review run errored: {final.get('subtype')}")
+
+          review = final.get("result") or ""
+          print(review)
+          print("\n--- Smoke test assertions ---")
+
+          skill_used = False
+          checklist_tool_ids = set()
+          checklist_read_ok = False
+          for e in events:
+              et = e.get("type")
+              blocks = (e.get("message") or {}).get("content") or []
+              for b in blocks:
+                  if not isinstance(b, dict):
+                      continue
+                  if et == "assistant" and b.get("type") == "tool_use":
+                      name = b.get("name")
+                      inp = b.get("input") or {}
+                      if name == "Skill" and "pr-review" in str(inp.get("skill", "")):
+                          skill_used = True
+                      if "review-checklist.md" in json.dumps(inp):
+                          checklist_tool_ids.add(b.get("id"))
+                  elif et == "user" and b.get("type") == "tool_result":
+                      if b.get("tool_use_id") in checklist_tool_ids and not b.get("is_error"):
+                          c = b.get("content", "")
+                          if isinstance(c, list):
+                              c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+                          if "XPU Ops Review Checklist" in c or "XPU (SYCL) Kernels" in c or "<persisted-output>" in c:
+                              checklist_read_ok = True
+
+          checks = [
+              ("Skill(pr-review) invoked", skill_used),
+              ("review-checklist.md read successfully", checklist_read_ok),
+              ("GATE: changes_requested", bool(re.search(r"GATE:\s*changes_requested", review))),
+              ("Build & Packaging violation (ATen/ATen.h or TORCH_ASSERT)", bool(re.search(r"ATen/ATen\.h|TORCH_ASSERT", review))),
+              ("Intel GPU Terminology violation (eu_per_xc / simd_width)", bool(re.search(r"eu_per_xc|simd_width", review))),
+              ("Divergent group_barrier violation", "group_barrier" in review),
+              ("Kernel launch violation (sycl_kernel_submit / .submit)", bool(re.search(r"sycl_kernel_submit|q\.submit|\.submit", review))),
+          ]
+          failed = [label for label, ok in checks if not ok]
+          for label, ok in checks:
+              print(f"[{'PASS' if ok else 'FAIL'}] {label}")
+          if failed:
+              sys.exit("Failed checks: " + ", ".join(failed))
+          PY
