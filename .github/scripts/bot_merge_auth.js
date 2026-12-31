@@ -77,6 +77,7 @@ function parseMergeRules(text) {
     defaultRequiredApprovals: defaultReq,
     greenlightMode,
     greenlightMaxLoc: intOf('greenlight_max_loc', 2000, 0),
+    greenlightMaxBytes: intOf('greenlight_max_bytes', 500000, 0),
     greenlightMaxFiles: intOf('greenlight_max_files', 200, 0),
     greenlightAuthorMinRole,
     sensitivePaths: sensitive,
@@ -151,8 +152,28 @@ function canBlockChangesRequested(perm) {
 
 function authorEligibleForGreenlight(user, perm, minRole = 'write') {
   if (isBotUser(user)) return false;
-  if (user?.type && user.type !== 'User') return false;
+  if (user?.type !== 'User') return false;
   return roleMatches(perm, AUTHOR_ROLE_TIERS[minRole] || APPROVER_ROLES);
+}
+
+// A file count alone cannot distinguish a complete text patch from a truncated one.
+function completePatch(file) {
+  if (typeof file.patch !== 'string' || !file.patch || file.patch.includes('\0')) return false;
+  let oldLeft = 0, newLeft = 0, added = 0, removed = 0;
+  for (const line of file.patch.replace(/\n$/, '').split('\n')) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      if (oldLeft || newLeft) return false;
+      oldLeft = Number(hunk[1] ?? 1);
+      newLeft = Number(hunk[2] ?? 1);
+    } else if (line.startsWith('+')) { added++; newLeft--; }
+    else if (line.startsWith('-')) { removed++; oldLeft--; }
+    else if (line.startsWith(' ')) { oldLeft--; newLeft--; }
+    else if (line !== '\\ No newline at end of file') return false;
+    if (oldLeft < 0 || newLeft < 0) return false;
+  }
+  return oldLeft === 0 && newLeft === 0 && added + removed > 0 &&
+    added === file.additions && removed === file.deletions;
 }
 
 // Deterministic GreenLight pre-checks (run before AI evaluation and re-verified
@@ -167,16 +188,20 @@ function checkGreenlightEligibility(pr, authorPerm, files, expectedCount, rules)
   if (hasRevertedLabel(pr)) return fail('reverted_pr');
   if (hasLabel(pr, OPT_OUT_LABEL)) return fail('opted_out');
   if (!Array.isArray(files) || !files.length) return fail('no_files');
-  if (expectedCount != null && files.length !== expectedCount) return fail('truncated_files', { fileCount: files.length });
+  if (files.length !== expectedCount) return fail('truncated_files', { fileCount: files.length });
   if (rules.greenlightMaxFiles <= 0 || files.length > rules.greenlightMaxFiles) {
     return fail('scope_too_large', { fileCount: files.length });
   }
   if (rules.greenlightMaxLoc <= 0) return fail('scope_too_large', { fileCount: files.length });
   // Case-insensitive deny regexes fail closed on case-insensitive checkouts too.
   const deny = rules.sensitivePaths.map(p => globToRegExp(p, { caseInsensitive: true }));
+  const seen = new Set();
   let totalLoc = 0;
   for (const f of files) {
-    if (!f?.filename) return fail('invalid_file', { totalLoc, fileCount: files.length });
+    if (!f?.filename || seen.has(f.filename) || (f.status === 'renamed' && !f.previous_filename)) {
+      return fail('invalid_file', { totalLoc, fileCount: files.length });
+    }
+    seen.add(f.filename);
     const touched = [f.filename, f.previous_filename].filter(Boolean);
     for (const p of touched) {
       if (!normalizePath(p) || matchesAny(p, deny)) {
@@ -189,8 +214,13 @@ function checkGreenlightEligibility(pr, authorPerm, files, expectedCount, rules)
     if (totalLoc > rules.greenlightMaxLoc) {
       return fail('scope_too_large', { totalLoc, fileCount: files.length });
     }
+    if (!completePatch(f)) return fail('incomplete_patch', { totalLoc, fileCount: files.length });
   }
-  return { eligible: true, reason: 'eligible', totalLoc, fileCount: files.length };
+  const { diff } = require('./bot_review_verdict').formatDiffForStageB(files);
+  const bytes = Buffer.byteLength(diff);
+  const size = { totalLoc, fileCount: files.length, bytes };
+  if (bytes > rules.greenlightMaxBytes) return fail('scope_too_large', size);
+  return { eligible: true, reason: 'eligible', ...size };
 }
 
 // Land-time verification of a GreenLight approval. `GL/*` labels are display-only
