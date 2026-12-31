@@ -18,6 +18,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandBase.h>
 #include <ATen/OpMathType.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/OffsetCalculator.h>
@@ -29,6 +30,7 @@
 #include <comm/SYCLContext.h>
 
 #include <concepts>
+#include <limits>
 
 namespace at {
 namespace native {
@@ -59,12 +61,13 @@ template <
     typename scalar_t,
     typename accscalar_t,
     int unroll_factor,
+    typename index_t,
     typename dist_t,
     typename transform_t,
     typename offset_calc_t>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void distribution_elementwise_kernel(
-    int64_t numel,
+    index_t numel,
     PhiloxXpuState philox_args,
     dist_t dist_func,
     transform_t transform_func,
@@ -72,26 +75,24 @@ void distribution_elementwise_kernel(
     offset_calc_t offset_calc) {
   auto item = syclext::this_work_item::get_nd_item<1>();
 
-  int group_size = item.get_local_range(0);
-  int num_groups = item.get_group_range(0);
-  int64_t idx = item.get_global_linear_id();
+  const index_t global_range = item.get_global_range(0);
+  const index_t idx = item.get_global_linear_id();
 
   auto seeds = at::xpu::philox::unpack(philox_args);
   randStatePhilox4_32_10_t state;
   rand_init(std::get<0>(seeds), idx, std::get<1>(seeds), &state);
 
-  // 64-bit so the last stride step cannot wrap when numel is near INT_MAX.
-  int64_t full_tile_work_size =
-      int64_t(group_size) * num_groups * unroll_factor;
-  // Elements li = linear_index + i * stride only grow with i, so a work-item
-  // whose linear_index is past numel writes nothing and can stop. Each
-  // work-item owns its Philox subsequence, so this does not change any value.
-  for (int64_t linear_index = idx; linear_index < numel;
-       linear_index += full_tile_work_size) { // global range stride
+  const index_t grid_stride = global_range * unroll_factor;
+  // Elements li = linear_index + i * global_range only grow with i, so a
+  // work-item whose linear_index is past numel writes nothing and can stop.
+  // Each work-item owns its Philox subsequence, so this does not change any
+  // value.
+  for (index_t linear_index = idx; linear_index < numel;
+       linear_index += grid_stride) {
     auto rand = dist_func(&state);
 #pragma unroll
     for (int i = 0; i < unroll_factor; i++) {
-      int64_t li = linear_index + int64_t(group_size) * num_groups * i;
+      const index_t li = linear_index + global_range * i;
       if (li < numel) {
         if constexpr (std::is_integral_v<offset_calc_t>) {
           scalar_t* out = (scalar_t*)&out_data[offset_calc * li];
@@ -147,45 +148,41 @@ void distribution_nullary_kernel(
 
   char* out_data = (char*)iter.data_ptr(0);
 
-  if (iter.is_trivial_1d()) {
-    auto strides = iter.get_inner_strides();
-    int stride0 = strides[0];
-    sycl_kernel_submit<distribution_elementwise_kernel<
-        scalar_t,
-        accscalar_t,
-        unroll_factor,
-        dist_t,
-        transform_t,
-        decltype(stride0)>>(
-        num_groups * group_size,
-        group_size,
-        getCurrentXPUStream(),
-        0,
-        numel,
-        rng_engine_inputs,
-        dist_func,
-        transform_func,
-        out_data,
-        stride0);
+  const int64_t global_range = static_cast<int64_t>(num_groups) * group_size;
+  auto launch = [&](auto n) {
+    auto submit = [&](auto offset_calc) {
+      sycl_kernel_submit<distribution_elementwise_kernel<
+          scalar_t,
+          accscalar_t,
+          unroll_factor,
+          decltype(n),
+          dist_t,
+          transform_t,
+          decltype(offset_calc)>>(
+          global_range,
+          group_size,
+          getCurrentXPUStream(),
+          0,
+          n,
+          rng_engine_inputs,
+          dist_func,
+          transform_func,
+          out_data,
+          offset_calc);
+    };
+    if (iter.is_trivial_1d()) {
+      submit(static_cast<int>(iter.get_inner_strides()[0]));
+    } else {
+      submit(make_offset_calculator<1>(iter));
+    }
+  };
+
+  // TensorIterator has bounded valid byte offsets, but the final loop
+  // increment can still overflow int32.
+  if (canUseInt32ForGridStrideLoop(numel, global_range, unroll_factor)) {
+    launch(static_cast<int32_t>(numel));
   } else {
-    auto offset_calc = make_offset_calculator<1>(iter);
-    sycl_kernel_submit<distribution_elementwise_kernel<
-        scalar_t,
-        accscalar_t,
-        unroll_factor,
-        dist_t,
-        transform_t,
-        decltype(offset_calc)>>(
-        num_groups * group_size,
-        group_size,
-        getCurrentXPUStream(),
-        0,
-        numel,
-        rng_engine_inputs,
-        dist_func,
-        transform_func,
-        out_data,
-        offset_calc);
+    launch(numel);
   }
 }
 
