@@ -26,12 +26,35 @@ on:
   issue_comment:
     types: [created, edited]
   workflow_run:
-    workflows: ["bot-review demote capture"]
+    workflows: ["bot-review demote capture", "bot"]
     types: [completed]
 
 permissions: {}
 
 jobs:
+  recover:
+    if: |
+      github.repository_owner == 'intel' && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'bot' && github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
+    concurrency:
+      group: bot-review-recover-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { recoverReview } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+            await recoverReview(github, context);
+
   # Automatically put ready PRs from repo collaborators/members into the bot
   # review gate (like PyTorch's prStatusBot). Check repo permissions via the
   # API rather than webhook `author_association`, which masks private org

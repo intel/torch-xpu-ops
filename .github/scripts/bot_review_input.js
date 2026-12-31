@@ -94,6 +94,43 @@ async function reviewed(github, repo, pr, fingerprint) {
   return (await latestStatus(github, repo, pr))?.target_url?.endsWith(`#input-${pr.number}-${fingerprint}`);
 }
 
+async function currentInput(github, repo, pr, fingerprint, runId) {
+  const labels = pr.labels.map(l => l.name);
+  if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
+      labels.includes('ready for review') || labels.includes('no automated review')) return false;
+  if ((await reviewInput(github, repo, pr)).fingerprint !== fingerprint) return false;
+  const status = await latestStatus(github, repo, pr);
+  const newer = /\/actions\/runs\/(\d+)/.exec(status?.target_url)?.[1];
+  return !newer || Number(newer) <= runId;
+}
+
+async function recoverReview(github, { repo, payload }) {
+  const run = payload.workflow_run;
+  const match = /^bot review PR #(\d+) ([a-f0-9]{64})$/.exec(run.display_title);
+  if (!match || run.path !== '.github/workflows/bot.yml' || run.event !== 'workflow_dispatch' ||
+      run.head_branch !== payload.repository.default_branch || run.head_repository?.id !== payload.repository.id ||
+      run.run_attempt !== 1 || !['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) return;
+  const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: Number(match[1]) });
+  if (!await currentInput(github, repo, pr, match[2], run.id)) return;
+  const { data } = await github.rest.actions.listWorkflowRuns({ ...repo, workflow_id: 'bot.yml',
+    event: 'workflow_dispatch', per_page: 100 });
+  if (data.workflow_runs.some(r => r.display_title.startsWith(`bot review PR #${pr.number} `) && r.id > run.id)) return;
+  const { data: { jobs } } = await github.rest.actions.listJobsForWorkflowRun({ ...repo, run_id: run.id, per_page: 100 });
+  const review = jobs.find(j => j.name === 'review');
+  const post = jobs.find(j => j.name === 'review-post');
+  if (review?.conclusion === 'success' && post?.conclusion === 'success') return;
+  // A partial write must reuse the original artifact and run tag, not infer again.
+  const publishOnly = review?.conclusion === 'success' && post && post.conclusion !== 'skipped';
+  if (!publishOnly && await reviewed(github, repo, pr, match[2])) return;
+  const { data: live } = await github.rest.actions.getWorkflowRun({ ...repo, run_id: run.id });
+  if (live.run_attempt !== 1 || live.status !== 'completed') return;
+  if (publishOnly) {
+    await github.request('POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun', { ...repo, job_id: post.id });
+  } else {
+    await github.rest.actions.reRunWorkflow({ ...repo, run_id: run.id });
+  }
+}
+
 async function dispatchReview(github, { repo, payload }) {
   const { pull_request, issue, comment, changes, action } = payload;
   if (comment && (!issue?.pull_request || !evidence(comment) ||
@@ -122,4 +159,4 @@ async function dispatchReview(github, { repo, payload }) {
   });
 }
 
-module.exports = { upperContext, reviewInput, reviewed, dispatchReview };
+module.exports = { upperContext, reviewInput, reviewed, dispatchReview, currentInput, recoverReview };
