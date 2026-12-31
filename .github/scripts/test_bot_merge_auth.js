@@ -20,6 +20,11 @@ const sha = 'a'.repeat(40);
 const success = { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' }, description: 'No blocking issues GL phase1 review 77' };
 const phase2Success = { ...success, description: 'No blocking issues GL phase2 review 77' };
 
+function textFile(filename, additions = 5, deletions = 2, extra = {}) {
+  const patch = `@@ -1,${deletions} +1,${additions} @@\n` + '-old\n'.repeat(deletions) + '+new\n'.repeat(additions);
+  return { filename, additions, deletions, patch, ...extra };
+}
+
 function makeGithub({
   prs = {}, reviewsByPr = {}, filesByPr = {}, statusesBySha = {}, roles = {},
   eventsByPr = {}, rules = rulesYaml,
@@ -102,7 +107,7 @@ test('parseMergeRules parses GreenLight settings and fails closed to shadow/2 ap
 test('checkGreenlightEligibility enforces author trust, size caps, revert/opt-out exclusions, and case-insensitive sensitive paths', () => {
   const rules = parseMergeRules(rulesYaml);
   const pr = { state: 'open', draft: false, user: { login: 'dev', type: 'User' }, labels: [{ name: 'in progress' }] };
-  const f = (filename, additions = 5, deletions = 2, extra = {}) => ({ filename, additions, deletions, ...extra });
+  const f = textFile;
 
   // Normal docs, test, and src changes by a write maintainer pass deterministic pre-checks (AI judges triviality).
   assert.equal(checkGreenlightEligibility(pr, 'write', [f('README.md'), f('docs/guide.md')], 2, rules).eligible, true);
@@ -144,6 +149,27 @@ test('checkGreenlightEligibility enforces author trust, size caps, revert/opt-ou
     assert.equal(res.eligible, false, label);
     assert.equal(res.reason, wantReason, label);
   }
+});
+
+test('GL verifies the numbered UTF-8 diff, hunk counts and distinct files without blocking ordinary rendering', () => {
+  const rules = parseMergeRules(rulesYaml);
+  assert.equal(rules.greenlightMaxBytes, 500000);
+  const pr = { state: 'open', user: { login: 'dev', type: 'User' } };
+  const check = (files, opts = {}) => checkGreenlightEligibility(pr, 'write', files, files.length, { ...rules, ...opts });
+  const file = textFile('foo.cpp', 2, 1, { patch: '@@ -1,2 +1,2 @@\n same\n-old\n+\u4e2d\n@@ -8,0 +9 @@\n+end\n\\ No newline at end of file' });
+  const { formatDiffForStageB } = require('./bot_review_verdict');
+  const bytes = Buffer.byteLength(formatDiffForStageB([file]).diff);
+  assert.equal(check([file], { greenlightMaxBytes: bytes }).eligible, true);
+  assert.equal(check([file], { greenlightMaxBytes: bytes - 1 }).reason, 'scope_too_large');
+  assert.equal(check([file, file]).reason, 'invalid_file');
+  for (const patch of [undefined, '', 'binary', '@@ -1 +1,2 @@\n-a\n+b', '@@ -1,2 +1,3 @@\n-a\n+b\n+c']) {
+    const files = [{ ...file, patch }];
+    assert.equal(check(files).reason, 'incomplete_patch');
+    assert.ok(formatDiffForStageB(files).diff.includes('foo.cpp'));
+  }
+  assert.equal(check([{ ...file, additions: 3 }]).reason, 'incomplete_patch');
+  assert.equal(check([{ ...file, status: 'renamed' }]).reason, 'invalid_file');
+  assert.equal(checkGreenlightEligibility({ ...pr, user: { login: 'dev' } }, 'write', [file], 1, rules).reason, 'untrusted_author');
 });
 
 test('role helpers separate approver eligibility from change-request blocking', () => {
@@ -222,7 +248,7 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
     number: 42, state: 'open', draft: false, user: { login: 'dev', type: 'User' },
     head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.approved }],
   };
-  const files = [{ filename: 'src/ATen/native/xpu/Foo.cpp', additions: 10, deletions: 2 }];
+  const files = [textFile('src/ATen/native/xpu/Foo.cpp', 10, 2)];
   const roles = { dev: 'write', alice: 'write', bob: 'maintain', torchxpubot: 'write', 'dep[bot]': 'write' };
   const glReview = {
     id: 77,
@@ -320,7 +346,7 @@ test('triage blocking, dismissals, stack SHA checks, and merge -f behave safely'
   };
   const filesByPr = {
     10: [{ filename: '.github/workflows/bot.yml', additions: 5, deletions: 1 }],
-    11: [{ filename: 'README.md', additions: 2, deletions: 0 }],
+    11: [textFile('README.md', 2, 0)],
   };
   const warnings = [];
   const core = { warning: m => warnings.push(m), info() {} };
