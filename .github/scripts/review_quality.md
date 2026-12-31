@@ -59,3 +59,32 @@ node bot_review_replay.js sample.json model.json new.md --invoke > new.json
 
 Transport failures abort the run. Invalid verdicts remain null. GL observations
 are experimental model output only, never a merge authorization.
+
+## Compare and adjudicate
+
+```sh
+node bot_review_compare.js sample.json old.json new.json > preliminary.json
+node bot_review_compare.js sample.json old.json new.json judgments.json > report.json
+```
+
+Inspect the audit and both raw finding lists against the frozen code and held-out
+human evidence. Review agreements too. Record one judgment per PR/revision; use
+actual policy hashes as score keys. Example `judgments.json`:
+
+```json
+[{"pr":42,"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "note":"Reproduced overflow on original head; later patch widens index.",
+  "blockers":1,"humanGL":"NO_LAND","expectedGL":"NO_LAND",
+  "scores":{"OLD_HASH":{"missed":1,"falsePositives":0},
+            "NEW_HASH":{"missed":0,"falsePositives":0}}}]
+```
+
+Count distinct confirmed blockers missed and incorrect findings of any severity.
+Omit unknown scores, not zero. `humanGL` is observed opinion; only independently
+adjudicated `expectedGL` determines false LAND. Reverts alone do not imply error.
+Quality uses paired valid verdicts; costs and latency include all measured attempts
+after retry deduplication. `n` counts known observations, `missing` the rest, and
+`mean` is per observed PR (null if none). Divide missed totals by scored blockers
+and false positives by scored findings for finding-level rates. GL coverage is
+observed GL / paired, LAND rate is among observed GL, and reverts are among LAND
+by class (unknown if absent). Stratified sample rates are not population estimates.
