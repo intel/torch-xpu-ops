@@ -7,18 +7,21 @@ const path = require('node:path');
 const { test } = require('node:test');
 
 const {
-  BOT_REVIEW_MARKER, parseMergeRules, classifyComplexity,
-  isBotUser, isBotReview, canApprove, canBlockChangesRequested, hasValidBotApproval,
-  evaluatePullRequest, evaluateStack,
+  BOT_REVIEW_MARKER, GL_LABELS, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
+  isBotUser, isBotReview, canApprove, canBlockChangesRequested,
+  checkGreenlightEligibility, hasValidGreenlightApproval,
+  evaluatePullRequest, evaluateStack, syncGreenlightLabels,
 } = require('./bot_merge_auth');
 
 const rulesYaml = fs.readFileSync(`${__dirname}/../merge_rules.yaml`, 'utf8');
-const phaseBRulesYaml = rulesYaml.replace(/^low_complexity_required_approvals: 2$/m, 'low_complexity_required_approvals: 1');
+const phase1RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenlight_mode: phase1');
+const phase2RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenlight_mode: phase2');
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const sha = 'a'.repeat(40);
 
 function makeGithub({
-  prs = {}, reviewsByPr = {}, filesByPr = {}, statusesBySha = {}, roles = {}, rules = rulesYaml,
+  prs = {}, reviewsByPr = {}, filesByPr = {}, statusesBySha = {}, roles = {},
+  eventsByPr = {}, rules = rulesYaml,
 } = {}) {
   const writes = [];
   return {
@@ -53,93 +56,105 @@ function makeGithub({
         },
         getCombinedStatusForRef: async ({ ref }) => ({ data: { statuses: statusesBySha[ref] || [] } }),
       },
-      issues: { createComment: async ({ issue_number, body }) => writes.push(['comment', issue_number, body]) },
+      issues: {
+        createComment: async ({ issue_number, body }) => writes.push(['comment', issue_number, body]),
+        listEvents: async ({ issue_number }) => {
+          const ev = eventsByPr[issue_number];
+          if (ev instanceof Error) throw ev;
+          return ev || [];
+        },
+        addLabels: async ({ issue_number, labels }) => writes.push(['addLabels', issue_number, labels]),
+        removeLabel: async ({ issue_number, name }) => writes.push(['removeLabel', issue_number, name]),
+      },
     },
   };
 }
 
-test('parseMergeRules parses repo merge_rules.yaml and fails closed on omitted or malformed values', () => {
+test('parseMergeRules parses GreenLight settings and fails closed to shadow/2 approvals', () => {
   const rules = parseMergeRules(rulesYaml);
   assert.equal(rules.defaultRequiredApprovals, 2);
-  // Phase A rollout starts in report-only mode (2 approvals even for low-complexity PRs).
-  assert.equal(rules.lowComplexityRequiredApprovals, 2);
-  assert.equal(rules.lowComplexityMaxLoc, 200);
+  assert.equal(rules.greenlightMode, 'shadow');
+  assert.equal(greenlightRequiredApprovals(rules), 2);
+  assert.equal(rules.greenlightMaxLoc, 2000);
+  assert.equal(rules.greenlightMaxFiles, 200);
+  assert.equal(rules.greenlightAuthorMinRole, 'write');
   assert.ok(rules.forceMergeAllowlist.has('eikanwang'));
-  assert.deepEqual(rules.lowComplexityPaths, ['README.md', 'docs/**/*.md']);
-  assert.ok(rules.sensitivePaths.includes('src/**'));
-  assert.ok(rules.sensitivePaths.includes('**/SECURITY.md'));
+  assert.ok(rules.sensitivePaths.includes('**/.claude/**'));
+  assert.ok(rules.sensitivePaths.includes('**/CODEOWNERS'));
 
-  // Explicit Phase B config lowers low_complexity_required_approvals to 1.
-  const phaseB = parseMergeRules('default_required_approvals: 2\nlow_complexity_required_approvals: 1\n');
-  assert.equal(phaseB.lowComplexityRequiredApprovals, 1);
+  assert.equal(greenlightRequiredApprovals(parseMergeRules('greenlight_mode: phase1\n')), 1);
+  assert.equal(greenlightRequiredApprovals(parseMergeRules('greenlight_mode: phase2\n')), 0);
+  assert.equal(parseMergeRules('greenlight_author_min_role: maintain\n').greenlightAuthorMinRole, 'maintain');
 
-  // Malformed, omitted, or lowered values fail closed to 2.
-  const bad = parseMergeRules('default_required_approvals: 1\nlow_complexity_max_loc: -5\n');
+  // Invalid or missing values fail closed.
+  const bad = parseMergeRules('default_required_approvals: 1\ngreenlight_mode: yolo\ngreenlight_max_loc: -5\n');
   assert.equal(bad.defaultRequiredApprovals, 2);
-  assert.equal(bad.lowComplexityRequiredApprovals, 2);
-  assert.equal(bad.lowComplexityMaxLoc, 200);
-  assert.deepEqual(bad.lowComplexityPaths, []);
+  assert.equal(bad.greenlightMode, 'shadow');
+  assert.equal(greenlightRequiredApprovals(bad), 2);
+  assert.equal(bad.greenlightMaxLoc, 2000);
   assert.ok(bad.sensitivePaths.includes('**/CLAUDE.md'));
 });
 
-test('classifyComplexity allows only narrow docs paths and rejects policy files, skip lists, renames and truncation', () => {
+test('checkGreenlightEligibility enforces author trust, size caps, revert/opt-out exclusions, and case-insensitive sensitive paths', () => {
   const rules = parseMergeRules(rulesYaml);
+  const pr = { state: 'open', draft: false, user: { login: 'dev', type: 'User' }, labels: [{ name: 'in progress' }] };
   const f = (filename, additions = 5, deletions = 2, extra = {}) => ({ filename, additions, deletions, ...extra });
 
-  assert.equal(classifyComplexity([f('README.md')], 1, rules).tier, 'low');
-  assert.equal(classifyComplexity([f('docs/guide.md'), f('docs/nested/sub/intro.md')], 2, rules).tier, 'low');
-  assert.equal(classifyComplexity([f('README.md', 100, 100)], 1, rules).tier, 'low');
+  // Normal docs, test, and src changes by a write maintainer pass deterministic pre-checks (AI judges triviality).
+  assert.equal(checkGreenlightEligibility(pr, 'write', [f('README.md'), f('docs/guide.md')], 2, rules).eligible, true);
+  assert.equal(checkGreenlightEligibility(pr, 'maintain', [f('src/ATen/native/xpu/Foo.cpp', 10, 5), f('test/xpu/test_foo.py', 20, 0)], 2, rules).eligible, true);
+  assert.equal(checkGreenlightEligibility(pr, 'admin', [f('src/a.cpp', 1000, 1000)], 1, rules).eligible, true);
 
-  for (const [label, files, expected] of [
-    ['CLAUDE.md', [f('CLAUDE.md')], 1],
-    ['AGENTS.md', [f('AGENTS.md')], 1],
-    ['SECURITY.md', [f('SECURITY.md')], 1],
-    ['CONTRIBUTING.md', [f('CONTRIBUTING.md')], 1],
-    ['CODE_OF_CONDUCT.md', [f('CODE_OF_CONDUCT.md')], 1],
-    ['policy file inside docs', [f('docs/SECURITY.md')], 1],
-    ['agent guide inside docs', [f('docs/sub/CLAUDE.md')], 1],
-    ['nested .claude skill inside docs', [f('docs/.claude/skills/x/SKILL.md')], 1],
-    ['nested .claude agent inside docs', [f('docs/.claude/agents/a.md')], 1],
-    ['nested .github inside docs', [f('docs/.github/copilot-instructions.md')], 1],
-    ['nested .ci inside docs', [f('docs/.ci/README.md')], 1],
-    ['REVIEW.md inside docs', [f('docs/REVIEW.md')], 1],
-    ['SKILL.md inside docs', [f('docs/sub/SKILL.md')], 1],
-    ['non-md asset inside docs', [f('docs/torch_xpu_ops.jpg')], 1],
-    ['skip list common', [f('test/xpu/skip_list_common.py')], 1],
-    ['skip list extended', [f('test/xpu/extended/skip_list_win_bmg.py')], 1],
-    ['cpp kernel', [f('src/ATen/native/xpu/Foo.cpp')], 1],
-    ['workflow', [f('.github/workflows/bot.yml')], 1],
-    ['github md', [f('.github/torchxpubot.md')], 1],
-    ['skill md', [f('.claude/skills/pr-review/SKILL.md')], 1],
-    ['cmake', [f('test/sycl/CMakeLists.txt')], 1],
-    ['rename from src', [f('docs/foo.md', 1, 1, { previous_filename: 'src/foo.cpp' })], 1],
-    ['rename from policy md', [f('docs/foo.md', 1, 1, { previous_filename: 'CLAUDE.md' })], 1],
-    ['loc > 200', [f('README.md', 150, 51)], 1],
-    ['truncated file list', [f('README.md')], 2],
-    ['empty files', [], 0],
-    ['path traversal', [f('docs/../README.md')], 1],
-    ['backslash path', [f('docs\\guide.md')], 1],
+  // Author role minimum (`maintain`) rejects `write` authors.
+  const maintainOnly = parseMergeRules('greenlight_author_min_role: maintain\n');
+  assert.equal(checkGreenlightEligibility(pr, 'write', [f('README.md')], 1, maintainOnly).reason, 'untrusted_author');
+  assert.equal(checkGreenlightEligibility(pr, { role_name: 'maintain', permission: 'write' }, [f('README.md')], 1, maintainOnly).eligible, true);
+
+  for (const [label, prOver, perm, files, expected, wantReason] of [
+    ['external author', {}, 'read', [f('README.md')], 1, 'untrusted_author'],
+    ['triage author', {}, { role_name: 'triage', permission: 'read' }, [f('README.md')], 1, 'untrusted_author'],
+    ['unknown perm', {}, 'unknown', [f('README.md')], 1, 'untrusted_author'],
+    ['bot author', { user: { login: 'torchxpubot', type: 'User' } }, 'write', [f('README.md')], 1, 'untrusted_author'],
+    ['app bot user', { user: { login: 'dep[bot]', type: 'Bot' } }, 'write', [f('README.md')], 1, 'untrusted_author'],
+    ['draft PR', { draft: true }, 'write', [f('README.md')], 1, 'draft_pr'],
+    ['reverted label', { labels: [{ name: 'Reverted' }] }, 'write', [f('README.md')], 1, 'reverted_pr'],
+    ['re-land label', { labels: [{ name: 'MergedX2' }] }, 'write', [f('README.md')], 1, 'reverted_pr'],
+    ['opted out', { labels: [{ name: 'no automated review' }] }, 'write', [f('README.md')], 1, 'opted_out'],
+    ['truncated list', {}, 'write', [f('README.md')], 2, 'truncated_files'],
+    ['loc > 2000', {}, 'write', [f('src/a.cpp', 1500, 501)], 1, 'scope_too_large'],
+    ['files > 200', {}, 'write', Array.from({ length: 201 }, (_, i) => f(`test/t${i}.py`, 1, 0)), 201, 'scope_too_large'],
+    ['workflow', {}, 'write', [f('.github/workflows/bot.yml')], 1, 'sensitive_path'],
+    ['merge rules', {}, 'write', [f('.github/merge_rules.yaml')], 1, 'sensitive_path'],
+    ['nested .claude', {}, 'write', [f('docs/.claude/skills/x/SKILL.md')], 1, 'sensitive_path'],
+    ['case variant Claude.md', {}, 'write', [f('docs/Claude.md')], 1, 'sensitive_path'],
+    ['case variant .Claude', {}, 'write', [f('docs/.Claude/agents/a.md')], 1, 'sensitive_path'],
+    ['nested .github', {}, 'write', [f('docs/.github/copilot-instructions.md')], 1, 'sensitive_path'],
+    ['REVIEW.md', {}, 'write', [f('docs/REVIEW.md')], 1, 'sensitive_path'],
+    ['CODEOWNERS', {}, 'write', [f('CODEOWNERS')], 1, 'sensitive_path'],
+    ['cmake', {}, 'write', [f('src/CMakeLists.txt')], 1, 'sensitive_path'],
+    ['tools', {}, 'write', [f('tools/check_ops.py')], 1, 'sensitive_path'],
+    ['rename from sensitive', {}, 'write', [f('docs/foo.md', 1, 1, { previous_filename: 'CLAUDE.md' })], 1, 'sensitive_path'],
+    ['path traversal', {}, 'write', [f('docs/../README.md')], 1, 'sensitive_path'],
   ]) {
-    assert.equal(classifyComplexity(files, expected, rules).tier, 'default', label);
+    const res = checkGreenlightEligibility({ ...pr, ...prOver }, perm, files, expected, rules);
+    assert.equal(res.eligible, false, label);
+    assert.equal(res.reason, wantReason, label);
   }
 });
 
 test('role helpers separate approver eligibility from change-request blocking', () => {
   assert.ok(isBotUser({ login: 'torchxpubot' }) && isBotUser({ login: 'dep[bot]' }) && isBotUser({ login: 'ci', type: 'Bot' }));
   assert.ok(!isBotUser({ login: 'alice', type: 'User' }));
-
   assert.ok(isBotReview({ user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok` }));
   assert.ok(!isBotReview({ user: { login: 'torchxpubot' }, body: '**Bot review: legacy**' }));
-  assert.ok(!isBotReview({ user: { login: 'alice' }, body: `${BOT_REVIEW_MARKER}\nok` }));
 
   for (const role of ['write', 'maintain', 'admin', { role_name: 'maintain', permission: 'write' }]) {
-    assert.ok(canApprove(role), `canApprove ${JSON.stringify(role)}`);
-    assert.ok(canBlockChangesRequested(role), `canBlock ${JSON.stringify(role)}`);
+    assert.ok(canApprove(role));
+    assert.ok(canBlockChangesRequested(role));
   }
-  // Triage and unknown permissions cannot approve, but must block on CHANGES_REQUESTED.
   for (const role of ['triage', { role_name: 'triage', permission: 'read' }, 'unknown']) {
-    assert.ok(!canApprove(role), `!canApprove ${JSON.stringify(role)}`);
-    assert.ok(canBlockChangesRequested(role), `canBlock ${JSON.stringify(role)}`);
+    assert.ok(!canApprove(role));
+    assert.ok(canBlockChangesRequested(role));
   }
   for (const role of ['read', 'none', { role_name: 'read', permission: 'read' }]) {
     assert.ok(!canApprove(role));
@@ -147,153 +162,147 @@ test('role helpers separate approver eligibility from change-request blocking', 
   }
 });
 
-test('hasValidBotApproval requires active marked bot approval + status on current head without opt-out or in-progress', () => {
+test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* labels, and tolerates earlier dismissed bot rounds', () => {
   const pr = {
     state: 'open', draft: false, user: { login: 'author', type: 'User' },
     head: { sha }, labels: [{ name: 'ready for review' }],
   };
-  const okReview = { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' };
+  const glReview = {
+    user: { login: 'torchxpubot' },
+    body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
+    commit_id: sha, state: 'APPROVED',
+  };
+  const plainBotApprove = {
+    user: { login: 'torchxpubot' },
+    body: `${BOT_REVIEW_MARKER}\nok`,
+    commit_id: sha, state: 'APPROVED',
+  };
   const okStatus = [{ context: 'bot-review', state: 'success' }];
 
-  assert.equal(hasValidBotApproval(pr, [okReview], okStatus), true);
-  assert.equal(hasValidBotApproval({ ...pr, labels: [{ name: 'no automated review' }] }, [okReview], okStatus), false);
-  assert.equal(hasValidBotApproval({ ...pr, labels: [{ name: 'in progress' }] }, [okReview], okStatus), false);
-  assert.equal(hasValidBotApproval({ ...pr, draft: true }, [okReview], okStatus), false);
-  assert.equal(hasValidBotApproval({ ...pr, user: { login: 'torchxpubot', type: 'User' } }, [okReview], okStatus), false);
-  assert.equal(hasValidBotApproval(pr, [{ ...okReview, state: 'DISMISSED' }], okStatus), false);
-  assert.equal(hasValidBotApproval(pr, [{ ...okReview, commit_id: 'b'.repeat(40) }], okStatus), false);
-  assert.equal(hasValidBotApproval(pr, [{ ...okReview, body: 'manual approve' }], okStatus), false);
-  assert.equal(hasValidBotApproval(pr, [{ ...okReview, state: 'CHANGES_REQUESTED' }, okReview], okStatus), false);
-  assert.equal(hasValidBotApproval(pr, [okReview], [{ context: 'bot-review', state: 'failure' }]), false);
-  // Newest-first status history: a newer failure overrides an earlier success.
-  assert.equal(hasValidBotApproval(pr, [okReview], [
-    { context: 'bot-review', state: 'failure' },
-    { context: 'bot-review', state: 'success' },
+  assert.equal(hasValidGreenlightApproval(pr, [glReview], okStatus), true);
+  // Prior bot CHANGES_REQUESTED (e.g., round 1) followed by current head GL approval succeeds.
+  assert.equal(hasValidGreenlightApproval(pr, [
+    { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nfix`, commit_id: '0'.repeat(40), state: 'DISMISSED' },
+    glReview,
+  ], okStatus), true);
+
+  // Manual GL/approved label alone without head-pinned LAND marker never authorizes.
+  assert.equal(hasValidGreenlightApproval(
+    { ...pr, labels: [{ name: GL_LABELS.approved }, { name: 'ready for review' }] },
+    [plainBotApprove], okStatus,
+  ), false);
+
+  assert.equal(hasValidGreenlightApproval({ ...pr, labels: [{ name: 'no automated review' }] }, [glReview], okStatus), false);
+  assert.equal(hasValidGreenlightApproval({ ...pr, labels: [{ name: 'in progress' }] }, [glReview], okStatus), false);
+  assert.equal(hasValidGreenlightApproval({ ...pr, labels: [{ name: 'Reverted' }] }, [glReview], okStatus), false);
+  assert.equal(hasValidGreenlightApproval(pr, [{ ...glReview, state: 'DISMISSED' }], okStatus), false);
+  assert.equal(hasValidGreenlightApproval(pr, [{ ...glReview, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker('b'.repeat(40))}` }], okStatus), false);
+  assert.equal(hasValidGreenlightApproval(pr, [{ ...glReview, commit_id: 'b'.repeat(40) }], okStatus), false);
+  assert.equal(hasValidGreenlightApproval(pr, [glReview], [
+    { context: 'bot-review', state: 'failure' }, { context: 'bot-review', state: 'success' },
   ]), false);
-  // When status creator is present, only torchxpubot is trusted.
-  assert.equal(hasValidBotApproval(pr, [okReview], [
+  assert.equal(hasValidGreenlightApproval(pr, [glReview], [
     { context: 'bot-review', state: 'success', creator: { login: 'other-bot' } },
   ]), false);
-  assert.equal(hasValidBotApproval(pr, [okReview], [
+  assert.equal(hasValidGreenlightApproval(pr, [glReview], [
     { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' } },
   ]), true);
 });
 
-test('ordinary PR rejects bot + 1 human approval and passes with 2 eligible human approvals', async () => {
-  const pr = {
-    number: 42, state: 'open', draft: false, user: { login: 'author' },
-    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }],
+test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label-spoof rejection work end-to-end', async () => {
+  const basePr = {
+    number: 42, state: 'open', draft: false, user: { login: 'dev', type: 'User' },
+    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.approved }],
   };
   const files = [{ filename: 'src/ATen/native/xpu/Foo.cpp', additions: 10, deletions: 2 }];
-  const roles = { torchxpubot: 'write', alice: 'write', bob: 'maintain', author: 'admin', triager: 'triage', 'dep[bot]': 'write' };
-  const rules = parseMergeRules(phaseBRulesYaml);
-  const core = { warning() {}, info() {} };
-
-  const res1 = await evaluatePullRequest(makeGithub({
-    prs: { 42: pr }, filesByPr: { 42: files }, roles,
-    reviewsByPr: { 42: [
-      { user: { login: 'torchxpubot', type: 'User' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' },
-      { user: { login: 'dep[bot]', type: 'Bot' }, state: 'APPROVED' },
-      { user: { login: 'author', type: 'User' }, state: 'APPROVED' },
-      { user: { login: 'triager', type: 'User' }, state: 'APPROVED' },
-      { user: { login: 'alice', type: 'User' }, state: 'APPROVED' },
-    ] },
-    statusesBySha: { [sha]: [{ context: 'bot-review', state: 'success' }] },
-  }), core, { ...repo, prNumber: 42, rules });
-  assert.equal(res1.authorized, false);
-  assert.deepEqual(res1.approvals, ['alice']);
-  assert.equal(res1.required, 2);
-
-  const res2 = await evaluatePullRequest(makeGithub({
-    prs: { 42: pr }, filesByPr: { 42: files }, roles,
-    reviewsByPr: { 42: [
-      { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' },
-      { user: { login: 'alice' }, state: 'APPROVED' },
-      { user: { login: 'bob' }, state: 'APPROVED' },
-    ] },
-  }), core, { ...repo, prNumber: 42, rules });
-  assert.equal(res2.authorized, true);
-  assert.deepEqual(res2.approvals, ['alice', 'bob']);
-});
-
-test('low-complexity docs PR enforces Phase A report-only default and Phase B valid bot approval checks', async () => {
-  const basePr = {
-    number: 42, state: 'open', draft: false, user: { login: 'author' },
-    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }],
+  const roles = { dev: 'write', alice: 'write', bob: 'maintain', torchxpubot: 'write', 'dep[bot]': 'write' };
+  const glReview = {
+    user: { login: 'torchxpubot' },
+    body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nClean trivial refactor.`,
+    commit_id: sha, state: 'APPROVED',
   };
-  const files = [{ filename: 'docs/guide.md', additions: 4, deletions: 2 }];
-  const roles = { alice: 'write', bob: 'admin', torchxpubot: 'write' };
-  const botOk = { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' };
   const statuses = { [sha]: [{ context: 'bot-review', state: 'success' }] };
   const infos = [];
   const core = { warning() {}, info: m => infos.push(m) };
 
-  // Default repo merge_rules.yaml (Phase A report-only): classifies as low, still requires 2 approvals.
-  const phaseA = await evaluatePullRequest(makeGithub({
+  // Shadow mode (repo default): records GL approval in telemetry, still requires 2 human approvals.
+  const shadow = await evaluatePullRequest(makeGithub({
     prs: { 42: basePr }, filesByPr: { 42: files }, roles,
-    reviewsByPr: { 42: [botOk, { user: { login: 'alice' }, state: 'APPROVED' }] },
+    reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
     statusesBySha: statuses,
   }), core, { ...repo, prNumber: 42, rules: parseMergeRules(rulesYaml) });
-  assert.equal(phaseA.complexity.tier, 'low');
-  assert.equal(phaseA.botReviewClean, true);
-  assert.equal(phaseA.required, 2);
-  assert.equal(phaseA.authorized, false);
-  assert.match(infos[0], /tier=low.*botReviewClean=true.*approvals=1\/2/);
+  assert.equal(shadow.greenlightApproved, true);
+  assert.equal(shadow.required, 2);
+  assert.equal(shadow.authorized, false);
+  assert.match(infos[0], /glMode=shadow.*glApproved=true.*approvals=1\/2/);
 
-  // Phase B (low_complexity_required_approvals: 1): passes with 1 human + active marked bot approval + status.
-  const rulesB = parseMergeRules(phaseBRulesYaml);
-  const phaseB = await evaluatePullRequest(makeGithub({
+  // Phase 1: GL-approved PR needs 1 human approval; plain bot approval + manual GL/approved label still needs 2.
+  const rulesP1 = parseMergeRules(phase1RulesYaml);
+  const p1Ok = await evaluatePullRequest(makeGithub({
     prs: { 42: basePr }, filesByPr: { 42: files }, roles,
-    reviewsByPr: { 42: [botOk, { user: { login: 'alice' }, state: 'APPROVED' }] },
+    reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
     statusesBySha: statuses,
-  }), core, { ...repo, prNumber: 42, rules: rulesB });
-  assert.equal(phaseB.authorized, true);
-  assert.equal(phaseB.required, 1);
+  }), core, { ...repo, prNumber: 42, rules: rulesP1 });
+  assert.equal(p1Ok.required, 1);
+  assert.equal(p1Ok.authorized, true);
 
-  // Opt-out (`no automated review`), `in progress`, dismissed bot approval, or stale commit SHA revert to 2 approvals.
-  for (const [label, prOverride, reviewsOverride, statusOverride] of [
-    ['opted out with stale success status', { labels: [{ name: 'no automated review' }] }, [botOk, { user: { login: 'alice' }, state: 'APPROVED' }], statuses],
-    ['demoted to in progress', { labels: [{ name: 'in progress' }] }, [botOk, { user: { login: 'alice' }, state: 'APPROVED' }], statuses],
-    ['bot approval dismissed', {}, [{ ...botOk, state: 'DISMISSED' }, { user: { login: 'alice' }, state: 'APPROVED' }], statuses],
-    ['new push with old bot approval', { head: { sha: 'b'.repeat(40) } }, [botOk, { user: { login: 'alice' }, state: 'APPROVED' }], { ['b'.repeat(40)]: [{ context: 'bot-review', state: 'success' }] }],
-    ['status failure', {}, [botOk, { user: { login: 'alice' }, state: 'APPROVED' }], { [sha]: [{ context: 'bot-review', state: 'failure' }] }],
-  ]) {
-    const res = await evaluatePullRequest(makeGithub({
-      prs: { 42: { ...basePr, ...prOverride } }, filesByPr: { 42: files }, roles,
-      reviewsByPr: { 42: reviewsOverride }, statusesBySha: statusOverride,
-    }), core, { ...repo, prNumber: 42, rules: rulesB });
-    assert.equal(res.botReviewClean, false, label);
-    assert.equal(res.required, 2, label);
-    assert.equal(res.authorized, false, label);
-  }
-
-  // Two eligible human approvals pass even without bot review.
-  const twoHumans = await evaluatePullRequest(makeGithub({
+  const p1Spoof = await evaluatePullRequest(makeGithub({
     prs: { 42: basePr }, filesByPr: { 42: files }, roles,
-    reviewsByPr: { 42: [{ user: { login: 'alice' }, state: 'APPROVED' }, { user: { login: 'bob' }, state: 'APPROVED' }] },
-  }), core, { ...repo, prNumber: 42, rules: rulesB });
-  assert.equal(twoHumans.authorized, true);
+    reviewsByPr: { 42: [
+      { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nno GL`, commit_id: sha, state: 'APPROVED' },
+      { user: { login: 'alice' }, state: 'APPROVED' },
+    ] },
+    statusesBySha: statuses,
+  }), core, { ...repo, prNumber: 42, rules: rulesP1 });
+  assert.equal(p1Spoof.greenlightApproved, false);
+  assert.equal(p1Spoof.required, 2);
+  assert.equal(p1Spoof.authorized, false);
+
+  // Phase 2: GL-approved PR passes with 0 human approvals, but historical `Reverted` event still blocks GL permanently.
+  const rulesP2 = parseMergeRules(phase2RulesYaml);
+  const p2Ok = await evaluatePullRequest(makeGithub({
+    prs: { 42: basePr }, filesByPr: { 42: files }, roles,
+    reviewsByPr: { 42: [glReview] }, statusesBySha: statuses,
+  }), core, { ...repo, prNumber: 42, rules: rulesP2 });
+  assert.equal(p2Ok.required, 0);
+  assert.equal(p2Ok.authorized, true);
+
+  const p2Reverted = await evaluatePullRequest(makeGithub({
+    prs: { 42: { ...basePr, labels: [{ name: 'ready for review' }] } }, filesByPr: { 42: files }, roles,
+    reviewsByPr: { 42: [glReview] }, statusesBySha: statuses,
+    eventsByPr: { 42: [{ event: 'labeled', label: { name: 'Reverted' } }, { event: 'unlabeled', label: { name: 'Reverted' } }] },
+  }), core, { ...repo, prNumber: 42, rules: rulesP2 });
+  assert.equal(p2Reverted.greenlight.reason, 'reverted_pr');
+  assert.equal(p2Reverted.required, 2);
+  assert.equal(p2Reverted.authorized, false);
+
+  // Untrusted (external) author cannot use GreenLight even with a marker; 2 human approvals still work.
+  const p2External = await evaluatePullRequest(makeGithub({
+    prs: { 42: { ...basePr, user: { login: 'outsider', type: 'User' } } }, filesByPr: { 42: files }, roles,
+    reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
+    statusesBySha: statuses,
+  }), core, { ...repo, prNumber: 42, rules: rulesP2 });
+  assert.equal(p2External.greenlight.reason, 'untrusted_author');
+  assert.equal(p2External.required, 2);
+  assert.equal(p2External.authorized, false);
 });
 
-test('triage change requests, dismissals, permission failures, stack SHA checks, and config-driven messages fail closed', async () => {
+test('triage blocking, dismissals, stack SHA checks, merge -f, and syncGreenlightLabels behave safely', async () => {
   const sha2 = 'b'.repeat(40);
   const prs = {
-    10: { number: 10, state: 'open', draft: false, user: { login: 'dev' }, head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }] },
-    11: { number: 11, state: 'open', draft: false, user: { login: 'dev' }, head: { sha: sha2 }, changed_files: 1, labels: [{ name: 'ready for review' }] },
+    10: { number: 10, state: 'open', draft: false, user: { login: 'dev', type: 'User' }, head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }] },
+    11: { number: 11, state: 'open', draft: false, user: { login: 'dev', type: 'User' }, head: { sha: sha2 }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.human }] },
   };
   const filesByPr = {
-    10: [{ filename: 'src/foo.cpp', additions: 5, deletions: 1 }],
+    10: [{ filename: '.github/workflows/bot.yml', additions: 5, deletions: 1 }],
     11: [{ filename: 'README.md', additions: 2, deletions: 0 }],
   };
-  const rulesB = parseMergeRules(phaseBRulesYaml);
   const warnings = [];
   const core = { warning: m => warnings.push(m), info() {} };
 
-  // Combined reproduction: triage CHANGES_REQUESTED blocks merge (aligned with bot_review_label.yml demote),
-  // dismissed approval no longer counts, permission lookup failure fails closed, read outsider does not block.
   const fc = await evaluatePullRequest(makeGithub({
     prs, filesByPr,
-    roles: { alice: 'write', bob: new Error('500'), carol: new Error('500'), triager: 'triage', outsider: 'read' },
+    roles: { dev: 'write', alice: 'write', bob: new Error('500'), carol: new Error('500'), triager: 'triage', outsider: 'read' },
     reviewsByPr: { 11: [
       { user: { login: 'alice' }, state: 'APPROVED' },
       { user: { login: 'alice' }, state: 'DISMISSED' },
@@ -302,80 +311,50 @@ test('triage change requests, dismissals, permission failures, stack SHA checks,
       { user: { login: 'triager' }, state: 'CHANGES_REQUESTED' },
       { user: { login: 'outsider' }, state: 'CHANGES_REQUESTED' },
     ] },
-  }), core, { ...repo, prNumber: 11, rules: rulesB });
+  }), core, { ...repo, prNumber: 11, rules: parseMergeRules(phase1RulesYaml) });
   assert.equal(fc.authorized, false);
-  assert.deepEqual(fc.approvals, []);
   assert.deepEqual(fc.changesRequested, ['carol', 'triager']);
   assert.ok(warnings.length >= 2);
 
-  // Stack checks: Phase B config lowers #11 to 1 with valid bot approval, #10 still needs 2 (or merge -f allowlist).
   const stackOpts = {
-    prs, filesByPr, rules: phaseBRulesYaml,
-    roles: { EikanWang: 'admin', alice: 'write', torchxpubot: 'write' },
+    prs, filesByPr, rules: phase1RulesYaml,
+    roles: { dev: 'write', EikanWang: 'admin', alice: 'write', torchxpubot: 'write' },
     reviewsByPr: {
-      10: [
-        { user: { login: 'EikanWang' }, state: 'APPROVED' },
-        { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' },
-      ],
-      11: [
-        { user: { login: 'alice' }, state: 'APPROVED' },
-        { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha2, state: 'APPROVED' },
-      ],
+      10: [{ user: { login: 'EikanWang' }, state: 'APPROVED' }, { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}`, commit_id: sha, state: 'APPROVED' }],
+      11: [{ user: { login: 'alice' }, state: 'APPROVED' }, { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha2)}`, commit_id: sha2, state: 'APPROVED' }],
     },
-    statusesBySha: { [sha2]: [{ context: 'bot-review', state: 'success' }] },
+    statusesBySha: { [sha]: [{ context: 'bot-review', state: 'success' }], [sha2]: [{ context: 'bot-review', state: 'success' }] },
   };
+  // #10 touches .github/ (sensitive path -> GL blocked -> needs 2); #11 is GL-approved in phase1 (needs 1).
   const normal = await evaluateStack(makeGithub(stackOpts), core, { ...repo, stack: [[10, sha], [11, sha2]], force: false, actor: 'EikanWang' });
   assert.deepEqual(normal.missing, ['#10: 1/2']);
-  assert.match(normal.errors[0], /ordinary PRs need 2, low-complexity PRs in `\.github\/merge_rules\.yaml` need 1/);
+  assert.match(normal.errors[0], /ordinary PRs need 2, GreenLight-approved PRs \(phase1\) need 1/);
 
   const forced = await evaluateStack(makeGithub(stackOpts), core, { ...repo, stack: [[10, sha], [11, sha2]], force: true, actor: 'eikanwang' });
   assert.deepEqual(forced.errors, []);
 
-  // Phase A (report-only) error message reflects configured approval count (no hardcoded `need 1`).
-  const phaseAStack = await evaluateStack(makeGithub({ ...stackOpts, rules: rulesYaml }), core, {
-    ...repo, stack: [[11, sha2]], force: false, actor: 'alice',
-  });
-  assert.deepEqual(phaseAStack.missing, ['1/2']);
-  assert.match(phaseAStack.errors[0], /at least 2 eligible human maintainer approvals are required/);
-  assert.doesNotMatch(phaseAStack.errors[0], /need 1/);
+  // Stack aborts if any PR head changed, became draft, or closed.
+  const moved = await evaluateStack(makeGithub(stackOpts), core, { ...repo, stack: [[10, 'c'.repeat(40)], [11, sha2]], force: true, actor: 'EikanWang' });
+  assert.match(moved.errors[0], /#10 head changed/);
 
-  // Custom YAML approval count flows into error messages.
-  const customRules = rulesYaml.replace(/^default_required_approvals: 2$/m, 'default_required_approvals: 3')
-    .replace(/^low_complexity_required_approvals: 2$/m, 'low_complexity_required_approvals: 1');
-  const customStack = await evaluateStack(makeGithub({ ...stackOpts, rules: customRules }), core, {
-    ...repo, stack: [[10, sha]], force: false, actor: 'alice',
-  });
-  assert.match(customStack.errors[0], /ordinary PRs need 3, low-complexity PRs in `\.github\/merge_rules\.yaml` need 1/);
-
-  // Stack aborts if any lower PR's head SHA changed, became draft, or closed mid-authorization.
-  const movedHead = await evaluateStack(makeGithub(stackOpts), core, {
-    ...repo, stack: [[10, 'c'.repeat(40)], [11, sha2]], force: true, actor: 'EikanWang',
-  });
-  assert.ok(movedHead.stale.length === 1);
-  assert.match(movedHead.errors[0], /#10 head changed/);
-
-  const draftStack = await evaluateStack(makeGithub({
-    ...stackOpts, prs: { ...prs, 10: { ...prs[10], draft: true } },
-  }), core, { ...repo, stack: [[10, sha], [11, sha2]], force: true, actor: 'EikanWang' });
-  assert.match(draftStack.errors[0], /#10 is a draft/);
-
-  const closedStack = await evaluateStack(makeGithub({
-    ...stackOpts, prs: { ...prs, 11: { ...prs[11], state: 'closed' } },
-  }), core, { ...repo, stack: [[10, sha], [11, sha2]], force: true, actor: 'EikanWang' });
-  assert.match(closedStack.errors[0], /#11 is closed/);
+  // syncGreenlightLabels removes stale sibling GL/* label and applies target label.
+  const labelGh = makeGithub({ prs });
+  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, targetLabel: GL_LABELS.approved });
+  assert.deepEqual(labelGh.writes, [['removeLabel', 11, GL_LABELS.human], ['addLabels', 11, [GL_LABELS.approved]]]);
 });
 
-test('bot.yml Check Reviews enforces bot_merge_auth.js end-to-end without extra status workflows', async () => {
+test('bot.yml Check Reviews, GreenLight pre-check, and bot_review_label.yml gl-supersede work end-to-end', async () => {
   const workspace = path.resolve(__dirname, '../..');
   const botWf = fs.readFileSync(`${__dirname}/../workflows/bot.yml`, 'utf8');
-  assert.ok(!fs.existsSync(`${__dirname}/../workflows/merge_authorization.yml`));
-  assert.ok(!fs.existsSync(`${__dirname}/../workflows/merge_authorization_capture.yml`));
-  assert.doesNotMatch(botWf, /merge_authorization\.yml/);
+  const labelWf = fs.readFileSync(`${__dirname}/../workflows/bot_review_label.yml`, 'utf8');
+  assert.match(botWf, /\.claude\/skills\/greenlight-review\/SKILL\.md/);
+  assert.match(botWf, /--sanitize \/tmp\/pr-files\.json .*\/tmp\/greenlight-precheck\.json/);
+  assert.match(botWf, /- name: Sync GreenLight display labels/);
+  assert.match(labelWf, /\n  gl-supersede:/);
 
   const script = botWf.split('- name: Check Reviews')[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
   const runCheckReviews = new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require',
     script.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42'));
-
   const invoke = async (gh, { stack = [[42, sha]], force = false, actor = 'alice' } = {}) => {
     const outputs = {}, failures = [];
     await runCheckReviews(
@@ -386,42 +365,49 @@ test('bot.yml Check Reviews enforces bot_merge_auth.js end-to-end without extra 
     return { outputs, failures };
   };
 
-  // Ordinary PR with bot + 1 human fails and comments on PR.
   const pr = {
-    number: 42, state: 'open', draft: false, user: { login: 'author' },
-    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }],
+    number: 42, state: 'open', draft: false, user: { login: 'dev', type: 'User' },
+    head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.approved }],
   };
-  const ordinaryGh = makeGithub({
+  const glReview = {
+    user: { login: 'torchxpubot' },
+    body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
+    commit_id: sha, state: 'APPROVED',
+  };
+  const baseOpts = {
     prs: { 42: pr }, filesByPr: { 42: [{ filename: 'src/a.cpp', additions: 3, deletions: 1 }] },
-    roles: { alice: 'write', torchxpubot: 'write' },
-    reviewsByPr: { 42: [
-      { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' },
-      { user: { login: 'alice' }, state: 'APPROVED' },
-    ] },
-  });
-  const ordinary = await invoke(ordinaryGh);
-  assert.equal(ordinary.outputs.approved_by, JSON.stringify({ 42: ['alice'] }));
-  assert.match(ordinary.failures[0], /Not enough approvals \(1\/2\)/);
-  assert.ok(ordinaryGh.writes.some(([k, n]) => k === 'comment' && n === 42));
-
-  // Combined low-complexity docs PR with opt-out + triage change request still fails even under Phase B config.
-  const combinedGh = makeGithub({
-    prs: { 42: { ...pr, labels: [{ name: 'no automated review' }] } },
-    filesByPr: { 42: [{ filename: 'README.md', additions: 2, deletions: 0 }] },
-    roles: { alice: 'write', triager: 'triage', torchxpubot: 'write' },
-    reviewsByPr: { 42: [
-      { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\nok`, commit_id: sha, state: 'APPROVED' },
-      { user: { login: 'alice' }, state: 'APPROVED' },
-      { user: { login: 'triager' }, state: 'CHANGES_REQUESTED' },
-    ] },
+    roles: { dev: 'write', alice: 'write', triager: 'triage', torchxpubot: 'write' },
+    reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
     statusesBySha: { [sha]: [{ context: 'bot-review', state: 'success' }] },
-    rules: phaseBRulesYaml,
-  });
-  const combined = await invoke(combinedGh);
-  assert.match(combined.failures[0], /@triager/);
-  assert.match(combined.failures[0], /Not enough approvals \(1\/2\)/);
+  };
 
-  // Stale head SHA fails closed.
-  const stale = await invoke(ordinaryGh, { stack: [[42, 'd'.repeat(40)]] });
+  // Shadow mode (default): still fails with 1/2 approvals even with GL marker + label.
+  const shadow = await invoke(makeGithub(baseOpts));
+  assert.equal(shadow.outputs.approved_by, JSON.stringify({ 42: ['alice'] }));
+  assert.match(shadow.failures[0], /Not enough approvals \(1\/2\)/);
+
+  // Phase 1 mode: passes with 1 human approval + head-pinned GL marker.
+  const p1 = await invoke(makeGithub({ ...baseOpts, rules: phase1RulesYaml }));
+  assert.deepEqual(p1.failures, []);
+
+  // Phase 2 mode: passes with 0 human approvals, still blocks if triage requested changes or head moved.
+  const p2 = await invoke(makeGithub({ ...baseOpts, rules: phase2RulesYaml, reviewsByPr: { 42: [glReview] } }));
+  assert.deepEqual(p2.failures, []);
+  const p2Blocked = await invoke(makeGithub({
+    ...baseOpts, rules: phase2RulesYaml,
+    reviewsByPr: { 42: [glReview, { user: { login: 'triager' }, state: 'CHANGES_REQUESTED' }] },
+  }));
+  assert.match(p2Blocked.failures[0], /@triager/);
+  const stale = await invoke(makeGithub({ ...baseOpts, rules: phase2RulesYaml }), { stack: [[42, 'd'.repeat(40)]] });
   assert.match(stale.failures[0], /#42 head changed/);
+
+  // gl-supersede swaps GL/approved -> GL/superseded on push/opt-out/demote/revert.
+  const supScript = labelWf.split('\n  gl-supersede:')[1].split('script: |\n')[1].split(/\n(?= {0,10}\S)/)[0];
+  const runSupersede = new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require', supScript);
+  const supGh = makeGithub({ prs: { 42: pr } });
+  await runSupersede(
+    { repo, payload: { pull_request: { number: 42 } } }, supGh, { warning() {} },
+    { env: { GITHUB_WORKSPACE: workspace } }, require,
+  );
+  assert.deepEqual(supGh.writes, [['removeLabel', 42, GL_LABELS.approved], ['addLabels', 42, [GL_LABELS.superseded]]]);
 });

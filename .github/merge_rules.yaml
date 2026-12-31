@@ -19,22 +19,21 @@ external_pr_triage_reviewers:
   - EikanWang
   - guangyey
 
-# Tiered merge authorization (read from default branch).
-# Default requires 2 eligible human approvals. Low-complexity docs start in
-# report-only mode (`low_complexity_required_approvals: 2`) until classifications
-# are validated on real PRs, then can be lowered to 1 with a valid passing
-# `bot-review` on the current head SHA.
+# Tiered merge authorization & GreenLight (read from default branch).
+# Modes:
+# - shadow: evaluate & label/log GL only; all PRs still require default approvals (2).
+# - phase1: GL-approved PRs require 1 additional human approval (ordinary PRs need 2).
+# - phase2: GL-approved PRs require 0 human approvals (CI + no change requests still apply).
 default_required_approvals: 2
-low_complexity_required_approvals: 2
-low_complexity_max_loc: 200
-low_complexity_paths:
-  - "README.md"
-  - "docs/**/*.md"
+greenlight_mode: shadow
+greenlight_max_loc: 2000
+greenlight_max_files: 200
+greenlight_author_min_role: write
 sensitive_paths:
   - "**/.github/**"
   - "**/.claude/**"
+  - "**/.agents/**"
   - "**/.ci/**"
-  - "src/**"
   - "cmake/**"
   - "tools/**"
   - "**/CMakeLists.txt"
@@ -46,3 +45,4 @@ sensitive_paths:
   - "**/CONTRIBUTING.md"
   - "**/CODE_OF_CONDUCT.md"
   - "**/CODEOWNERS"
+  - "**/OWNERSHIP.yaml"

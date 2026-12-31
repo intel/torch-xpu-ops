@@ -268,3 +268,34 @@ jobs:
             }
             await github.rest.issues.createComment({ owner, repo, issue_number,
               body: `@${by} requested changes, so this PR is back to \`in progress\`. Address the requested changes and push; the bot review re-runs and must find them addressed before the PR returns to \`ready for review\`.` });
+
+  # Display-only hygiene: mark `GL/approved` as `GL/superseded` when a new push,
+  # opt-out, demotion, or revert happens. Merge authorization still verifies
+  # the head-pinned review marker independently of labels.
+  gl-supersede:
+    if: |
+      github.event_name == 'pull_request_target' &&
+      github.repository_owner == 'intel' &&
+      contains(github.event.pull_request.labels.*.name, 'GL/approved') &&
+      (
+        github.event.action == 'synchronize' ||
+        (github.event.action == 'labeled' &&
+         contains(fromJSON('["no automated review", "in progress", "Reverted", "reverted"]'), github.event.label.name))
+      )
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { syncGreenlightLabels, GL_LABELS } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
+            await syncGreenlightLabels(github, core, {
+              ...context.repo, pull_number: context.payload.pull_request.number,
+              targetLabel: GL_LABELS.superseded,
+            });
