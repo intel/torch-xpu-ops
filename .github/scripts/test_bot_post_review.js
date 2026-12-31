@@ -350,9 +350,9 @@ test('in-gate reviews use REQUEST_CHANGES/APPROVE; non-gate and bot-authored PRs
   assert.equal(req.commit_id, sha);
   assert.equal(req.comments.length, 1);
   assert.equal(req.comments[0].side, 'RIGHT');
-  assert.match(req.comments[0].body, /^\u{1f534} Use int64\.$/u);
+  assert.match(req.comments[0].body, /^\u{1f534} Use int64\.\n\n<sub>\[Report this finding\]\(https:\/\/github\.com\/intel\/torch-xpu-ops\/issues\/new\?[^)\s]+\)<\/sub>$/u);
   assert.match(req.body, /files#diff-\w+L2/);
-  assert.match(req.body, /Cleanup\./);
+  assert.match(req.body, /Cleanup\.[\s\S]*\[Report this finding\]\(https:\/\/github\.com\/intel\/torch-xpu-ops\/issues\/new\?/);
   assert.doesNotMatch(req.body, /Use int64/);
   assert.match(req.body, /1 blocking finding is attached to the code below/);
   assert.match(req.body, /1 non-blocking finding<\/summary>/);

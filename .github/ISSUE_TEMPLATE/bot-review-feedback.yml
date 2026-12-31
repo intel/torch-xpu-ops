@@ -1,0 +1,70 @@
+# Copyright 2026 Intel Corporation
+# Licensed under the Apache License, Version 2.0
+
+name: Bot Review Feedback
+description: Report a false positive, wrong severity, or unhelpful finding from torchxpubot PR review
+title: "[bot-review-feedback] "
+labels: ["bot-review-feedback"]
+
+body:
+  - type: markdown
+    attributes:
+      value: >
+        This form tracks automated review quality only. Submitting feedback does **not** change PR review status, resolve review threads, or affect merge eligibility.
+  - type: input
+    id: pr
+    attributes:
+      label: Pull Request
+      description: PR URL or number where the finding was posted.
+      placeholder: "https://github.com/intel/torch-xpu-ops/pull/1234"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Reviewed Commit
+      description: Commit SHA that was reviewed.
+      placeholder: "0123456789abcdef"
+    validations:
+      required: true
+  - type: input
+    id: review_run
+    attributes:
+      label: Review Run
+      description: Link to the GitHub Actions review job or run.
+    validations:
+      required: false
+  - type: input
+    id: location
+    attributes:
+      label: File and Line
+      description: File path and line number of the finding (if applicable).
+      placeholder: "src/ATen/native/xpu/Foo.cpp:42"
+    validations:
+      required: false
+  - type: textarea
+    id: finding
+    attributes:
+      label: Finding Excerpt
+      description: Short excerpt of the automated finding being reported.
+    validations:
+      required: false
+  - type: dropdown
+    id: feedback_type
+    attributes:
+      label: Feedback Type
+      options:
+        - False positive (finding is incorrect)
+        - Valid finding, wrong severity (should be non-blocking)
+        - Unclear or noisy suggestion
+        - Bad code anchor / wrong line
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Why was this finding unhelpful or incorrect?
+      description: Briefly describe the expected behavior or missing context so we can improve the review rules.
+    validations:
+      required: true
