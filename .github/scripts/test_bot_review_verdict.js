@@ -260,6 +260,17 @@ test('only new anchored blockers open threads; all other findings stay in the bo
   for (const f of findings.slice(2)) assert.ok(body.includes(f.message));
 });
 
+test('clean reviews allow missed blockers and optional GL feedback without a finding', () => {
+  const body = composeReviewBody({ owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    ...ready, findings: [], jobUrl: 'https://github.com/run' });
+  const url = new URL(/\[Report feedback\]\(([^)]+)\)/.exec(body)[1]);
+  assert.equal(url.searchParams.get('commit'), sha);
+  assert.equal(url.searchParams.has('finding'), false);
+  const form = fs.readFileSync(`${__dirname}/../ISSUE_TEMPLATE/bot-review-feedback.yml`, 'utf8');
+  assert.match(form, /id: finding[^]*?required: false\s+- type: dropdown/);
+  assert.match(form, /Missed blocker[^]*Incorrect LAND[^]*Incorrect NO_LAND/);
+});
+
 test('inline blockers and folded suggestions include prefilled Report this finding links matching the issue form', () => {
   const form = fs.readFileSync(`${__dirname}/../ISSUE_TEMPLATE/bot-review-feedback.yml`, 'utf8');
   assert.match(form, /labels:\s*\["bot-review-feedback"\]/);
