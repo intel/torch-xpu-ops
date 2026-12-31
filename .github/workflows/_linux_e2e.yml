@@ -112,31 +112,31 @@ jobs:
           echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
 
       # CICD launch
-      - name: CICD Test (p0)
-        if: ${{ contains(github.event_name, 'pull_request') && inputs.suite != 'key_models' }}
+      - name: CICD Test (${{ inputs.test_scope || 'p0' }})
+        if: ${{ (contains(github.event_name, 'pull_request') || contains(inputs.test_type, 'cicd')) && inputs.suite != 'key_models' }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
           scenario: ${{ inputs.scenario }}
-          test_scope: p0
+          test_scope: ${{ inputs.test_scope || 'p0' }}
 
       # Nightly launch
-      - name: Nightly Test (p0, p1)
+      - name: Nightly Test (${{ inputs.test_scope || 'p0,p1' }})
         if: ${{ contains(inputs.test_type, 'nightly') && (contains(inputs.suite, 'huggingface') || contains(inputs.suite, 'timm_models') || contains(inputs.suite, 'torchbench')) }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
           scenario: ${{ inputs.scenario }}
-          test_scope: p0,p1
+          test_scope: ${{ inputs.test_scope || 'p0,p1' }}
 
       # Weekly launch
-      - name: Weekly Test (full)
+      - name: Weekly Test (${{ inputs.test_scope || 'full' }})
         if: ${{ contains(inputs.test_type, 'weekly') && (contains(inputs.suite, 'huggingface') || contains(inputs.suite, 'timm_models') || contains(inputs.suite, 'torchbench')) }}
         uses: ./.github/actions/linux-e2etest
         with:
           suite: ${{ inputs.suite }}
           scenario: ${{ inputs.scenario }}
-          test_scope: full
+          test_scope: ${{ inputs.test_scope || 'full' }}
 
       # On-demand launch
       - name: Get test data types
@@ -180,7 +180,7 @@ jobs:
         with:
           dt: ${{ contains(inputs.test_type, 'ondemand') && inputs.dt || '' }}
           scenario: ${{ inputs.scenario }}
-          test_scope: ${{ inputs.test_scope || (contains(github.event_name, 'pull_request') && 'p0' || 'full') }}
+          test_scope: ${{ inputs.test_scope || ((contains(github.event_name, 'pull_request') || contains(inputs.test_type, 'cicd')) && 'p0' || (contains(inputs.test_type, 'nightly') && 'p0,p1' || 'full')) }}
 
       - name: Get archieve files
         if: ${{ ! cancelled() }}

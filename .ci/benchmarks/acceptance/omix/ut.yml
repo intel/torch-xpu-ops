@@ -21,18 +21,21 @@ groups:
         filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
       test/inductor/test_memory_planning.py: {}  # ~23 cases
       test/inductor/test_move_constructors_to_gpu.py: {}  # ~10 cases
+      test/test_utils.py:  # ~10 cases
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/dynamo/test_streams.py:  # ~25 cases
+        select:
+          - "TestStreamsXPU"
+          - "TestStreamsXPUSpecific"
     xpu_ops:
       test/xpu/test_tensor_creation_ops_xpu.py:  # ~429 cases
         select:
           - "TestTensorCreationXPU"
           - "TestLikeTensorCreationXPU"
           - "TestAsArrayXPU"
-      test/xpu/test_utils_xpu.py:  # ~10 cases
-        select:
-          - "TestDeviceUtilsXPU"
-          - "TestDeviceLazyInitXPU"
-          - "TestCheckpointDeviceTypeXPU"
-      test/xpu/dynamo/test_streams_xpu.py: {}  # ~25 cases
       test/xpu/dynamo/test_deviceguard_xpu.py: {}  # ~3 cases
       test/regressions/test_pin_memory.py: {}  # ~1 cases
       test/regressions/test_record_stream.py: {}  # ~2 cases
@@ -152,6 +155,13 @@ groups:
       test/regressions/test_weight_norm.py: {}  # ~1 cases
       test/regressions/test_where.py: {}  # ~1 cases
       test/regressions/test_xpu_ops_header.py: {}  # ~1 cases
+      test/regressions/test_embedding_bag_max_inf.py: {}  # ~3 cases
+      test/regressions/test_frexp_signed_zero.py: {}  # ~1 cases
+      test/regressions/test_philox_distribution_xpu.py: {}  # ~7 cases
+      test/regressions/test_rounded_conversion.py: {}  # ~5 cases
+      test/regressions/test_softmax_size1_dim_view.py: {}  # ~1 cases
+      test/regressions/test_sparse_softmax_backward.py: {}  # ~1 cases
+      test/regressions/test_tanh_backward_alignment.py: {}  # ~1 cases
   l0-runtime:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
@@ -166,9 +176,7 @@ groups:
         select:
           - "TestUserStreamCompile"
           - "TestAOTIUserStreams"
-    xpu_ops:
-      test/xpu/dynamo/test_cudagraphs_xpu.py: {}  # ~8 cases
-      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}  # ~3 cases
+      test/dynamo/test_cudagraphs.py: {}  # ~8 cases
   compiler-sycl-aot:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
@@ -245,6 +253,27 @@ groups:
           - "TestUnaryUfuncsXPU::test_reference_numerics_normal_polygamma_polygamma_n_4_xpu_float16"
           - "TestUnaryUfuncsXPU::test_reference_numerics_normal_round_decimals_3_xpu_bfloat16"
           - "TestUnaryUfuncsXPU::test_reference_numerics_large_asinh_xpu_complex32"
+      test/test_sort_and_select.py:  # ~109 cases
+        select:
+          - "TestSortAndSelectDeviceXPU"
+      test/quantization/core/test_quantized_op.py:  # ~162 cases
+        select:
+          - "TestComparatorOps"
+          - "TestDynamicQuantizedOps"
+          - "TestPadding"
+          - "TestQuantizedConv"
+          - "TestQuantizedEmbeddingOps"
+          - "TestQuantizedLinear"
+          - "TestQuantizedMaxPool2dPT2EDeviceXPU"
+          - "TestQuantizedOps"
+          - "TestQuantizedWithMinMax"
+        exclude:
+          # https://github.com/intel/torch-xpu-ops/issues/6204
+          - "test_add_scalar_relu"
+          - "test_cat_nhwc"
+          - "test_qthreshold"
+          # https://github.com/intel/torch-xpu-ops/issues/6435
+          - "test_qconv2d_fp8"
     xpu_ops:
       test/xpu/test_ops_xpu.py:  # ~3,593 cases
         select:
@@ -284,7 +313,6 @@ groups:
           - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_AdamW_xpu_float32"
           - "TestOptimRenewedXPU::test_fused_mixed_precision_state_init_amsgrad_True_Adam_xpu_float32"
           - "TestOptimRenewedXPU::test_state_dict_cross_device_Muon_xpu_float32"
-      test/xpu/test_sort_and_select_xpu.py: {}  # ~109 cases
       test/xpu/test_autograd_xpu.py:  # ~83 cases
         select:
           - "TestAutogradDeviceTypeXPU"
@@ -298,16 +326,6 @@ groups:
           - "TestTorchDeviceTypeXPU"
           - "TestDevicePrecisionXPU"
         filter: "not float64 and not complex64 and not complex128"
-      test/xpu/quantization/core/test_quantized_op_xpu.py:  # ~60 cases
-        exclude:
-          - "test_add_scalar_relu_xpu"
-          - "test_cat_nhwc_xpu"
-          # https://github.com/intel/torch-xpu-ops/issues/3482
-          - "test_leaky_relu_observed_output_xpu"
-          - "test_max_pool2d_cudnn_xpu"
-          - "test_qgelu_xpu"
-          - "test_qrelu_xpu"
-          - "test_qsoftmax_qnnpack_xpu"
       test/xpu/test_nestedtensor_xpu.py:  # ~224 cases
         select:
           - "TestNestedTensorDeviceTypeXPU"
