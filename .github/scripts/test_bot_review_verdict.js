@@ -170,13 +170,15 @@ test('mergeExecutions keeps status and usage without raw review text', t => {
   const bPath = path.join(dir, 'b.json');
   fs.writeFileSync(aPath, JSON.stringify([{
     type: 'result', subtype: 'success', is_error: false, result: 'md',
-    total_cost_usd: 0.4, modelUsage: { m: { inputTokens: 100, outputTokens: 20 } },
+    total_cost_usd: 0.4, duration_ms: 200, modelUsage: { m: { inputTokens: 100, outputTokens: 20 } },
   }]));
   fs.writeFileSync(bPath, JSON.stringify([{
     type: 'result', subtype: 'success', is_error: false, result: '{}',
-    total_cost_usd: 0.1, modelUsage: { m: { inputTokens: 50, outputTokens: 10 } },
+    total_cost_usd: 0.1, duration_ms: 90, modelUsage: { m: { inputTokens: 50, outputTokens: 10 } },
   }]));
   const [ok] = mergeExecutions(aPath, bPath);
+  assert.equal(ok.measured_cost_usd, 0.5);
+  assert.equal(ok.duration_ms, 290);
   assert.equal(ok.type, 'result');
   assert.ok(!Object.hasOwn(ok, 'result'));
   assert.equal(ok.is_error, false);
@@ -186,6 +188,8 @@ test('mergeExecutions keeps status and usage without raw review text', t => {
   assert.equal(ok.modelUsage.m.outputTokens, 30);
 
   const [missingB] = mergeExecutions(aPath, '');
+  assert.equal(missingB.measured_cost_usd, null);
+  assert.equal(missingB.duration_ms, null);
   assert.equal(missingB.is_error, true);
   assert.ok(!Object.hasOwn(missingB, 'result'));
 });
