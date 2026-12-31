@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -145,6 +146,8 @@ def export_one(fr, d, out, approved_head):
     if not any(dest.glob("*.patch")):
         if not passed:
             dest.rmdir()
+            with suppress(OSError):
+                dest.parent.rmdir()
             return None
         raise ValueError(f"format-patch failed ({base}..{head}): {r.stderr.strip()}")
     print(f"{fr}: {'exported' if passed else 'salvaged UNVERIFIED'} {branch} ({base[:12]}..)")

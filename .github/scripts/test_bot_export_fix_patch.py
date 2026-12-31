@@ -330,7 +330,26 @@ def test_non_passed_unit_with_no_commits_skips_cleanly(tmp_path, space, verdict)
 
     assert (made, salvaged, errors) == (0, 0, [])
     assert patches(out) == []
-    assert not (out / "unverified" / "fix-issue-1-torch-xpu-ops").exists()
+    assert not (out / "unverified").exists()
+
+
+def test_non_passed_zero_commit_preserves_other_salvaged_units(tmp_path, space):
+    agent_space, out = space
+    repo_ok = tmp_path / "repo_ok"
+    base_ok, branch_ok = make_repo(repo_ok, branch="agent/fix-issue-1-1-ok")
+    write_result(agent_space, repo_ok, base_ok, branch_ok, verdict="FAILED", slug="ok")
+
+    repo_empty = tmp_path / "repo_empty"
+    base_e, branch_e = make_repo(repo_empty, branch="agent/fix-issue-1-2-empty", with_fix_branch=False)
+    git(repo_empty, "checkout", "-qb", branch_e)
+    write_result(agent_space, repo_empty, base_e, branch_e, verdict="FAILED", slug="empty")
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged, errors) == (0, 1, [])
+    assert len(patches(out)) == 1
+    assert (out / "unverified").is_dir()
+    assert not (out / "unverified" / "fix-issue-1-2-empty-torch-xpu-ops").exists()
 
 
 def test_passed_unit_with_no_commits_is_still_an_error(tmp_path, space):

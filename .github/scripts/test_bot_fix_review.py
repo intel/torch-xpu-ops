@@ -212,6 +212,17 @@ def test_issue_kind_prompt_routing_and_digest_binding(review_env):
         assert bot.fetch_upstream_issue_title("999999") is None
 
 
+class _ResetOnRead:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, *args):
+        raise ConnectionResetError("peer reset during body read")
+
+
 @pytest.mark.parametrize(
     "transient",
     [
@@ -220,6 +231,7 @@ def test_issue_kind_prompt_routing_and_digest_binding(review_env):
         bot.urllib.error.URLError("dns reset"),
         TimeoutError("read timed out"),
         bot.HTTPException("remote closed"),
+        ConnectionResetError("peer reset"),
     ],
 )
 def test_fetch_upstream_issue_title_retries_transient_errors(transient):
@@ -227,6 +239,17 @@ def test_fetch_upstream_issue_title_retries_transient_errors(transient):
     ok = io.BytesIO(json.dumps({"title": title}).encode())
     with patch.object(bot.time, "sleep") as sleep, patch.object(
         bot.urllib.request, "urlopen", side_effect=[transient, ok]
+    ) as open_mock:
+        assert bot.fetch_upstream_issue_title("210348") == title
+        assert open_mock.call_count == 2
+        sleep.assert_called_once_with(1)
+
+
+def test_fetch_upstream_issue_title_retries_body_read_reset():
+    title = "DISABLED test_x (__main__.TestX)"
+    ok = io.BytesIO(json.dumps({"title": title}).encode())
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=[_ResetOnRead(), ok]
     ) as open_mock:
         assert bot.fetch_upstream_issue_title("210348") == title
         assert open_mock.call_count == 2
@@ -251,6 +274,7 @@ def test_fetch_upstream_issue_title_does_not_retry_non_retryable_http_error():
         bot.urllib.error.URLError("connection reset"),
         TimeoutError("bedrock timeout"),
         bot.HTTPException("incomplete read"),
+        ConnectionResetError("peer reset"),
     ],
 )
 def test_converse_retries_transient_errors(monkeypatch, transient):
@@ -259,6 +283,20 @@ def test_converse_retries_transient_errors(monkeypatch, transient):
     ok = io.BytesIO(json.dumps({"stopReason": "end_turn"}).encode())
     with patch.object(bot.time, "sleep") as sleep, patch.object(
         bot.urllib.request, "urlopen", side_effect=[transient, ok]
+    ) as open_mock:
+        assert bot.converse(bot.DEFAULT_MODEL, {"case": {}}, bot.prompt_for("general")) == {
+            "stopReason": "end_turn"
+        }
+        assert open_mock.call_count == 2
+        sleep.assert_called_once_with(1)
+
+
+def test_converse_retries_body_read_reset(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    ok = io.BytesIO(json.dumps({"stopReason": "end_turn"}).encode())
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=[_ResetOnRead(), ok]
     ) as open_mock:
         assert bot.converse(bot.DEFAULT_MODEL, {"case": {}}, bot.prompt_for("general")) == {
             "stopReason": "end_turn"

@@ -115,7 +115,7 @@ def fetch_upstream_issue_title(issue_num):
             if attempt == 2 or exc.code not in (429, 500, 502, 503, 504):
                 raise
             time.sleep(2 ** attempt)
-        except (urllib.error.URLError, TimeoutError, HTTPException):
+        except (urllib.error.URLError, TimeoutError, HTTPException, ConnectionError):
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
@@ -242,7 +242,7 @@ def converse(model, payload, prompt):
                 raise
             exc.close()
             time.sleep(2 ** attempt)
-        except (urllib.error.URLError, TimeoutError, HTTPException):
+        except (urllib.error.URLError, TimeoutError, HTTPException, ConnectionError):
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
