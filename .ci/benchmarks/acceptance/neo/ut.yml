@@ -21,18 +21,21 @@ groups:
         filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
       test/inductor/test_memory_planning.py: {}  # ~23 cases
       test/inductor/test_move_constructors_to_gpu.py: {}  # ~10 cases
+      test/test_utils.py:  # ~10 cases
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/dynamo/test_streams.py:  # ~25 cases
+        select:
+          - "TestStreamsXPU"
+          - "TestStreamsXPUSpecific"
     xpu_ops:
       test/xpu/test_tensor_creation_ops_xpu.py:  # ~429 cases
         select:
           - "TestTensorCreationXPU"
           - "TestLikeTensorCreationXPU"
           - "TestAsArrayXPU"
-      test/xpu/test_utils_xpu.py:  # ~10 cases
-        select:
-          - "TestDeviceUtilsXPU"
-          - "TestDeviceLazyInitXPU"
-          - "TestCheckpointDeviceTypeXPU"
-      test/xpu/dynamo/test_streams_xpu.py: {}  # ~25 cases
       test/xpu/dynamo/test_deviceguard_xpu.py: {}  # ~3 cases
       test/regressions/test_pin_memory.py: {}  # ~10 cases
       test/regressions/test_record_stream.py: {}  # ~10 cases

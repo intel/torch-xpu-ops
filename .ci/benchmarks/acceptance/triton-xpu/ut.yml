@@ -100,9 +100,11 @@ groups:
       test/dynamo/test_fx_graph_runnable.py:  # ~5 cases
         select:
           - "FxGraphRunnableTritonTestXPU"
+      test/dynamo/test_wrap_inductor_compiled_regions.py:  # ~20 cases
+        select:
+          - "TestWrapInductorCompiledRegionsXPU"
     xpu_ops:
       test/xpu/dynamo/test_regional_inductor_xpu.py: {}  # ~32 cases
-      test/xpu/dynamo/test_wrap_inductor_compiled_regions_xpu.py: {}  # ~20 cases
       test/xpu/test_sparse_csr_xpu.py:  # ~47 cases
         select:
           - "TestSparseCompressedTritonKernelsDeviceXPU"
