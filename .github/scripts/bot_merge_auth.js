@@ -204,10 +204,10 @@ function hasValidGreenlightApproval(pr, reviews, statuses) {
   const latest = botReviews.at(-1);
   if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
   if (!(latest.body || '').includes(greenlightMarker(sha))) return false;
-  // Inspect only the newest `bot-review` entry (supports both getCombinedStatusForRef
-  // and newest-first listCommitStatusesForRef) so a later failure overrides an earlier success.
+  // A successful issue-comment fallback must not revive an earlier approval on the same SHA.
   const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
-  return botStatus?.state === 'success' && (!botStatus.creator || botStatus.creator.login === BOT_LOGIN);
+  return botStatus?.state === 'success' && botStatus.creator?.login === BOT_LOGIN &&
+    Number.isSafeInteger(latest.id) && botStatus.description?.endsWith(` GL review ${latest.id}`) === true;
 }
 
 async function loadRules(github, { owner, repo, ref }) {
@@ -216,7 +216,7 @@ async function loadRules(github, { owner, repo, ref }) {
     return parseMergeRules(Buffer.from(data.content, 'base64').toString('utf8'));
   } catch (error) {
     if (error.status !== 404) throw error;
-    return parseMergeRules('');
+    return parseMergeRules('greenlight_max_files: 0');
   }
 }
 
@@ -250,6 +250,48 @@ async function hasRevertHistory(github, core, { owner, repo, prNumber, pr }) {
   }
 }
 
+async function liveGreenlightCheck(github, core, { owner, repo, prNumber, pr, rules, permissionOf, files, ref }) {
+  try {
+    rules ??= await loadRules(github, { owner, repo, ref });
+    if (!Number.isInteger(pr.changed_files)) return { eligible: false, reason: 'review_error' };
+    if (pr.changed_files > rules.greenlightMaxFiles) return { eligible: false, reason: 'scope_too_large' };
+    const permOf = permissionOf || makePermissionCache(github, core, { owner, repo });
+    const perm = pr.user?.login ? await permOf(pr.user.login) : 'unknown';
+    if (authorEligibleForGreenlight(pr.user, perm, rules.greenlightAuthorMinRole)) {
+      files ??= await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: prNumber, per_page: 100 });
+    }
+    const result = checkGreenlightEligibility(pr, perm, files, pr.changed_files, rules);
+    if (result.eligible && await hasRevertHistory(github, core, { owner, repo, prNumber, pr })) {
+      return { ...result, eligible: false, reason: 'reverted_pr' };
+    }
+    return result;
+  } catch (error) {
+    core.warning(`GreenLight unavailable for #${prNumber}: ${error.message}`);
+    return { eligible: false, reason: 'review_error' };
+  }
+}
+
+async function allThreadsResolved(github, core, owner, repo, number) {
+  let cursor = null;
+  try {
+    do {
+      const { repository } = await github.graphql(`query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $cursor) { nodes { isResolved } pageInfo { hasNextPage endCursor } }
+        } }
+      }`, { owner, repo, number, cursor });
+      const { nodes, pageInfo } = repository.pullRequest.reviewThreads;
+      if (nodes.some(t => t.isResolved !== true)) return false;
+      if (pageInfo.hasNextPage === false) return true;
+      if (pageInfo.hasNextPage !== true || !pageInfo.endCursor || cursor === pageInfo.endCursor) return false;
+      cursor = pageInfo.endCursor;
+    } while (cursor);
+  } catch (error) {
+    core.warning(`Could not verify review threads for #${number}: ${error.message}`);
+  }
+  return false;
+}
+
 async function evaluatePullRequest(github, core, {
   owner, repo, prNumber, pr, rules, force = false, actor = '', permissionOf,
 }) {
@@ -274,27 +316,27 @@ async function evaluatePullRequest(github, core, {
       approvals.push(login);
     }
   }
-  let files = null;
-  try {
-    files = await github.paginate(github.rest.pulls.listFiles, { ...target, per_page: 100 });
-  } catch (error) {
-    core.warning(`could not list files for #${prNumber}, disabling GreenLight tier: ${error.message}`);
-  }
-  const authorPerm = livePr.user?.login ? await permOf(livePr.user.login) : 'unknown';
-  let greenlight = checkGreenlightEligibility(livePr, authorPerm, files, livePr.changed_files, rules);
-  if (greenlight.eligible && await hasRevertHistory(github, core, { owner, repo, prNumber, pr: livePr })) {
-    greenlight = { ...greenlight, eligible: false, reason: 'reverted_pr' };
-  }
+  let greenlight = await liveGreenlightCheck(github, core, {
+    owner, repo, prNumber, pr: livePr, rules, permissionOf: permOf,
+  });
   let statuses = [];
   if (greenlight.eligible && !hasLabel(livePr, IN_PROGRESS_LABEL) && livePr.head?.sha) {
     try {
-      const { data } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: livePr.head.sha });
-      statuses = data.statuses || [];
+      // Combined statuses can omit creator. Individual statuses are newest first.
+      for await (const { data } of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef, {
+        owner, repo, ref: livePr.head.sha, per_page: 100,
+      })) {
+        if (data.some(s => s.context === BOT_REVIEW_CONTEXT)) { statuses = data; break; }
+      }
     } catch (error) {
       core.warning(`could not read commit status for #${prNumber}: ${error.message}`);
     }
   }
-  const greenlightApproved = greenlight.eligible && hasValidGreenlightApproval(livePr, reviews, statuses);
+  let greenlightApproved = greenlight.eligible && !changesRequested.length && hasValidGreenlightApproval(livePr, reviews, statuses);
+  if (greenlightApproved && rules.greenlightMode === 'phase2' && !await allThreadsResolved(github, core, owner, repo, prNumber)) {
+    greenlight = { ...greenlight, eligible: false, reason: 'threads_not_resolved' };
+    greenlightApproved = false;
+  }
   const required = greenlightApproved ? greenlightRequiredApprovals(rules) : rules.defaultRequiredApprovals;
   // Preserves existing emergency `merge -f` exception (#6883), independent of GreenLight.
   const forceSatisfied = Boolean(
@@ -366,13 +408,22 @@ async function evaluateStack(github, core, { owner, repo, stack, force = false, 
 }
 
 // Best-effort display-only sync for `GL/approved`, `GL/human`, `GL/superseded`.
-async function syncGreenlightLabels(github, core, { owner, repo, pull_number, targetLabel }) {
+async function syncGreenlightLabels(github, core, { owner, repo, pull_number, targetLabel, expectedSha, trigger }) {
   const all = Object.values(GL_LABELS);
   const issue = { owner, repo, issue_number: pull_number };
   try {
     const pr = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
-    if (pr.state !== 'open') return;
+    if (pr.state !== 'open' || !expectedSha || pr.head?.sha !== expectedSha) return;
     const current = new Set((pr.labels || []).map(l => l.name));
+    if (trigger) {
+      if (!current.has(GL_LABELS.approved)) return;
+      if (trigger === 'synchronize') {
+        const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 });
+        const latest = reviews.findLast(isBotReview);
+        if (latest?.commit_id === expectedSha && latest.state === 'APPROVED' && latest.body.includes(greenlightMarker(expectedSha))) return;
+      } else if (!current.has(trigger)) return;
+    }
+    if (targetLabel === GL_LABELS.approved && (pr.draft || hasRevertedLabel(pr) || current.has(OPT_OUT_LABEL))) return;
     for (const label of all) {
       if (label !== targetLabel && current.has(label)) {
         await github.rest.issues.removeLabel({ ...issue, name: label }).catch(e => {
@@ -394,5 +445,5 @@ module.exports = {
   globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
   canApprove, canBlockChangesRequested, authorEligibleForGreenlight,
   checkGreenlightEligibility, hasValidGreenlightApproval,
-  loadRules, hasRevertHistory, evaluatePullRequest, evaluateStack, syncGreenlightLabels,
+  loadRules, hasRevertHistory, liveGreenlightCheck, evaluatePullRequest, evaluateStack, syncGreenlightLabels,
 };
