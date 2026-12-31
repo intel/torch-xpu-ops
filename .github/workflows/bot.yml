@@ -2,7 +2,8 @@ name: bot
 # Tag review runs with the PR number so `@torchxpubot review` can detect
 # an auto-review or earlier manual review already queued or running.
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && format('bot review PR #{0}', inputs.pr_number)
+  ${{ github.event_name == 'workflow_dispatch' && inputs.fingerprint && format('bot review PR #{0} {1}', inputs.pr_number, inputs.fingerprint)
+  || github.event_name == 'workflow_dispatch' && format('bot review PR #{0}', inputs.pr_number)
   || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null
   && (startsWith(github.event.comment.body, '@torchxpubot review') || startsWith(github.event.comment.body, '@torchxpubot pr-review'))
   && !contains(github.event.comment.body, '--skip')) && format('bot review PR #{0}', github.event.issue.number)
@@ -22,6 +23,13 @@ on:
         description: PR in the automated review gate
         required: true
         type: string
+      fingerprint:
+        description: Expected automatic review input
+        type: string
+      enter:
+        description: Explicit gate entry
+        type: boolean
+        default: false
 
 env:
   # Default model for every AI task. Override with the AWS_BEDROCK_MODEL secret;
@@ -131,6 +139,13 @@ jobs:
               const labels = pr.labels.map(l => l.name);
               if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
                   labels.includes('ready for review') || labels.includes('no automated review')) return;
+              const { fingerprint, enter } = context.payload.inputs;
+              if (fingerprint) {
+                const { reviewInput, reviewed } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+                const live = await reviewInput(github, context.repo, pr);
+                if (live.fingerprint !== fingerprint ||
+                    (enter !== 'true' && await reviewed(github, context.repo, pr, fingerprint))) return;
+              }
               core.setOutput('command', 'review');
               core.setOutput('authorized', 'true');
               core.setOutput('pr_number', number);
@@ -413,7 +428,7 @@ jobs:
                 runs.push(...data.workflow_runs);
               }
               const candidates = runs
-                .filter(r => r.id < context.runId && r.display_title === title)
+                .filter(r => r.id < context.runId && (r.display_title === title || r.display_title.startsWith(title + ' ')))
                 .sort((a, b) => a.id - b.id);
               for (const run of candidates) {
                 let busy = run.status === 'queued';
@@ -1577,7 +1592,8 @@ jobs:
             if (['stale', 'retracted'].includes(published.status)) return;
             const complete = valid && ['published', 'comment'].includes(published.status);
             const { data: status } = await github.rest.repos.createCommitStatus({
-              owner, repo, sha, context: 'bot-review', target_url: jobUrl,
+              owner, repo, sha, context: 'bot-review',
+              target_url: complete && process.env.REVIEW_INPUT ? `${jobUrl}#input-${issue_number}-${process.env.REVIEW_INPUT}` : jobUrl,
               state: complete && ready ? 'success' : 'failure',
               description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})`
             });
