@@ -102,7 +102,7 @@ MACHINE_SIGNATURES = (
     ("hang", re.compile(r"Test hung|timed out|Timeout >", re.I)),
 )
 
-# Covered UT jobs. The upstream_* jobs run weekly only.
+# Covered UT jobs (legacy names and unified `scope_<scopes>__<group>` jobs).
 UT_JOB_CATEGORIES = {
     "basic": ["op_regression", "op_regression_dev1", "op_extended"],
     "op_ut": ["op_ut"],
@@ -113,7 +113,53 @@ UT_JOB_CATEGORIES = {
     "upstream_inductor": ["upstream_inductor"],
     "upstream_distributed": ["upstream_distributed"],
 }
+SCOPED_GROUP_CATEGORIES = {
+    "distributed": ["xpu_distributed"],
+    "xpu_distributed": ["xpu_distributed"],
+    "op_ut": ["op_ut", "op_extended", "xpu_profiling"],
+    "basic": ["op_regression", "op_regression_dev1", "xpu_profiling"],
+    "upstream_distributed": ["upstream_distributed"],
+    "upstream_inductor": ["upstream_inductor"],
+    "inductor": ["upstream_inductor"],
+    "upstream_default": ["upstream_default", "test_xpu", "xpu_profiling"],
+    "non-inductor": [
+        "op_ut", "op_extended", "op_regression", "op_regression_dev1", "upstream_default", "test_xpu",
+    ],
+    "profiling": ["xpu_profiling"],
+}
 CATEGORY_UT_JOB = {c: job for job, cats in UT_JOB_CATEGORIES.items() for c in cats}
+CATEGORY_UT_JOB.setdefault("test_xpu", "upstream_default")
+
+
+def discover_run_ut_jobs(names: list[tuple[str, bool]]) -> dict[str, list[str]]:
+    """Map UT job names present in a run's artifacts to their categories."""
+    scoped: dict[str, list[str]] = {}
+    for name, expired in names:
+        if expired:
+            continue
+        m = re.match(r"^UT-Data-linux-(scope_[^-]+)-(\d+)$", name)
+        if not m:
+            continue
+        ut_job = m.group(1)
+        group = ut_job.split("__", 1)[1] if "__" in ut_job else ""
+        cats = SCOPED_GROUP_CATEGORIES.get(group)
+        if cats:
+            scoped[ut_job] = list(cats)
+    if scoped:
+        for leg_job, leg_cats in UT_JOB_CATEGORIES.items():
+            if any(not exp and re.match(rf"^UT-Data-linux-{re.escape(leg_job)}-\d+$", n) for n, exp in names):
+                scoped.setdefault(leg_job, list(leg_cats))
+        return scoped
+    return {k: list(v) for k, v in UT_JOB_CATEGORIES.items()}
+
+
+def category_jobs_map(job_cats: dict[str, list[str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for job, cats in job_cats.items():
+        for c in cats:
+            if job not in out.setdefault(c, []):
+                out[c].append(job)
+    return out
 
 # Fallback for a category with no run_health.jsonl entry; op_ut uses its linux column.
 EXPECTED_CASES = {**CHECK_EXPECTED_CASES, "op_ut": OP_UT_EXPECTED["linux"]}
@@ -156,6 +202,7 @@ class Case:
     class_name: str
     test_name: str
     message: str
+    origin_ut_job: str = ""
 
     @property
     def line(self) -> str:
@@ -163,7 +210,7 @@ class Case:
 
     @property
     def ut_job(self) -> str:
-        return CATEGORY_UT_JOB.get(self.category, "unknown")
+        return self.origin_ut_job or CATEGORY_UT_JOB.get(self.category, "unknown")
 
     @property
     def is_collection_error(self) -> bool:
@@ -410,7 +457,7 @@ def category_state(root: Path, category: str) -> tuple[str, int, int]:
 # --------------------------------------------------------------------------- #
 
 
-def parse_failure_csv(path: Path | None) -> list[Case]:
+def parse_failure_csv(path: Path | None, origin_ut_job: str = "") -> list[Case]:
     """Headerless markdown rows written by ut_results.py:Report.write_failure_csv:
     `| Category | Class name | Test name | Status | Message | Source |`."""
     cases = []
@@ -428,6 +475,7 @@ def parse_failure_csv(path: Path | None) -> list[Case]:
                 class_name=parts[1].strip(),
                 test_name=parts[2].strip(),
                 message=" | ".join(parts[4:-1]).strip(),
+                origin_ut_job=origin_ut_job,
             )
         )
     return cases
@@ -620,12 +668,15 @@ def read_case_sets(root: Path, category: str) -> tuple[set, set, set]:
     return passed, failed, every | passed | failed
 
 
-def roster(work: Path, category: str) -> set[str]:
+def roster(work: Path, category: str, cat_jobs: dict[str, list[str]] | None = None) -> set[str]:
     """Every case this run's category produced, skipped ones included."""
-    root = work / f"current-{CATEGORY_UT_JOB[category]}"
-    if not root.is_dir():
-        return set()
-    return read_case_sets(root, category)[2]
+    jobs = (cat_jobs or {}).get(category) or ([CATEGORY_UT_JOB[category]] if category in CATEGORY_UT_JOB else [])
+    merged: set[str] = set()
+    for job in jobs:
+        root = work / f"current-{job}"
+        if root.is_dir():
+            merged |= read_case_sets(root, category)[2]
+    return merged
 
 
 def case_from_line(line: str) -> Case | None:
@@ -670,15 +721,18 @@ def resolve_baselines(run_id: int, categories: set[str], work: Path,
         cand_id = int(cand["databaseId"])
         names = list_artifacts(cand_id)
         jobs = resolve_jobs(cand_id)
+        cand_cat_jobs = category_jobs_map(discover_run_ut_jobs(names))
         dirs: dict[str, Path] = {}
-        for ut_job in {CATEGORY_UT_JOB[c] for c in pending}:
+        wanted_cand_jobs = {j for c in pending for j in cand_cat_jobs.get(c, [])}
+        for ut_job in sorted(wanted_cand_jobs):
             artifact = pick_artifact(names, "UT-Data", ut_job)
             dest = work / f"baseline-{cand_id}-{ut_job}"
             if artifact and download(cand_id, artifact, dest):
                 merge_check(cand_id, names, ut_job, dest)
                 dirs[ut_job] = dest
         for category in sorted(pending):
-            root = dirs.get(CATEGORY_UT_JOB[category])
+            cand_roots = [dirs[j] for j in cand_cat_jobs.get(category, []) if j in dirs]
+            root = next((r for r in cand_roots if category_state(r, category)[0] != "absent"), cand_roots[0] if cand_roots else None)
             if root is None:
                 # Recorded but not charged, so that an empty walk is legible:
                 # "nothing to read" and "read and found unhealthy" are the two
@@ -699,8 +753,15 @@ def resolve_baselines(run_id: int, categories: set[str], work: Path,
                 if looked[category] >= MAX_BASELINE_LOOKBACK:
                     pending.discard(category)
                 continue
-            ut_job = CATEGORY_UT_JOB[category]
-            passed, failed, every = read_case_sets(root, category)
+            ut_job = next((j for j in cand_cat_jobs.get(category, []) if dirs.get(j) == root), CATEGORY_UT_JOB.get(category, "unknown"))
+            passed: set[str] = set()
+            failed: set[str] = set()
+            every: set[str] = set()
+            for r_dir in cand_roots:
+                p_i, f_i, e_i = read_case_sets(r_dir, category)
+                passed |= p_i
+                failed |= f_i
+                every |= e_i
             torch, tpo = read_versions(root)
             baselines[category] = Baseline(
                 meta=BaselineMeta(
@@ -830,12 +891,20 @@ def module_history(run_id: int, cases: list[Case], work: Path,
             if read >= HISTORY_NIGHTS:
                 break
             cand_id = int(cand["databaseId"])
-            artifact = pick_artifact(list_artifacts(cand_id), "UT-Check", ut_job)
+            cand_names = list_artifacts(cand_id)
+            cand_job = ut_job
+            if pick_artifact(cand_names, "UT-Check", cand_job) is None:
+                cand_cat_map = category_jobs_map(discover_run_ut_jobs(cand_names))
+                for cat_k, _, _ in keys:
+                    if cand_cat_map.get(cat_k):
+                        cand_job = cand_cat_map[cat_k][0]
+                        break
+            artifact = pick_artifact(cand_names, "UT-Check", cand_job)
             dest = work / f"history-{cand_id}-{ut_job}"
             if artifact is None or not download(cand_id, artifact, dest):
                 continue
             read += 1
-            runner = job_runner(resolve_jobs(cand_id), ut_job)
+            runner = job_runner(resolve_jobs(cand_id), cand_job)
             failing: dict[tuple[str, str, str], int] = {}
             for case in parse_failure_csv(find_file(dest, "new_failures.csv")):
                 key = (case.category, case.module, machine_signature(case.message))
@@ -964,7 +1033,8 @@ def collection_error_context(case: Case,
 
 def record_vanished_cases(work: Path, categories: set[str],
                           baselines: dict[str, Baseline],
-                          report: dict) -> set[tuple[str, str]]:
+                          report: dict,
+                          cat_jobs: dict[str, list[str]] | None = None) -> set[tuple[str, str]]:
     """Cases the baseline ran and this run does not have at all.
 
     Three things leave this trace and only this one sees them: a module that
@@ -991,7 +1061,7 @@ def record_vanished_cases(work: Path, categories: set[str],
     churned: set[tuple[str, str]] = set()
     for category in sorted(categories):
         base = baselines.get(category)
-        tonight = roster(work, category)
+        tonight = roster(work, category, cat_jobs)
         if base is None or not tonight:
             continue
         lost = names_by_module(base.all_cases - tonight)
@@ -1044,7 +1114,7 @@ def names_by_module(lines: set[str]) -> dict[str, list[str]]:
 # --------------------------------------------------------------------------- #
 
 
-def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work: Path,
+def collect_ut_job(run_id: int, ut_job: str, job_categories: list[str], names: list[tuple[str, bool]], work: Path,
                 jobs: list, report: dict, current: RunInfo,
                 ut_job_health: dict) -> list[Case]:
     """Artifact health checks plus this run's new failures, for one UT job."""
@@ -1074,7 +1144,7 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
 
     healthy_categories = set()
     truncated: dict[str, dict] = {}
-    for category in UT_JOB_CATEGORIES[ut_job]:
+    for category in job_categories:
         state, actual, expected = category_state(root, category)
         entry = {
             "category": category, "state": state,
@@ -1123,14 +1193,15 @@ def collect_ut_job(run_id: int, ut_job: str, names: list[tuple[str, bool]], work
         synthesized += [
             Case(category, "", m,
                  f"no case of this module ran, against {low[m][1]} in nightly "
-                 f"{ref_run}, and no collection error was recorded for it")
+                 f"{ref_run}, and no collection error was recorded for it",
+                 origin_ut_job=ut_job)
             for m in gone
         ]
 
     csv_path = find_file(root, "new_failures.csv")
     if csv_path is None:
         print(f"note: {ut_job} produced no new failures")
-    cases = parse_failure_csv(csv_path)
+    cases = parse_failure_csv(csv_path, origin_ut_job=ut_job)
 
     # H6: the CSV is built by grepping ut_failure_list.csv per filtered-log line,
     # so a mismatch means some failures lost their error message.
@@ -1219,8 +1290,10 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
         )
 
     names = list_artifacts(args.run_id)
-    for ut_job in UT_JOB_CATEGORIES:
-        cases.extend(collect_ut_job(args.run_id, ut_job, names, work, jobs, report,
+    active_job_cats = discover_run_ut_jobs(names)
+    active_cat_jobs = category_jobs_map(active_job_cats)
+    for ut_job, jcats in active_job_cats.items():
+        cases.extend(collect_ut_job(args.run_id, ut_job, jcats, names, work, jobs, report,
                                  current, ut_job_health))
 
     if len(cases) > TOO_MANY_THRESHOLD:
@@ -1244,7 +1317,7 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
     healthy = {c["category"] for c in report["categories"] if c["state"] == "complete"}
     baselines = resolve_baselines(
         args.run_id, healthy | {c.category for c in cases}, work, report)
-    churned = record_vanished_cases(work, healthy, baselines, report)
+    churned = record_vanished_cases(work, healthy, baselines, report, active_cat_jobs)
 
     verdicts = {c.line: classify_case(c, baselines, churned) for c in cases}
     classification = {line: cls for line, (cls, _) in verdicts.items()}
@@ -1267,10 +1340,12 @@ def collect_evidence(args, work: Path, report: dict) -> Evidence:
 
     reproduce: dict[str, dict] = {}
     for category in sorted({c.category for c in cases}):
-        root = work / f"current-{CATEGORY_UT_JOB[category]}"
-        entry = read_reproduce(root, category) if root.is_dir() else {}
-        if entry:
-            reproduce[category] = entry
+        for cand_job in active_cat_jobs.get(category) or ([CATEGORY_UT_JOB[category]] if category in CATEGORY_UT_JOB else []):
+            root = work / f"current-{cand_job}"
+            entry = read_reproduce(root, category) if root.is_dir() else {}
+            if entry:
+                reproduce[category] = entry
+                break
 
     history = module_history(args.run_id, cases, work, current)
     tracked = open_auto_issues()

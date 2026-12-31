@@ -25,6 +25,11 @@ on:
         type: string
         default: ''
         description: 'oneDNN ref (commit/branch/tag) or `repo@ref`. Empty/`pinned` keeps pytorch default.'
+      sycltla:
+        required: false
+        type: string
+        default: ''
+        description: 'SYCLTLA ref (commit/branch/tag) or `repo@ref`. Empty/`pinned` keeps torch-xpu-ops default.'
       python:
         type: string
         default: ''
@@ -124,6 +129,9 @@ jobs:
           echo "USE_DPCLANG=yes" >> $GITHUB_ENV
           echo "$(pwd)/install-dpclang/bin" >> $GITHUB_PATH
       - name: Prepare Pytorch Source
+        env:
+          IN_ONEDNN: ${{ inputs.onednn }}
+          IN_SYCLTLA: ${{ inputs.sycltla }}
         run: |
           if [[ "${{ inputs.pytorch }}" == *"https://"* ]];then
             PYTORCH_REPO="$(echo ${{ inputs.pytorch }} |sed 's/@.*//')"
@@ -145,7 +153,8 @@ jobs:
             --pytorch-commit="${PYTORCH_COMMIT}" \
             --torch-xpu-ops-repo="${TORCH_XPU_OPS_REPO}" \
             --torch-xpu-ops-commit="${TORCH_XPU_OPS_COMMIT}" \
-            --onednn-commit='${{ inputs.onednn }}'
+            --onednn-commit="${IN_ONEDNN}" \
+            --sycltla-commit="${IN_SYCLTLA}"
       - name: Build Pytorch
         env:
           INSTALL_TEST: '1'
