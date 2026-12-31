@@ -1,0 +1,259 @@
+// Copyright 2026 Intel Corporation
+// Licensed under the Apache License, Version 2.0
+
+const BOT_REVIEW_CONTEXT = 'bot-review';
+const BOT_LOGIN = 'torchxpubot';
+const BOT_REVIEW_MARKER = '<!-- bot:review -->';
+const OPT_OUT_LABEL = 'no automated review';
+const IN_PROGRESS_LABEL = 'in progress';
+
+const GL_LABELS = Object.freeze({
+  approved: 'GL/approved',
+  human: 'GL/human',
+  superseded: 'GL/superseded',
+});
+const GL_MODES = new Set(['shadow', 'phase1', 'phase2']);
+
+const APPROVER_ROLES = new Set(['write', 'maintain', 'admin']);
+const BLOCKER_ROLES = new Set(['triage', 'write', 'maintain', 'admin']);
+const AUTHOR_ROLE_TIERS = Object.freeze({
+  write: new Set(['write', 'maintain', 'admin']),
+  maintain: new Set(['maintain', 'admin']),
+  admin: new Set(['admin']),
+});
+
+// Fail-closed sensitive-path floor; `.github/merge_rules.yaml` `sensitive_paths`
+// can only extend this list, never weaken it.
+const DEFAULT_SENSITIVE = [
+  '**/.github/**', '**/.claude/**', '**/.agents/**', '**/.ci/**',
+  'cmake/**', 'tools/**', '**/CMakeLists.txt',
+  '**/CLAUDE.md', '**/AGENTS.md', '**/REVIEW.md', '**/SKILL.md',
+  '**/SECURITY.md', '**/CONTRIBUTING.md', '**/CODE_OF_CONDUCT.md',
+  '**/CODEOWNERS', '**/OWNERSHIP.yaml',
+];
+
+function greenlightMarker(sha) {
+  return `<!-- bot:greenlight:LAND:${sha} -->`;
+}
+
+function stripQuotes(s) {
+  return s.length >= 2 && ((s[0] === '"' && s.at(-1) === '"') || (s[0] === "'" && s.at(-1) === "'"))
+    ? s.slice(1, -1) : s;
+}
+
+// Parse the flat YAML subset used by `.github/merge_rules.yaml`:
+// top-level `key: scalar` and `key:\n  - item` lists with `#` comments.
+function parseMergeRules(text) {
+  const lists = {};
+  const scalars = {};
+  let current = null;
+  for (const raw of (text || '').split('\n')) {
+    const line = raw.split('#', 1)[0].trim();
+    if (!line) continue;
+    if (line.startsWith('- ')) {
+      if (current) (lists[current] ??= []).push(stripQuotes(line.slice(2).trim()));
+      continue;
+    }
+    const colon = line.indexOf(':');
+    if (colon < 1) { current = null; continue; }
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (val) { scalars[key] = stripQuotes(val); current = null; }
+    else { lists[key] ??= []; current = key; }
+  }
+  const intOf = (k, fallback, min) => {
+    const n = /^\d+$/.test(scalars[k] || '') ? Number(scalars[k]) : fallback;
+    return Number.isSafeInteger(n) && n >= min ? n : fallback;
+  };
+  const defaultReq = intOf('default_required_approvals', 2, 2);
+  const rawMode = (scalars.greenlight_mode || '').toLowerCase();
+  // Fail closed: omitted or unknown mode stays in `shadow` (full human approvals).
+  const greenlightMode = GL_MODES.has(rawMode) ? rawMode : 'shadow';
+  const rawMinRole = (scalars.greenlight_author_min_role || '').toLowerCase();
+  const greenlightAuthorMinRole = Object.hasOwn(AUTHOR_ROLE_TIERS, rawMinRole) ? rawMinRole : 'write';
+  const sensitive = [...new Set([...DEFAULT_SENSITIVE, ...(lists.sensitive_paths || [])])];
+  return {
+    forceMergeAllowlist: new Set((lists.force_merge_allowlist || []).map(u => u.toLowerCase())),
+    defaultRequiredApprovals: defaultReq,
+    greenlightMode,
+    greenlightMaxLoc: intOf('greenlight_max_loc', 2000, 0),
+    greenlightMaxFiles: intOf('greenlight_max_files', 200, 0),
+    greenlightAuthorMinRole,
+    sensitivePaths: sensitive,
+  };
+}
+
+function greenlightRequiredApprovals(rules) {
+  if (rules.greenlightMode === 'phase2') return 0;
+  if (rules.greenlightMode === 'phase1') return Math.min(1, rules.defaultRequiredApprovals);
+  return rules.defaultRequiredApprovals;
+}
+
+function globToRegExp(pattern, { caseInsensitive = false } = {}) {
+  let re = '^';
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern.startsWith('/**/', i)) { re += '/(?:[^/]+/)*'; i += 3; }
+    else if (pattern.startsWith('**/', i)) { re += '(?:[^/]+/)*'; i += 2; }
+    else if (pattern.startsWith('/**', i)) { re += '/.*'; i += 2; }
+    else if (pattern.startsWith('**', i)) { re += '.*'; i += 1; }
+    else if (pattern[i] === '*') re += '[^/]*';
+    else if (pattern[i] === '?') re += '[^/]';
+    else re += pattern[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`${re}$`, caseInsensitive ? 'i' : '');
+}
+
+function normalizePath(filePath) {
+  const norm = String(filePath || '').replace(/^\.\//, '');
+  if (!norm || norm.startsWith('/') || norm.includes('\\') || norm.split('/').includes('..')) return '';
+  return norm;
+}
+
+function matchesAny(filePath, regexes) {
+  const norm = normalizePath(filePath);
+  return Boolean(norm) && regexes.some(re => re.test(norm));
+}
+
+function isBotUser(user) {
+  const login = (user?.login || '').toLowerCase();
+  return !login || login === BOT_LOGIN || user?.type === 'Bot' || login.endsWith('[bot]');
+}
+
+function isBotReview(review) {
+  return review?.user?.login === BOT_LOGIN && (review?.body || '').includes(BOT_REVIEW_MARKER);
+}
+
+function hasLabel(pr, name) {
+  return (pr?.labels || []).some(l => (typeof l === 'string' ? l : l?.name) === name);
+}
+
+function isRevertLabelName(name) {
+  const s = String(name || '');
+  return /^reverted$/i.test(s) || /^MergedX\d+$/i.test(s);
+}
+
+function hasRevertedLabel(pr) {
+  return (pr?.labels || []).some(l => isRevertLabelName(typeof l === 'string' ? l : l?.name));
+}
+
+function roleMatches(perm, roles) {
+  if (typeof perm === 'string') return roles.has(perm);
+  return roles.has(perm?.role_name) || roles.has(perm?.permission);
+}
+
+function canApprove(perm) {
+  return roleMatches(perm, APPROVER_ROLES);
+}
+
+function canBlockChangesRequested(perm) {
+  return perm === 'unknown' || roleMatches(perm, BLOCKER_ROLES);
+}
+
+function authorEligibleForGreenlight(user, perm, minRole = 'write') {
+  if (isBotUser(user)) return false;
+  if (user?.type && user.type !== 'User') return false;
+  return roleMatches(perm, AUTHOR_ROLE_TIERS[minRole] || APPROVER_ROLES);
+}
+
+// Deterministic GreenLight pre-checks (run before AI evaluation and re-verified
+// at publication and merge time). Fails closed on any unreadable/truncated input.
+function checkGreenlightEligibility(pr, authorPerm, files, expectedCount, rules) {
+  const fail = (reason, extra = {}) => ({ eligible: false, reason, totalLoc: 0, fileCount: 0, ...extra });
+  if (!pr || pr.state !== 'open') return fail('pr_not_open');
+  if (pr.draft) return fail('draft_pr');
+  if (!authorEligibleForGreenlight(pr.user, authorPerm, rules.greenlightAuthorMinRole)) {
+    return fail('untrusted_author');
+  }
+  if (hasRevertedLabel(pr)) return fail('reverted_pr');
+  if (hasLabel(pr, OPT_OUT_LABEL)) return fail('opted_out');
+  if (!Array.isArray(files) || !files.length) return fail('no_files');
+  if (expectedCount != null && files.length !== expectedCount) return fail('truncated_files', { fileCount: files.length });
+  if (rules.greenlightMaxFiles <= 0 || files.length > rules.greenlightMaxFiles) {
+    return fail('scope_too_large', { fileCount: files.length });
+  }
+  if (rules.greenlightMaxLoc <= 0) return fail('scope_too_large', { fileCount: files.length });
+  // Case-insensitive deny regexes fail closed on case-insensitive checkouts too.
+  const deny = rules.sensitivePaths.map(p => globToRegExp(p, { caseInsensitive: true }));
+  let totalLoc = 0;
+  for (const f of files) {
+    if (!f?.filename) return fail('invalid_file', { totalLoc, fileCount: files.length });
+    const touched = [f.filename, f.previous_filename].filter(Boolean);
+    for (const p of touched) {
+      if (!normalizePath(p) || matchesAny(p, deny)) {
+        return fail('sensitive_path', { totalLoc, fileCount: files.length, path: p });
+      }
+    }
+    const delta = Number.isFinite(f.additions) && Number.isFinite(f.deletions) ? f.additions + f.deletions : Number.NaN;
+    if (!Number.isFinite(delta) || delta < 0) return fail('invalid_loc', { totalLoc, fileCount: files.length });
+    totalLoc += delta;
+    if (totalLoc > rules.greenlightMaxLoc) {
+      return fail('scope_too_large', { totalLoc, fileCount: files.length });
+    }
+  }
+  return { eligible: true, reason: 'eligible', totalLoc, fileCount: files.length };
+}
+
+// Land-time verification of a GreenLight approval. `GL/*` labels are display-only
+// and deliberately ignored here: only an active `torchxpubot` APPROVED review
+// carrying the exact `head.sha` LAND marker plus passing `bot-review` status counts.
+function hasValidGreenlightApproval(pr, reviews, statuses) {
+  const sha = pr?.head?.sha;
+  if (!sha || pr?.state !== 'open' || pr?.draft || isBotUser(pr?.user)) return false;
+  if (hasLabel(pr, OPT_OUT_LABEL) || hasLabel(pr, IN_PROGRESS_LABEL) || hasRevertedLabel(pr)) return false;
+  const botReviews = (reviews || []).filter(isBotReview);
+  const latest = botReviews.at(-1);
+  if (!latest || latest.commit_id !== sha || latest.state !== 'APPROVED') return false;
+  if (!(latest.body || '').includes(greenlightMarker(sha))) return false;
+  // A successful issue-comment fallback must not revive an earlier approval on the same SHA.
+  const botStatus = (statuses || []).find(s => s.context === BOT_REVIEW_CONTEXT);
+  return botStatus?.state === 'success' && botStatus.creator?.login === BOT_LOGIN &&
+    Number.isSafeInteger(latest.id) && botStatus.description?.endsWith(` GL review ${latest.id}`) === true;
+}
+
+async function loadRules(github, { owner, repo, ref }) {
+  try {
+    const { data } = await github.rest.repos.getContent({ owner, repo, path: '.github/merge_rules.yaml', ref });
+    return parseMergeRules(Buffer.from(data.content, 'base64').toString('utf8'));
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    return parseMergeRules('greenlight_max_files: 0');
+  }
+}
+
+function makePermissionCache(github, core, { owner, repo }) {
+  const cache = new Map();
+  // Fail closed: unknown permission cannot approve or qualify for GL, still blocks on CHANGES_REQUESTED.
+  return async (username) => {
+    const key = username.toLowerCase();
+    if (!cache.has(key)) {
+      cache.set(key, await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username }).then(
+        r => ({ permission: r.data.permission, role_name: r.data.role_name }),
+        e => { core.warning(`permission lookup for ${username} failed: ${e.message}`); return 'unknown'; },
+      ));
+    }
+    return cache.get(key);
+  };
+}
+
+// Reverted PRs are permanently excluded from GreenLight even if the `Reverted` label is removed.
+async function hasRevertHistory(github, core, { owner, repo, prNumber, pr }) {
+  if (hasRevertedLabel(pr)) return true;
+  if (typeof github?.rest?.issues?.listEvents !== 'function') return true;
+  try {
+    const events = await github.paginate(github.rest.issues.listEvents, {
+      owner, repo, issue_number: prNumber, per_page: 100,
+    });
+    return events.some(e => e.event === 'labeled' && isRevertLabelName(e.label?.name));
+  } catch (error) {
+    core.warning(`could not read issue events for #${prNumber}, failing closed for GreenLight: ${error.message}`);
+    return true;
+  }
+}
+
+module.exports = {
+  BOT_REVIEW_CONTEXT, BOT_REVIEW_MARKER, OPT_OUT_LABEL, IN_PROGRESS_LABEL,
+  GL_LABELS, GL_MODES, greenlightMarker, parseMergeRules, greenlightRequiredApprovals,
+  globToRegExp, isBotUser, isBotReview, hasLabel, isRevertLabelName, hasRevertedLabel,
+  canApprove, canBlockChangesRequested, authorEligibleForGreenlight,
+  checkGreenlightEligibility, hasValidGreenlightApproval, loadRules, makePermissionCache, hasRevertHistory,
+};
