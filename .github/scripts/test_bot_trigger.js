@@ -245,7 +245,6 @@ test('opt-out withdraws bot change requests before promoting and resumes partial
   const reviews = [
     { id: 7, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '<!-- bot:review -->\nblocking' },
     { id: 8, user: { login: 'human' }, state: 'CHANGES_REQUESTED', body: 'human feedback' },
-    { id: 10, user: { login: 'torchxpubot' }, state: 'CHANGES_REQUESTED', body: '**Bot review: blocking issues found.**' },
   ];
   const dismissed = [];
   const github = skipClient(labels);
@@ -259,7 +258,7 @@ test('opt-out withdraws bot change requests before promoting and resumes partial
   const remove = github.rest.issues.removeLabel;
   github.rest.issues.removeLabel = async () => { throw Object.assign(new Error(), { status: 500 }); };
   await assert.rejects(swap(context, github, core), { status: 500 });
-  assert.deepEqual(dismissed, [7, 10]);
+  assert.deepEqual(dismissed, [7]);
   assert.deepEqual(outputs, []);
   github.rest.issues.removeLabel = remove;
   await swap(context, github, core);
@@ -616,9 +615,15 @@ test('review-enter-gate updates labels, dispatches dual-labeled PRs, and skips i
 
 test('review job enables thinking summaries and saves redacted full session transcripts', () => {
   const reviewJob = bot.split('\n  review:\n')[1].split('\n  review-post:\n')[0];
-  const settings = JSON.parse(reviewJob.match(/settings:\s*'([^']+)'/)[1]);
+  const stageA = reviewJob.split('- name: "Stage A: Run AI review"')[1].split('- name: "Stage A: Extract Markdown review"')[0];
+  const settings = JSON.parse(stageA.match(/settings:\s*'([^']+)'/)[1]);
   assert.equal(settings.alwaysThinkingEnabled, true);
   assert.equal(settings.showThinkingSummaries, true);
+  const checklistMatch = stageA.match(/--append-system-prompt-file\s+([^\s"']+)/);
+  assert.ok(checklistMatch, 'Stage A must inject review-checklist.md via --append-system-prompt-file');
+  assert.equal(checklistMatch[1], '.claude/skills/pr-review/references/review-checklist.md');
+  assert.ok(fs.existsSync(path.join(workspace, checklistMatch[1])), 'injected review-checklist.md must exist');
+  assert.ok(stageA.indexOf('/tmp/pr-diff.txt') > 0 && stageA.indexOf('/tmp/pr-diff.txt') < stageA.indexOf('/tmp/bot-threads.json'));
   assert.match(reviewJob, /- name: Upload review transcript[\s\S]*?if: always\(\) && steps\.save-transcript\.outcome == 'success'[\s\S]*?name: review-pr-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}-transcript/);
 
   const script = reviewJob

@@ -6,9 +6,9 @@ Validates the oneAPI DPC++/SYCL compiler (`icpx`), SYCL runtime (`libsycl`), and
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 107 files / ~30,326 cases | 99.6 min (1.66 h) |
+| **Unit Tests (`ut.yml`)** | 2 group(s), XPU-only | 107 files / ~30,428 cases | 106.0 min (1.77 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 39 inf + 27 trn = 132 tasks | 186.5 min (3.11 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 132 E2E tasks | **286.0 min (4.77 h)** |
+| **Total Scope** | Within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 132 E2E tasks | **292.5 min (4.88 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -45,7 +45,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
 | `compiler-sycl-aot` | 6 | 470 | 36.6 min |
-| `compiler-sycl-kernels` | 101 | 29,856 | 63.0 min |
+| `compiler-sycl-kernels` | 101 | 29,958 | 69.4 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 

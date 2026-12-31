@@ -56,6 +56,9 @@ GROUP_ALIASES: dict[str, tuple[str, ...]] = {
     "xpu_distributed": ("distributed",),
 }
 E2E_SUITE_ORDER: tuple[str, ...] = ("huggingface", "timm_models", "torchbench", "pt2e", "key_models")
+# PR CI (`pull.yml`) runs `p0` excluding `upstream_inductor` and `upstream_distributed`.
+CI_EXCLUDED_UT_GROUPS: tuple[str, ...] = ("upstream_inductor", "inductor", "upstream_distributed")
+CI_DISTRIBUTED_UT_GROUPS: tuple[str, ...] = ("distributed", "xpu_distributed")
 
 
 def normalize_component(name: str) -> str:
@@ -156,16 +159,19 @@ def resolve_acceptance_workflow(
             "component_scope": canonical,
             "ut_scope": "op_regression",
             "e2e_scope": "p0",
+            "e2e_suites": "huggingface",
             "has_e2e": "true",
             "fallback": "false",
         }
 
     sdir = benchmarks_dir / "acceptance" / canonical
     if not sdir.is_dir():
+        fallback_suites = ",".join(list_e2e_suites("p0", benchmarks_dir)) or "huggingface,timm_models,torchbench"
         return {
             "component_scope": canonical,
             "ut_scope": "xpu_p0",
             "e2e_scope": "p0",
+            "e2e_suites": fallback_suites,
             "has_e2e": "true",
             "fallback": "true",
         }
@@ -179,10 +185,12 @@ def resolve_acceptance_workflow(
     if pattern in ("test_pt", "test_pt_ut") and not has_ut:
         raise FileNotFoundError(f"Missing ut.yml for component {canonical!r}: {sdir / 'ut.yml'}")
 
+    suites_csv = ",".join(list_e2e_suites(f"acceptance/{canonical}", benchmarks_dir)) if has_e2e else ""
     return {
         "component_scope": canonical,
         "ut_scope": f"acceptance_{canonical}" if has_ut else "",
         "e2e_scope": f"acceptance/{canonical}" if has_e2e else "",
+        "e2e_suites": suites_csv,
         "has_e2e": "true" if has_e2e else "false",
         "fallback": "false",
     }
@@ -385,9 +393,43 @@ def resolve_key_models_scope(
     }
 
 
+def resolve_ci_workflow(benchmarks_dir: Path = BENCHMARKS_DIR) -> dict[str, object]:
+    """Resolve `pull.yml` (`CI`) from `p0`, excluding `upstream_inductor` and `upstream_distributed`."""
+    p0_dir = benchmarks_dir / "p0"
+    ut_file = p0_dir / "ut.yml"
+    if not ut_file.is_file():
+        raise FileNotFoundError(f"Missing p0 UT scope file: {ut_file}")
+    cfg = _load_yaml_top_sections(ut_file)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("groups"), dict) or not cfg["groups"]:
+        raise ValueError(f"Invalid ut.yml structure in {ut_file}")
+
+    ut_jobs: list[str] = []
+    dist_jobs: list[str] = []
+    for raw_grp in cfg["groups"]:
+        grp = str(raw_grp)
+        if grp in CI_EXCLUDED_UT_GROUPS:
+            continue
+        job_name = format_scoped_ut_job(("p0",), grp)
+        if grp in CI_DISTRIBUTED_UT_GROUPS:
+            dist_jobs.append(job_name)
+        else:
+            ut_jobs.append(job_name)
+
+    suites = list_e2e_suites("p0", benchmarks_dir)
+    return {
+        "ut_jobs": ut_jobs,
+        "dist_jobs": dist_jobs,
+        "suites": suites,
+        "e2e_scope": "p0",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ci = sub.add_parser("ci", help="Resolve pull.yml p0 matrix JSON outputs (excluding upstream_inductor/upstream_distributed)")
+    p_ci.add_argument("--benchmarks-dir", type=Path, default=BENCHMARKS_DIR)
 
     p_acc = sub.add_parser("acceptance", help="Resolve acceptance_ondemand.yml scope outputs")
     p_acc.add_argument("--component", required=True)
@@ -404,7 +446,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        if args.cmd == "acceptance":
+        if args.cmd == "ci":
+            res = resolve_ci_workflow(args.benchmarks_dir)
+            print(f"ut_json={json.dumps(res['ut_jobs'], separators=(',', ':'))}")
+            print(f"dist_json={json.dumps(res['dist_jobs'], separators=(',', ':'))}")
+            print(f"suite_json={json.dumps(res['suites'], separators=(',', ':'))}")
+            print(f"e2e_scope={res['e2e_scope']}")
+        elif args.cmd == "acceptance":
             res = resolve_acceptance_workflow(args.component, args.pattern, args.benchmarks_dir)
             for k, v in res.items():
                 print(f"{k}={v}")
