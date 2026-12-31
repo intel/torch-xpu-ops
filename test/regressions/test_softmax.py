@@ -84,7 +84,9 @@ class TestSoftmaxForwardFastPaths(TestCase):
         self._assert_fwd_matches_cpu(torch.empty((0, 64), device=device))
 
 
-instantiate_device_type_tests(TestSoftmaxForwardFastPaths, globals(), only_for="xpu")
+instantiate_device_type_tests(
+    TestSoftmaxForwardFastPaths, globals(), only_for="xpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
