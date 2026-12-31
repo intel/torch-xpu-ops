@@ -1411,6 +1411,23 @@ jobs:
           path: review-output
           retention-days: 7
 
+      - name: Record review decision (observation only)
+        id: decision
+        if: always() && steps.save.outcome == 'success'
+        continue-on-error: true
+        env:
+          PR: ${{ needs.parse-command.outputs.pr_number }}
+          REVISION: ${{ steps.head.outputs.sha }}
+        run: node .github/scripts/bot_review_history.js > decision.json
+      - name: Archive review decision
+        if: always() && steps.decision.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-decision-${{ github.run_id }}-${{ github.run_attempt }}
+          path: decision.json
+          retention-days: 90
+
       # Save the full review session (initial prompt, SDK execution stream with
       # thinking summaries, tool calls/results, and conclusion, plus native
       # Claude Code session/subagent JSONL and spilled tool results) as a
