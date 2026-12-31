@@ -1268,12 +1268,16 @@ jobs:
         uses: actions/github-script@v9
         env:
           REVIEW_SHA: ${{ steps.head.outputs.sha }}
+          EXPECTED_INPUT: ${{ inputs.fingerprint }}
         with:
           script: |
             const { upperContext, reviewInput } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
             const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} });
             if (pr.head.sha !== process.env.REVIEW_SHA) return core.setFailed('Head changed during diff capture');
             const input = await reviewInput(github, context.repo, pr);
+            if (process.env.EXPECTED_INPUT && input.fingerprint !== process.env.EXPECTED_INPUT) {
+              return core.setFailed('Review input superseded while queued');
+            }
             require('fs').writeFileSync('/tmp/review-input.json', JSON.stringify(input));
             core.setOutput('fingerprint', input.fingerprint);
             core.info(`Review input ${input.fingerprint}`);
@@ -1442,6 +1446,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: review-output
+          overwrite: true
           path: review-output
           retention-days: 7
 
@@ -1519,6 +1524,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: review-pr-${{ needs.parse-command.outputs.pr_number }}-transcript
+          overwrite: true
           path: ${{ runner.temp }}/review-transcript
           retention-days: 30
           if-no-files-found: ignore
@@ -1580,28 +1586,38 @@ jobs:
             const ready = valid && data.verdict === 'ready_for_human_review';
 
             if (!inGate || pr.head.sha !== sha) return;
+            const fingerprint = process.env.REVIEW_INPUT;
+            if (!fingerprint) return core.setFailed('Missing review input snapshot');
+            const { currentInput } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+            const checkInput = live => currentInput(github, context.repo, live, fingerprint, context.runId);
+            if (!await checkInput(pr)) return;
             const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
-            const published = !result || data.status === 'model_error' ? { status: 'incomplete' } : await postReview(github, core, {
+            const published = !valid ? { status: 'incomplete' } : await postReview(github, core, {
               owner, repo, pull_number: issue_number, sha, pr, header, jobUrl,
-              verdict: valid ? data.verdict : null, summary: data.summary,
+              verdict: data.verdict, summary: data.summary,
               findings: data.findings, previous_findings: data.previous_findings,
               expectedDigest: process.env.THREAD_DIGEST || '',
-              fingerprint: process.env.REVIEW_INPUT,
+              fingerprint, checkInput,
               runId: context.runId ? [context.runId, startedAt].filter(Boolean).join(':') : '',
             });
             if (['stale', 'retracted'].includes(published.status)) return;
+            if (!await checkInput((await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data)) return;
+            if (published.reviewId) core.info(`Input ${fingerprint}: review ${published.reviewId}`);
             const complete = valid && ['published', 'comment'].includes(published.status);
             const { data: status } = await github.rest.repos.createCommitStatus({
               owner, repo, sha, context: 'bot-review',
-              target_url: complete && process.env.REVIEW_INPUT ? `${jobUrl}#input-${issue_number}-${process.env.REVIEW_INPUT}` : jobUrl,
+              target_url: complete ? `${jobUrl}#input-${issue_number}-${fingerprint}` : jobUrl,
               state: complete && ready ? 'success' : 'failure',
               description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})`
             });
-            if (!complete) return core.setFailed('Review incomplete; check the findings and rerun.');
+            if (!complete) {
+              core.setOutput('incomplete', 'true');
+              return core.setFailed('Review incomplete; check the findings and rerun.');
+            }
             if (ready) core.setOutput('status_id', status.id);
 
       - name: "Verify: AI review succeeded"
-        if: always()
+        if: always() && steps.post.outputs.incomplete == 'true' && (!inputs.fingerprint || github.run_attempt > 1)
         uses: actions/github-script@v9
         env:
           BOT_ESCALATION_USERS: ${{ secrets.BOT_ESCALATION_USERS }}
@@ -1634,8 +1650,20 @@ jobs:
               core.setFailed('AI review failed.');
             }
 
-      - name: Promote to ready for review
+      - name: Recheck evidence before promotion
+        id: fresh
         if: success() && steps.post.outputs.status_id != ''
+        uses: actions/github-script@v9
+        env:
+          REVIEW_INPUT: ${{ needs.review.outputs.fingerprint }}
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { currentInput } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }} });
+            return currentInput(github, context.repo, pr, process.env.REVIEW_INPUT, context.runId);
+      - name: Promote to ready for review
+        if: success() && steps.post.outputs.status_id != '' && steps.fresh.outputs.result == 'true'
         env:
           GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
           REVIEW_SHA: ${{ needs.review.outputs.head_sha }}

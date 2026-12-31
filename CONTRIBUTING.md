@@ -67,6 +67,8 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 
 **New evidence.** While `in progress`, edit the PR description (for example, add benchmark results) or, with write access or higher, start a PR conversation comment with `Review evidence:` followed by the evidence. The bot considers the latest ten such human comments (first 4,000 characters each), including edits. Generated ghstack lists, surrounding whitespace and ordinary comments do not trigger a review.
 
+**Recovery.** A failed or cancelled automatic review gets at most one automatic retry while its input is still current. If inference succeeded, the bot retries publication with the same review artifact. After that, check the run and use `@torchxpubot review` to retry manually. Manual commands are never replayed automatically.
+
 **Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` (requires `write` access or higher) to withdraw automated bot change requests, resolve bot threads, and go straight to human review.
 
 CI failures do not prevent `ready for review`; reviewers still check CI. Bot approvals do not count toward human approvals; merging still needs two maintainer approvals.

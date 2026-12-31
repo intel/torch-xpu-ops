@@ -23,6 +23,8 @@ function step(yaml, marker) {
 
 const enter = step(gate, '\n  auto-enter:');
 const trigger = step(gate, '\n  trigger:');
+const recover = step(gate, '\n  recover:');
+const { reviewInput } = require('./bot_review_input');
 const demote = step(gate, '\n  demote:');
 const swap = step(gate, '\n  opt-out:');
 const parse = step(bot, '- name: Parse Command');
@@ -427,16 +429,62 @@ test('only a verified successful publication outputs the status id for promotion
     };
     await post({ ...context, runId: 9001 }, github, {
       setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
-    }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
+    }, { env: { REVIEW_SHA: 'abc', REVIEW_INPUT: (await reviewInput(github, repo, pr)).fingerprint,
+      GITHUB_WORKSPACE: workspace, THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files :
+      name.endsWith('bot_review_input.js') ? require(name) : async (_, __, args) => {
       assert.deepEqual(args.previous_findings, []);
       assert.equal(args.expectedDigest, 'digest');
       assert.equal(args.runId, '9001');
       return { status: state };
     });
-    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
+    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : state === 'retracted' ? [] : [['incomplete', 'true']]);
     assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
     assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
   }
+});
+
+test('recover a current cancelled run once; retry only publication after inference', async () => {
+  const live = { ...pr, labels: [progress] };
+  const github = client(live);
+  const { fingerprint } = await reviewInput(github, repo, live);
+  const run = { id: 901, display_title: `bot review PR #42 ${fingerprint}`, path: '.github/workflows/bot.yml',
+    event: 'workflow_dispatch', head_branch: 'main', head_repository: { id: 17 }, run_attempt: 1, conclusion: 'cancelled' };
+  const invoke = () => recover({ repo, payload: { workflow_run: run, repository: { id: 17, default_branch: 'main' } } }, github);
+  const jobs = [{ name: 'review', conclusion: 'cancelled' }, { name: 'review-post', id: 33, conclusion: 'success' }];
+  const actions = github.rest.actions;
+  actions.listJobsForWorkflowRun = async () => ({ data: { jobs } });
+  let attempt = 1;
+  actions.getWorkflowRun = async () => ({ data: { run_attempt: attempt, status: 'completed' } });
+  actions.reRunWorkflow = async r => { github.writes.push(r.run_id); attempt++; };
+  github.request = async (route, r) => { assert.match(route, /jobs.*rerun/); github.writes.push(r.job_id); attempt++; };
+  await invoke();
+  await invoke();
+  attempt = 1;
+  run.conclusion = 'failure';
+  jobs[0].conclusion = 'success';
+  jobs[1].conclusion = 'failure';
+  await invoke();
+  run.run_attempt = 2;
+  attempt = 1;
+  await invoke();
+  run.run_attempt = 1;
+  live.labels.push(optOut);
+  await invoke();
+  live.labels.pop();
+  live.body = 'new evidence';
+  await invoke();
+  live.body = '';
+  live.head = { sha: 'new' };
+  await invoke();
+  live.head = pr.head;
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [
+    { context: 'bot-review', creator: { login: 'torchxpubot' }, target_url: 'https://github.com/intel/torch-xpu-ops/actions/runs/902' },
+  ] });
+  await invoke();
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [] });
+  actions.listWorkflowRuns = async () => ({ data: { workflow_runs: [{ ...run, id: 902 }] } });
+  await invoke();
+  assert.deepEqual(github.writes, [901, 33]);
 });
 
 test('retrying review-post after a failed status write reuses the review and emits status_id only after success', async () => {
@@ -465,6 +513,7 @@ test('retrying review-post after a failed status write reuses the review and emi
       },
       issues: { listComments: async () => [] },
       repos: {
+        listCommitStatusesForRef: async () => ({ data: [] }),
         createCommitStatus: async () => {
           if (failStatus) throw Object.assign(new Error('500'), { status: 500 });
           return { data: { id: 777 } };
@@ -481,13 +530,18 @@ test('retrying review-post after a failed status write reuses the review and emi
   const outputs = [];
   const env = { env: { REVIEW_SHA: sha, REVIEW_INPUT: 'b'.repeat(64), STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
   const loader = name => name === 'fs' ? files : require(name);
-  const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {} };
+  env.env.REVIEW_INPUT = (await reviewInput(github, repo, { ...pr, head: { sha } })).fingerprint;
+  const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {}, info() {} };
   await assert.rejects(post({ ...context, runId: 9001 }, github, core, env, loader), { status: 500 });
-  assert.match(created[0].body, /<!-- bot:input:b{64} -->/);
+  assert.ok(created[0].body.includes(`<!-- bot:input:${env.env.REVIEW_INPUT} -->`));
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, []);
   failStatus = false;
   await post({ ...context, runId: 9001 }, github, core, env, loader);
+  assert.equal(created.length, 1);
+  assert.deepEqual(outputs, [['status_id', 777]]);
+  await post({ ...context, runId: 9000 }, github, core, env, loader);
+  await post({ ...context, runId: 9002 }, github, core, { env: { ...env.env, REVIEW_INPUT: 'stale' } }, loader);
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, [['status_id', 777]]);
   // "Re-run all jobs" keeps runId but produces a new STARTED_AT: must publish fresh.
