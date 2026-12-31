@@ -30,7 +30,7 @@ The full PyTorch benchmark matrix exceeds the XPU capacity available for every c
 ## Basis of each tier
 
 - **p0 (CUDA parity)**: the models and modes tracked for CUDA by the stock PyTorch performance dashboard (HUD), using the suite lists in `pytorch/benchmarks/dynamo/`, plus the six `key_models` LeRobot VLA policies (inference only). XPU results can be compared directly with the corresponding CUDA results.
-- **p1 (current PyTorch coverage)**: the same models as p0, evaluated across the precisions exercised by current PyTorch benchmarking (float32, float16, bfloat16, amp_fp16, amp_bf16). Coverage is extended along the dtype axis without increasing the model set.
+- **p1 (current PyTorch coverage)**: the same models as p0, evaluated across the precisions exercised by current PyTorch benchmarking (float32, float16, bfloat16, amp_fp16, amp_bf16); the `key_models` suite runs its remaining four precisions here. Coverage is extended along the dtype axis without increasing the model set.
 - **p2 (legacy PyTorch coverage)**: the models from the legacy PyTorch lists that p0 and p1 do not include (for example `detectron2_*`, `hf_*`, `timm_*`, and quantized QAT models), evaluated with all five precisions per mode.
 
 The tiers are ordered by cost and diagnostic yield. p0 is the lowest-cost parity check. p1 isolates precision-specific failures on the p0 models. p2 isolates model-specific failures that are unlikely to surface within p0 or p1.
@@ -48,13 +48,13 @@ On-demand runs use `full`, narrowed by the requested suite, dtype, mode, scenari
 
 ## Tiers
 
-- `p0`, `p1`, `p2` are independent selections. They differ in backend and precision; p0 and p1 share the same model lists. Each file defines the backends, precisions, suites, scenarios, and models.
+- `p0`, `p1`, `p2` are independent selections. They differ in backend and precision; p0 and p1 share the same model lists, including the six `key_models` inference models. Each file defines the backends, precisions, suites, scenarios, and models.
 - Only the `default` backend is active. Commented backends (`dynamic`, `cpp_wrapper`, `freezing`, `aot_inductor`, `inductor_deterministic_perf`) are not executed unless uncommented; the full backend set will be added later.
 
 | Tier | Backends (active) | Precisions per mode | Models (inference / training) | Cases |
 |---|---|---|---|---|
 | p0 | 1 (default) | 1 (inference: bfloat16, training: amp_fp16) | 112 / 88 | 400 |
-| p1 | 1 (default) | 4 per mode | 106 / 88 | 1552 |
+| p1 | 1 (default) | 4 per mode | 112 / 88 | 1600 |
 | p2 | 1 (default) | 5 per mode (all dtypes) | 114 / 109 | 2230 |
 
 A case is one (backend, scenario, precision, model) combination per mode. Scenarios are `accuracy` and `performance`; for example, p0 comprises $1 \times 2 \times 1 \times 112 + 1 \times 2 \times 1 \times 88 = 400$ cases.
@@ -72,7 +72,7 @@ where $\bar{t}_{\text{case}}$ is the mean time per case, including model load an
 | Tier | Cases | Relative cost | Measured wall time |
 |---|---|---|---|
 | p0 | 400 | 1× (baseline) | to measure |
-| p1 | 1552 | 4× p0 | to measure |
+| p1 | 1600 | 4× p0 | to measure |
 | p2 | 2230 | about 5.7× p0 | to measure |
 
 The E2E job is capped at 3600 minutes (`timeout-minutes` in `_linux_e2e.yml`). The cap applies to the whole job, so a tier must finish well within it. Fill the measured column from a p0 run first, then derive p1 and p2 from it.
