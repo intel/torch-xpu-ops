@@ -183,6 +183,10 @@ void mha_dot_do_o(Param<typename T::DType> param) {
   const int m_block = BlockIdxX();
   const int bidb = BlockIdxZ();
   const int bidh = BlockIdxY();
+  // Reset the backward dynamic tile counter before any varlen early return.
+  if (m_block == 0 && bidb == 0 && bidh == 0 && ThreadIdxX() == 0) {
+    *param.tile_counter = 0;
+  }
   if (param.is_varlen) {
     set_varlen_seqlen<T>(param, bidb);
     if (m_block >= param.m_block) {
@@ -850,43 +854,68 @@ void dq_dk_dv_1colblock(
 template <class T>
 void mha_backward_seq(Param<typename T::DType> param) {
   using namespace cute;
+  auto group = compat::get_nd_item<1>().get_group();
+  const int local_id = int(compat::get_nd_item<1>().get_local_id(0));
   const int wg_id = BlockIdxX();
   const int num_wgs = GridDimX();
   const bool is_dropout = param.p_dropout < 1.0f;
+  const int max_n_block = param.n_block;
   const int64_t bh_total = static_cast<int64_t>(param.batch) * param.num_head_q;
-  const int64_t total_tiles = static_cast<int64_t>(param.n_block) * bh_total;
+  const int64_t total_tiles = static_cast<int64_t>(max_n_block) * bh_total;
+  auto* shared_tile = compat::local_mem<int64_t[1]>();
 
-  // Iterate with (bidhq, bidb) inner and n_block outer so concurrent WGs spread
-  // across distinct (b, h) (reducing dqaccum atomic contention) and each WG
-  // mixes light/heavy n_blocks under causal masking.
-  for (int64_t tile = wg_id; tile < total_tiles; tile += num_wgs) {
-    const int n_block = static_cast<int>(tile / bh_total);
-    const int64_t bh = tile % bh_total;
+  // Walk tiles with n_block inner and (bidhq, bidb) outer so concurrent WGs
+  // share Q / dO / LSE / dQaccum of the same head in L2. Wave 0 uses wg_id
+  // directly (zero atomic overhead for small grids); subsequent tiles are
+  // claimed dynamically for causal and varlen load balancing.
+  int64_t tile = wg_id;
+  while (tile < total_tiles) {
+    const int64_t bh = tile / max_n_block;
+    const int n_block = static_cast<int>(tile % max_n_block);
     const int bidhq = static_cast<int>(bh % param.num_head_q);
     const int bidb = static_cast<int>(bh / param.num_head_q);
     const int bidhkv = bidhq / param.num_qh_per_kvh;
 
+    bool skip = false;
     if (param.is_varlen) {
       set_varlen_seqlen<T>(param, bidb);
-      if (n_block >= param.n_block) {
-        continue;
+      skip = n_block >= param.n_block;
+    }
+    if (!skip) {
+      if (param.tail_n > 0 and n_block == param.n_block - 1) {
+        if (is_dropout)
+          dq_dk_dv_1colblock<false, true, T>(
+              param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
+        else
+          dq_dk_dv_1colblock<false, false, T>(
+              param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
+      } else {
+        if (is_dropout)
+          dq_dk_dv_1colblock<true, true, T>(
+              param, bidb, bidhq, bidhkv, n_block, wg_id);
+        else
+          dq_dk_dv_1colblock<true, false, T>(
+              param, bidb, bidhq, bidhkv, n_block, wg_id);
       }
     }
-    if (param.tail_n > 0 and n_block == param.n_block - 1) {
-      if (is_dropout)
-        dq_dk_dv_1colblock<false, true, T>(
-            param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
-      else
-        dq_dk_dv_1colblock<false, false, T>(
-            param, bidb, bidhq, bidhkv, n_block, wg_id, param.tail_n);
-    } else {
-      if (is_dropout)
-        dq_dk_dv_1colblock<true, true, T>(
-            param, bidb, bidhq, bidhkv, n_block, wg_id);
-      else
-        dq_dk_dv_1colblock<true, false, T>(
-            param, bidb, bidhq, bidhkv, n_block, wg_id);
+
+    if (total_tiles <= num_wgs) {
+      break;
     }
+    // Synchronize before claiming the next tile so all subgroups finish reading
+    // shared_tile and this WG's pb_ptr scratch slot.
+    sycl::group_barrier(group);
+    if (local_id == 0) {
+      sycl::atomic_ref<
+          int64_t,
+          sycl::memory_order::relaxed,
+          sycl::memory_scope::device,
+          sycl::access::address_space::global_space>
+          counter(*param.tile_counter);
+      shared_tile[0] = num_wgs + counter.fetch_add(1);
+    }
+    sycl::group_barrier(group);
+    tile = shared_tile[0];
   }
 }
 
@@ -1094,8 +1123,10 @@ void run_mha_bwd_specialized(
       static_cast<int>(std::min<int64_t>(total_n_tiles, max_wgs));
   const int64_t pbuff_bytes =
       static_cast<int64_t>(num_wgs) * 2 * kBlockM * kBlockN * sizeof(T);
+  // Reserve a 64-byte aligned tail slot for the dynamic tile counter so pb_ptr
+  // retains 64-byte block-2D alignment and zero false sharing.
   at::Tensor tensor_pbuff =
-      at::empty({pbuff_bytes}, at::device(at::kXPU).dtype(at::kByte));
+      at::empty({pbuff_bytes + 64}, at::device(at::kXPU).dtype(at::kByte));
 
   auto param = Param<T>(
       static_cast<const T*>(flash_bwd_params.do_ptr),
@@ -1116,6 +1147,8 @@ void run_mha_bwd_specialized(
       flash_bwd_params.p_dropout,
       flash_bwd_params.p_dropout_in_uint16_t,
       flash_bwd_params.rp_dropout);
+  param.tile_counter = reinterpret_cast<int64_t*>(
+      static_cast<char*>(tensor_pbuff.data_ptr()) + pbuff_bytes);
   param.batch = BATCH;
   param.num_head_q = NUM_HEAD_Q;
   param.num_head_kv = NUM_HEAD_KV;
