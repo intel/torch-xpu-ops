@@ -1999,12 +1999,24 @@ jobs:
         run: |
           req_dir="$(mktemp -d)"
           trap 'rm -rf "$req_dir"' EXIT
-          # The agent checks out PyTorch later; fetch upstream requirements directly
-          # (requirements.txt includes -r requirements-build.txt).
-          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements-build.txt \
-            -o "$req_dir/requirements-build.txt"
-          curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/requirements.txt \
-            -o "$req_dir/requirements.txt"
+          # The agent checks out PyTorch later; fetch upstream requirements via the
+          # authenticated GitHub Contents API with retries (unauthenticated
+          # raw.githubusercontent.com hits HTTP 429 from shared runner IPs).
+          for req in requirements-build.txt requirements.txt; do
+            attempt=1
+            while true; do
+              if gh api -H "Accept: application/vnd.github.raw+json" \
+                "repos/pytorch/pytorch/contents/${req}?ref=main" > "$req_dir/$req"; then
+                break
+              fi
+              if [ "$attempt" -ge 5 ]; then
+                echo "Failed to fetch pytorch/$req after $attempt attempts" >&2
+                exit 1
+              fi
+              sleep $((attempt * 2))
+              attempt=$((attempt + 1))
+            done
+          done
           uv pip install --python "$VENV_ROOT/bin/python" \
             -r "$req_dir/requirements.txt" \
             pytest pytest-timeout pytest-xdist pytest-rerunfailures unittest-xml-reporting
@@ -2452,18 +2464,28 @@ jobs:
 
       # Save the pipeline's machine-readable outputs (fix_result*.json,
       # batch_summary.json -- a few kB each) BEFORE the reclaim wipes
-      # $AGENT_SPACE. issue-handler writes these so a human / later step can
-      # re-verify each sub-item; the reclaim below deletes the whole dir, so
-      # grab them first.
+      # $AGENT_SPACE. Stage them into a single directory under $RUNNER_TEMP so
+      # actions/upload-artifact always emits a flat root layout rather than
+      # preserving divergent container (/__w/...) vs host bind-mount paths.
+      - name: Stage fix result metadata
+        if: always() && steps.redact.outcome == 'success'
+        run: |
+          [ -d "$AGENT_SPACE" ] || exit 0
+          dest="$RUNNER_TEMP/fix-result"
+          rm -rf "$dest"
+          for f in "$AGENT_SPACE"/fix_result*.json "$AGENT_SPACE"/batch_summary.json; do
+            [ -f "$f" ] || continue
+            mkdir -p "$dest"
+            cp -- "$f" "$dest/"
+          done
+
       - name: Upload fix result metadata
         # Gated on redaction success, same as the transcript upload.
         if: always() && steps.redact.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: fix-issue-${{ needs.parse-command.outputs.issue_number }}-result
-          path: |
-            ${{ env.AGENT_SPACE }}/fix_result*.json
-            ${{ env.AGENT_SPACE }}/batch_summary.json
+          path: ${{ runner.temp }}/fix-result
           if-no-files-found: ignore
 
       # Persist independent review ledgers separately so the `-result` artifact keeps
