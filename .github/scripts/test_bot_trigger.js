@@ -399,50 +399,6 @@ test('only a verified successful publication outputs the status id for promotion
   }
 });
 
-test('only a published LAND approval binds the status to a review; GL outages keep normal promotion', async () => {
-  const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
-    .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');
-  const auth = require('./bot_merge_auth');
-  const sha = 'a'.repeat(40);
-  const live = { ...pr, head: { sha }, changed_files: 1, labels: [progress] };
-  const review = { id: 77, user: { login: 'torchxpubot' }, state: 'APPROVED', commit_id: sha,
-    body: `${auth.BOT_REVIEW_MARKER}\n${auth.greenlightMarker(sha)}` };
-  const statuses = [];
-  for (const mode of ['land', 'comment', 'files-error', 'rules-error', 'missing-rules']) {
-    const github = client(live);
-    github.rest.actions.listJobsForWorkflowRun = async () => ({ data: { jobs: [] } });
-    github.rest.repos.getContent = async () => {
-      if (mode === 'rules-error') throw new Error('503');
-      if (mode === 'missing-rules') throw Object.assign(new Error('missing'), { status: 404 });
-      return { data: { content: Buffer.from('greenlight_mode: shadow').toString('base64') } };
-    };
-    github.paginate = fn => fn();
-    github.rest.pulls.listFiles = async () => {
-      if (mode === 'files-error') throw new Error('503');
-      return [{ filename: 'README.md', additions: 1, deletions: 0 }];
-    };
-    github.rest.issues.listEvents = async () => [];
-    github.rest.repos.createCommitStatus = async s => {
-      statuses.unshift({ ...s, creator: review.user });
-      return { data: { id: 123 } };
-    };
-    const files = { existsSync: () => true, readFileSync: name => JSON.stringify(name.endsWith('execution.json')
-      ? [{ subtype: 'success', total_cost_usd: 1 }]
-      : { status: 'succeeded', verdict: 'ready_for_human_review', greenlight: { status: mode === 'comment' ? 'NO_LAND' : 'LAND' } }) };
-    const outputs = {};
-    const publish = async (_, __, args) => {
-      assert.equal(Boolean(args.greenlightLand), mode === 'land');
-      return mode === 'comment' ? { status: 'comment' } : { status: 'published', reviewId: 77, event: 'APPROVE' };
-    };
-    await post(context, github, { info() {}, warning() {}, setOutput: (k, v) => { outputs[k] = v; } },
-      { env: { GITHUB_WORKSPACE: workspace, REVIEW_SHA: sha } },
-      name => name === 'fs' ? files : name.endsWith('bot_post_review.js') ? publish : require(name));
-    assert.equal(outputs.status_id, 123);
-    assert.equal(statuses[0].state, 'success');
-    assert.equal(auth.hasValidGreenlightApproval({ ...live, labels: [ready] }, [review], statuses), mode === 'land');
-  }
-});
-
 test('retrying review-post after a failed status write reuses the review and emits status_id only after success', async () => {
   const post = step(bot.replaceAll('${{ needs.parse-command.outputs.pr_number }}', '42')
     .replaceAll('${{ needs.review.result }}', 'success'), '- name: Post PR review');

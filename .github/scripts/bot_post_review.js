@@ -246,7 +246,6 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
   header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '',
-  greenlightLand = false,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -274,10 +273,7 @@ async function postReview(github, core, {
   const wantEvent = inGate && author !== BOT_LOGIN ? (clean ? 'APPROVE' : 'REQUEST_CHANGES') : 'COMMENT';
   const safeRunId = runId ? String(runId).replace(/[^A-Za-z0-9_.:-]/g, '') : '';
   const artifactHash = safeRunId ? crypto.createHash('sha256')
-    .update(JSON.stringify({
-      verdict, summary, findings, previous_findings, expectedDigest: expectedDigest ?? null, inGate,
-      ...(greenlightLand ? { greenlightLand: true } : {}),
-    }))
+    .update(JSON.stringify({ verdict, summary, findings, previous_findings, expectedDigest: expectedDigest ?? null, inGate }))
     .digest('hex').slice(0, 16) : '';
   const runTag = safeRunId ? `<!-- bot:review-run:${safeRunId}:${sha}:${artifactHash} -->` : '';
 
@@ -358,15 +354,12 @@ async function postReview(github, core, {
     if (manual.length) return incomplete(`A maintainer must check and resolve these threads before retrying: ${manual.map(link).join(' ')}`);
   }
 
-  const bodyFor = (inline, allowGreenlight = true) => {
+  const bodyFor = inline => {
     const body = composeReviewBody({
       owner, repo, pull_number, sha, verdict, summary, findings: annotated,
       inline, header, jobUrl, inGate, author,
     });
-    const glTag = allowGreenlight && greenlightLand && wantEvent === 'APPROVE'
-      ? `<!-- bot:greenlight:LAND:${sha} -->\n` : '';
-    const tags = (runTag ? `${runTag}\n` : '') + glTag;
-    return tags ? `${PREFIX}${tags}${body.slice(PREFIX.length)}` : body;
+    return runTag ? `${PREFIX}${runTag}\n${body.slice(PREFIX.length)}` : body;
   };
 
   async function retract(posted, event, postedBody, expected) {
@@ -408,10 +401,9 @@ async function postReview(github, core, {
   if (!reused) {
     const base = { ...target, commit_id: sha, event: wantEvent };
     const comments = inlineComments(annotated);
-    const approveBody = bodyFor(false, true);
-    const fallbackBody = bodyFor(false, false);
-    const attempts = [{ ...base, body: approveBody }];
-    if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true, true) });
+    const fallbackBody = bodyFor(false);
+    const attempts = [{ ...base, body: fallbackBody }];
+    if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });
     if (wantEvent !== 'COMMENT') attempts.push({ ...base, event: 'COMMENT', body: fallbackBody });
     for (request of attempts) {
       if (!await current()) return { status: 'stale' };
