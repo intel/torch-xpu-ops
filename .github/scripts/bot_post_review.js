@@ -245,11 +245,18 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
-  header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '', fingerprint,
+  header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '', fingerprint, checkInput,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
   const issueComment = async (body, status = 'comment') => {
+    if (checkInput) {
+      if (!await checkInput((await pulls.get(target)).data)) return { status: 'stale' };
+      const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+      const marker = `<!-- bot:incomplete:${runId} -->`;
+      if (comments.some(c => c.user?.login === BOT_LOGIN && c.body?.startsWith(marker))) return { status };
+      body = `${marker}\n${body}`;
+    }
     await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
     return { status };
   };
@@ -279,6 +286,7 @@ async function postReview(github, core, {
 
   const current = async () => {
     const live = (await pulls.get(target)).data;
+    if (checkInput && !await checkInput(live)) return false;
     return inGate ? isInGatePR(live, sha) : isCurrentPR(live, sha);
   };
   const incomplete = reason => issueComment(`${header}**Bot review: incomplete.** ${reason}${jobLink}`, 'incomplete');
@@ -297,6 +305,11 @@ async function postReview(github, core, {
   if (runTag) {
     const priorReviews = await github.paginate(pulls.listReviews, { ...target, per_page: 100 });
     const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 });
+    // A newer publication can exist even if writing its commit status failed.
+    if (checkInput && [...priorReviews, ...comments].some(r => r.user?.login === BOT_LOGIN &&
+      Number(/^(?:<!-- bot:review -->\s*)?<!-- bot:review-run:(\d+):/.exec(r.body)?.[1]) > Number(runId.split(':')[0]))) {
+      return { status: 'stale' };
+    }
     const hasRunReview = r => r.user?.login === BOT_LOGIN && r.commit_id === sha &&
       (r.body?.startsWith(`${PREFIX}${runTag}\n`) ||
         (r.body?.startsWith(`${PREFIX}${FOLDED_PREFIX}`) && r.body.includes(`</summary>\n\n${runTag}\n`)));
