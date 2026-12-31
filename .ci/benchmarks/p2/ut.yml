@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 #
 # PyTorch XPU UT Priority p2 (weekly broad coverage; completes full = p0 + p1 + p2).
-# Categories: torch-xpu-ops (op_ut) + pytorch (upstream_distributed, upstream_inductor, upstream_default).
+# Categories: pytorch (upstream_distributed, upstream_inductor, upstream_default).
 # Remaining generic/host suites and isolated CPU test classes (strictly disjoint from p0 and p1).
 # Run with: python .ci/benchmarks/run_scope.py --test-scope p2 --target ut
 #
@@ -272,15 +272,20 @@ groups:
         allow_empty: true
       test/test_type_hints.py: {}  # ~1 cases
       test/test_xnnpack_integration.py: {}  # ~4 cases
-  op_ut:
-    xpu_ops:
-      test/xpu/test_transformers_xpu.py:  # ~9 cases
+      test/test_transformers.py:  # ~25 cases
+        filter: "not (xpu or onednn)"
+      test/dynamo/test_wrap_inductor_compiled_regions.py:  # ~5 cases
         select:
-          - "TestSDPACpuOnlyCPU"
-        exclude:
-          # https://github.com/intel/torch-xpu-ops/issues/3133#issuecomment-4211942967
-          # https://github.com/intel/torch-xpu-ops/issues/3482
-          - "test_fused_kernels_nested_broadcasting_kernel"
+          - "TestWrapInductorCompiledRegionsCPU"
+      test/dynamo/test_streams.py:  # ~41 cases
+        select:
+          - "TestStreamsGeneric"
+          - "TestPrivateUse1StreamHandler"
+      test/test_sort_and_select.py:  # ~45 cases
+        filter: "not TestSortAndSelectDeviceXPU"
+      test/test_schema_check.py:  # ~36 cases
+        select:
+          - "TestSchemaCheck"
   upstream_distributed:
     pytorch:
       test/distributed/test_c10d_functional_native.py:  # ~20 cases
@@ -302,7 +307,6 @@ groups:
       test/distributed/elastic/multiprocessing/tail_log_test.py: {}  # ~9 cases
       test/distributed/elastic/rendezvous/api_test.py: {}  # ~22 cases
       test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py: {}  # ~15 cases
-      test/distributed/elastic/rendezvous/dynamic_rendezvous_test.py: {}  # ~105 cases
       test/distributed/elastic/rendezvous/etcd_rendezvous_backend_test.py: {}  # ~7 cases
       test/distributed/elastic/rendezvous/etcd_rendezvous_test.py: {}  # ~3 cases
       test/distributed/elastic/rendezvous/etcd_server_test.py: {}  # ~7 cases

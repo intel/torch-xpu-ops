@@ -27,12 +27,7 @@ groups:
         filter: "sdpa"
     xpu_ops:
       test/xpu/test_flash_varlen_xpu.py: {}  # ~24 cases
-      test/xpu/test_transformers_xpu.py:  # ~4,759 cases
-        select:
-          - "TestSDPACudaOnlyXPU"
-          - "TestSDPAXPU"
-          - "TestTransformersXPU"
-        filter: "flash or sdpa"
+      test/xpu/test_flash_attention_xpu.py: {}  # ~24 cases
   sycltla-compile:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"

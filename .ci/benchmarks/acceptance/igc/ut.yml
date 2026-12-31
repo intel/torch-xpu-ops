@@ -129,3 +129,10 @@ groups:
       test/regressions/test_where.py: {}  # ~1 cases
       test/regressions/test_xpu_ops_header.py: {}  # ~1 cases
       test/regressions/test_zero_xpu.py: {}  # ~10 cases
+      test/regressions/test_embedding_bag_max_inf.py: {}  # ~3 cases
+      test/regressions/test_frexp_signed_zero.py: {}  # ~1 cases
+      test/regressions/test_philox_distribution_xpu.py: {}  # ~7 cases
+      test/regressions/test_rounded_conversion.py: {}  # ~5 cases
+      test/regressions/test_softmax_size1_dim_view.py: {}  # ~1 cases
+      test/regressions/test_sparse_softmax_backward.py: {}  # ~1 cases
+      test/regressions/test_tanh_backward_alignment.py: {}  # ~1 cases

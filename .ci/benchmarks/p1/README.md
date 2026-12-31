@@ -1,8 +1,7 @@
 # `p1` — PyTorch XPU p1 Nightly Priority Test Scope
 
-- **Target Cadence & Budget:** < 12.0 h per category/job on 8x Intel Arc Pro B60 GPUs
+- **Target Cadence & Budget:** < 12.0 h per category/job on 8x Intel Arc Pro B60 GPUs (`Nightly = p0 + p1`)
 - **Disjoint Partition Invariant:** `p0` and `p1` are pairwise disjoint across UT cases, and `p0`, `p1`, and `p2` are pairwise disjoint across E2E `(suite, mode, dtype, model)` tasks.
-- **Upstream UT Suites:** `upstream_distributed` and `upstream_inductor` XPU suites from `p0` are merged into `p1`; their CPU/host complements remain in `p2`.
 
 ## How to Test
 
@@ -25,12 +24,12 @@ python .ci/benchmarks/run_scope.py --test-scope p1 --dry-run --pytorch-root /pat
 
 | Category | Repo | Files | Est. Cases | Est. 8x B60 Wall Time |
 |---|---|---:|---:|---:|
-| `op_ut` | `xpu_ops` | 10 | 73,976 | ~48.1 min (0.80 h) |
+| `op_ut` | `xpu_ops` | 8 | 67,916 | ~45.2 min (0.75 h) |
 | `basic` | `xpu_ops` | 1 | 1 | ~0.0 min (0.00 h) |
-| `upstream_distributed` | `pytorch` | 169 | 4,146 | ~190.8 min (3.18 h) |
-| `upstream_inductor` | `pytorch` | 142 | 22,281 | ~126.1 min (2.10 h) |
-| `upstream_default` | `pytorch` | 66 | 32,735 | ~19.4 min (0.32 h) |
-| **Total** | — | **388** | **133,139** | — |
+| `upstream_distributed` | `pytorch` | 111 | 2,512 | ~114.9 min (1.92 h) |
+| `upstream_inductor` | `pytorch` | 105 | 13,765 | ~71.8 min (1.20 h) |
+| `upstream_default` | `pytorch` | 67 | 38,792 | ~19.4 min (0.32 h) |
+| **Total** | — | **292** | **122,986** | — |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 

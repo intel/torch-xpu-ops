@@ -21,18 +21,21 @@ groups:
         filter: "TestMultiprocessingDeviceXPU or TestMultiprocessingAcceleratorXPU or TestMultiprocessingAutogradFork"
       test/inductor/test_memory_planning.py: {}  # ~23 cases
       test/inductor/test_move_constructors_to_gpu.py: {}  # ~10 cases
+      test/test_utils.py:  # ~10 cases
+        select:
+          - "TestDeviceUtilsXPU"
+          - "TestDeviceLazyInitXPU"
+          - "TestCheckpointDeviceTypeXPU"
+      test/dynamo/test_streams.py:  # ~25 cases
+        select:
+          - "TestStreamsXPU"
+          - "TestStreamsXPUSpecific"
     xpu_ops:
       test/xpu/test_tensor_creation_ops_xpu.py:  # ~429 cases
         select:
           - "TestTensorCreationXPU"
           - "TestLikeTensorCreationXPU"
           - "TestAsArrayXPU"
-      test/xpu/test_utils_xpu.py:  # ~10 cases
-        select:
-          - "TestDeviceUtilsXPU"
-          - "TestDeviceLazyInitXPU"
-          - "TestCheckpointDeviceTypeXPU"
-      test/xpu/dynamo/test_streams_xpu.py: {}  # ~25 cases
       test/xpu/dynamo/test_deviceguard_xpu.py: {}  # ~3 cases
       test/regressions/test_pin_memory.py: {}  # ~10 cases
       test/regressions/test_record_stream.py: {}  # ~10 cases
@@ -152,6 +155,13 @@ groups:
       test/regressions/test_weight_norm.py: {}  # ~1 cases
       test/regressions/test_where.py: {}  # ~1 cases
       test/regressions/test_xpu_ops_header.py: {}  # ~1 cases
+      test/regressions/test_embedding_bag_max_inf.py: {}  # ~3 cases
+      test/regressions/test_frexp_signed_zero.py: {}  # ~1 cases
+      test/regressions/test_philox_distribution_xpu.py: {}  # ~7 cases
+      test/regressions/test_rounded_conversion.py: {}  # ~5 cases
+      test/regressions/test_softmax_size1_dim_view.py: {}  # ~1 cases
+      test/regressions/test_sparse_softmax_backward.py: {}  # ~1 cases
+      test/regressions/test_tanh_backward_alignment.py: {}  # ~1 cases
   l0-runtime:
     env:
       PYTORCH_TESTING_DEVICE_ONLY_FOR: "xpu"
@@ -166,6 +176,4 @@ groups:
         select:
           - "TestUserStreamCompile"
           - "TestAOTIUserStreams"
-    xpu_ops:
-      test/xpu/dynamo/test_cudagraphs_xpu.py: {}  # ~8 cases
-      test/xpu/test_cuda_nvml_based_avail_xpu.py: {}  # ~3 cases
+      test/dynamo/test_cudagraphs.py: {}  # ~8 cases
