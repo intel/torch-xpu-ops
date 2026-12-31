@@ -8,13 +8,58 @@
 
 # Owner(s): ["module: intel"]
 import torch
-from torch.testing._internal.common_utils import TestCase
+from torch.testing._internal.common_utils import DeterministicGuard, TestCase
 
 device = torch.device("xpu")
 cpu_device = torch.device("cpu")
 
 
 class TestTorchMethod(TestCase):
+    def test_upsample_bilinear_bwd_deterministic(self):
+        backward = torch.ops.aten.upsample_bilinear2d_backward.default
+        input_height, input_width = 8, 6
+        output_sizes = ((4, 3), (12, 9), (16, 12), (12, 16))
+
+        for channels in (2, 3):
+            input_size = (1, channels, input_height, input_width)
+            for output_size in output_sizes:
+                for align_corners in (False, True):
+                    for memory_format in (
+                        torch.contiguous_format,
+                        torch.channels_last,
+                    ):
+                        grad_output_cpu = torch.randn(
+                            (1, channels, *output_size),
+                            dtype=torch.double,
+                            device=cpu_device,
+                        ).contiguous(memory_format=memory_format)
+                        grad_output_xpu = grad_output_cpu.to(device)
+
+                        with DeterministicGuard(True):
+                            result = backward(
+                                grad_output_xpu,
+                                output_size,
+                                input_size,
+                                align_corners,
+                            )
+                            repeated_result = backward(
+                                grad_output_xpu,
+                                output_size,
+                                input_size,
+                                align_corners,
+                            )
+                            reference = backward(
+                                grad_output_cpu,
+                                output_size,
+                                input_size,
+                                align_corners,
+                            )
+
+                        self.assertTrue(torch.equal(result, repeated_result))
+                        self.assertEqual(
+                            result.cpu(), reference, atol=1e-10, rtol=1e-10
+                        )
+
     def test_upsample_bilinear_bwd(self):
         test_dtypes = [torch.float]
 
