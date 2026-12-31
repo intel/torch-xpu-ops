@@ -29,7 +29,7 @@ The full PyTorch benchmark matrix exceeds the XPU capacity available for every c
 
 ## Basis of each tier
 
-- **p0 (CUDA parity)**: the models and modes tracked for CUDA by the stock PyTorch performance dashboard (HUD), using the suite lists in `pytorch/benchmarks/dynamo/`. XPU results can be compared directly with the corresponding CUDA results.
+- **p0 (CUDA parity)**: the models and modes tracked for CUDA by the stock PyTorch performance dashboard (HUD), using the suite lists in `pytorch/benchmarks/dynamo/`, plus the six `key_models` LeRobot VLA policies (inference only). XPU results can be compared directly with the corresponding CUDA results.
 - **p1 (current PyTorch coverage)**: the same models as p0, evaluated across the precisions exercised by current PyTorch benchmarking (float32, float16, bfloat16, amp_fp16, amp_bf16). Coverage is extended along the dtype axis without increasing the model set.
 - **p2 (legacy PyTorch coverage)**: the models from the legacy PyTorch lists that p0 and p1 do not include (for example `detectron2_*`, `hf_*`, `timm_*`, and quantized QAT models), evaluated with all five precisions per mode.
 
@@ -53,11 +53,11 @@ On-demand runs use `full`, narrowed by the requested suite, dtype, mode, scenari
 
 | Tier | Backends (active) | Precisions per mode | Models (inference / training) | Cases |
 |---|---|---|---|---|
-| p0 | 1 (default) | 1 (inference: bfloat16, training: amp_fp16) | 106 / 88 | 388 |
+| p0 | 1 (default) | 1 (inference: bfloat16, training: amp_fp16) | 112 / 88 | 400 |
 | p1 | 1 (default) | 4 per mode | 106 / 88 | 1552 |
 | p2 | 1 (default) | 5 per mode (all dtypes) | 114 / 109 | 2230 |
 
-A case is one (backend, scenario, precision, model) combination per mode. Scenarios are `accuracy` and `performance`; for example, p0 comprises $1 \times 2 \times 1 \times 106 + 1 \times 2 \times 1 \times 88 = 388$ cases.
+A case is one (backend, scenario, precision, model) combination per mode. Scenarios are `accuracy` and `performance`; for example, p0 comprises $1 \times 2 \times 1 \times 112 + 1 \times 2 \times 1 \times 88 = 400$ cases.
 
 ## Time cost
 
@@ -71,7 +71,7 @@ where $\bar{t}_{\text{case}}$ is the mean time per case, including model load an
 
 | Tier | Cases | Relative cost | Measured wall time |
 |---|---|---|---|
-| p0 | 388 | 1× (baseline) | to measure |
+| p0 | 400 | 1× (baseline) | to measure |
 | p1 | 1552 | 4× p0 | to measure |
 | p2 | 2230 | about 5.7× p0 | to measure |
 
