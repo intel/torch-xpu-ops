@@ -18,3 +18,31 @@ force_merge_allowlist:
 external_pr_triage_reviewers:
   - EikanWang
   - guangyey
+
+# Tiered merge authorization & GreenLight (read from default branch).
+# Modes:
+# - shadow: evaluate & label/log GL only; all PRs still require default approvals (2).
+# - phase1: GL-approved PRs require 1 additional human approval (ordinary PRs need 2).
+# - phase2: GL-approved PRs require 0 human approvals (CI + no change requests still apply).
+default_required_approvals: 2
+greenlight_mode: shadow
+greenlight_max_loc: 2000
+greenlight_max_files: 200
+greenlight_author_min_role: write
+sensitive_paths:
+  - "**/.github/**"
+  - "**/.claude/**"
+  - "**/.agents/**"
+  - "**/.ci/**"
+  - "cmake/**"
+  - "tools/**"
+  - "**/CMakeLists.txt"
+  - "**/CLAUDE.md"
+  - "**/AGENTS.md"
+  - "**/REVIEW.md"
+  - "**/SKILL.md"
+  - "**/SECURITY.md"
+  - "**/CONTRIBUTING.md"
+  - "**/CODE_OF_CONDUCT.md"
+  - "**/CODEOWNERS"
+  - "**/OWNERSHIP.yaml"

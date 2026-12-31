@@ -1094,3 +1094,57 @@ test('delayed retry of a superseded clean review or fallback comment returns sta
   });
   assert.deepEqual(await revSupH.run(cleanA), { status: 'stale' });
 });
+
+test('postReview stamps head-pinned GreenLight LAND marker only on APPROVE reviews, never on COMMENT fallbacks', async () => {
+  const calls = [];
+  const github = {
+    graphql: async () => ({
+      repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } },
+    }),
+    paginate: async () => [],
+    rest: {
+      pulls: {
+        get: async () => ({ data: { state: 'open', draft: false, head: { sha }, user: { login: 'dev' }, labels: [{ name: 'in progress' }] } }),
+        createReview: async req => {
+          calls.push(req);
+          return { data: { id: 77, node_id: 'PRR_77', state: 'APPROVED', body: req.body } };
+        },
+      },
+      issues: { listComments: async () => [] },
+    },
+  };
+  const out = await postReview(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    pr: { state: 'open', draft: false, head: { sha }, user: { login: 'dev' }, labels: [{ name: 'in progress' }] },
+    verdict: 'ready_for_human_review', summary: 'Clean docs fix.', findings: [],
+    runId: '999:2026-12-31T00:00:00Z', greenlight: { mode: 'phase1', land: true, required: 1, ordinary: 2, reason: 'clean' },
+  });
+  assert.equal(out.event, 'APPROVE');
+  assert.match(calls[0].body, /Human approvals required: 1/);
+  await postReview(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    pr: (await github.rest.pulls.get()).data, verdict: 'ready_for_human_review', summary: 'Clean docs fix.',
+    greenlight: { mode: 'shadow', land: false, required: 2, ordinary: 2, reason: 'clean' },
+  });
+  assert.equal(calls[1].event, 'APPROVE');
+  assert.match(calls[1].body, /would LAND .*Human approvals required: 2/);
+  assert.doesNotMatch(calls[1].body, /bot:greenlight:LAND/);
+  assert.match(calls[0].body, new RegExp(`^<!-- bot:review -->\\n<!-- bot:review-run:[^\\n]+-->\\n<!-- bot:greenlight:LAND:${sha} -->\\n`));
+
+  // If APPROVE returns 422 and falls back to COMMENT, the GreenLight LAND marker is omitted.
+  const fbCalls = [];
+  github.rest.pulls.createReview = async req => {
+    fbCalls.push(req);
+    if (req.event === 'APPROVE') throw Object.assign(new Error('422'), { status: 422 });
+    return { data: { id: 78, node_id: 'PRR_78', state: 'COMMENTED', body: req.body } };
+  };
+  const fb = await postReview(github, { warning() {} }, {
+    owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha,
+    pr: { state: 'open', draft: false, head: { sha }, user: { login: 'dev' }, labels: [{ name: 'in progress' }] },
+    verdict: 'ready_for_human_review', summary: 'Clean docs fix.', findings: [],
+    greenlight: { mode: 'phase1', land: true, required: 1, ordinary: 2, reason: 'clean' },
+  });
+  assert.equal(fb.event, 'COMMENT');
+  assert.match(fbCalls[1].body, /publication_fallback.*Human approvals required: 2/);
+  assert.ok(!fbCalls[1].body.includes('bot:greenlight:LAND:'));
+});
