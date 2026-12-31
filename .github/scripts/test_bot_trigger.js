@@ -718,6 +718,19 @@ test('review job enables thinking summaries and saves redacted full session tran
   assert.ok(checklistMatch, 'Stage A must inject review-checklist.md via --append-system-prompt-file');
   assert.equal(checklistMatch[1], '.claude/skills/pr-review/references/review-checklist.md');
   assert.ok(fs.existsSync(path.join(workspace, checklistMatch[1])), 'injected review-checklist.md must exist');
+  const checklist = fs.readFileSync(path.join(workspace, checklistMatch[1]), 'utf8');
+  for (const [example, risk, control] of [
+    ['SYCL performance', 'queue.wait()', 'host result'],
+    ['Benchmark quality', 'submission', 'median'],
+    ['Shared OpInfo', 'op_db', 'local copy'],
+    ['Skips and xfails', 'suite', 'DecorateInfo'],
+    ['Tolerance changes', 'atol', 'toleranceOverride'],
+    ['Ownership headers', 'Owner(s)', 'rename'],
+    ['Lint and code-generation directives', '#pragma unroll', 'source template'],
+  ]) {
+    const row = checklist.split('\n').find(line => line.startsWith(`| ${example} |`));
+    assert.ok(row?.split('|')[2].includes(risk) && row.split('|')[3].includes(control), example);
+  }
   assert.ok(stageA.indexOf('/tmp/pr-diff.txt') > 0 && stageA.indexOf('/tmp/pr-diff.txt') < stageA.indexOf('/tmp/bot-threads.json'));
   assert.match(reviewJob, /- name: Upload review transcript[\s\S]*?if: always\(\) && steps\.save-transcript\.outcome == 'success'[\s\S]*?name: review-pr-\$\{\{ needs\.parse-command\.outputs\.pr_number \}\}-transcript/);
 

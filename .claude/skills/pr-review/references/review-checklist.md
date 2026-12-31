@@ -190,6 +190,23 @@ Use this checklist for `torch-xpu-ops` PR reviews. It focuses on XPU-specific co
 - [ ] Performance PRs include benchmark or regression evidence
 - [ ] Test tolerances are chosen per dtype using `toleranceOverride` or equivalent
 
+### XPU Evidence Examples
+
+Apply these checks only to changed behavior. Cite the affected path, case and
+consequence. Block demonstrated correctness failures and silent coverage loss;
+ask for missing context without treating uncertainty alone as a defect. Recheck
+the latest description and maintainer evidence before repeating a finding.
+
+| Check | Finding to investigate | Control: do not flag for this reason |
+| --- | --- | --- |
+| SYCL performance | A new `queue.wait()` after every launch serializes independent work. Trace the consumer and ask why it needs host synchronization. | A wait before reading a host result is necessary if no other dependency guarantees completion. Never remove ordering just to improve timing. |
+| Benchmark quality | A claimed 2x speedup based on one host timer around an asynchronous launch measures submission, not completion. Ask for synchronized before/after timings or device events. | Same XPU, build flags, dtype, layout and shapes; report warmup, repeat count, median and spread, including small and tail shapes. If these results arrive later, reassess the claim. |
+| Shared OpInfo | Mutating `op_db` entries in place at import time can change later CPU or CUDA tests. Trace aliases: copying just the list still shares its elements. | A local copy of the affected entry with a replacement decorator tuple leaves the original intact. Verify test collection in both import orders. |
+| Skips and xfails | Skipping an entire suite for one failing XPU float16 variant silently drops unrelated coverage. Identify the passing cases lost. | A tracked `DecorateInfo` scoped to the failing test, variant, `device_type='xpu'` and dtype preserves the other cases. Prefer an expected failure when safe to execute. |
+| Tolerance changes | Raising global `atol` from `1e-5` to `1e-1` for one bfloat16 failure can hide float32 regressions. Compare observed errors with a higher-precision reference, including near zero. | A narrow XPU `toleranceOverride` justified by measured absolute and relative error for that dtype, with stricter neighboring cases retained. |
+| Ownership headers | Deleting `# Owner(s): ["module: intel"]` during a test move can break failure routing. Verify the destination's owner and parser format. | Preserving the recognized header during a rename does not change ownership. Do not infer ownership from the filename alone. |
+| Lint and code-generation directives | A file-wide lint suppression, deleting `TORCH_ASSERT_NO_OPERATORS`, or moving `#pragma unroll` onto a different loop changes checks or generated code. Inspect the affected region and generator, not just the comment text. | A justified line-specific suppression or a regenerated file matching its reviewed source template is not an unexplained bypass. Check the generated diff against its source. |
+
 ## CI/CD And Workflow Security
 
 When reviewing changes to workflows, build scripts, or CI configuration:
