@@ -65,6 +65,8 @@ Draft PRs wait until you mark them ready. For a non-draft PR, check the review l
 
 **Re-review.** If you disagree with a bot finding, reply on its inline thread explaining why and comment `@torchxpubot review` (available to collaborators and to the PR author while the PR is `in progress`) to re-evaluate against HEAD without pushing; threads with non-author replies require a maintainer to resolve them before promotion. If a maintainer requests changes, the bot restores `in progress` and waits for your next push or `@torchxpubot review` comment. To restart review on a `ready for review` PR, a maintainer can comment `@torchxpubot review`, or remove `ready for review` and add `in progress`. The bot rejects duplicate commands while a review is queued or running.
 
+**New evidence.** While `in progress`, edit the PR description (for example, add benchmark results) or, with write access or higher, start a PR conversation comment with `Review evidence:` followed by the evidence. The bot considers the latest ten such human comments (first 4,000 characters each), including edits. Generated ghstack lists, surrounding whitespace and ordinary comments do not trigger a review.
+
 **Urgent PRs.** Comment `@torchxpubot review --skip` or add `no automated review` (requires `write` access or higher) to withdraw automated bot change requests, resolve bot threads, and go straight to human review.
 
 CI failures do not prevent `ready for review`; reviewers still check CI. Bot approvals do not count toward human approvals; merging still needs two maintainer approvals.
