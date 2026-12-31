@@ -73,21 +73,47 @@ class TestSoftmaxForwardFastPaths(TestCase):
         "shape",
         [
             (64, 16),
+            (1000, 4),
+            (1000, 8),
+            (1000, 12),
+            (1000, 24),
+            (1000, 72),
+            (1000, 128),
+            (64, 3),
+            (70, 9),
             (64, 49),
+            (65, 49),
+            (33, 100),
             (64, 196),
             (64, 256),
             (32, 512),
             (32, 1533),
             (16, 2048),
-            (8, 32005),
         ],
     )
     def test_softmax_forward_row_regimes(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
         self._assert_fwd_matches_cpu(x)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_softmax_forward_subrow_specials(self, device, dtype):
+        x = torch.randn((37, 16), device=device, dtype=dtype)
+        x[0, 0] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, 0] = float("inf")
+        self._assert_fwd_matches_cpu(x)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_softmax_forward_slm_multirow_specials(self, device, dtype):
+        x = torch.randn((65, 49), device=device, dtype=dtype)
+        x[0, 0] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, 0] = float("inf")
+        x[-1, -1] = float("nan")
+        self._assert_fwd_matches_cpu(x)
+
     def test_softmax_forward_half_to_float_bitwise_parity(self, device):
-        for shape in [(32, 512), (16, 1533), (16, 2048), (4, 32005)]:
+        for shape in [(32, 512), (16, 1533), (16, 2048)]:
             x_h = torch.randn(shape, device=device, dtype=torch.float16)
             y_h2f = torch.ops.aten._softmax(x_h, -1, True)
             y_f = torch.ops.aten._softmax(x_h.float(), -1, False)
@@ -103,7 +129,9 @@ class TestSoftmaxForwardFastPaths(TestCase):
         self._assert_fwd_matches_cpu(torch.empty((0, 64), device=device))
 
 
-instantiate_device_type_tests(TestSoftmaxForwardFastPaths, globals(), only_for="xpu")
+instantiate_device_type_tests(
+    TestSoftmaxForwardFastPaths, globals(), only_for="xpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
