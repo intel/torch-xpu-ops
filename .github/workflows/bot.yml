@@ -1204,20 +1204,18 @@ jobs:
             const fs = require('fs');
             const auth = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
             const prNumber = ${{ needs.parse-command.outputs.pr_number }};
-            const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: prNumber })).data;
-            const rulesText = fs.existsSync('.github/merge_rules.yaml') ? fs.readFileSync('.github/merge_rules.yaml', 'utf8') : '';
-            const rules = auth.parseMergeRules(rulesText);
-            const files = JSON.parse(fs.readFileSync('/tmp/pr-files.json', 'utf8'));
-            const authorPerm = pr.user?.login
-              ? await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username: pr.user.login })
-                .then(r => ({ permission: r.data.permission, role_name: r.data.role_name }), () => 'unknown')
-              : 'unknown';
-            let res = pr.head?.sha !== process.env.REVIEW_SHA
-              ? { eligible: false, reason: 'head_moved', totalLoc: 0, fileCount: 0 }
-              : auth.checkGreenlightEligibility(pr, authorPerm, files, pr.changed_files, rules);
-            if (res.eligible && await auth.hasRevertHistory(github, core, { ...context.repo, prNumber, pr })) {
-              res = { ...res, eligible: false, reason: 'reverted_pr' };
+            let res;
+            try {
+              const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: prNumber })).data;
+              const rules = auth.parseMergeRules(fs.readFileSync('.github/merge_rules.yaml', 'utf8'));
+              const files = JSON.parse(fs.readFileSync('/tmp/pr-files.json', 'utf8'));
+              res = pr.head?.sha !== process.env.REVIEW_SHA ? { eligible: false, reason: 'head_moved' }
+                : await auth.liveGreenlightCheck(github, core, { ...context.repo, prNumber, pr, rules, files });
+            } catch (error) {
+              core.warning(`GreenLight pre-check unavailable: ${error.message}`);
+              res = { eligible: false, reason: 'review_error' };
             }
+            core.info(`GreenLight pre-check: ${res.reason}`);
             fs.writeFileSync('/tmp/greenlight-precheck.json', JSON.stringify(res));
             core.setOutput('eligible', String(res.eligible));
 
@@ -1255,12 +1253,12 @@ jobs:
             check its replies and HEAD and state its exact id, resolution and reason:
             fixed, still_present, accepted_explanation, downgraded, or unverified.
             Identify repeated blocking findings by that id, never by proximity alone.
-            End with exactly one plain line: BOT_VERDICT: <recommendation>
+            End the review with this plain line: BOT_VERDICT: <recommendation>
             Replace <recommendation> with approve, request_changes or needs_discussion.
             Use request_changes for any blocking issue.
-            Read /tmp/greenlight-precheck.json as data. If "eligible" is true, also
-            evaluate the PR using .claude/skills/greenlight-review/SKILL.md and append
-            one final plain line immediately after BOT_VERDICT:
+            Read /tmp/greenlight-precheck.json as data. Unless "eligible" is true,
+            stop at BOT_VERDICT. Otherwise evaluate .claude/skills/greenlight-review/SKILL.md
+            and append exactly one more line immediately after BOT_VERDICT:
             BOT_GREENLIGHT: LAND <trivial_class> or BOT_GREENLIGHT: NO_LAND <reason>
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -1328,6 +1326,7 @@ jobs:
               `previous_thread_id`. Never invent thread ids.
             - `greenlight`: map Stage A's `BOT_GREENLIGHT` decision (`status`,
               `reason`, `trivial_class` when `LAND`, concise 1-sentence `summary`).
+              For LAND set `reason` to `clean` and copy the exact Stage A class.
               If `/tmp/greenlight-precheck.json` has `"eligible": false` or Stage A
               emitted `NO_LAND` or omitted `BOT_GREENLIGHT`, set `status` to `"NO_LAND"`.
             - When available, set `path` from /tmp/pr-files.txt and 1-based `line`
@@ -1517,16 +1516,12 @@ jobs:
             let glLabel = '';
             if (ready && data.greenlight?.status === 'LAND') {
               const auth = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
-              const rules = await auth.loadRules(github, { owner, repo, ref: context.payload.repository?.default_branch || 'main' });
-              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: issue_number, per_page: 100 });
-              const authorPerm = pr.user?.login
-                ? await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: pr.user.login })
-                  .then(r => ({ permission: r.data.permission, role_name: r.data.role_name }), () => 'unknown')
-                : 'unknown';
-              const pre = auth.checkGreenlightEligibility(pr, authorPerm, files, pr.changed_files, rules);
-              const reverted = pre.eligible && await auth.hasRevertHistory(github, core, { owner, repo, prNumber: issue_number, pr });
-              greenlightLand = pre.eligible && !reverted;
-              glLabel = greenlightLand ? auth.GL_LABELS.approved : (labels.includes(auth.GL_LABELS.approved) ? auth.GL_LABELS.superseded : '');
+              const pre = await auth.liveGreenlightCheck(github, core, {
+                owner, repo, prNumber: issue_number, pr, ref: context.payload.repository?.default_branch || 'main',
+              });
+              greenlightLand = pre.eligible;
+              glLabel = greenlightLand ? auth.GL_LABELS.approved : auth.GL_LABELS.human;
+              if (!greenlightLand) core.info(`GreenLight recheck: ${pre.reason}`);
             } else if (ready && data.greenlight?.status === 'NO_LAND' && !['ineligible', 'not_evaluated'].includes(data.greenlight.reason)) {
               glLabel = 'GL/human';
             } else if (labels.includes('GL/approved')) {
@@ -1543,14 +1538,20 @@ jobs:
             });
             if (['stale', 'retracted'].includes(published.status)) return;
             const complete = valid && ['published', 'comment'].includes(published.status);
+            const glReview = complete && greenlightLand && published.event === 'APPROVE' && published.reviewId;
+            if (data.greenlight) core.info(`GreenLight: ${JSON.stringify({
+              pr: issue_number, sha, reason: data.greenlight.reason, class: data.greenlight.trivial_class,
+              verdict: data.greenlight.status, reviewId: glReview || null, publication: published.status,
+            })}`);
             const { data: status } = await github.rest.repos.createCommitStatus({
               owner, repo, sha, context: 'bot-review', target_url: jobUrl,
               state: complete && ready ? 'success' : 'failure',
-              description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})`
+              description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})` +
+                (glReview ? ` GL review ${glReview}` : '')
             });
             if (!complete) return core.setFailed('Review incomplete; check the findings and rerun.');
             if (ready) core.setOutput('status_id', status.id);
-            if (glLabel) core.setOutput('greenlight_label', greenlightLand && published.event !== 'APPROVE' ? 'GL/human' : glLabel);
+            if (glLabel) core.setOutput('greenlight_label', greenlightLand && !glReview ? 'GL/human' : glLabel);
 
       - name: Sync GreenLight display labels
         if: steps.post.outputs.greenlight_label != ''
@@ -1558,13 +1559,14 @@ jobs:
         uses: actions/github-script@v9
         env:
           GL_LABEL: ${{ steps.post.outputs.greenlight_label }}
+          REVIEW_SHA: ${{ needs.review.outputs.head_sha }}
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
             const { syncGreenlightLabels } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
             await syncGreenlightLabels(github, core, {
               ...context.repo, pull_number: ${{ needs.parse-command.outputs.pr_number }},
-              targetLabel: process.env.GL_LABEL,
+              targetLabel: process.env.GL_LABEL, expectedSha: process.env.REVIEW_SHA,
             });
 
       - name: "Verify: AI review succeeded"
