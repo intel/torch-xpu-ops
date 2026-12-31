@@ -6,9 +6,9 @@ Overall GPU Driver acceptance scope formed as the exact deduplicated union of `n
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 3 group(s), XPU-only | 101 files / ~2,842 cases | 87.1 min (1.45 h) |
+| **Unit Tests (`ut.yml`)** | 3 group(s), XPU-only | 107 files / ~2,858 cases | 102.4 min (1.71 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 42 inf + 29 trn = 142 tasks | 185.2 min (3.09 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 101 UT files + 142 E2E tasks | **272.3 min (4.54 h)** |
+| **Total Scope** | Within `<= 6.0 h` single-GPU acceptance cap | 107 UT files + 142 E2E tasks | **287.6 min (4.79 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -44,9 +44,9 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `neo-umd` | 16 | 851 | 10.2 min |
-| `igc-codegen` | 80 | 1,811 | 74.7 min |
-| `l0-runtime` | 5 | 180 | 2.2 min |
+| `neo-umd` | 16 | 851 | 10.7 min |
+| `igc-codegen` | 87 | 1,830 | 89.6 min |
+| `l0-runtime` | 4 | 177 | 2.1 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
