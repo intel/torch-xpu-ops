@@ -219,6 +219,10 @@ function mergeExecutions(stageAPath, stageBPath) {
     subtype,
     is_error: isError,
     total_cost_usd: (a?.total_cost_usd || 0) + (b?.total_cost_usd || 0),
+    measured_cost_usd: [a, b].every(r => Number.isFinite(r?.total_cost_usd) && r.total_cost_usd >= 0)
+      ? a.total_cost_usd + b.total_cost_usd : null,
+    duration_ms: [a, b].every(r => Number.isFinite(r?.duration_ms) && r.duration_ms >= 0)
+      ? a.duration_ms + b.duration_ms : null,
     modelUsage: usage,
   }];
 }
