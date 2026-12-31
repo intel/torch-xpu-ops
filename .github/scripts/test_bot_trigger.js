@@ -23,17 +23,20 @@ function step(yaml, marker) {
 
 const enter = step(gate, '\n  auto-enter:');
 const trigger = step(gate, '\n  trigger:');
+const recover = step(gate, '\n  recover:');
+const { reviewInput } = require('./bot_review_input');
 const demote = step(gate, '\n  demote:');
 const swap = step(gate, '\n  opt-out:');
 const parse = step(bot, '- name: Parse Command');
-const pr = { number: 42, state: 'open', draft: false, user: { login: 'dev' }, author_association: 'CONTRIBUTOR', labels: [] };
+const pr = { number: 42, head: { sha: 'abc' }, state: 'open', draft: false, user: { login: 'dev' }, author_association: 'CONTRIBUTOR', labels: [] };
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const context = { repo, payload: { pull_request: pr, repository: { default_branch: 'main' } } };
 function client(data, role = 'write') {
   const writes = [];
-  return { writes, rest: {
+  return { writes, paginate: async () => [], rest: {
     pulls: { get: async () => ({ data }) },
     repos: {
+      listCommitStatusesForRef: async () => ({ data: [] }),
       getCollaboratorPermissionLevel: async () => {
         if (role instanceof Error) throw role;
         return { data: { role_name: role } };
@@ -43,7 +46,8 @@ function client(data, role = 'write') {
       addLabels: async ({ labels }) => writes.push(['add', labels]),
       removeLabel: async ({ name }) => writes.push(['remove', name]),
     },
-    actions: { createWorkflowDispatch: async request => writes.push(['dispatch', request]) },
+    actions: { createWorkflowDispatch: async request => writes.push(['dispatch', request]),
+      listWorkflowRuns: async () => ({ data: { workflow_runs: [] } }) },
   } };
 }
 const progress = { name: 'in progress' };
@@ -92,16 +96,21 @@ test('ready for review blocks all automatic triggers in the event snapshot', () 
   const condition = gate.split('\n  trigger:\n    if: |')[1].split('\n    concurrency:')[0];
   const normalize = text => text.trim().replace(/\s+/g, ' ');
   assert.equal(normalize(condition), normalize(`
-    github.event_name == 'pull_request_target' &&
-    github.repository_owner == 'intel' &&
+    github.repository_owner == 'intel' && (
+    (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+     startsWith(github.event.comment.body, 'Review evidence:') &&
+     contains(github.event.issue.labels.*.name, 'in progress') &&
+     !contains(github.event.issue.labels.*.name, 'no automated review') &&
+     !contains(github.event.issue.labels.*.name, 'ready for review')) ||
+    (github.event_name == 'pull_request_target' &&
     !github.event.pull_request.draft &&
     !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
     !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
     (
       (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
-      (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
+      (contains(fromJSON('["synchronize", "reopened", "ready_for_review", "edited"]'), github.event.action) &&
        contains(github.event.pull_request.labels.*.name, 'in progress'))
-    )`));
+    )))`));
 });
 
 test('eligible PR enters once and dispatches review without a comment', async () => {
@@ -114,15 +123,48 @@ test('eligible PR enters once and dispatches review without a comment', async ()
   const active = client({ ...pr, labels: [progress] });
   await enter(context, active, { warning() {} });
   await trigger(context, active);
-  const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } };
+  const { fingerprint } = active.writes[0][1].inputs;
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42', fingerprint, enter: 'false' } };
   assert.deepEqual(active.writes, [['dispatch', request]]);
   const outputs = {};
-  await parse({ eventName: 'workflow_dispatch', payload: request }, active, {
+  await parse({ repo, eventName: 'workflow_dispatch', payload: request }, active, {
     setOutput: (key, value) => { outputs[key] = value; },
   });
   assert.equal(outputs.command, 'review');
   assert.equal(outputs.authorized, 'true');
   assert.equal(outputs.pr_number, '42');
+});
+
+test('description, evidence and push each dispatch once; queued and completed duplicates stop', async () => {
+  const live = { ...pr, labels: [progress], body: 'Benchmark 3 ms' };
+  const github = client(live);
+  const edit = { repo, payload: { ...context.payload, action: 'edited', pull_request: live,
+    changes: { body: { from: 'Benchmark 4 ms' } } } };
+  await trigger(edit, github);
+  const first = github.writes[0][1];
+  const key = first.inputs.fingerprint;
+  github.rest.actions.listWorkflowRuns = async () => ({ data: { workflow_runs: [{ display_title: `bot review PR #42 ${key}` }] } });
+  await trigger(edit, github);
+  github.rest.actions.listWorkflowRuns = client(pr).rest.actions.listWorkflowRuns;
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [
+    { context: 'bot-review', creator: { login: 'torchxpubot' }, target_url: `https://job#input-42-${key}` },
+  ] });
+  await trigger(edit, github);
+  const queued = () => parse({ repo, eventName: 'workflow_dispatch', payload: first }, github, { setOutput: assert.fail });
+  await queued();
+  const comment = { id: 3, user: { type: 'User', login: 'lead' }, body: 'Review evidence: 2 ms' };
+  const event = { repo, payload: { repository: context.payload.repository, issue: { ...live, pull_request: {} }, comment } };
+  github.paginate = async () => [comment];
+  await trigger(event, { ...github, rest: { ...github.rest, repos: client(pr, 'read').rest.repos } });
+  await trigger(event, github);
+  await queued();
+  live.head = { sha: 'def' };
+  await trigger(context, github);
+  live.labels.push(optOut);
+  await trigger(event, github);
+  assert.equal(github.writes.length, 3);
+  assert.equal(new Set(github.writes.map(([, r]) => r.inputs.fingerprint)).size, 3);
 });
 
 test('external, lookup-error, draft, closed and already labeled PRs do not auto-enter', async () => {
@@ -387,16 +429,62 @@ test('only a verified successful publication outputs the status id for promotion
     };
     await post({ ...context, runId: 9001 }, github, {
       setOutput: (...args) => outputs.push(args), setFailed: msg => failures.push(msg),
-    }, { env: { REVIEW_SHA: 'abc', THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files : async (_, __, args) => {
+    }, { env: { REVIEW_SHA: 'abc', REVIEW_INPUT: (await reviewInput(github, repo, pr)).fingerprint,
+      GITHUB_WORKSPACE: workspace, THREAD_DIGEST: 'digest' } }, name => name === 'fs' ? files :
+      name.endsWith('bot_review_input.js') ? require(name) : async (_, __, args) => {
       assert.deepEqual(args.previous_findings, []);
       assert.equal(args.expectedDigest, 'digest');
       assert.equal(args.runId, '9001');
       return { status: state };
     });
-    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : []);
+    assert.deepEqual(outputs, state === 'published' ? [['status_id', 123]] : state === 'retracted' ? [] : [['incomplete', 'true']]);
     assert.deepEqual(statuses, state === 'retracted' ? [] : [state === 'published' ? 'success' : 'failure']);
     assert.equal(failures.length, ['published', 'retracted'].includes(state) ? 0 : 1);
   }
+});
+
+test('recover a current cancelled run once; retry only publication after inference', async () => {
+  const live = { ...pr, labels: [progress] };
+  const github = client(live);
+  const { fingerprint } = await reviewInput(github, repo, live);
+  const run = { id: 901, display_title: `bot review PR #42 ${fingerprint}`, path: '.github/workflows/bot.yml',
+    event: 'workflow_dispatch', head_branch: 'main', head_repository: { id: 17 }, run_attempt: 1, conclusion: 'cancelled' };
+  const invoke = () => recover({ repo, payload: { workflow_run: run, repository: { id: 17, default_branch: 'main' } } }, github);
+  const jobs = [{ name: 'review', conclusion: 'cancelled' }, { name: 'review-post', id: 33, conclusion: 'success' }];
+  const actions = github.rest.actions;
+  actions.listJobsForWorkflowRun = async () => ({ data: { jobs } });
+  let attempt = 1;
+  actions.getWorkflowRun = async () => ({ data: { run_attempt: attempt, status: 'completed' } });
+  actions.reRunWorkflow = async r => { github.writes.push(r.run_id); attempt++; };
+  github.request = async (route, r) => { assert.match(route, /jobs.*rerun/); github.writes.push(r.job_id); attempt++; };
+  await invoke();
+  await invoke();
+  attempt = 1;
+  run.conclusion = 'failure';
+  jobs[0].conclusion = 'success';
+  jobs[1].conclusion = 'failure';
+  await invoke();
+  run.run_attempt = 2;
+  attempt = 1;
+  await invoke();
+  run.run_attempt = 1;
+  live.labels.push(optOut);
+  await invoke();
+  live.labels.pop();
+  live.body = 'new evidence';
+  await invoke();
+  live.body = '';
+  live.head = { sha: 'new' };
+  await invoke();
+  live.head = pr.head;
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [
+    { context: 'bot-review', creator: { login: 'torchxpubot' }, target_url: 'https://github.com/intel/torch-xpu-ops/actions/runs/902' },
+  ] });
+  await invoke();
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [] });
+  actions.listWorkflowRuns = async () => ({ data: { workflow_runs: [{ ...run, id: 902 }] } });
+  await invoke();
+  assert.deepEqual(github.writes, [901, 33]);
 });
 
 test('retrying review-post after a failed status write reuses the review and emits status_id only after success', async () => {
@@ -425,6 +513,7 @@ test('retrying review-post after a failed status write reuses the review and emi
       },
       issues: { listComments: async () => [] },
       repos: {
+        listCommitStatusesForRef: async () => ({ data: [] }),
         createCommitStatus: async () => {
           if (failStatus) throw Object.assign(new Error('500'), { status: 500 });
           return { data: { id: 777 } };
@@ -439,14 +528,20 @@ test('retrying review-post after a failed status write reuses the review and emi
     }),
   };
   const outputs = [];
-  const env = { env: { REVIEW_SHA: sha, STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
+  const env = { env: { REVIEW_SHA: sha, REVIEW_INPUT: 'b'.repeat(64), STARTED_AT: '2026-12-25T07:00:00Z', THREAD_DIGEST: postReview.threadDigest([]), GITHUB_WORKSPACE: workspace } };
   const loader = name => name === 'fs' ? files : require(name);
-  const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {} };
+  env.env.REVIEW_INPUT = (await reviewInput(github, repo, { ...pr, head: { sha } })).fingerprint;
+  const core = { setOutput: (...args) => outputs.push(args), setFailed() {}, warning() {}, info() {} };
   await assert.rejects(post({ ...context, runId: 9001 }, github, core, env, loader), { status: 500 });
+  assert.ok(created[0].body.includes(`<!-- bot:input:${env.env.REVIEW_INPUT} -->`));
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, []);
   failStatus = false;
   await post({ ...context, runId: 9001 }, github, core, env, loader);
+  assert.equal(created.length, 1);
+  assert.deepEqual(outputs, [['status_id', 777]]);
+  await post({ ...context, runId: 9000 }, github, core, env, loader);
+  await post({ ...context, runId: 9002 }, github, core, { env: { ...env.env, REVIEW_INPUT: 'stale' } }, loader);
   assert.equal(created.length, 1);
   assert.deepEqual(outputs, [['status_id', 777]]);
   // "Re-run all jobs" keeps runId but produces a new STARTED_AT: must publish fresh.

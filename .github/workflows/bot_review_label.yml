@@ -16,20 +16,45 @@ name: bot-review label
 # the description's `Reviewers:` line. Authors may also request
 # reviewers themselves at any time; those requests are kept and not re-sent:
 # reviewers check the label themselves.
-# No PR code is checked out here (only the trusted default branch in `opt-out`).
+# No PR code is checked out here.
 # Writes use MERGE_TOKEN because GITHUB_TOKEN comments and labels do not trigger
 # other workflows.
 
 on:
   pull_request_target:
-    types: [opened, labeled, synchronize, reopened, ready_for_review, review_requested]
+    types: [opened, labeled, synchronize, reopened, ready_for_review, review_requested, edited]
+  issue_comment:
+    types: [created, edited]
   workflow_run:
-    workflows: ["bot-review demote capture"]
+    workflows: ["bot-review demote capture", "bot"]
     types: [completed]
 
 permissions: {}
 
 jobs:
+  recover:
+    if: |
+      github.repository_owner == 'intel' && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'bot' && github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
+    concurrency:
+      group: bot-review-recover-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.MERGE_TOKEN }}
+          script: |
+            const { recoverReview } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+            await recoverReview(github, context);
+
   # Automatically put ready PRs from repo collaborators/members into the bot
   # review gate (like PyTorch's prStatusBot). Check repo permissions via the
   # API rather than webhook `author_association`, which masks private org
@@ -100,38 +125,40 @@ jobs:
   # as well as live labels so a delayed event cannot restart review mid-swap.
   trigger:
     if: |
-      github.event_name == 'pull_request_target' &&
-      github.repository_owner == 'intel' &&
+      github.repository_owner == 'intel' && (
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, 'Review evidence:') &&
+       contains(github.event.issue.labels.*.name, 'in progress') &&
+       !contains(github.event.issue.labels.*.name, 'no automated review') &&
+       !contains(github.event.issue.labels.*.name, 'ready for review')) ||
+      (github.event_name == 'pull_request_target' &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
       !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
       (
         (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
-        (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
+        (contains(fromJSON('["synchronize", "reopened", "ready_for_review", "edited"]'), github.event.action) &&
          contains(github.event.pull_request.labels.*.name, 'in progress'))
-      )
+      )))
     concurrency:
-      group: bot-review-label-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: bot-review-label-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.MERGE_TOKEN }}
           script: |
-            const { owner, repo } = context.repo;
-            const issue_number = context.payload.pull_request.number;
-            // Queued events can be stale (opted out, drafted, closed since).
-            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: issue_number })).data;
-            const labels = pr.labels.map(l => l.name);
-            if (pr.state !== 'open' || pr.draft || !labels.includes('in progress') ||
-                labels.includes('ready for review') || labels.includes('no automated review')) return;
-            // Dispatch bot.yml instead of commenting `@torchxpubot review`,
-            // so each push does not add a trigger comment to the PR.
-            await github.rest.actions.createWorkflowDispatch({
-              owner, repo, workflow_id: 'bot.yml', ref: context.payload.repository.default_branch,
-              inputs: { pr_number: String(issue_number) }
-            });
+            const { dispatchReview } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_review_input.js`);
+            await dispatchReview(github, context);
 
   # Retry partial swaps, but don't trigger again on our own ready label.
   opt-out:
