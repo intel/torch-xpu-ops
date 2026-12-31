@@ -6,9 +6,9 @@ Validates Intel Graphics Compute Runtime (NEO UMD) command-queue/command-list ba
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 16 files / ~851 cases | 10.2 min (0.17 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 16 files / ~851 cases | 10.7 min (0.18 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 32 inf + 21 trn = 106 tasks | 157.5 min (2.62 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 16 UT files + 106 E2E tasks | **167.7 min (2.79 h)** |
+| **Total Scope** | Within `<= 6.0 h` single-GPU acceptance cap | 16 UT files + 106 E2E tasks | **168.2 min (2.80 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -44,7 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `neo-umd` | 16 | 851 | 10.2 min |
+| `neo-umd` | 16 | 851 | 10.7 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
