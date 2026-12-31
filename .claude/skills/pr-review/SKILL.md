@@ -134,6 +134,8 @@ A single line of code can have deep cross-cutting implications: a missing device
 
 The review checklist is large. **Spawn sub-agents** to investigate whether checklist items apply: read surrounding code, check upstream PyTorch implementation for parity, or verify tests exist. Spawn them in parallel for independent areas.
 
+Whenever you spawn a review sub-agent, pass it the diff (or diff file path), the path to [review-checklist.md](references/review-checklist.md), and any applicable `REVIEW.md` paths.
+
 ## Maintainer Comments
 
 When reviewing a PR, check that every comment from a maintainer has been addressed. A maintainer is a user with triage access or above on the repository; the PR author, `torchxpubot` and other bots do not count. A comment is addressed when the code at HEAD fixes the specific problem it raises, or when the author replied explaining why no change is needed and no maintainer pushed back afterwards. Approvals, praise, and questions already answered in the thread need nothing. Report each unaddressed maintainer comment as a blocking finding that names the maintainer and states what they asked.
@@ -154,9 +156,10 @@ A `role_name` of `triage`, `write`, `maintain` or `admin` means a maintainer. If
 The review re-runs on every push, and the author is fixing what the last review asked for, so each round should leave fewer blocking findings, not new ones. When the PR already has an automated review:
 
 1. **Settle the earlier blocking findings first.** Earlier automated reviews are PR reviews by `torchxpubot` with inline comments or, as a fallback, conversation comments (read `pulls/<PR_NUMBER>/reviews`, `pulls/<PR_NUMBER>/comments`, and `issues/<PR_NUMBER>/comments`), so objections to a finding may come as inline replies or top-level PR comments, and an author may comment `@torchxpubot review` to re-evaluate replies against HEAD without pushing new code. Check each finding at HEAD: report it again if still present; drop it if fixed, or if a maintainer (see "Maintainer Comments") replied that it does not apply. A reply from the author is a claim to verify at HEAD: drop the finding only if the claim holds, otherwise report it again and address the reply.
-2. **Review what changed since the last review in full**, with the same scrutiny as a first review. But [review-checklist.md](references/review-checklist.md) should always be evaluated.
-3. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break); say why it was not raised before. Any other new point there is non-blocking, except an unaddressed maintainer comment, which always blocks (see "Maintainer Comments") whatever code it is on.
-4. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse.
+2. **Review what changed since the last review in full**, with the same scrutiny as a first review.
+3. **Always read and evaluate [review-checklist.md](references/review-checklist.md).** Steps 1.6 and 3 apply on every round — even with no new commits since the last review or an already-found blocker (such as an unaddressed maintainer comment).
+4. **Don't move the goalposts on code the last review already covered.** A new blocking finding on unchanged code needs a concrete failure (wrong result, crash, security or BC break) — say why it was not raised before — **except** an unaddressed maintainer comment (see "Maintainer Comments") or a violation of any section or item marked **(Blocking)** in [review-checklist.md](references/review-checklist.md) or an applicable `REVIEW.md`, which always blocks whatever code it is on. Any other new point on unchanged code is non-blocking.
+5. **Keep earlier non-blocking points non-blocking** unless the code changed in a way that makes them worse, or the point violates a **(Blocking)** checklist or `REVIEW.md` item (see rule 4).
 
 ## Directory Review Guides (`REVIEW.md`)
 
@@ -164,14 +167,17 @@ Any directory may contain a REVIEW.md whose rules apply to every changed file un
 
 ## Review Workflow
 
+Complete Steps 1–3 (full diff, upstream semantics, and every applicable **(Blocking)** rule in [review-checklist.md](references/review-checklist.md)) **before** fetching PR comments, maintainer reviews, or earlier bot reviews in Step 4, so an early blocker never causes you to skim the diff or checklist.
+
 ### Step 1: Understand Context
 
 Before reviewing, build understanding of what the PR touches and why:
 1. Identify the purpose of the change from title/description/issue
 2. Group changes by type (new code, tests, config, docs)
 3. Note the scope of changes (files affected, lines changed)
-4. Spawn sub-agents to read the unchanged code surrounding each significantly changed file to understand existing patterns and infrastructure
+4. Read the unchanged code surrounding each significantly changed file (or spawn sub-agents) to understand existing patterns and infrastructure
 5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above)
+6. Read [review-checklist.md](references/review-checklist.md) in full unless it is already provided in your system prompt (do not skim partial line ranges or rely on memory, because checklist rules change over time)
 
 ### Step 2: Verify Upstream Semantics
 
@@ -185,6 +191,8 @@ Use `gh api` or spawn a sub-agent to fetch the upstream file content. Do NOT pro
 
 ### Step 3: Deep Review
 
+Do NOT proceed to Step 5 (Formulate Review) until the full diff and [review-checklist.md](references/review-checklist.md) have been read in full and every applicable **(Blocking)** section and item has been evaluated against every changed line — even if you find another blocking issue (such as an unaddressed maintainer comment) or HEAD has not changed since an earlier review.
+
 Go through **every changed line** in the diff and evaluate it against [review-checklist.md](references/review-checklist.md) and any applicable `REVIEW.md` files identified in Step 1.
 
 If the diff adds or modifies any agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, files under `.github/instructions/`, or files under `.claude/`), load the skill-writer skill and evaluate those changes against its guidelines. Do NOT skip this — treat it as a blocking gate for those files. CI workflows and scripts under `.github/` are not instruction files; review them as code.
@@ -195,9 +203,10 @@ Focus your review on:
 - **Readability and maintainability:** Code clarity, structure, project conventions, Intel GPU terminology, and the checklist's code quality items.
 - **Tests and infrastructure:** Test quality and coverage (tests that cannot fail or do not verify what they claim, flakiness, unexplained deleted or skipped tests), test/CI infrastructure changes, and the checklist's Test Coverage items.
 
-### Step 4: Check Backward Compatibility
+### Step 4: Check Backward Compatibility & PR Conversation
 
-Evaluate BC implications per [bc-guidelines.md](references/bc-guidelines.md). For non-trivial BC questions, spawn a sub-agent to search for existing callers of the modified API.
+1. Evaluate BC implications per [bc-guidelines.md](references/bc-guidelines.md). For non-trivial BC questions, spawn a sub-agent to search for existing callers of the modified API.
+2. Fetch PR comments, reviews, and earlier automated reviews, then apply "Maintainer Comments" and "Re-reviews converge" to reconcile your code findings with prior rounds and maintainer feedback.
 
 ### Step 5: Formulate Review
 
