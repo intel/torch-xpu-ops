@@ -259,3 +259,56 @@ test('only new anchored blockers open threads; all other findings stay in the bo
   assert.ok(!body.includes(finding.message));
   for (const f of findings.slice(2)) assert.ok(body.includes(f.message));
 });
+
+test('sanitizeVerdict validates GreenLight Stage A/B verdicts and fails closed on precheck or mismatch', () => {
+  const stageALand = 'Looks clean.\nBOT_VERDICT: approve\nBOT_GREENLIGHT: LAND documentation';
+  const glLand = { status: 'LAND', reason: 'clean', trivial_class: 'documentation', summary: 'Pure docs update.' };
+
+  const ok = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', stageALand, { eligible: true });
+  assert.equal(ok.status, 'succeeded');
+  assert.deepEqual(ok.greenlight, { status: 'LAND', reason: 'clean', trivial_class: 'documentation', summary: 'Pure docs update.' });
+
+  // Tolerates a blank line between BOT_VERDICT and BOT_GREENLIGHT.
+  const blankSep = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success',
+    'Looks clean.\nBOT_VERDICT: approve\n\nBOT_GREENLIGHT: LAND documentation', { eligible: true });
+  assert.equal(blankSep.status, 'succeeded');
+  assert.equal(blankSep.greenlight.status, 'LAND');
+
+  // Deterministic precheck failure forces NO_LAND even if model says LAND.
+  const blockedPre = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', stageALand, {
+    eligible: false, reason: 'sensitive_path',
+  });
+  assert.equal(blockedPre.status, 'succeeded');
+  assert.equal(blockedPre.greenlight.status, 'NO_LAND');
+  assert.equal(blockedPre.greenlight.reason, 'ineligible');
+  for (const pre of [null, {}, { eligible: 'true' }, { eligible: false, reason: 'review_error' }]) {
+    const result = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', stageALand, pre);
+    assert.equal(result.verdict, ready.verdict);
+    assert.equal(result.greenlight.status, 'NO_LAND');
+    assert.equal(result.greenlight.reason, 'review_error');
+  }
+
+  // Stage A NO_LAND cannot be upgraded to LAND by Stage B.
+  const stageANo = 'Needs human eyes.\nBOT_VERDICT: approve\nBOT_GREENLIGHT: NO_LAND not_trivial';
+  const noUpgrade = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', stageANo, { eligible: true });
+  assert.equal(noUpgrade.greenlight.status, 'NO_LAND');
+  assert.equal(noUpgrade.greenlight.reason, 'not_trivial');
+
+  // Stage B cannot invent LAND without matching Stage A BOT_GREENLIGHT: LAND <class>.
+  const invented = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', approve, { eligible: true });
+  assert.equal(invented.greenlight.status, 'NO_LAND');
+  assert.equal(invented.greenlight.reason, 'review_error');
+
+  // Blocking findings or needs_discussion force NO_LAND.
+  const withBlocker = sanitizeVerdict({
+    verdict: 'changes_requested', summary, findings: [finding], previous_findings: [], greenlight: glLand,
+  }, files, 'success', 'Bad.\nBOT_VERDICT: request_changes\nBOT_GREENLIGHT: LAND documentation', { eligible: true });
+  assert.equal(withBlocker.greenlight.status, 'NO_LAND');
+
+  // Duplicate GL lines invalidate only the optional tier, not the normal review.
+  for (const text of [`BOT_GREENLIGHT: LAND documentation\n${stageALand}`, `${stageALand}\nBOT_GREENLIGHT: LAND documentation`]) {
+    const dup = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', text, { eligible: true });
+    assert.equal(dup.status, 'succeeded');
+    assert.equal(dup.greenlight.status, 'NO_LAND');
+  }
+});
