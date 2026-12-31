@@ -2993,217 +2993,6 @@ inline bool dispatch_wg_1pass(
       in_p, out_p, outer_size, dim_size, cols, info, stream);
 }
 
-template <typename accscalar_t>
-inline void online_update(accscalar_t& m, accscalar_t& s, accscalar_t x) {
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
-  if (std::isnan(x) || x == kInf || std::isnan(m)) {
-    m = s = std::numeric_limits<accscalar_t>::quiet_NaN();
-  } else if (x > m) {
-    s = (s == accscalar_t(0)) ? accscalar_t(1)
-                              : (s * std::exp(m - x) + accscalar_t(1));
-    m = x;
-  } else if (std::isfinite(x)) {
-    s += std::exp(x - m);
-  }
-}
-
-template <typename accscalar_t>
-inline void online_combine(
-    accscalar_t& m1,
-    accscalar_t& s1,
-    accscalar_t m2,
-    accscalar_t s2) {
-  if (std::isnan(m1) || std::isnan(m2) || std::isnan(s1) || std::isnan(s2)) {
-    m1 = s1 = std::numeric_limits<accscalar_t>::quiet_NaN();
-  } else if (s2 == accscalar_t(0)) {
-    return;
-  } else if (s1 == accscalar_t(0)) {
-    m1 = m2;
-    s1 = s2;
-  } else if (m1 >= m2) {
-    s1 += s2 * std::exp(m2 - m1);
-  } else {
-    s1 = s1 * std::exp(m1 - m2) + s2;
-    m1 = m2;
-  }
-}
-
-template <typename inscalar_t, typename accscalar_t, int kVec>
-inline void online_update_vec(
-    accscalar_t& m,
-    accscalar_t& s,
-    const memory::aligned_vector<inscalar_t, kVec>& vec) {
-  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
-  accscalar_t vals[kVec], vm = kNegInf;
-#pragma unroll
-  for (int k = 0; k < kVec; ++k) {
-    vals[k] = static_cast<accscalar_t>(vec[k]);
-    vm = std::fmax(vm, vals[k]);
-  }
-  if (vm == kNegInf) {
-    accscalar_t probe = vals[0];
-#pragma unroll
-    for (int k = 1; k < kVec; ++k) {
-      probe += vals[k];
-    }
-    if (std::isnan(probe)) {
-      m = s = std::numeric_limits<accscalar_t>::quiet_NaN();
-    }
-    return;
-  }
-  accscalar_t vs = accscalar_t(0);
-#pragma unroll
-  for (int k = 0; k < kVec; ++k) {
-    vs += std::exp(vals[k] - vm);
-  }
-  online_combine(m, s, vm, vs);
-}
-
-// Persistent 2-pass online softmax kernel for large rows (locked to SG32 for
-// half_to_float bitwise parity #6495).
-template <
-    typename inscalar_t,
-    typename outscalar_t,
-    typename accscalar_t,
-    int kVec>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
-void softmax_large_row_2pass_kernel(
-    const inscalar_t* RESTRICT in_ptr,
-    outscalar_t* RESTRICT out_ptr,
-    int64_t outer_size,
-    int64_t dim_size) {
-  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
-  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
-  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
-  constexpr uintptr_t kInVB = sizeof(in_vec_t);
-  constexpr uintptr_t kOutVM = sizeof(out_vec_t) - 1;
-  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-  auto sg = item.get_sub_group();
-  const int lid = static_cast<int>(item.get_local_linear_id());
-  const int wg_size = static_cast<int>(item.get_local_range(0));
-  const int num_sgs = wg_size / kSubgroupSize;
-  const int sg_id = static_cast<int>(sg.get_group_linear_id());
-  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
-  const int64_t ng = static_cast<int64_t>(item.get_group_range(0));
-  accscalar_t* slm_m = local_scratch_ptr<accscalar_t>();
-  accscalar_t* slm_s = slm_m + num_sgs;
-  for (int64_t row = static_cast<int64_t>(item.get_group(0)); row < outer_size;
-       row += ng) {
-    const inscalar_t* RESTRICT in_row = in_ptr + row * dim_size;
-    outscalar_t* RESTRICT out_row = out_ptr + row * dim_size;
-    const uintptr_t in_a = reinterpret_cast<uintptr_t>(in_row);
-    const uintptr_t mis = in_a & (kInVB - 1);
-    int64_t peel =
-        mis == 0 ? 0 : static_cast<int64_t>((kInVB - mis) / sizeof(inscalar_t));
-    if (peel > dim_size || (in_a % sizeof(inscalar_t)) != 0) {
-      peel = dim_size;
-    }
-    const int64_t vcnt = (dim_size - peel) / kVec;
-    const int64_t tstart = peel + vcnt * kVec;
-    accscalar_t m = kNegInf, s = accscalar_t(0);
-    for (int64_t c = lid; c < peel; c += wg_size) {
-      online_update(m, s, static_cast<accscalar_t>(in_row[c]));
-    }
-    const auto* RESTRICT iv = reinterpret_cast<const in_vec_t*>(in_row + peel);
-    for (int64_t v = lid; v < vcnt; v += wg_size) {
-      online_update_vec<inscalar_t, accscalar_t, kVec>(m, s, iv[v]);
-    }
-    for (int64_t c = tstart + lid; c < dim_size; c += wg_size) {
-      online_update(m, s, static_cast<accscalar_t>(in_row[c]));
-    }
-#pragma unroll
-    for (int mask = kSubgroupSize / 2; mask >= 1; mask >>= 1) {
-      online_combine(
-          m,
-          s,
-          sycl::permute_group_by_xor(sg, m, mask),
-          sycl::permute_group_by_xor(sg, s, mask));
-    }
-    if (sg_lid == 0) {
-      slm_m[sg_id] = m;
-      slm_s[sg_id] = s;
-    }
-    sycl::group_barrier(item.get_group());
-    accscalar_t rm = kNegInf, rs = accscalar_t(0);
-    for (int g = 0; g < num_sgs; ++g) {
-      online_combine(rm, rs, slm_m[g], slm_s[g]);
-    }
-    const accscalar_t inv_s = safe_inv_sum(rs);
-    const bool bad = std::isnan(inv_s);
-    auto eval = [&](inscalar_t x) {
-      return static_cast<outscalar_t>(
-          bad ? inv_s : (std::exp(static_cast<accscalar_t>(x) - rm) * inv_s));
-    };
-    if (vcnt > 0 &&
-        ((reinterpret_cast<uintptr_t>(out_row + peel) & kOutVM) == 0)) {
-      for (int64_t c = lid; c < peel; c += wg_size) {
-        out_row[c] = eval(in_row[c]);
-      }
-      auto* RESTRICT ov = reinterpret_cast<out_vec_t*>(out_row + peel);
-      for (int64_t v = lid; v < vcnt; v += wg_size) {
-        const in_vec_t p = iv[v];
-        out_vec_t o;
-#pragma unroll
-        for (int k = 0; k < kVec; ++k) {
-          o[k] = eval(p[k]);
-        }
-        ov[v] = o;
-      }
-      for (int64_t c = tstart + lid; c < dim_size; c += wg_size) {
-        out_row[c] = eval(in_row[c]);
-      }
-    } else {
-      for (int64_t c = lid; c < dim_size; c += wg_size) {
-        out_row[c] = eval(in_row[c]);
-      }
-    }
-    if (row + ng < outer_size) {
-      sycl::group_barrier(item.get_group());
-    }
-  }
-}
-
-template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
-inline bool launch_large_row_2pass(
-    const inscalar_t* in_p,
-    outscalar_t* out_p,
-    int64_t outer_size,
-    int64_t dim_size,
-    const DeviceLaunchInfo& info,
-    at::xpu::XPUStream stream) {
-  constexpr int kMaxElem = sizeof(inscalar_t) > sizeof(outscalar_t)
-      ? sizeof(inscalar_t)
-      : sizeof(outscalar_t);
-  constexpr int kVec = kVecBytes / kMaxElem;
-  constexpr auto kfn = softmax_large_row_2pass_kernel<
-      inscalar_t,
-      outscalar_t,
-      accscalar_t,
-      kVec>;
-  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
-  if (wg < kSubgroupSize) {
-    return false;
-  }
-  const int64_t slm_bytes = 2 * (wg / kSubgroupSize) * sizeof(accscalar_t);
-  if (slm_bytes > info.local_mem_bytes) {
-    return false;
-  }
-  const int64_t max_wgs =
-      std::max<int64_t>(1, info.total_hw_threads / (wg / kSubgroupSize) * 4);
-  const int64_t num_wgs = std::min<int64_t>(outer_size, max_wgs);
-  sycl_kernel_submit<kfn>(
-      num_wgs * wg,
-      wg,
-      stream,
-      static_cast<size_t>(slm_bytes),
-      in_p,
-      out_p,
-      outer_size,
-      dim_size);
-  return true;
-}
-
 // NHWC 4D channel-last tiled SLM transpose + width-dim softmax kernel.
 template <
     typename scalar_t,
@@ -3538,7 +3327,7 @@ inline bool launch_outer_strided(
       kMaxPerItem,
       kMultiSubgroup>;
   const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
-  if (wg < kSubgroupSize) {
+  if (wg < kSubgroupSize || (kMultiSubgroup && kMaxPerItem * wg < dim_size)) {
     return false;
   }
   const int64_t slm =
@@ -3661,12 +3450,13 @@ inline bool try_softmax_fwd(
         using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
         if constexpr (std::is_same_v<scalar_t, at::Half>) {
           if (half_to_float) {
-            const auto* in_p = in.const_data_ptr<scalar_t>();
-            auto* out_p = output.mutable_data_ptr<acc_t>();
             launched = dispatch_wg_1pass<scalar_t, acc_t, acc_t>(
-                           in_p, out_p, outer_size, dim_size, info, stream) ||
-                launch_large_row_2pass<scalar_t, acc_t, acc_t>(
-                           in_p, out_p, outer_size, dim_size, info, stream);
+                in.const_data_ptr<scalar_t>(),
+                output.mutable_data_ptr<acc_t>(),
+                outer_size,
+                dim_size,
+                info,
+                stream);
             return;
           }
         }
@@ -3729,9 +3519,7 @@ inline bool try_softmax_fwd(
           }
         }
         launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
-                       in_p, out_p, outer_size, dim_size, info, stream) ||
-            launch_large_row_2pass<scalar_t, scalar_t, acc_t>(
-                       in_p, out_p, outer_size, dim_size, info, stream);
+            in_p, out_p, outer_size, dim_size, info, stream);
       });
   return launched;
 }
