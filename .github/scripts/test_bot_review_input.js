@@ -3,7 +3,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { upperContext } = require('./bot_review_input');
+const { upperContext, reviewInput } = require('./bot_review_input');
 
 function pull(number) {
   const body = 'Stack from [ghstack](https://github.com/ezyang/ghstack/tree/0.18.0) (oldest at bottom):\n' +
@@ -11,6 +11,36 @@ function pull(number) {
   return { number, body, state: 'open', user: { id: 7 },
     head: { sha: `h${number}`, repo: { id: 1 } }, base: { sha: `b${number - 1}`, repo: { id: 1 } } };
 }
+
+test('fingerprint tracks head, normalized description and selected human evidence', async () => {
+  const comments = [];
+  const github = { paginate: async () => comments, rest: { issues: {}, repos: {
+    getCollaboratorPermissionLevel: async ({ username }) => ({ data: { role_name: username === 'lead' ? 'maintain' : 'read' } }),
+  } } };
+  const pr = pull(1);
+  const snapshot = () => reviewInput(github, {}, pr);
+  const initial = await snapshot();
+  assert.match(initial.fingerprint, /^[a-f0-9]{64}$/);
+  pr.body = pr.body.replace('* #5\n', '').replaceAll('\n', '\r\n') + '\r\n\r\n';
+  const add = (login, type, body = 'Review evidence: 2 ms') => comments.push({ id: comments.length, user: { login, type }, body });
+  add('lead', 'Bot');
+  add('torchxpubot', 'User');
+  add('visitor', 'User');
+  add('lead', 'User', 'thanks');
+  assert.deepEqual(await snapshot(), initial);
+  pr.body += 'Benchmark: 1 ms';
+  const edited = await snapshot();
+  assert.notEqual(edited.fingerprint, initial.fingerprint);
+  add('lead', 'User');
+  const reviewed = await snapshot();
+  assert.deepEqual(reviewed.feedback, [{ id: 4, username: 'lead', text: '2 ms' }]);
+  assert.notEqual(reviewed.fingerprint, edited.fingerprint);
+  comments.at(-1).body += ' median';
+  assert.notEqual((await snapshot()).fingerprint, reviewed.fingerprint);
+  comments.pop();
+  pr.head.sha = 'new';
+  assert.notEqual((await snapshot()).fingerprint, edited.fingerprint);
+});
 
 test('upper stack uses reciprocal links and matching trees; comparisons pinned and bounded', async () => {
   const calls = [];

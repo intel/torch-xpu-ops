@@ -245,7 +245,7 @@ async function foldAndMinimizeReviews(github, core, target, reviews, reason = 'a
 
 async function postReview(github, core, {
   owner, repo, pull_number, sha, pr, verdict, summary, findings = [],
-  header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '',
+  header = '', jobUrl = '', previous_findings = [], expectedDigest, runId = '', fingerprint,
 }) {
   const target = { owner, repo, pull_number };
   const { pulls } = github.rest;
@@ -359,7 +359,8 @@ async function postReview(github, core, {
       owner, repo, pull_number, sha, verdict, summary, findings: annotated,
       inline, header, jobUrl, inGate, author,
     });
-    return runTag ? `${PREFIX}${runTag}\n${body.slice(PREFIX.length)}` : body;
+    const inputTag = /^[a-f0-9]{64}$/.test(fingerprint) ? `<!-- bot:input:${fingerprint} -->\n` : '';
+    return runTag ? `${PREFIX}${runTag}\n${inputTag}${body.slice(PREFIX.length)}` : body;
   };
 
   async function retract(posted, event, postedBody, expected) {

@@ -48,4 +48,36 @@ async function upperContext(github, core, repo, pr) {
   return upper;
 }
 
-module.exports = { upperContext };
+function description(pr) {
+  return (stack(pr)?.description ?? pr.body ?? '').replaceAll('\r\n', '\n').trim();
+}
+
+function evidence(comment) {
+  const user = comment?.user;
+  if (user?.type !== 'User' || !user.login || /^(torchxpubot|github-actions)$|\[bot\]$/i.test(user.login)) return '';
+  return /^review evidence:\s*([\s\S]+)/i.exec((comment.body || '').trim())?.[1].trim() || '';
+}
+
+async function reviewInput(github, repo, pr) {
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    ...repo, issue_number: pr.number, per_page: 100,
+  });
+  const feedback = [];
+  const roles = new Map();
+  for (const comment of comments.filter(evidence).reverse()) {
+    const username = comment.user.login;
+    if (!roles.has(username)) {
+      const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username });
+      roles.set(username, data.role_name);
+    }
+    if (['write', 'maintain', 'admin'].includes(roles.get(username))) {
+      feedback.unshift({ id: comment.id, username, text: evidence(comment).slice(0, 4000) });
+      if (feedback.length === 10) break;
+    }
+  }
+  const input = { head: pr.head.sha, description: description(pr), feedback };
+  const fingerprint = require('node:crypto').createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  return { ...input, fingerprint };
+}
+
+module.exports = { upperContext, description, evidence, reviewInput };
