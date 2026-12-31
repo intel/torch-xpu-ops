@@ -49,7 +49,6 @@ skip_dict = {
         "test_compare_cpu_exp_xpu_bfloat16",
         "test_compare_cpu_exp_xpu_complex128",
         "test_compare_cpu_exp_xpu_complex64",
-        "test_compare_cpu_acosh_xpu_complex64",
         "test_compare_cpu_asin_xpu_complex128",
         "test_compare_cpu_asin_xpu_complex64",
         "test_compare_cpu_asinh_xpu_complex128",
@@ -184,7 +183,7 @@ skip_dict = {
         "test_compare_cpu_square_xpu_complex128",
         # The operator 'aten::_assert_async.msg' is not currently implemented for the XPU device.
         "test_operator_multinomial_xpu_float32",
-        "test_view_replay_multinomial_xpu_float32"
+        "test_view_replay_multinomial_xpu_float32",
         # returned index is dependent on input data and implementation detail, and no
         # specification is given to uniquely identify the correct index
         # (e.g. index with maximal / minimal value)

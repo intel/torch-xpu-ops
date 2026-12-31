@@ -51,12 +51,17 @@ def _parse_cpu_range(range_str: str) -> int:
     return total
 
 
+def _die_worker(message: str):
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
 def _get_cpu_topology_linux() -> int:
     """Return number of physical cores on Linux via lscpu."""
     try:
         output = subprocess.check_output(["lscpu"], text=True)
     except Exception as e:
-        sys.exit(f"ERROR: Could not run lscpu: {e}")
+        _die_worker(f"ERROR: Could not run lscpu: {e}")
 
     fields: dict[str, str] = {}
     for line in output.splitlines():
@@ -68,7 +73,7 @@ def _get_cpu_topology_linux() -> int:
         online_cpus = _parse_cpu_range(fields["On-line CPU(s) list"])
         threads_per_core = int(fields["Thread(s) per core"])
     except (KeyError, ValueError) as e:
-        sys.exit(f"ERROR: Could not parse CPU topology: {e}")
+        _die_worker(f"ERROR: Could not parse CPU topology: {e}")
 
     physical_cores = online_cpus // threads_per_core
     log(f"CPU topology: {online_cpus} logical, {threads_per_core} threads/core → {physical_cores} physical cores")
@@ -110,10 +115,10 @@ def _parse_ze_affinity_mask(num_gpus: int) -> list[int]:
             else:
                 gpu_list.append(int(part))
     except (ValueError, IndexError) as e:
-        sys.exit(f"ERROR: Invalid ZE_AFFINITY_MASK format '{ze_mask}': {e}")
+        _die_worker(f"ERROR: Invalid ZE_AFFINITY_MASK format '{ze_mask}': {e}")
 
     if not gpu_list:
-        sys.exit("ERROR: ZE_AFFINITY_MASK produced no GPUs")
+        _die_worker("ERROR: ZE_AFFINITY_MASK produced no GPUs")
     log(f"ZE_AFFINITY_MASK → GPUs {gpu_list}")
     return gpu_list
 
@@ -280,7 +285,7 @@ def parse_numactl_args(numactl_args: str, num_gpus: int) -> list[tuple[int, str,
     """Parse user-provided --numactl-args into worker tuples."""
     prefix_strings = [p.strip().rstrip(';') for p in numactl_args.split(';') if p.strip()]
     if not prefix_strings:
-        sys.exit("ERROR: --numactl-args produced no valid prefixes.")
+        _die_worker("ERROR: --numactl-args produced no valid prefixes.")
     if len(prefix_strings) < num_gpus:
         prefix_strings += [prefix_strings[-1]] * (num_gpus - len(prefix_strings))
     workers: list[tuple[int, str, dict]] = []
@@ -296,12 +301,12 @@ def get_num_gpus(required: bool = True) -> int | None:
     raw = os.getenv('NUM_GPUS')
     if raw is None:
         if required:
-            sys.exit("ERROR: Environment variable NUM_GPUS is not set.")
+            _die_worker("ERROR: Environment variable NUM_GPUS is not set.")
         return None
     try:
         n = int(raw)
     except ValueError:
-        sys.exit(f"ERROR: NUM_GPUS must be an integer, got '{raw}'.")
+        _die_worker(f"ERROR: NUM_GPUS must be an integer, got '{raw}'.")
     if n <= 0:
-        sys.exit(f"ERROR: NUM_GPUS must be positive, got {n}.")
+        _die_worker(f"ERROR: NUM_GPUS must be positive, got {n}.")
     return n

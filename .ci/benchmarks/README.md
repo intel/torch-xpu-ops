@@ -1,6 +1,27 @@
-# Benchmark Test Scope
+# XPU Test Scopes (UT & E2E)
 
-This directory defines the models, backends, and precisions executed by the E2E benchmark on XPU. Scope is specified in YAML, with one file per priority tier (p0, p1, p2).
+This directory defines named **Unit Test (`ut.yml`)** and **E2E Benchmark (`e2e.yaml`)** scopes for Intel XPU CI and component acceptance qualification, together with the unified launcher ([run_scope.py](run_scope.py)), shared scope definitions ([scope_defs.py](scope_defs.py)), and scope report generator ([scope_report.py](scope_report.py)).
+
+## Unified Launch Script (`--test-scope`)
+
+Run any configured tier (`p0`, `p1`, `p2`, `full`) or populated component acceptance scope (`.ci/benchmarks/acceptance/<component>/`) with [run_scope.py](run_scope.py):
+
+```bash
+# List all available scopes on disk
+python .ci/benchmarks/run_scope.py --list-scopes
+
+# Run both UT and E2E for a scope (writes scope_summary.md and scope_report.html)
+python .ci/benchmarks/run_scope.py --test-scope p0 --pytorch-root /path/to/pytorch
+
+# Run UT only (optionally filtered by UT group)
+python .ci/benchmarks/run_scope.py --test-scope p0 --target ut --ut-groups inductor --pytorch-root /path/to/pytorch
+
+# Run E2E only (optionally filtered by suite, scenario, dtype, mode, or model)
+python .ci/benchmarks/run_scope.py --test-scope p0,p1 --target e2e --suite huggingface --scenario accuracy --pytorch-root /path/to/pytorch
+
+# Validate and inspect the resolved execution plan without running tests
+python .ci/benchmarks/run_scope.py --test-scope p0 --dry-run --pytorch-root /path/to/pytorch
+```
 
 ## Purpose
 
@@ -81,14 +102,17 @@ where $|\text{models}_{\text{mode}}|$ is the sum of model-list lengths across su
 3. Update the case table whenever backends, precisions, or model counts change.
 4. Before adding a model to a tier, confirm that the same suite and mode is not already listed in another tier, so that each tier remains distinct.
 
-## Runner selection
+## Scope selection & reporting
 
-The E2E workflow selects scope through the `test_scope` input:
+Workflows and `run_scope.py` select scopes through `--test-scope` / `test_scope`:
 
-- `p0`, `p1`, `p2`: read `./benchmarks/dynamo/<tier>/config.yaml`.
-- `full`: the union of the p0, p1, and p2 selections. This directory has no root `config.yaml`.
+- `p0`, `p1`, `p2`: read `.ci/benchmarks/<tier>/{ut.yml,e2e.yaml}` (`./benchmarks/dynamo/<tier>/e2e.yaml` when staged for E2E; legacy `--task-file .../config.yaml` paths fall back to `e2e.yaml`).
+- `<component>` or `acceptance/<component>`: read `.ci/benchmarks/acceptance/<component>/{ut.yml,e2e.yaml}` when populated (see [acceptance/README.md](acceptance/README.md)).
+- `full`: the union of `p0`, `p1`, and `p2` in order (`p0,p1,p2`).
+- `key_models`: resolved from each scope's `e2e.yaml` by `scope_defs.py key-models --test-scope <scope>` (`p0`/components: `bfloat16`; `p1`: other four dtypes; `p0,p1`/`full`: all five) and executed separately by `run_scope.py` and the `key-models` action.
+- **Workflow mapping (`scope_defs.py`)**: PR CI (`pull.yml`) runs `scope_defs.py ci` (`p0` UT excluding `upstream_inductor` and `upstream_distributed`, plus `p0` E2E & `key_models`); `nightly_ondemand.yml` schedules run `p0,p1` on weekday Nightly and `full` (`p0,p1,p2`) on weekend Weekly; `acceptance_ondemand.yml` currently exposes `onednn` and `triton` (`acceptance/onednn` and `acceptance/triton-xpu`).
 
-The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
+The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before E2E runs. After execution, `scope_report.py` validates completion and generates `scope_summary.json`, `scope_summary.md`, and `scope_report.html`.
 
 ## Key models
 
@@ -97,7 +121,7 @@ The `.ci/benchmarks/` tree is copied to `./benchmarks/dynamo/` before the run.
 - `performance`: each model is timed in eager and Inductor mode, each in its own process. One iteration is one fresh `predict_action_chunk` call on the model's first recorded observation (`observations` in `models.yaml`, e.g. LIBERO frames for Pi0.5) or, without one, on a synthetic observation built from the checkpoint's input features; `eager_latency` and `abs_latency` are the median ms per action chunk and `speedup` is their ratio.
 - `accuracy`: eager and Inductor outputs are both compared with a float32 eager golden under the same seeds (Inductor `fallback_random`), after checking that two eager runs agree. The check follows `same()` in the PyTorch dynamo benchmarks: `allclose` with eager first, else the Inductor RMSE to the golden must stay within 3x the eager RMSE plus `tol / 10` (2x for float32 outputs of 1000 elements or more). Every recorded observation and 5 seeds must pass. References are in `.github/ci_expected_accuracy/bmg/inductor_key_models_inference.csv`.
 
-The dtypes match the E2E suites: PR CI runs `bfloat16` with warmup 3 and repeats 20; nightly and weekly run `float32`, `bfloat16`, `float16`, `amp_bf16` and `amp_fp16` with warmup 10 and repeats 100; on-demand runs use the requested `dt`. Results are written as `inductor-key_models-<dtype>-inference-xpu-<scenario>.csv` under `inductor_log/key_models/`, in the same format as the dynamo suites, so the E2E summary, the reference comparison and the E2E database handle them unchanged.
+The dtypes follow the test scopes: `p0` and component acceptance scopes run `bfloat16`; `p1` runs the other four dtypes (`float32`, `float16`, `amp_bf16`, `amp_fp16`); `p0,p1` (nightly) and `full` (weekly) run all five. Only `p0` (including PR CI) uses the short protocol (warmup 3, repeats 20); other scopes use warmup 10, repeats 100; on-demand runs use the requested `dt`. Results are written as `inductor-key_models-<dtype>-inference-xpu-<scenario>.csv` under `inductor_log/key_models/`, in the same format as the dynamo suites, so the E2E summary, the reference comparison and the E2E database handle them unchanged.
 
 ```bash
 python .ci/benchmarks/key_models/run_key_models.py --models pi05,act --dtypes bfloat16,amp_bf16 \
