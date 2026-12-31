@@ -11,9 +11,9 @@ name: OnDemand Acceptance Comparison
 #           skipped for UT-only component scopes)
 #
 # Flexibility is on the *component* under test: select one component
-# (`onednn`, `sycltla`, `triton-xpu`/`triton`, `neo`, `igc`, `l0`, `driver`,
-# `compiler`, `onemkl`, `oneccl`, `pti`, `omix`) via `test_component`,
-# then set `target_version` / `baseline_version` for that component.
+# (`onednn`, `triton`) via `test_component`, then set `target_version` /
+# `baseline_version` for that component (`onednn` -> `acceptance/onednn`,
+# `triton` -> `acceptance/triton-xpu`).
 
 on:
   workflow_dispatch:
@@ -44,9 +44,9 @@ on:
       # ----- Component under test -----
       test_component:
         type: choice
-        options: [onednn, sycltla, triton-xpu, triton, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix]
+        options: [onednn, triton]
         default: onednn
-        description: 'Which XPU component varies between target and baseline (onednn, sycltla, triton-xpu, neo, igc, l0, driver, compiler, onemkl, oneccl, pti, omix).'
+        description: 'Which XPU component varies between target and baseline (onednn, triton).'
       target_version:
         type: string
         required: true
@@ -95,6 +95,7 @@ jobs:
       component_scope: ${{ steps.scope.outputs.component_scope }}
       ut_scope: ${{ steps.scope.outputs.ut_scope }}
       e2e_scope: ${{ steps.scope.outputs.e2e_scope }}
+      e2e_suites: ${{ steps.scope.outputs.e2e_suites }}
       has_e2e: ${{ steps.scope.outputs.has_e2e }}
       runner: ${{ steps.config.outputs.ut }}
       image: ${{ steps.config.outputs.ut_image }}
@@ -156,9 +157,8 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.target_version || '' }}
+      triton: ${{ inputs.test_component == 'triton' && inputs.target_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.target_version || '' }}
-      sycltla: ${{ inputs.test_component == 'sycltla' && inputs.target_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: target
 
@@ -197,7 +197,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench,key_models'}}
+      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || needs.config.outputs.e2e_suites }}
       scenario: accuracy,performance
       test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: target
@@ -215,9 +215,8 @@ jobs:
       runner: build
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
-      triton: ${{ (inputs.test_component == 'triton' || inputs.test_component == 'triton-xpu') && inputs.baseline_version || '' }}
+      triton: ${{ inputs.test_component == 'triton' && inputs.baseline_version || '' }}
       onednn: ${{ inputs.test_component == 'onednn' && inputs.baseline_version || '' }}
-      sycltla: ${{ inputs.test_component == 'sycltla' && inputs.baseline_version || '' }}
       python: ${{ needs.config.outputs.python }}
       category: baseline
 
@@ -256,7 +255,7 @@ jobs:
       pytorch: ${{ inputs.pytorch }}
       torch_xpu_ops: ${{ inputs.torch_xpu_ops }}
       python: ${{ needs.config.outputs.python }}
-      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || 'huggingface,timm_models,torchbench,key_models'}}
+      suite: ${{ inputs.test_pattern == 'test_pt_smoke' && 'huggingface' || needs.config.outputs.e2e_suites }}
       scenario: accuracy,performance
       test_scope: ${{ needs.config.outputs.e2e_scope }}
       category: baseline
@@ -291,6 +290,7 @@ jobs:
           PATTERN: ${{ inputs.test_pattern }}
           UT_SCOPE: ${{ needs.config.outputs.ut_scope }}
           E2E_SCOPE: ${{ needs.config.outputs.e2e_scope }}
+          E2E_SUITES: ${{ needs.config.outputs.e2e_suites }}
           HAS_E2E: ${{ needs.config.outputs.has_e2e }}
         run: |
           e2e_desc="skipped (UT-only component scope)"
@@ -298,7 +298,7 @@ jobs:
             if [ "${PATTERN}" = "test_pt_smoke" ]; then
               e2e_desc="huggingface (BertForMaskedLM)"
             else
-              e2e_desc="\`${E2E_SCOPE}\` (huggingface,timm_models,torchbench; accuracy+performance)"
+              e2e_desc="\`${E2E_SCOPE}\` (${E2E_SUITES}; accuracy+performance)"
             fi
           fi
           {

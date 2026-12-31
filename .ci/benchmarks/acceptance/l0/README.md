@@ -6,9 +6,9 @@ Validates Level Zero loader and runtime APIs (`libze_loader`), immediate/regular
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 15 files / ~539 cases | 5.6 min (0.09 h) |
+| **Unit Tests (`ut.yml`)** | 1 group(s), XPU-only | 14 files / ~536 cases | 5.5 min (0.09 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 30 inf + 20 trn = 100 tasks | 146.4 min (2.44 h) |
-| **Total Scope** | Fits within `<= 6.0 h` single-GPU acceptance cap | 15 UT files + 100 E2E tasks | **152.0 min (2.53 h)** |
+| **Total Scope** | Within `<= 6.0 h` single-GPU acceptance cap | 14 UT files + 100 E2E tasks | **151.9 min (2.53 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -44,7 +44,7 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `l0-runtime` | 15 | 539 | 5.6 min |
+| `l0-runtime` | 14 | 536 | 5.5 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
