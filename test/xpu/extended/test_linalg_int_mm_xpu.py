@@ -13,7 +13,11 @@
 # Owner(s): ["module: intel"]
 
 import torch
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing import make_tensor
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 from torch.testing._internal.inductor_utils import requires_triton
 
@@ -120,6 +124,99 @@ class TestLinalgIntMM(TestCase):
 
             mean_err = ((res - ref).abs() / ref).mean()
             self.assertLess(mean_err.item(), 0.05)
+
+    # The K sizes reach every loop of the single-row kernel. Each input selects
+    # one weight and all values are small integers, so results are exact.
+    @dtypes(torch.bfloat16, torch.float16)
+    @parametrize(
+        "k,group_size",
+        [
+            (128, 64),
+            (640, 64),
+            (1920, 64),
+            (3072, 64),
+            (256, 128),
+            (640, 128),
+            (1280, 128),
+            (1408, 128),
+            (512, 256),
+            (768, 256),
+            (1792, 256),
+        ],
+    )
+    def test__int4_mm_single_row_group_params(self, device, dtype, k, group_size):
+        n = 32
+        q = make_tensor((n, k), device=device, dtype=torch.uint8, low=6, high=11)
+        b_int4pack = torch._convert_weight_to_int4pack(q[:, 1::2] << 4 | q[:, ::2], 2)
+
+        group = torch.arange(k // group_size, device=device)
+        scales_and_zeros = torch.stack([group + 1, 2 * group], -1)
+        scales_and_zeros = scales_and_zeros[:, None].repeat(1, n, 1).to(dtype)
+
+        group_of_k = torch.arange(k, device=device)[:, None] // group_size
+        weight = (q.t().long() - 8) * (group_of_k + 1) + 2 * group_of_k
+
+        # The odd step alternates between the low and high nibble.
+        for i in range(15, k, 17):
+            a = torch.zeros(1, k, device=device, dtype=dtype)
+            a[0, i] = 1
+            res = torch._weight_int4pack_mm(a, b_int4pack, group_size, scales_and_zeros)
+            res_repeated = torch._weight_int4pack_mm(
+                a.repeat(2, 1), b_int4pack, group_size, scales_and_zeros
+            )
+            self.assertEqual(res[0], weight[i].to(dtype), rtol=0, atol=0)
+            self.assertEqual(res[0], res_repeated[0], rtol=0, atol=0)
+
+    @parametrize("m", [1, 2])
+    def test__int4_mm_extra_groups(self, device, m):
+        n, k, group_size = 32, 128, 64
+        a = make_tensor((m, k), device=device, dtype=torch.bfloat16)
+        b = make_tensor((n, k // 2), device=device, dtype=torch.uint8)
+        b_int4pack = torch._convert_weight_to_int4pack(b, 2)
+        params = make_tensor((3, n, 2), device=device, dtype=torch.bfloat16)
+        self.assertEqual(
+            torch._weight_int4pack_mm(a, b_int4pack, group_size, params),
+            torch._weight_int4pack_mm(a, b_int4pack, group_size, params[:2]),
+            rtol=0,
+            atol=0,
+        )
+
+    # Every params tensor is backed by enough storage for all groups, so a
+    # missing check fails the test without an out-of-bounds read.
+    @parametrize("m", [1, 2])
+    def test__int4_mm_errors(self, device, m):
+        n, group_size = 32, 64
+        params = torch.ones(2, n, 4, device=device, dtype=torch.bfloat16)
+
+        def int4_mm(k, scales_and_zeros):
+            a = torch.ones(m, k, device=device, dtype=torch.bfloat16)
+            b = torch.zeros(n, k // 2, device=device, dtype=torch.uint8)
+            b_int4pack = torch._convert_weight_to_int4pack(b, 2)
+            return torch._weight_int4pack_mm(
+                a, b_int4pack, group_size, scales_and_zeros
+            )
+
+        self.assertRaisesRegex(
+            RuntimeError,
+            r"expect K to be divisible by qGroupSize, got K:96, qGroupSize:64",
+            lambda: int4_mm(96, params.view(4, n, 2)),
+        )
+        for bad_shape in [
+            params.view(4, n, 2)[:1],
+            params.view(8, n // 2, 2),
+            params,
+            params.view(4, 2 * n),
+        ]:
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"expect qScaleAndZeros to be 3d tensor with sizes \[>=2, 32, 2\]",
+                lambda bad_shape=bad_shape: int4_mm(128, bad_shape),
+            )
+        self.assertRaisesRegex(
+            RuntimeError,
+            r"expect qScaleAndZeros to be contiguous",
+            lambda: int4_mm(128, params[..., ::2]),
+        )
 
     @requires_triton()
     @parametrize("m", [32, 64])
