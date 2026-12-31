@@ -184,6 +184,7 @@ struct Param {
   T* dk_ptr;
   T* dv_ptr;
   T* pb_ptr;
+  int64_t* tile_counter = nullptr;
 
   // const dimension
   int batch;

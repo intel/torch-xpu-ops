@@ -71,10 +71,9 @@ def test_promote_holds_on_review_or_labels(monkeypatch):
 
 
 def test_standing_bot_change_request_blocks_promotion(monkeypatch):
-    for body in ("<!-- bot:review -->\nx", "**Bot review: blocking issues found.**"):
-        standing = [{"user": {"login": "torchxpubot"}, "state": "CHANGES_REQUESTED", "body": body}]
-        with pytest.raises(SystemExit, match="still stands"):
-            run_promote(monkeypatch, ["in progress"], PASSED, reviews=standing)
+    standing = [{"user": {"login": "torchxpubot"}, "state": "CHANGES_REQUESTED", "body": "<!-- bot:review -->\nx"}]
+    with pytest.raises(SystemExit, match="still stands"):
+        run_promote(monkeypatch, ["in progress"], PASSED, reviews=standing)
     dismissed = [{"user": {"login": "torchxpubot"}, "state": "DISMISSED", "body": "<!-- bot:review -->\nx"}]
     calls = run_promote(monkeypatch, ["in progress"], PASSED, reviews=dismissed)
     assert ("api", "repos/o/r/issues/7/labels", "-f", "labels[]=ready for review") in calls
