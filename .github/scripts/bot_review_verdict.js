@@ -321,8 +321,8 @@ function composeReviewBody({
   let keepFolded = folded.length;
   let bodyLinkMode = keepBody ? 'full' : 'none';
   let foldedLinkMode = keepFolded ? 'full' : 'none';
-  let allowFooterFeedback = Boolean(owner && repo && pull_number && sha);
-  let footerFeedback = false;
+  const allowFooterFeedback = Boolean(owner && repo && pull_number && sha);
+  let footerFeedback = allowFooterFeedback;
   while (true) {
     const lines = [MARKER];
     if (header) lines.push(header.trimEnd(), '');
@@ -361,11 +361,12 @@ function composeReviewBody({
     if (full.length <= MAX_BODY) return full;
     // Degrade auxiliary feedback links before dropping any findings, and drop
     // folded non-blocking suggestions before dropping blocking findings.
-    if (foldedLinkMode === 'full') foldedLinkMode = 'compact';
+    if (footerFeedback && (foldedLinkMode !== 'none' || bodyLinkMode !== 'none')) footerFeedback = false;
+    else if (foldedLinkMode === 'full') foldedLinkMode = 'compact';
     else if (bodyLinkMode === 'full') bodyLinkMode = 'compact';
     else if (foldedLinkMode === 'compact') { foldedLinkMode = 'none'; footerFeedback = allowFooterFeedback; }
     else if (bodyLinkMode === 'compact') { bodyLinkMode = 'none'; footerFeedback = allowFooterFeedback; }
-    else if (footerFeedback) { footerFeedback = false; allowFooterFeedback = false; }
+    else if (footerFeedback) footerFeedback = false;
     else if (keepFolded) keepFolded--;
     else if (keepBody) keepBody--;
     else return full;
