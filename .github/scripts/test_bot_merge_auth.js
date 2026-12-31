@@ -18,6 +18,7 @@ const phase1RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenli
 const phase2RulesYaml = rulesYaml.replace(/^greenlight_mode: shadow$/m, 'greenlight_mode: phase2');
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const sha = 'a'.repeat(40);
+const success = { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' }, description: 'No blocking issues GL review 77' };
 
 function makeGithub({
   prs = {}, reviewsByPr = {}, filesByPr = {}, statusesBySha = {}, roles = {},
@@ -26,7 +27,10 @@ function makeGithub({
   const writes = [];
   return {
     writes,
-    paginate: async (fn, params) => fn(params),
+    graphql: async () => ({ repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } }),
+    paginate: Object.assign(async (fn, params) => fn(params), {
+      async *iterator(fn, params) { yield await fn(params); },
+    }),
     rest: {
       pulls: {
         get: async ({ pull_number }) => {
@@ -54,7 +58,7 @@ function makeGithub({
           }
           return { data: r || { role_name: 'read', permission: 'read' } };
         },
-        getCombinedStatusForRef: async ({ ref }) => ({ data: { statuses: statusesBySha[ref] || [] } }),
+        listCommitStatusesForRef: async ({ ref }) => ({ data: statusesBySha[ref] || [] }),
       },
       issues: {
         createComment: async ({ issue_number, body }) => writes.push(['comment', issue_number, body]),
@@ -168,6 +172,7 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     head: { sha }, labels: [{ name: 'ready for review' }],
   };
   const glReview = {
+    id: 77,
     user: { login: 'torchxpubot' },
     body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
     commit_id: sha, state: 'APPROVED',
@@ -177,7 +182,7 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     body: `${BOT_REVIEW_MARKER}\nok`,
     commit_id: sha, state: 'APPROVED',
   };
-  const okStatus = [{ context: 'bot-review', state: 'success' }];
+  const okStatus = [success];
 
   assert.equal(hasValidGreenlightApproval(pr, [glReview], okStatus), true);
   // Prior bot CHANGES_REQUESTED (e.g., round 1) followed by current head GL approval succeeds.
@@ -202,11 +207,11 @@ test('hasValidGreenlightApproval requires head-pinned LAND marker, ignores GL/* 
     { context: 'bot-review', state: 'failure' }, { context: 'bot-review', state: 'success' },
   ]), false);
   assert.equal(hasValidGreenlightApproval(pr, [glReview], [
-    { context: 'bot-review', state: 'success', creator: { login: 'other-bot' } },
+    { ...success, creator: { login: 'other-bot' } },
   ]), false);
-  assert.equal(hasValidGreenlightApproval(pr, [glReview], [
-    { context: 'bot-review', state: 'success', creator: { login: 'torchxpubot' } },
-  ]), true);
+  for (const description of ['No blocking issues', 'No blocking issues GL review 78']) {
+    assert.equal(hasValidGreenlightApproval(pr, [glReview], [{ ...success, description }, success]), false);
+  }
 });
 
 test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label-spoof rejection work end-to-end', async () => {
@@ -217,11 +222,12 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
   const files = [{ filename: 'src/ATen/native/xpu/Foo.cpp', additions: 10, deletions: 2 }];
   const roles = { dev: 'write', alice: 'write', bob: 'maintain', torchxpubot: 'write', 'dep[bot]': 'write' };
   const glReview = {
+    id: 77,
     user: { login: 'torchxpubot' },
     body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nClean trivial refactor.`,
     commit_id: sha, state: 'APPROVED',
   };
-  const statuses = { [sha]: [{ context: 'bot-review', state: 'success' }] };
+  const statuses = { [sha]: [success] };
   const infos = [];
   const core = { warning() {}, info: m => infos.push(m) };
 
@@ -266,6 +272,15 @@ test('GreenLight modes (shadow=2, phase1=1, phase2=0), revert history, and label
   }), core, { ...repo, prNumber: 42, rules: rulesP2 });
   assert.equal(p2Ok.required, 0);
   assert.equal(p2Ok.authorized, true);
+  const threads = makeGithub({ prs: { 42: basePr }, filesByPr: { 42: files }, roles,
+    reviewsByPr: { 42: [glReview] }, statusesBySha: statuses, rules: phase2RulesYaml });
+  threads.graphql = async (_, { cursor }) => ({ repository: { pullRequest: { reviewThreads: {
+    nodes: [{ isResolved: !cursor }], pageInfo: { hasNextPage: !cursor, endCursor: 'next' },
+  } } } });
+  const check = () => evaluateStack(threads, core, { ...repo, stack: [[42, sha]] });
+  assert.deepEqual((await check()).missing, ['0/2']);
+  threads.graphql = async () => { throw new Error('unavailable'); };
+  assert.deepEqual((await check()).missing, ['0/2']);
 
   const p2Reverted = await evaluatePullRequest(makeGithub({
     prs: { 42: { ...basePr, labels: [{ name: 'ready for review' }] } }, filesByPr: { 42: files }, roles,
@@ -321,9 +336,9 @@ test('triage blocking, dismissals, stack SHA checks, merge -f, and syncGreenligh
     roles: { dev: 'write', EikanWang: 'admin', alice: 'write', torchxpubot: 'write' },
     reviewsByPr: {
       10: [{ user: { login: 'EikanWang' }, state: 'APPROVED' }, { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}`, commit_id: sha, state: 'APPROVED' }],
-      11: [{ user: { login: 'alice' }, state: 'APPROVED' }, { user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha2)}`, commit_id: sha2, state: 'APPROVED' }],
+      11: [{ user: { login: 'alice' }, state: 'APPROVED' }, { id: 77, user: { login: 'torchxpubot' }, body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha2)}`, commit_id: sha2, state: 'APPROVED' }],
     },
-    statusesBySha: { [sha]: [{ context: 'bot-review', state: 'success' }], [sha2]: [{ context: 'bot-review', state: 'success' }] },
+    statusesBySha: { [sha]: [success], [sha2]: [success] },
   };
   // #10 touches .github/ (sensitive path -> GL blocked -> needs 2); #11 is GL-approved in phase1 (needs 1).
   const normal = await evaluateStack(makeGithub(stackOpts), core, { ...repo, stack: [[10, sha], [11, sha2]], force: false, actor: 'EikanWang' });
@@ -339,7 +354,9 @@ test('triage blocking, dismissals, stack SHA checks, merge -f, and syncGreenligh
 
   // syncGreenlightLabels removes stale sibling GL/* label and applies target label.
   const labelGh = makeGithub({ prs });
-  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, targetLabel: GL_LABELS.approved });
+  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, expectedSha: sha, targetLabel: GL_LABELS.approved });
+  assert.deepEqual(labelGh.writes, []);
+  await syncGreenlightLabels(labelGh, core, { ...repo, pull_number: 11, expectedSha: sha2, targetLabel: GL_LABELS.approved });
   assert.deepEqual(labelGh.writes, [['removeLabel', 11, GL_LABELS.human], ['addLabels', 11, [GL_LABELS.approved]]]);
 });
 
@@ -370,6 +387,7 @@ test('bot.yml Check Reviews, GreenLight pre-check, and bot_review_label.yml gl-s
     head: { sha }, changed_files: 1, labels: [{ name: 'ready for review' }, { name: GL_LABELS.approved }],
   };
   const glReview = {
+    id: 77,
     user: { login: 'torchxpubot' },
     body: `${BOT_REVIEW_MARKER}\n${greenlightMarker(sha)}\nok`,
     commit_id: sha, state: 'APPROVED',
@@ -378,7 +396,7 @@ test('bot.yml Check Reviews, GreenLight pre-check, and bot_review_label.yml gl-s
     prs: { 42: pr }, filesByPr: { 42: [{ filename: 'src/a.cpp', additions: 3, deletions: 1 }] },
     roles: { dev: 'write', alice: 'write', triager: 'triage', torchxpubot: 'write' },
     reviewsByPr: { 42: [glReview, { user: { login: 'alice' }, state: 'APPROVED' }] },
-    statusesBySha: { [sha]: [{ context: 'bot-review', state: 'success' }] },
+    statusesBySha: { [sha]: [success] },
   };
 
   // Shadow mode (default): still fails with 1/2 approvals even with GL marker + label.
@@ -406,8 +424,12 @@ test('bot.yml Check Reviews, GreenLight pre-check, and bot_review_label.yml gl-s
   const runSupersede = new ((async () => {}).constructor)('context', 'github', 'core', 'process', 'require', supScript);
   const supGh = makeGithub({ prs: { 42: pr } });
   await runSupersede(
-    { repo, payload: { pull_request: { number: 42 } } }, supGh, { warning() {} },
+    { repo, payload: { pull_request: pr, action: 'synchronize' } }, supGh, { warning() {} },
     { env: { GITHUB_WORKSPACE: workspace } }, require,
   );
   assert.deepEqual(supGh.writes, [['removeLabel', 42, GL_LABELS.approved], ['addLabels', 42, [GL_LABELS.superseded]]]);
+  const delayed = makeGithub(baseOpts);
+  await runSupersede({ repo, payload: { pull_request: pr, action: 'synchronize' } }, delayed, { warning() {} },
+    { env: { GITHUB_WORKSPACE: workspace } }, require);
+  assert.deepEqual(delayed.writes, []);
 });

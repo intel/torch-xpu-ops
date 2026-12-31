@@ -273,6 +273,10 @@ jobs:
   # opt-out, demotion, or revert happens. Merge authorization still verifies
   # the head-pinned review marker independently of labels.
   gl-supersede:
+    concurrency:
+      group: bot-review-publish-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+      queue: max
     if: |
       github.event_name == 'pull_request_target' &&
       github.repository_owner == 'intel' &&
@@ -297,5 +301,7 @@ jobs:
             const { syncGreenlightLabels, GL_LABELS } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
             await syncGreenlightLabels(github, core, {
               ...context.repo, pull_number: context.payload.pull_request.number,
+              expectedSha: context.payload.pull_request.head.sha,
+              trigger: context.payload.action === 'synchronize' ? 'synchronize' : context.payload.label.name,
               targetLabel: GL_LABELS.superseded,
             });
