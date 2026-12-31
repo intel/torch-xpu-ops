@@ -1160,6 +1160,7 @@ jobs:
     outputs:
       head_sha: ${{ steps.head.outputs.sha }}
       thread_digest: ${{ steps.threads.outputs.digest }}
+      greenlight_mode: ${{ steps.gl-precheck.outputs.mode }}
       started_at: ${{ steps.head.outputs.started_at }}
     steps:
       - name: Checkout repository
@@ -1208,6 +1209,7 @@ jobs:
             try {
               const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: prNumber })).data;
               const rules = auth.parseMergeRules(fs.readFileSync('.github/merge_rules.yaml', 'utf8'));
+              core.setOutput('mode', rules.greenlightMode);
               const files = JSON.parse(fs.readFileSync('/tmp/pr-files.json', 'utf8'));
               res = pr.head?.sha !== process.env.REVIEW_SHA ? { eligible: false, reason: 'head_moved' }
                 : await auth.liveGreenlightCheck(github, core, { ...context.repo, prNumber, pr, rules, files });
@@ -1480,6 +1482,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           THREAD_DIGEST: ${{ needs.review.outputs.thread_digest }}
+          REVIEW_MODE: ${{ needs.review.outputs.greenlight_mode }}
           REVIEW_SHA: ${{ needs.review.outputs.head_sha }}
           STARTED_AT: ${{ needs.review.outputs.started_at }}
         with:
@@ -1512,20 +1515,13 @@ jobs:
             const ready = valid && data.verdict === 'ready_for_human_review';
 
             if (!inGate || pr.head.sha !== sha) return;
-            let greenlightLand = false;
-            let glLabel = '';
-            if (ready && data.greenlight?.status === 'LAND') {
+            let greenlight;
+            if (ready && data.greenlight) {
               const auth = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_merge_auth.js`);
-              const pre = await auth.liveGreenlightCheck(github, core, {
+              greenlight = await auth.greenlightPublication(github, core, {
                 owner, repo, prNumber: issue_number, pr, ref: context.payload.repository?.default_branch || 'main',
+                reviewMode: process.env.REVIEW_MODE, verdict: data.greenlight,
               });
-              greenlightLand = pre.eligible;
-              glLabel = greenlightLand ? auth.GL_LABELS.approved : auth.GL_LABELS.human;
-              if (!greenlightLand) core.info(`GreenLight recheck: ${pre.reason}`);
-            } else if (ready && data.greenlight?.status === 'NO_LAND' && !['ineligible', 'not_evaluated'].includes(data.greenlight.reason)) {
-              glLabel = 'GL/human';
-            } else if (labels.includes('GL/approved')) {
-              glLabel = 'GL/superseded';
             }
             const postReview = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/bot_post_review.js`);
             const published = !result || data.status === 'model_error' ? { status: 'incomplete' } : await postReview(github, core, {
@@ -1534,24 +1530,27 @@ jobs:
               findings: data.findings, previous_findings: data.previous_findings,
               expectedDigest: process.env.THREAD_DIGEST || '',
               runId: context.runId ? [context.runId, startedAt].filter(Boolean).join(':') : '',
-              ...(greenlightLand ? { greenlightLand: true } : {}),
+              greenlight,
             });
             if (['stale', 'retracted'].includes(published.status)) return;
             const complete = valid && ['published', 'comment'].includes(published.status);
-            const glReview = complete && greenlightLand && published.event === 'APPROVE' && published.reviewId;
+            const glReview = complete && greenlight?.land && published.event === 'APPROVE' && published.reviewId;
             if (data.greenlight) core.info(`GreenLight: ${JSON.stringify({
-              pr: issue_number, sha, reason: data.greenlight.reason, class: data.greenlight.trivial_class,
+              pr: issue_number, sha, mode: greenlight?.mode, reason: greenlight?.reason || data.greenlight.reason, class: data.greenlight.trivial_class,
               verdict: data.greenlight.status, reviewId: glReview || null, publication: published.status,
             })}`);
             const { data: status } = await github.rest.repos.createCommitStatus({
               owner, repo, sha, context: 'bot-review', target_url: jobUrl,
               state: complete && ready ? 'success' : 'failure',
               description: `${!complete ? 'Review incomplete' : ready ? 'No blocking issues' : 'Blocking issues found'} (review started ${startedAt})` +
-                (glReview ? ` GL review ${glReview}` : '')
+                (glReview ? ` GL ${greenlight.mode} review ${glReview}` : '')
             });
             if (!complete) return core.setFailed('Review incomplete; check the findings and rerun.');
             if (ready) core.setOutput('status_id', status.id);
-            if (glLabel) core.setOutput('greenlight_label', greenlightLand && !glReview ? 'GL/human' : glLabel);
+            if (glReview) core.setOutput('greenlight_label', 'GL/approved');
+            else if (greenlight?.mode && greenlight.mode !== 'shadow' && !['ineligible', 'not_evaluated'].includes(greenlight.reason)) {
+              core.setOutput('greenlight_label', 'GL/human');
+            } else if (labels.includes('GL/approved')) core.setOutput('greenlight_label', 'GL/superseded');
 
       - name: Sync GreenLight display labels
         if: steps.post.outputs.greenlight_label != ''
