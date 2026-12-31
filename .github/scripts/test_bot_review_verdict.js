@@ -281,6 +281,12 @@ test('sanitizeVerdict validates GreenLight Stage A/B verdicts and fails closed o
   assert.equal(blockedPre.status, 'succeeded');
   assert.equal(blockedPre.greenlight.status, 'NO_LAND');
   assert.equal(blockedPre.greenlight.reason, 'ineligible');
+  for (const pre of [null, {}, { eligible: 'true' }, { eligible: false, reason: 'review_error' }]) {
+    const result = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', stageALand, pre);
+    assert.equal(result.verdict, ready.verdict);
+    assert.equal(result.greenlight.status, 'NO_LAND');
+    assert.equal(result.greenlight.reason, 'review_error');
+  }
 
   // Stage A NO_LAND cannot be upgraded to LAND by Stage B.
   const stageANo = 'Needs human eyes.\nBOT_VERDICT: approve\nBOT_GREENLIGHT: NO_LAND not_trivial';
@@ -299,8 +305,10 @@ test('sanitizeVerdict validates GreenLight Stage A/B verdicts and fails closed o
   }, files, 'success', 'Bad.\nBOT_VERDICT: request_changes\nBOT_GREENLIGHT: LAND documentation', { eligible: true });
   assert.equal(withBlocker.greenlight.status, 'NO_LAND');
 
-  // Duplicate BOT_GREENLIGHT line inside prose fails verdict validation.
-  const dup = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success',
-    'BOT_GREENLIGHT: LAND documentation\nMore text\nBOT_VERDICT: approve\nBOT_GREENLIGHT: LAND documentation');
-  assert.equal(dup.status, 'schema_invalid');
+  // Duplicate GL lines invalidate only the optional tier, not the normal review.
+  for (const text of [`BOT_GREENLIGHT: LAND documentation\n${stageALand}`, `${stageALand}\nBOT_GREENLIGHT: LAND documentation`]) {
+    const dup = sanitizeVerdict({ ...ready, greenlight: glLand }, files, 'success', text, { eligible: true });
+    assert.equal(dup.status, 'succeeded');
+    assert.equal(dup.greenlight.status, 'NO_LAND');
+  }
 });
