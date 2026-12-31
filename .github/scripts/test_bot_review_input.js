@@ -3,7 +3,25 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { upperContext, reviewInput } = require('./bot_review_input');
+const { upperContext, reviewInput, reviewed } = require('./bot_review_input');
+
+test('only the newest bot-review status can deduplicate, and only with a verified creator', async () => {
+  const pr = pull(1);
+  const trusted = { context: 'bot-review', creator: { login: 'torchxpubot' }, target_url: 'https://job#input-1-key' };
+  for (const [latest, expected] of [[trusted, true], [{ ...trusted, creator: undefined }, false],
+    [{ ...trusted, creator: { login: 'other' } }, false], [{ ...trusted, target_url: 'https://other' }, false]]) {
+    const pages = [];
+    const github = { rest: { repos: { listCommitStatusesForRef: async ({ ref, per_page, page }) => {
+      assert.equal(ref, pr.head.sha);
+      assert.equal(per_page, 100);
+      pages.push(page);
+      assert.ok(page <= 2);
+      return { data: page === 1 ? Array(100).fill({ context: 'ci' }) : [latest, ...Array(99).fill(trusted)] };
+    } } } };
+    assert.equal(Boolean(await reviewed(github, {}, pr, 'key')), expected);
+    assert.deepEqual(pages, [1, 2]);
+  }
+});
 
 function pull(number) {
   const body = 'Stack from [ghstack](https://github.com/ezyang/ghstack/tree/0.18.0) (oldest at bottom):\n' +

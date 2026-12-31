@@ -26,14 +26,15 @@ const trigger = step(gate, '\n  trigger:');
 const demote = step(gate, '\n  demote:');
 const swap = step(gate, '\n  opt-out:');
 const parse = step(bot, '- name: Parse Command');
-const pr = { number: 42, state: 'open', draft: false, user: { login: 'dev' }, author_association: 'CONTRIBUTOR', labels: [] };
+const pr = { number: 42, head: { sha: 'abc' }, state: 'open', draft: false, user: { login: 'dev' }, author_association: 'CONTRIBUTOR', labels: [] };
 const repo = { owner: 'intel', repo: 'torch-xpu-ops' };
 const context = { repo, payload: { pull_request: pr, repository: { default_branch: 'main' } } };
 function client(data, role = 'write') {
   const writes = [];
-  return { writes, rest: {
+  return { writes, paginate: async () => [], rest: {
     pulls: { get: async () => ({ data }) },
     repos: {
+      listCommitStatusesForRef: async () => ({ data: [] }),
       getCollaboratorPermissionLevel: async () => {
         if (role instanceof Error) throw role;
         return { data: { role_name: role } };
@@ -43,7 +44,8 @@ function client(data, role = 'write') {
       addLabels: async ({ labels }) => writes.push(['add', labels]),
       removeLabel: async ({ name }) => writes.push(['remove', name]),
     },
-    actions: { createWorkflowDispatch: async request => writes.push(['dispatch', request]) },
+    actions: { createWorkflowDispatch: async request => writes.push(['dispatch', request]),
+      listWorkflowRuns: async () => ({ data: { workflow_runs: [] } }) },
   } };
 }
 const progress = { name: 'in progress' };
@@ -92,16 +94,21 @@ test('ready for review blocks all automatic triggers in the event snapshot', () 
   const condition = gate.split('\n  trigger:\n    if: |')[1].split('\n    concurrency:')[0];
   const normalize = text => text.trim().replace(/\s+/g, ' ');
   assert.equal(normalize(condition), normalize(`
-    github.event_name == 'pull_request_target' &&
-    github.repository_owner == 'intel' &&
+    github.repository_owner == 'intel' && (
+    (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+     startsWith(github.event.comment.body, 'Review evidence:') &&
+     contains(github.event.issue.labels.*.name, 'in progress') &&
+     !contains(github.event.issue.labels.*.name, 'no automated review') &&
+     !contains(github.event.issue.labels.*.name, 'ready for review')) ||
+    (github.event_name == 'pull_request_target' &&
     !github.event.pull_request.draft &&
     !contains(github.event.pull_request.labels.*.name, 'no automated review') &&
     !contains(github.event.pull_request.labels.*.name, 'ready for review') &&
     (
       (github.event.action == 'labeled' && github.event.label.name == 'in progress') ||
-      (contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action) &&
+      (contains(fromJSON('["synchronize", "reopened", "ready_for_review", "edited"]'), github.event.action) &&
        contains(github.event.pull_request.labels.*.name, 'in progress'))
-    )`));
+    )))`));
 });
 
 test('eligible PR enters once and dispatches review without a comment', async () => {
@@ -114,15 +121,48 @@ test('eligible PR enters once and dispatches review without a comment', async ()
   const active = client({ ...pr, labels: [progress] });
   await enter(context, active, { warning() {} });
   await trigger(context, active);
-  const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42' } };
+  const { fingerprint } = active.writes[0][1].inputs;
+  assert.match(fingerprint, /^[a-f0-9]{64}$/);
+  const request = { ...repo, workflow_id: 'bot.yml', ref: 'main', inputs: { pr_number: '42', fingerprint, enter: 'false' } };
   assert.deepEqual(active.writes, [['dispatch', request]]);
   const outputs = {};
-  await parse({ eventName: 'workflow_dispatch', payload: request }, active, {
+  await parse({ repo, eventName: 'workflow_dispatch', payload: request }, active, {
     setOutput: (key, value) => { outputs[key] = value; },
   });
   assert.equal(outputs.command, 'review');
   assert.equal(outputs.authorized, 'true');
   assert.equal(outputs.pr_number, '42');
+});
+
+test('description, evidence and push each dispatch once; queued and completed duplicates stop', async () => {
+  const live = { ...pr, labels: [progress], body: 'Benchmark 3 ms' };
+  const github = client(live);
+  const edit = { repo, payload: { ...context.payload, action: 'edited', pull_request: live,
+    changes: { body: { from: 'Benchmark 4 ms' } } } };
+  await trigger(edit, github);
+  const first = github.writes[0][1];
+  const key = first.inputs.fingerprint;
+  github.rest.actions.listWorkflowRuns = async () => ({ data: { workflow_runs: [{ display_title: `bot review PR #42 ${key}` }] } });
+  await trigger(edit, github);
+  github.rest.actions.listWorkflowRuns = client(pr).rest.actions.listWorkflowRuns;
+  github.rest.repos.listCommitStatusesForRef = async () => ({ data: [
+    { context: 'bot-review', creator: { login: 'torchxpubot' }, target_url: `https://job#input-42-${key}` },
+  ] });
+  await trigger(edit, github);
+  const queued = () => parse({ repo, eventName: 'workflow_dispatch', payload: first }, github, { setOutput: assert.fail });
+  await queued();
+  const comment = { id: 3, user: { type: 'User', login: 'lead' }, body: 'Review evidence: 2 ms' };
+  const event = { repo, payload: { repository: context.payload.repository, issue: { ...live, pull_request: {} }, comment } };
+  github.paginate = async () => [comment];
+  await trigger(event, { ...github, rest: { ...github.rest, repos: client(pr, 'read').rest.repos } });
+  await trigger(event, github);
+  await queued();
+  live.head = { sha: 'def' };
+  await trigger(context, github);
+  live.labels.push(optOut);
+  await trigger(event, github);
+  assert.equal(github.writes.length, 3);
+  assert.equal(new Set(github.writes.map(([, r]) => r.inputs.fingerprint)).size, 3);
 });
 
 test('external, lookup-error, draft, closed and already labeled PRs do not auto-enter', async () => {
