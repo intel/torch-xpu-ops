@@ -243,6 +243,11 @@ class XeFMHAFwdKernel {
       auto [seq_len_qo, seq_len_kv] = get_sequence_length_shape(s, idx_b);
       if (blk_q * get<0>(TileShapeQK{}) >= seq_len_qo)
         continue;
+      if constexpr (
+          CollectiveMainloop::CausalMask && cute::is_empty_v<SharedStorage>) {
+        if (blk_q * get<0>(TileShapeQK{}) + q_offset_sg >= seq_len_qo)
+          continue;
+      }
 
       int seq_coord =
           cute::min(seq_len_qo, (blk_q * get<0>(TileShapeQK{}) + q_offset_sg));

@@ -6,9 +6,9 @@ Overall OMIX bundle acceptance scope formed as the exact deduplicated union of `
 
 | Dimension | Configuration | Volume | Est. 1-GPU Time |
 |---|---|---:|---:|
-| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 163 files / ~34,589 cases | 215.4 min (3.59 h) |
+| **Unit Tests (`ut.yml`)** | 8 group(s), XPU-only | 169 files / ~34,707 cases | 215.4 min (3.59 h) |
 | **E2E Benchmarks (`e2e.yaml`)** | `bfloat16` inference + `amp_fp16` training (`accuracy` & `performance`) | 51 inf + 37 trn = 176 tasks | 211.7 min (3.53 h) |
-| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~1.12 h with `key_models` | 163 UT files + 176 E2E tasks | **427.1 min (7.12 h)** |
+| **Total Scope** | Exceeds `<= 6.0 h` single-GPU acceptance cap by ~1.12 h with `key_models` | 169 UT files + 176 E2E tasks | **427.1 min (7.12 h)** |
 
 > The `key_models` rows add 6 inference models (12 tasks) at `bfloat16`; the ~79 min estimate is based on the measured B60 key-models run.
 
@@ -44,14 +44,14 @@ Outputs are written to `scope_results/<scope>/` (`scope_summary.json`, `scope_su
 
 | Group | Files | Est. Cases | Est. 1-GPU Time |
 |---|---:|---:|---:|
-| `neo-umd` | 16 | 810 | 10.8 min |
-| `igc-codegen` | 80 | 1,805 | 89.2 min |
-| `l0-runtime` | 5 | 180 | 2.2 min |
+| `neo-umd` | 16 | 810 | 10.7 min |
+| `igc-codegen` | 87 | 1,824 | 89.6 min |
+| `l0-runtime` | 4 | 177 | 2.1 min |
 | `compiler-sycl-aot` | 5 | 72 | 12.6 min |
-| `compiler-sycl-kernels` | 23 | 29,009 | 51.8 min |
+| `compiler-sycl-kernels` | 23 | 29,111 | 52.3 min |
 | `onemkl-dft-lapack-spblas` | 4 | 1,840 | 14.4 min |
 | `oneccl-xccl` | 20 | 788 | 31.7 min |
-| `pti-profiling` | 10 | 85 | 2.7 min |
+| `pti-profiling` | 10 | 85 | 2.0 min |
 
 Per-file selectors (`select` / `filter` / `exclude` / `skip`) and estimated case counts (`# ~N cases` comments) are maintained inline in [`ut.yml`](ut.yml); E2E model lists are in [`e2e.yaml`](e2e.yaml).
 
