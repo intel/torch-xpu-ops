@@ -400,7 +400,7 @@ async function postReview(github, core, {
 
   if (!reused) {
     const base = { ...target, commit_id: sha, event: wantEvent };
-    const comments = inlineComments(annotated);
+    const comments = inlineComments(annotated, { owner, repo, pull_number, sha, jobUrl });
     const fallbackBody = bodyFor(false);
     const attempts = [{ ...base, body: fallbackBody }];
     if (comments.length) attempts.unshift({ ...base, comments, body: bodyFor(true) });

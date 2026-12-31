@@ -8,7 +8,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const {
   sanitizeVerdict, formatDiffForStageB, mergeExecutions,
-  composeReviewBody, inlineComments,
+  composeReviewBody, inlineComments, feedbackUrl,
 } = require('./bot_review_verdict');
 
 const sha = 'a'.repeat(40);
@@ -258,4 +258,97 @@ test('only new anchored blockers open threads; all other findings stay in the bo
     verdict: 'changes_requested', summary, findings, inline: true });
   assert.ok(!body.includes(finding.message));
   for (const f of findings.slice(2)) assert.ok(body.includes(f.message));
+});
+
+test('inline blockers and folded suggestions include prefilled Report this finding links matching the issue form', () => {
+  const form = fs.readFileSync(`${__dirname}/../ISSUE_TEMPLATE/bot-review-feedback.yml`, 'utf8');
+  assert.match(form, /labels:\s*\["bot-review-feedback"\]/);
+  for (const id of ['pr', 'commit', 'review_run', 'location', 'finding', 'feedback_type', 'details']) {
+    assert.match(form, new RegExp(`\\bid: ${id}\\b`));
+  }
+
+  const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/9001/job/1';
+  const meta = { owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, jobUrl };
+  const blocker = { path: 'src/foo(bar).cpp', line: 11, severity: 'blocking', message: 'Use int64 (avoid overflow).' };
+  const suggestion = { path: 'a.cpp', line: 10, severity: 'non_blocking', message: 'Prefer const ref.' };
+  const unanchored = { path: 'a.cpp', unanchored: true, severity: 'blocking', message: 'Missing test. ' + 'x'.repeat(300) };
+
+  const [inline] = inlineComments([blocker], meta);
+  const inlineMatch = /\[Report this finding\]\((https:\/\/[^)\s]+)\)/.exec(inline.body);
+  assert.ok(inlineMatch, inline.body);
+  assert.ok(!inlineMatch[1].includes('(') && !inlineMatch[1].includes(')'));
+  const inlineUrl = new URL(inlineMatch[1]);
+  assert.equal(inlineUrl.pathname, '/intel/torch-xpu-ops/issues/new');
+  assert.equal(inlineUrl.searchParams.get('template'), 'bot-review-feedback.yml');
+  assert.equal(inlineUrl.searchParams.get('pr'), 'https://github.com/intel/torch-xpu-ops/pull/42');
+  assert.equal(inlineUrl.searchParams.get('commit'), sha);
+  assert.equal(inlineUrl.searchParams.get('review_run'), jobUrl);
+  assert.equal(inlineUrl.searchParams.get('location'), 'src/foo(bar).cpp:11');
+  assert.equal(inlineUrl.searchParams.get('finding'), blocker.message);
+
+  const body = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: [blocker, unanchored, suggestion], inline: true,
+  });
+  const bodyLinks = [...body.matchAll(/\[Report this finding\]\((https:\/\/[^)\s]+)\)/g)].map(m => new URL(m[1]));
+  assert.equal(bodyLinks.length, 2);
+  assert.equal(bodyLinks[0].searchParams.get('location'), 'a.cpp');
+  assert.ok(bodyLinks[0].searchParams.get('finding').length <= 200);
+  assert.equal(bodyLinks[1].searchParams.get('location'), 'a.cpp:10');
+  assert.equal(bodyLinks[1].searchParams.get('finding'), 'Prefer const ref.');
+  assert.equal(feedbackUrl({}, blocker), '');
+});
+
+test('composeReviewBody degrades feedback URLs before dropping findings and preserves all 30 fallback blockers', () => {
+  const jobUrl = 'https://github.com/intel/torch-xpu-ops/actions/runs/9001/job/1';
+  const meta = { owner: 'intel', repo: 'torch-xpu-ops', pull_number: 42, sha, jobUrl };
+  const mkBlockers = n => Array.from({ length: n }, (_, i) => ({
+    path: `src/ATen/native/xpu/Kernel${i}.cpp`,
+    line: 10 + i,
+    severity: 'blocking',
+    message: `BLOCKER_${i}: ` + 'x'.repeat(1465),
+  }));
+
+  // 28 blockers: strips finding excerpt from feedback URLs (compact stage) while keeping all 28 per-finding links.
+  const b28 = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: mkBlockers(28), inline: false,
+  });
+  assert.ok(b28.length <= 60000, `length=${b28.length}`);
+  assert.doesNotMatch(b28, /omitted due to GitHub body size limit/);
+  for (let i = 0; i < 28; i++) assert.ok(b28.includes(`BLOCKER_${i}:`), `missing BLOCKER_${i}`);
+  const compactLinks = [...b28.matchAll(/\[Report this finding\]\((https:\/\/[^)\s]+)\)/g)].map(m => new URL(m[1]));
+  assert.equal(compactLinks.length, 28);
+  assert.equal(compactLinks[0].searchParams.get('finding'), null);
+  assert.equal(compactLinks[0].searchParams.get('location'), 'src/ATen/native/xpu/Kernel0.cpp:10');
+
+  // 30 blockers (~1480 chars each, 422 fallback inline=false): drops per-finding links (keeps footer link), 0 blockers lost.
+  const b30 = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: mkBlockers(30), inline: false,
+  });
+  assert.ok(b30.length <= 60000, `length=${b30.length}`);
+  assert.doesNotMatch(b30, /omitted due to GitHub body size limit/);
+  for (let i = 0; i < 30; i++) assert.ok(b30.includes(`BLOCKER_${i}:`), `missing BLOCKER_${i}`);
+  assert.doesNotMatch(b30, /\[Report this finding\]/);
+  assert.match(b30, /\[Report feedback\]\(https:\/\/github\.com\/intel\/torch-xpu-ops\/issues\/new\?[^)\s]+\)/);
+
+  // Mixed blockers + folded suggestions: drops folded links and suggestions before any blocker.
+  const mixed = [
+    ...mkBlockers(30),
+    ...Array.from({ length: 15 }, (_, i) => ({
+      path: 'a.cpp', line: 100 + i, severity: 'non_blocking', message: `SUGGESTION_${i}: ` + 'y'.repeat(1200),
+    })),
+  ];
+  const bMixed = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: mixed, inline: false,
+  });
+  assert.ok(bMixed.length <= 60000, `length=${bMixed.length}`);
+  for (let i = 0; i < 30; i++) assert.ok(bMixed.includes(`BLOCKER_${i}:`), `missing mixed BLOCKER_${i}`);
+
+  // Extreme overflow (45 blockers): drops all feedback links first and links to jobUrl when truncating blockers.
+  const b45 = composeReviewBody({
+    ...meta, verdict: 'changes_requested', summary, findings: mkBlockers(45), inline: false,
+  });
+  assert.ok(b45.length <= 60000, `length=${b45.length}`);
+  assert.doesNotMatch(b45, /\[Report this finding\]/);
+  assert.doesNotMatch(b45, /\[Report feedback\]/);
+  assert.match(b45, /omitted due to GitHub body size limit \(see the \[`review` job\]\(https:\/\/github\.com\/intel\/torch-xpu-ops\/actions\/runs\/9001\/job\/1\) for full output\)\./);
 });
