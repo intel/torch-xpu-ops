@@ -49,7 +49,6 @@ std::tuple<at::Tensor, at::Tensor> fused_moving_avg_obs_fake_quant_xpu(
       " dimensions");
   const auto wrapped_ch_axis = ch_axis < 0 ? ch_axis + x_dim : ch_axis;
 
-  const auto x_contig = x.contiguous();
   // Calculate the size of the dimension we need to quantize over,
   // For per-channel quant we default to axis 0, since it is only for
   // weight quantization currently.
@@ -82,8 +81,14 @@ std::tuple<at::Tensor, at::Tensor> fused_moving_avg_obs_fake_quant_xpu(
         size,
         per_row_fq);
   } else {
+    // The per-tensor observer is a full min/max reduction, so element order
+    // does not matter. aminmax(x) copies non-contiguous inputs (e.g.
+    // channels_last) to contiguous; view a dense input as 1-D instead.
+    const auto x_flat = x.is_non_overlapping_and_dense()
+        ? x.as_strided({x.numel()}, {1})
+        : x.contiguous();
     native::xpu::_calculate_moving_average(
-        x_contig,
+        x_flat,
         observer_on.to(at::kLong),
         running_min,
         running_max,
