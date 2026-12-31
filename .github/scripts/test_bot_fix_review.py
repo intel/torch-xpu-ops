@@ -212,6 +212,74 @@ def test_issue_kind_prompt_routing_and_digest_binding(review_env):
         assert bot.fetch_upstream_issue_title("999999") is None
 
 
+@pytest.mark.parametrize(
+    "transient",
+    [
+        bot.urllib.error.HTTPError("", 429, "rate limit", {}, None),
+        bot.urllib.error.HTTPError("", 503, "unavailable", {}, None),
+        bot.urllib.error.URLError("dns reset"),
+        TimeoutError("read timed out"),
+        bot.HTTPException("remote closed"),
+    ],
+)
+def test_fetch_upstream_issue_title_retries_transient_errors(transient):
+    title = "DISABLED test_x (__main__.TestX)"
+    ok = io.BytesIO(json.dumps({"title": title}).encode())
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=[transient, ok]
+    ) as open_mock:
+        assert bot.fetch_upstream_issue_title("210348") == title
+        assert open_mock.call_count == 2
+        sleep.assert_called_once_with(1)
+
+
+def test_fetch_upstream_issue_title_does_not_retry_non_retryable_http_error():
+    err = bot.urllib.error.HTTPError("", 403, "forbidden", {}, None)
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=err
+    ) as open_mock:
+        with pytest.raises(bot.urllib.error.HTTPError):
+            bot.fetch_upstream_issue_title("210348")
+        assert open_mock.call_count == 1
+        sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "transient",
+    [
+        bot.urllib.error.HTTPError("", 503, "unavailable", {}, None),
+        bot.urllib.error.URLError("connection reset"),
+        TimeoutError("bedrock timeout"),
+        bot.HTTPException("incomplete read"),
+    ],
+)
+def test_converse_retries_transient_errors(monkeypatch, transient):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    ok = io.BytesIO(json.dumps({"stopReason": "end_turn"}).encode())
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=[transient, ok]
+    ) as open_mock:
+        assert bot.converse(bot.DEFAULT_MODEL, {"case": {}}, bot.prompt_for("general")) == {
+            "stopReason": "end_turn"
+        }
+        assert open_mock.call_count == 2
+        sleep.assert_called_once_with(1)
+
+
+def test_converse_does_not_retry_400(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    err = bot.urllib.error.HTTPError("", 400, "bad request", {}, None)
+    with patch.object(bot.time, "sleep") as sleep, patch.object(
+        bot.urllib.request, "urlopen", side_effect=err
+    ) as open_mock:
+        with pytest.raises(bot.urllib.error.HTTPError):
+            bot.converse(bot.DEFAULT_MODEL, {"case": {}}, bot.prompt_for("general"))
+        assert open_mock.call_count == 1
+        sleep.assert_not_called()
+
+
 def test_extra_commit_rejected(review_env):
     space, _ = review_env
     path = make_unit(space, "one")

@@ -315,3 +315,32 @@ def test_invalid_fix_review_enabled_is_an_error(tmp_path, space, monkeypatch, ba
 
     assert (made, salvaged) == (0, 0)
     assert len(errors) == 1 and "FIX_REVIEW_ENABLED" in errors[0]
+
+
+@pytest.mark.parametrize("verdict", ["FAILED", "CANNOT_VERIFY", "NEEDS_HUMAN"])
+def test_non_passed_unit_with_no_commits_skips_cleanly(tmp_path, space, verdict):
+    """A non-PASSED unit whose branch has no commits above base_sha is not an export error."""
+    agent_space, out = space
+    repo = tmp_path / "repo"
+    base, branch = make_repo(repo, with_fix_branch=False)
+    git(repo, "checkout", "-qb", branch)
+    write_result(agent_space, repo, base, branch, verdict=verdict)
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged, errors) == (0, 0, [])
+    assert patches(out) == []
+    assert not (out / "unverified" / "fix-issue-1-torch-xpu-ops").exists()
+
+
+def test_passed_unit_with_no_commits_is_still_an_error(tmp_path, space):
+    agent_space, out = space
+    repo = tmp_path / "repo"
+    base, branch = make_repo(repo, with_fix_branch=False)
+    git(repo, "checkout", "-qb", branch)
+    write_result(agent_space, repo, base, branch, verdict="PASSED")
+
+    made, salvaged, errors = ex.export(str(agent_space), str(out), str(tmp_path))
+
+    assert (made, salvaged) == (0, 0)
+    assert len(errors) == 1 and "format-patch failed" in errors[0]
