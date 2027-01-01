@@ -9,11 +9,11 @@
  */
 
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
-
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/xpu/sycl/LaunchUtils.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/UpSampleNearest2dKernels.h>
 #include <ATen/ops/empty.h>
 #include <ATen/xpu/XPUContext.h>
@@ -463,31 +463,53 @@ void upsample_nearest2d_channels_last_frame(
     float width_scale,
     const size_t out_numel,
     index_op_t index_op) {
-  int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
-      at::xpu::getDeviceEUCountPerXeCore();
-  int64_t global_range =
-      (out_numel + work_group_size - 1) / work_group_size * work_group_size;
-  int64_t max_groups = at::xpu::getDeviceMaxWorkItems() / work_group_size;
-  max_groups = std::max<int64_t>(1, max_groups);
-  global_range = std::min<int64_t>(global_range, max_groups * work_group_size);
+  const auto launch = [&]<typename Value>() {
+    constexpr size_t pack = sizeof(Value) / sizeof(scalar_t);
+    const size_t count = out_numel / pack;
+    int64_t work_group_size = at::xpu::getDeviceMaxSubGroupSize() *
+        at::xpu::getDeviceEUCountPerXeCore();
+    int64_t global_range =
+        (count + work_group_size - 1) / work_group_size * work_group_size;
+    int64_t max_groups = at::xpu::getDeviceMaxWorkItems() / work_group_size;
+    max_groups = std::max<int64_t>(1, max_groups);
+    global_range =
+        std::min<int64_t>(global_range, max_groups * work_group_size);
 
-  sycl_kernel_submit<
-      upsample_nearest2d_channels_last_kernel<scalar_t, index_op_t>>(
-      global_range,
-      work_group_size,
-      at::xpu::getCurrentXPUStream(),
-      0,
-      idata,
-      odata,
-      channels,
-      height1,
-      width1,
-      height2,
-      width2,
-      height_scale,
-      width_scale,
-      out_numel,
-      index_op);
+    sycl_kernel_submit<
+        upsample_nearest2d_channels_last_kernel<Value, index_op_t>>(
+        global_range,
+        work_group_size,
+        at::xpu::getCurrentXPUStream(),
+        0,
+        reinterpret_cast<const Value*>(idata),
+        reinterpret_cast<Value*>(odata),
+        channels / pack,
+        height1,
+        width1,
+        height2,
+        width2,
+        height_scale,
+        width_scale,
+        count,
+        index_op);
+  };
+  if constexpr (
+      std::is_same_v<scalar_t, c10::Half> ||
+      std::is_same_v<scalar_t, c10::BFloat16>) {
+    using Wide = memory::aligned_vector<scalar_t, 8>;
+    using Pair = memory::aligned_vector<scalar_t, 2>;
+    const auto addresses =
+        reinterpret_cast<uintptr_t>(idata) | reinterpret_cast<uintptr_t>(odata);
+    if (channels % 8 == 0 && addresses % alignof(Wide) == 0) {
+      launch.template operator()<Wide>();
+      return;
+    }
+    if (channels % 2 == 0 && addresses % alignof(Pair) == 0) {
+      launch.template operator()<Pair>();
+      return;
+    }
+  }
+  launch.template operator()<scalar_t>();
 }
 
 void upsample_nearest2d_kernel(
