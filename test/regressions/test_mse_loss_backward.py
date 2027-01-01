@@ -57,7 +57,7 @@ class TestMseLossBackward(TestCase):
         atol, rtol = self._tolerances(in_cpu.dtype)
         self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
 
-    @dtypes(torch.float16, torch.bfloat16)
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("reduction", ["none", "mean", "sum"])
     def test_mse_backward_nhwc_to_nchw_tiles_and_go_modes(
         self, device, dtype, reduction
@@ -105,7 +105,7 @@ class TestMseLossBackward(TestCase):
                         reduction,
                     )
 
-    @dtypes(torch.float16, torch.bfloat16)
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("reduction", ["none", "mean", "sum"])
     def test_mse_backward_nhwc_to_nchw_storage_offsets(self, device, dtype, reduction):
         torch.manual_seed(1)

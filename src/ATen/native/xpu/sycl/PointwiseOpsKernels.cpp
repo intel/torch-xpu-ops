@@ -224,6 +224,22 @@ constexpr uint32_t kTile2BWriteHalves = kTile2BPairsPerRow / kSubgroupSize;
 // 32 banks / 8 column groups = 4 -> shift by 2 for bank-conflict-free swizzle.
 constexpr uint32_t kTile2BSwzShift = 2;
 
+// SLM tile geometry for 4-byte (float32) NHWC -> NCHW transpose:
+// 64 x 64 floats = 16 KB SLM with WG=256 (8 subgroups).
+constexpr int kTile4BWgSize = 256;
+constexpr uint32_t kTile4BS = 64;
+constexpr uint32_t kTile4BC = 64;
+constexpr uint32_t kTile4BVecElems = kVecBytes / sizeof(float);
+constexpr size_t kTile4BSlmBytes = kTile4BC * kTile4BS * sizeof(float);
+constexpr uint32_t kTile4BNumSubgroups = kTile4BWgSize / kSubgroupSize;
+constexpr uint32_t kTile4BColsPerWg = kTile4BC / kTile4BVecElems;
+constexpr uint32_t kTile4BRowsPerStep = kTile4BWgSize / kTile4BColsPerWg;
+constexpr uint32_t kTile4BReadSteps = kTile4BS / kTile4BRowsPerStep;
+constexpr uint32_t kTile4BWriteSteps = kTile4BC / kTile4BNumSubgroups;
+constexpr uint32_t kTile4BWriteHalves = kTile4BS / kSubgroupSize;
+// 32 banks / 16 column groups = 2 -> shift by 1 for bank-conflict-free swizzle.
+constexpr uint32_t kTile4BSwzShift = 1;
+
 enum class GradOutMode : int { Scalar = 0, Nhwc = 1, Nchw = 2 };
 
 template <typename scalar_t, int GoMode>
@@ -530,6 +546,145 @@ void mse_bwd_cl_to_nchw_2b_kernel(
   }
 }
 
+// 4-byte (Float) 4D NHWC [N, S, C] -> NCHW [N, C, S] SLM tile-transpose
+// (64 x 64 = 16 KB XOR-swizzled SLM, WG = 256).
+template <int GoMode>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<mse_bwd_detail::kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((mse_bwd_detail::intelex::grf_size<128>))
+void mse_bwd_cl_to_nchw_fp32_kernel(
+    const float* RESTRICT in_ptr,
+    const float* RESTRICT tgt_ptr,
+    const float* RESTRICT go_ptr,
+    float* RESTRICT out_ptr,
+    uint32_t channels,
+    uint32_t spatial_size,
+    at::detail::IntDivider<uint32_t> cs_div,
+    at::detail::IntDivider<uint32_t> s_div,
+    float alpha,
+    bool vec_read) {
+  using namespace mse_bwd_detail;
+  using Vec4 = memory::aligned_vector<float, kTile4BVecElems>;
+  static_assert(sizeof(Vec4) == kVecBytes && alignof(Vec4) == kVecBytes);
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t wg_id = static_cast<uint32_t>(item.get_group(0));
+  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+  const auto dm_cs = cs_div.divmod(wg_id);
+  const auto dm_s = s_div.divmod(dm_cs.mod);
+  const uint32_t batch_idx = dm_cs.div;
+  const uint32_t c_base = dm_s.div * kTile4BC;
+  const uint32_t s_base = dm_s.mod * kTile4BS;
+  const uint32_t col_grp = local_id & (kTile4BColsPerWg - 1u);
+  const uint32_t sr_grp = local_id / kTile4BColsPerWg;
+  const uint32_t c_off = col_grp * kTile4BVecElems;
+  const uint32_t c_idx = c_base + c_off;
+
+  float go_scalar = 0.0f;
+  if constexpr (GoMode == static_cast<int>(GradOutMode::Scalar)) {
+    go_scalar = *go_ptr;
+  }
+
+  float* RESTRICT slm_ptr =
+      sycl::address_space_cast<
+          sycl::access::address_space::local_space,
+          sycl::access::decorated::no>(
+          static_cast<float*>(syclexp::get_work_group_scratch_memory()))
+          .get();
+  const bool full_tile =
+      (c_base + kTile4BC <= channels) && (s_base + kTile4BS <= spatial_size);
+
+  if (vec_read) {
+    const Vec4* RESTRICT in_vecs = reinterpret_cast<const Vec4*>(in_ptr);
+    const Vec4* RESTRICT tgt_vecs = reinterpret_cast<const Vec4*>(tgt_ptr);
+    const Vec4* RESTRICT go_vecs = reinterpret_cast<const Vec4*>(go_ptr);
+    const uint32_t c_vec_stride = channels / kTile4BVecElems;
+    auto load_vec4 = [&](uint32_t sr, uint32_t s) {
+      const uint32_t swz = sr ^ (col_grp << kTile4BSwzShift);
+      const uint32_t v_off = (batch_idx * spatial_size + s) * c_vec_stride +
+          (c_idx / kTile4BVecElems);
+      const Vec4 iv = in_vecs[v_off];
+      const Vec4 tv = tgt_vecs[v_off];
+      Vec4 gv;
+      if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
+        gv = go_vecs[v_off];
+      }
+#pragma unroll
+      for (uint32_t k = 0; k < kTile4BVecElems; ++k) {
+        const float g =
+            (GoMode == static_cast<int>(GradOutMode::Nhwc)) ? gv[k] : 0.0f;
+        slm_ptr[(c_off + k) * kTile4BS + swz] =
+            eval_mse_phase1<float, GoMode>(iv[k], tv[k], g, alpha, go_scalar);
+      }
+    };
+    if (full_tile) {
+#pragma unroll
+      for (uint32_t step = 0; step < kTile4BReadSteps; ++step) {
+        const uint32_t sr = sr_grp + step * kTile4BRowsPerStep;
+        load_vec4(sr, s_base + sr);
+      }
+    } else {
+      for (uint32_t step = 0; step < kTile4BReadSteps; ++step) {
+        const uint32_t sr = sr_grp + step * kTile4BRowsPerStep;
+        const uint32_t s = s_base + sr;
+        if (s < spatial_size && c_idx < channels) {
+          load_vec4(sr, s);
+        }
+      }
+    }
+  } else {
+    for (uint32_t step = 0; step < kTile4BReadSteps; ++step) {
+      const uint32_t sr = sr_grp + step * kTile4BRowsPerStep;
+      const uint32_t s = s_base + sr;
+      if (s < spatial_size && c_idx < channels) {
+        const uint32_t swz = sr ^ (col_grp << kTile4BSwzShift);
+        const size_t off =
+            (static_cast<size_t>(batch_idx) * spatial_size + s) * channels +
+            c_idx;
+        for (uint32_t k = 0; k < kTile4BVecElems; ++k) {
+          if (c_idx + k < channels) {
+            float g = 0.0f;
+            if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
+              g = go_ptr[off + k];
+            }
+            slm_ptr[(c_off + k) * kTile4BS + swz] =
+                eval_mse_phase1<float, GoMode>(
+                    in_ptr[off + k], tgt_ptr[off + k], g, alpha, go_scalar);
+          }
+        }
+      }
+    }
+  }
+
+  sycl::group_barrier(item.get_group());
+
+  const uint32_t sg_id = local_id / kSubgroupSize;
+  const uint32_t sg_local_id = local_id & (kSubgroupSize - 1u);
+  for (uint32_t step = 0; step < kTile4BWriteSteps; ++step) {
+    const uint32_t c_local = step * kTile4BNumSubgroups + sg_id;
+    const uint32_t c = c_base + c_local;
+    if (full_tile || c < channels) {
+      const uint32_t swz_mask = (c_local / kTile4BVecElems) << kTile4BSwzShift;
+      const size_t row_base =
+          (static_cast<size_t>(batch_idx) * channels + c) * spatial_size;
+#pragma unroll
+      for (uint32_t half = 0; half < kTile4BWriteHalves; ++half) {
+        const uint32_t sr = half * kSubgroupSize + sg_local_id;
+        const uint32_t s = s_base + sr;
+        if (full_tile || s < spatial_size) {
+          float val = slm_ptr[c_local * kTile4BS + (sr ^ swz_mask)];
+          const size_t elem_off = row_base + s;
+          if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
+            val = val * go_ptr[elem_off];
+          }
+          out_ptr[elem_off] = val;
+        }
+      }
+    }
+  }
+}
+
 // Matching dense 1D vectorized streaming kernel (16 B per work-item,
 // 2 vectors per work-item with unit-stride subgroup spans).
 template <typename scalar_t, bool GoScalar>
@@ -746,6 +901,52 @@ inline bool dispatch_cl_to_nchw_2b(
   return true;
 }
 
+template <int GoMode>
+inline bool dispatch_cl_to_nchw_fp32(
+    const Tensor& input,
+    const Tensor& target,
+    const Tensor& grad_output,
+    const Tensor& grad_input,
+    uint32_t batch_size,
+    uint32_t channels,
+    uint32_t spatial_size,
+    float alpha,
+    at::xpu::XPUStream stream,
+    const at::xpu::DeviceProp* dev_prop) {
+  constexpr auto kfn = mse_bwd_cl_to_nchw_fp32_kernel<GoMode>;
+  if (!check_slm_transpose_occupancy<kfn>(
+          stream.device_index(), dev_prop, kTile4BWgSize, kTile4BSlmBytes)) {
+    return false;
+  }
+  const auto* in_ptr = input.const_data_ptr<float>();
+  const auto* tgt_ptr = target.const_data_ptr<float>();
+  const auto* go_ptr = grad_output.const_data_ptr<float>();
+  auto* out_ptr = grad_input.mutable_data_ptr<float>();
+  const uint32_t s_tiles = at::ceil_div(spatial_size, kTile4BS);
+  const uint32_t cs_tiles = at::ceil_div(channels, kTile4BC) * s_tiles;
+  const bool vec_read = (channels % kTile4BVecElems == 0u) &&
+      is_vec_aligned<float, kTile4BVecElems>(in_ptr) &&
+      is_vec_aligned<float, kTile4BVecElems>(tgt_ptr) &&
+      (GoMode != static_cast<int>(GradOutMode::Nhwc) ||
+       is_vec_aligned<float, kTile4BVecElems>(go_ptr));
+  sycl_kernel_submit<kfn>(
+      static_cast<int64_t>(batch_size) * cs_tiles * kTile4BWgSize,
+      kTile4BWgSize,
+      stream,
+      kTile4BSlmBytes,
+      in_ptr,
+      tgt_ptr,
+      go_ptr,
+      out_ptr,
+      channels,
+      spatial_size,
+      at::detail::IntDivider<uint32_t>(cs_tiles),
+      at::detail::IntDivider<uint32_t>(s_tiles),
+      alpha,
+      vec_read);
+  return true;
+}
+
 template <typename scalar_t, bool GoScalar>
 inline bool dispatch_dense_1d(
     const scalar_t* in_ptr,
@@ -882,10 +1083,9 @@ inline bool try_mse_backward_fast_path(
   }
 
   // 4D physical NHWC [N, S, C] input/target -> physical NCHW [N, C, S]
-  // grad_input (2-byte Half/BFloat16). Require >= 32 B per pixel across
+  // grad_input (Half / BFloat16 / Float). Require >= 32 B per pixel across
   // channels so SLM transpose tiles maintain sufficient column occupancy.
-  if ((st == at::ScalarType::Half || st == at::ScalarType::BFloat16) &&
-      grad_input.dim() == 4 && is_physical_nchw_4d(grad_input) &&
+  if (grad_input.dim() == 4 && is_physical_nchw_4d(grad_input) &&
       is_physical_nhwc_4d(input) && is_physical_nhwc_4d(target)) {
     const uint32_t batch_size = static_cast<uint32_t>(grad_input.size(0));
     const uint32_t channels = static_cast<uint32_t>(grad_input.size(1));
@@ -905,31 +1105,54 @@ inline bool try_mse_backward_fast_path(
         static_cast<size_t>(channels) * grad_input.element_size() >=
             kMinNhwcChannelBytes) {
       bool launched = false;
-      AT_DISPATCH_REDUCED_FLOATING_TYPES(
-          st, "mse_backward_cl_to_nchw_2b_xpu", [&]() {
-            auto run = [&](auto mode_tag) {
-              return dispatch_cl_to_nchw_2b<
-                  scalar_t,
-                  decltype(mode_tag)::value>(
-                  input,
-                  target,
-                  grad_output,
-                  grad_input,
-                  batch_size,
-                  channels,
-                  spatial_size,
-                  value.to<scalar_t>(),
-                  stream,
-                  dev_prop);
-            };
-            if (*go_mode == GradOutMode::Scalar) {
-              launched = run(std::integral_constant<int, 0>{});
-            } else if (*go_mode == GradOutMode::Nhwc) {
-              launched = run(std::integral_constant<int, 1>{});
-            } else {
-              launched = run(std::integral_constant<int, 2>{});
-            }
-          });
+      if (st == at::ScalarType::Float) {
+        auto run = [&](auto mode_tag) {
+          return dispatch_cl_to_nchw_fp32<decltype(mode_tag)::value>(
+              input,
+              target,
+              grad_output,
+              grad_input,
+              batch_size,
+              channels,
+              spatial_size,
+              value.to<float>(),
+              stream,
+              dev_prop);
+        };
+        if (*go_mode == GradOutMode::Scalar) {
+          launched = run(std::integral_constant<int, 0>{});
+        } else if (*go_mode == GradOutMode::Nhwc) {
+          launched = run(std::integral_constant<int, 1>{});
+        } else {
+          launched = run(std::integral_constant<int, 2>{});
+        }
+      } else {
+        AT_DISPATCH_REDUCED_FLOATING_TYPES(
+            st, "mse_backward_cl_to_nchw_2b_xpu", [&]() {
+              auto run = [&](auto mode_tag) {
+                return dispatch_cl_to_nchw_2b<
+                    scalar_t,
+                    decltype(mode_tag)::value>(
+                    input,
+                    target,
+                    grad_output,
+                    grad_input,
+                    batch_size,
+                    channels,
+                    spatial_size,
+                    value.to<scalar_t>(),
+                    stream,
+                    dev_prop);
+              };
+              if (*go_mode == GradOutMode::Scalar) {
+                launched = run(std::integral_constant<int, 0>{});
+              } else if (*go_mode == GradOutMode::Nhwc) {
+                launched = run(std::integral_constant<int, 1>{});
+              } else {
+                launched = run(std::integral_constant<int, 2>{});
+              }
+            });
+      }
       if (launched) {
         return true;
       }
