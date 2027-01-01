@@ -2269,91 +2269,50 @@ namespace log_softmax_fwd_opt {
 namespace syclexp = sycl::ext::oneapi::experimental;
 
 constexpr int kVecBytes = 16;
-constexpr int kSubgroupSize16 = 16;
-constexpr int kSubgroupSize32 = 32;
-constexpr int64_t kSgMaxGridOversub = 8;
-constexpr int64_t kPersistentOversubFactor = 4;
-constexpr int64_t kLlcReadBudgetDiv = 2;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t xe_cores, slots_per_core, max_work_items, local_mem_bytes;
-  int64_t llc_bytes, min_sg_size;
+  int64_t local_mem_bytes, min_sg_size, core_wg_size;
+  int64_t xe_cores, slots_per_core, llc_bytes;
   uint32_t cache_line_bytes;
-  int preferred_sg;
-  int64_t core_wg_size, half_core_wg_size;
 };
 
 inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   const auto* prop = at::xpu::getDeviceProperties(dev_id);
-  const auto& sgs = prop->sub_group_sizes;
-  auto has_sg = [&](int sg) {
-    return std::find(sgs.begin(), sgs.end(), static_cast<size_t>(sg)) !=
-        sgs.end();
-  };
-  const int pref = has_sg(kSubgroupSize32)
-      ? kSubgroupSize32
-      : (has_sg(kSubgroupSize16) ? kSubgroupSize16 : 0);
-  const int64_t xe = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
-  const int64_t xve = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
-  const int64_t tpx =
-      std::max<int64_t>(1, static_cast<int64_t>(prop->gpu_hw_threads_per_eu));
-  const int64_t max_wi = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceMaxWorkItems(dev_id)));
-  const int64_t slm =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
-  const int64_t llc = static_cast<int64_t>(prop->global_mem_cache_size);
-  const uint64_t raw_cl =
-      static_cast<uint64_t>(prop->global_mem_cache_line_size);
-  const uint32_t cl = raw_cl >= static_cast<uint64_t>(kVecBytes)
-      ? static_cast<uint32_t>(std::bit_floor(raw_cl))
-      : 64u;
-  const int64_t min_sg = std::max<int64_t>(
-      8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
-  const int64_t core_wg = pref > 0
-      ? static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(pref * xve)))
-      : 0;
+  const auto xve =
+      std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore(dev_id));
+  const auto slm = static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
+  const auto min_sg =
+      std::max<int64_t>(8, at::xpu::getDeviceMinSubGroupSize(dev_id));
+  const auto max_sg =
+      std::max<int64_t>(min_sg, at::xpu::getDeviceMaxSubGroupSize(dev_id));
+  const uint64_t raw_cl = prop->global_mem_cache_line_size;
   return {
       dev_id,
-      xe,
-      xve * tpx,
-      max_wi,
       slm,
-      llc,
       min_sg,
-      cl,
-      pref,
-      core_wg,
-      pref > 0 ? std::max<int64_t>(pref, core_wg / 2) : 0};
-}
-
-inline int64_t concurrency_wg_size(
-    const DeviceLaunchInfo& info,
-    int64_t target_wgs_per_core) {
-  const int64_t target = std::max<int64_t>(
-      info.min_sg_size,
-      (info.slots_per_core * info.min_sg_size) / target_wgs_per_core);
-  return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(target)));
+      static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(max_sg * xve))),
+      std::max<int64_t>(1, at::xpu::getDeviceXeCoreCount(dev_id)),
+      xve * std::max<int64_t>(1, prop->gpu_hw_threads_per_eu),
+      static_cast<int64_t>(prop->global_mem_cache_size),
+      raw_cl >= static_cast<uint64_t>(kVecBytes)
+          ? static_cast<uint32_t>(std::bit_floor(raw_cl))
+          : static_cast<uint32_t>(kVecBytes)};
 }
 
 template <auto* KernelFn>
 inline int64_t bound_wg_size(
     const DeviceLaunchInfo& info,
     int64_t desired_wg,
-    int64_t slm_bytes_per_sg = 0) {
+    int64_t slm_per_sg = 0) {
   static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
   if (C10_UNLIKELY(cached.first != info.dev_id || cached.second <= 0)) {
     cached = {
-        info.dev_id,
-        static_cast<int64_t>(
-            at::xpu::getKernelMaxWorkGroupSize<KernelFn>(info.dev_id))};
+        info.dev_id, at::xpu::getKernelMaxWorkGroupSize<KernelFn>(info.dev_id)};
   }
-  int64_t cap = std::min<int64_t>(desired_wg, cached.second);
-  if (slm_bytes_per_sg > 0) {
-    cap = std::min<int64_t>(
-        cap, (info.local_mem_bytes / slm_bytes_per_sg) * info.min_sg_size);
+  int64_t cap = std::min(desired_wg, cached.second);
+  if (slm_per_sg > 0) {
+    cap = std::min(cap, (info.local_mem_bytes / slm_per_sg) * info.min_sg_size);
   }
   return cap < info.min_sg_size
       ? 0
@@ -2362,11 +2321,12 @@ inline int64_t bound_wg_size(
 
 template <typename T>
 inline T* local_scratch_ptr() {
-  auto* raw = static_cast<char*>(syclexp::get_work_group_scratch_memory());
-  return reinterpret_cast<T*>(sycl::address_space_cast<
-                                  sycl::access::address_space::local_space,
-                                  sycl::access::decorated::no>(raw)
-                                  .get());
+  return reinterpret_cast<T*>(
+      sycl::address_space_cast<
+          sycl::access::address_space::local_space,
+          sycl::access::decorated::no>(
+          static_cast<char*>(syclexp::get_work_group_scratch_memory()))
+          .get());
 }
 
 template <typename accscalar_t>
@@ -2377,12 +2337,8 @@ inline void combine_online(
     accscalar_t s2) {
   constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
   if (std::isnan(m1) || std::isnan(m2) || std::isnan(s1) || std::isnan(s2)) {
-    const accscalar_t q = std::numeric_limits<accscalar_t>::quiet_NaN();
-    m1 = q;
-    s1 = q;
-    return;
-  }
-  if (m1 == m2 && !std::isfinite(m1)) {
+    m1 = s1 = std::numeric_limits<accscalar_t>::quiet_NaN();
+  } else if (m1 == m2 && !std::isfinite(m1)) {
     s1 = (m1 > accscalar_t(0)) ? std::numeric_limits<accscalar_t>::quiet_NaN()
                                : (s1 + s2);
   } else if (m1 >= m2) {
@@ -2395,260 +2351,39 @@ inline void combine_online(
   }
 }
 
-template <typename SG, typename accscalar_t>
-inline void sg_reduce_online(
-    const SG& sg,
-    accscalar_t& max_val,
-    accscalar_t& sum_val) {
-  const uint32_t sg_size = static_cast<uint32_t>(sg.get_local_range()[0]);
-  for (uint32_t m = sg_size >> 1; m >= 1u; m >>= 1) {
-    combine_online(
-        max_val,
-        sum_val,
-        sycl::permute_group_by_xor(sg, max_val, m),
-        sycl::permute_group_by_xor(sg, sum_val, m));
-  }
-}
-
 template <typename SG, typename Group, typename accscalar_t>
 inline void wg_reduce_online_slm(
     const SG& sg,
     const Group& wg,
     accscalar_t sg_max,
     accscalar_t sg_sum,
-    accscalar_t* slm_m,
-    accscalar_t* slm_s,
+    accscalar_t* slm,
     uint32_t num_sgs,
     accscalar_t& out_max,
     accscalar_t& out_sum) {
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
-  const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
-  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
-  const uint32_t sg_size = static_cast<uint32_t>(sg.get_local_range()[0]);
+  const uint32_t sg_id = sg.get_group_linear_id();
+  const uint32_t sg_lid = sg.get_local_linear_id();
+  const uint32_t sg_sz = sg.get_local_range()[0];
   if (sg_lid == 0u) {
-    slm_m[sg_id] = sg_max;
-    slm_s[sg_id] = sg_sum;
+    slm[sg_id] = sg_max;
+    slm[num_sgs + sg_id] = sg_sum;
   }
   sycl::group_barrier(wg);
-  out_max = -kInf;
+  out_max = -std::numeric_limits<accscalar_t>::infinity();
   out_sum = accscalar_t(0);
-  for (uint32_t i = sg_lid; i < num_sgs; i += sg_size) {
-    combine_online(out_max, out_sum, slm_m[i], slm_s[i]);
+  for (uint32_t i = sg_lid; i < num_sgs; i += sg_sz) {
+    combine_online(out_max, out_sum, slm[i], slm[num_sgs + i]);
   }
-  sg_reduce_online(sg, out_max, out_sum);
-}
-
-template <
-    typename inscalar_t,
-    typename outscalar_t,
-    typename accscalar_t,
-    int kVec>
-inline void store_log_softmax_vec(
-    outscalar_t* RESTRICT out_ptr,
-    uint32_t vec_idx,
-    const memory::aligned_vector<inscalar_t, kVec>& in_vec,
-    accscalar_t row_max,
-    accscalar_t log_sum) {
-  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
-  out_vec_t out_vec;
-#pragma unroll
-  for (int k = 0; k < kVec; ++k) {
-    out_vec[k] = static_cast<outscalar_t>(
-        (static_cast<accscalar_t>(in_vec[k]) - row_max) - log_sum);
-  }
-  reinterpret_cast<out_vec_t*>(out_ptr)[vec_idx] = out_vec;
-}
-
-template <typename accscalar_t>
-inline accscalar_t finalize_log_sum(accscalar_t max_val, accscalar_t sum_val) {
-  if (!std::isfinite(max_val) || std::isnan(sum_val) ||
-      sum_val <= accscalar_t(0)) {
-    return std::numeric_limits<accscalar_t>::quiet_NaN();
-  }
-  return std::log(sum_val);
-}
-
-// Single-pass subgroup kernel: each row is owned by kItemsPerRow lanes within a
-// subgroup, register-cached with no SLM or work-group barrier.
-template <
-    typename scalar_t,
-    typename accscalar_t,
-    int kVec,
-    int kItemsPerRow,
-    int kMaxVecs,
-    int kSubgroupSize>
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
-SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
-void log_softmax_sg_vec_kernel(
-    const scalar_t* RESTRICT in_data,
-    scalar_t* RESTRICT out_data,
-    int64_t outer_size,
-    int64_t dim_size,
-    uint32_t num_vecs) {
-  using in_vec_t = memory::aligned_vector<scalar_t, kVec>;
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
-  constexpr accscalar_t kMax = std::numeric_limits<accscalar_t>::max();
-  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-  auto sg = item.get_sub_group();
-  const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
-  const int64_t rpw =
-      static_cast<int64_t>(item.get_local_range(0)) / kItemsPerRow;
-  const int64_t row_stride =
-      static_cast<int64_t>(item.get_group_range(0)) * rpw;
-  const uint32_t lane = lid % static_cast<uint32_t>(kItemsPerRow);
-  const int64_t start_row = static_cast<int64_t>(item.get_group(0)) * rpw +
-      static_cast<int64_t>(lid / static_cast<uint32_t>(kItemsPerRow));
-  for (int64_t row = start_row; row < outer_size; row += row_stride) {
-    const auto* RESTRICT in_row =
-        reinterpret_cast<const in_vec_t*>(in_data + row * dim_size);
-    scalar_t* RESTRICT out_row = out_data + row * dim_size;
-    in_vec_t cached[kMaxVecs];
-    accscalar_t local_max = -kInf;
-#pragma unroll
-    for (int j = 0; j < kMaxVecs; ++j) {
-      const uint32_t vi = lane + static_cast<uint32_t>(j * kItemsPerRow);
-      if (vi < num_vecs) {
-        cached[j] = in_row[vi];
-#pragma unroll
-        for (int k = 0; k < kVec; ++k) {
-          local_max =
-              std::fmax(local_max, static_cast<accscalar_t>(cached[j][k]));
-        }
-      }
-    }
-    accscalar_t row_max = local_max;
-    if constexpr (kItemsPerRow == kSubgroupSize) {
-      row_max =
-          sycl::reduce_over_group(sg, local_max, sycl::maximum<accscalar_t>());
-    } else {
-#pragma unroll
-      for (uint32_t m = kItemsPerRow >> 1; m >= 1u; m >>= 1) {
-        row_max =
-            std::fmax(row_max, sycl::permute_group_by_xor(sg, row_max, m));
-      }
-    }
-    const accscalar_t m_safe = std::fmax(row_max, -kMax);
-    accscalar_t local_sum = accscalar_t(0);
-#pragma unroll
-    for (int j = 0; j < kMaxVecs; ++j) {
-      const uint32_t vi = lane + static_cast<uint32_t>(j * kItemsPerRow);
-      if (vi < num_vecs) {
-#pragma unroll
-        for (int k = 0; k < kVec; ++k) {
-          local_sum +=
-              std::exp(static_cast<accscalar_t>(cached[j][k]) - m_safe);
-        }
-      }
-    }
-    accscalar_t row_sum = local_sum;
-    if constexpr (kItemsPerRow == kSubgroupSize) {
-      row_sum =
-          sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
-    } else {
-#pragma unroll
-      for (uint32_t m = kItemsPerRow >> 1; m >= 1u; m >>= 1) {
-        row_sum += sycl::permute_group_by_xor(sg, row_sum, m);
-      }
-    }
-    const accscalar_t log_sum = finalize_log_sum(row_max, row_sum);
-#pragma unroll
-    for (int j = 0; j < kMaxVecs; ++j) {
-      const uint32_t vi = lane + static_cast<uint32_t>(j * kItemsPerRow);
-      if (vi < num_vecs) {
-        store_log_softmax_vec<scalar_t, scalar_t, accscalar_t, kVec>(
-            out_row, vi, cached[j], row_max, log_sum);
-      }
-    }
+  for (uint32_t m = sg_sz >> 1; m >= 1u; m >>= 1) {
+    combine_online(
+        out_max,
+        out_sum,
+        sycl::permute_group_by_xor(sg, out_max, m),
+        sycl::permute_group_by_xor(sg, out_sum, m));
   }
 }
 
-template <
-    typename scalar_t,
-    typename accscalar_t,
-    int kVec,
-    int kItemsPerRow,
-    int kMaxVecs,
-    int kSG>
-inline bool launch_sg_vec(
-    const scalar_t* in_p,
-    scalar_t* out_p,
-    int64_t outer_size,
-    int64_t dim_size,
-    uint32_t num_vecs,
-    const DeviceLaunchInfo& info,
-    at::xpu::XPUStream stream) {
-  constexpr auto kfn = log_softmax_sg_vec_kernel<
-      scalar_t,
-      accscalar_t,
-      kVec,
-      kItemsPerRow,
-      kMaxVecs,
-      kSG>;
-  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
-  if (wg < kSG) {
-    return false;
-  }
-  const int64_t rpw = wg / kItemsPerRow;
-  const int64_t max_wgs =
-      std::max<int64_t>(1, info.max_work_items / wg * kSgMaxGridOversub);
-  const int64_t num_wgs =
-      std::min<int64_t>(at::ceil_div<int64_t>(outer_size, rpw), max_wgs);
-  sycl_kernel_submit<kfn>(
-      num_wgs * wg, wg, stream, 0, in_p, out_p, outer_size, dim_size, num_vecs);
-  return true;
-}
-
-template <typename scalar_t, typename accscalar_t, int kVec, int kSG>
-inline bool try_dispatch_sg_full(
-    const scalar_t* in_p,
-    scalar_t* out_p,
-    int64_t outer_size,
-    int64_t dim_size,
-    const DeviceLaunchInfo& info,
-    at::xpu::XPUStream stream) {
-  if ((dim_size % kVec) != 0 ||
-      ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) != 0u) ||
-      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u)) {
-    return false;
-  }
-  const uint32_t nv = static_cast<uint32_t>(dim_size / kVec);
-  if (nv <= 2u) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, 1, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  if (nv <= 4u) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, 2, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  if (nv <= 8u) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, 4, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  if (nv <= 16u) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, 8, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  if (nv <= 32u) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, 16, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  if constexpr (kSG == 32) {
-    if (nv <= 48u) {
-      return launch_sg_vec<scalar_t, accscalar_t, kVec, 16, 3, kSG>(
-          in_p, out_p, outer_size, dim_size, nv, info, stream);
-    }
-  }
-  if (nv <= static_cast<uint32_t>(2 * kSG)) {
-    return launch_sg_vec<scalar_t, accscalar_t, kVec, kSG, 2, kSG>(
-        in_p, out_p, outer_size, dim_size, nv, info, stream);
-  }
-  return nv <= static_cast<uint32_t>(4 * kSG) &&
-      launch_sg_vec<scalar_t, accscalar_t, kVec, kSG, 4, kSG>(
-             in_p, out_p, outer_size, dim_size, nv, info, stream);
-}
-
-// Single-pass work-group-per-row register-cached kernel with SLM reduction
-// (subgroup-size agnostic).
+// Single-pass work-group-per-row register-cached kernel with SLM reduction.
 template <typename scalar_t, typename accscalar_t, int kVec, int kMaxVecs>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void log_softmax_wg_1pass_kernel(
@@ -2656,26 +2391,21 @@ void log_softmax_wg_1pass_kernel(
     scalar_t* RESTRICT out_data,
     int64_t dim_size,
     uint32_t num_vecs) {
-  using in_vec_t = memory::aligned_vector<scalar_t, kVec>;
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
-  constexpr accscalar_t kMax = std::numeric_limits<accscalar_t>::max();
+  using vec_t = memory::aligned_vector<scalar_t, kVec>;
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-  auto wg = item.get_group();
   auto sg = item.get_sub_group();
-  const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
-  const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
-  const uint32_t num_sgs = static_cast<uint32_t>(sg.get_group_range()[0]);
+  const uint32_t lid = item.get_local_linear_id(),
+                 wg_sz = item.get_local_range(0);
+  const uint32_t num_sgs = sg.get_group_range()[0];
   accscalar_t* slm_m = local_scratch_ptr<accscalar_t>();
-  accscalar_t* slm_s = slm_m + num_sgs;
-  const int64_t row = static_cast<int64_t>(item.get_group(0));
-  const auto* RESTRICT in_row =
-      reinterpret_cast<const in_vec_t*>(in_data + row * dim_size);
-  scalar_t* RESTRICT out_row = out_data + row * dim_size;
-  in_vec_t cached[kMaxVecs];
-  accscalar_t local_max = -kInf;
+  const int64_t off = static_cast<int64_t>(item.get_group(0)) * dim_size;
+  const auto* RESTRICT in_row = reinterpret_cast<const vec_t*>(in_data + off);
+  auto* RESTRICT out_row = reinterpret_cast<vec_t*>(out_data + off);
+  vec_t cached[kMaxVecs];
+  accscalar_t local_max = -std::numeric_limits<accscalar_t>::infinity();
 #pragma unroll
   for (int j = 0; j < kMaxVecs; ++j) {
-    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_size;
+    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_sz;
     if (vi < num_vecs) {
       cached[j] = in_row[vi];
 #pragma unroll
@@ -2685,13 +2415,14 @@ void log_softmax_wg_1pass_kernel(
       }
     }
   }
-  accscalar_t sg_max =
+  const accscalar_t sg_max =
       sycl::reduce_over_group(sg, local_max, sycl::maximum<accscalar_t>());
-  const accscalar_t m_safe = std::fmax(sg_max, -kMax);
+  const accscalar_t m_safe =
+      std::fmax(sg_max, -std::numeric_limits<accscalar_t>::max());
   accscalar_t local_sum = accscalar_t(0);
 #pragma unroll
   for (int j = 0; j < kMaxVecs; ++j) {
-    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_size;
+    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_sz;
     if (vi < num_vecs) {
 #pragma unroll
       for (int k = 0; k < kVec; ++k) {
@@ -2699,55 +2430,33 @@ void log_softmax_wg_1pass_kernel(
       }
     }
   }
-  accscalar_t sg_sum =
-      sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>());
   accscalar_t row_max, row_sum;
   wg_reduce_online_slm(
-      sg, wg, sg_max, sg_sum, slm_m, slm_s, num_sgs, row_max, row_sum);
-  const accscalar_t log_sum = finalize_log_sum(row_max, row_sum);
+      sg,
+      item.get_group(),
+      sg_max,
+      sycl::reduce_over_group(sg, local_sum, sycl::plus<accscalar_t>()),
+      slm_m,
+      num_sgs,
+      row_max,
+      row_sum);
+  const accscalar_t log_sum = (!std::isfinite(row_max) || std::isnan(row_sum) ||
+                               row_sum <= accscalar_t(0))
+      ? std::numeric_limits<accscalar_t>::quiet_NaN()
+      : std::log(row_sum);
 #pragma unroll
   for (int j = 0; j < kMaxVecs; ++j) {
-    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_size;
+    const uint32_t vi = lid + static_cast<uint32_t>(j) * wg_sz;
     if (vi < num_vecs) {
-      store_log_softmax_vec<scalar_t, scalar_t, accscalar_t, kVec>(
-          out_row, vi, cached[j], row_max, log_sum);
+      vec_t out_vec;
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        out_vec[k] = static_cast<scalar_t>(
+            (static_cast<accscalar_t>(cached[j][k]) - row_max) - log_sum);
+      }
+      out_row[vi] = out_vec;
     }
   }
-}
-
-template <typename scalar_t, typename accscalar_t, int kVec, int kMaxVecs>
-inline bool launch_wg_1pass(
-    const scalar_t* in_p,
-    scalar_t* out_p,
-    int64_t outer_size,
-    int64_t dim_size,
-    uint32_t num_vecs,
-    int64_t desired_wg,
-    const DeviceLaunchInfo& info,
-    at::xpu::XPUStream stream) {
-  constexpr auto kfn =
-      log_softmax_wg_1pass_kernel<scalar_t, accscalar_t, kVec, kMaxVecs>;
-  const int64_t slm_per_sg = 2 * static_cast<int64_t>(sizeof(accscalar_t));
-  const int64_t wg = bound_wg_size<kfn>(info, desired_wg, slm_per_sg);
-  if (wg < info.min_sg_size ||
-      num_vecs > static_cast<uint32_t>(wg * kMaxVecs)) {
-    return false;
-  }
-  const int64_t slm_bytes =
-      at::ceil_div<int64_t>(wg, info.min_sg_size) * slm_per_sg;
-  if (slm_bytes > info.local_mem_bytes) {
-    return false;
-  }
-  sycl_kernel_submit<kfn>(
-      outer_size * wg,
-      wg,
-      stream,
-      static_cast<size_t>(slm_bytes),
-      in_p,
-      out_p,
-      dim_size,
-      num_vecs);
-  return true;
 }
 
 template <typename scalar_t, typename accscalar_t, int kVec>
@@ -2759,69 +2468,42 @@ inline bool try_dispatch_wg_1pass(
     const DeviceLaunchInfo& info,
     at::xpu::XPUStream stream) {
   if ((dim_size % kVec) != 0 ||
-      ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) != 0u) ||
-      ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) != 0u)) {
+      (((reinterpret_cast<uintptr_t>(in_p) |
+         reinterpret_cast<uintptr_t>(out_p)) &
+        (kVecBytes - 1)) != 0u)) {
     return false;
   }
   const uint32_t nv = static_cast<uint32_t>(dim_size / kVec);
-  const int64_t half_wg =
-      std::max<int64_t>(info.min_sg_size, info.half_core_wg_size);
-  const int64_t core_wg =
-      std::max<int64_t>(info.min_sg_size, info.core_wg_size);
+  const int64_t core_wg = std::max(info.min_sg_size, info.core_wg_size);
+  const int64_t half_wg = std::max(info.min_sg_size, core_wg / 2);
+  if (nv <= static_cast<uint32_t>(half_wg / 2)) {
+    return false;
+  }
+  auto run = [&](auto max_vecs_tag, int64_t dwg) {
+    constexpr int kMaxV = decltype(max_vecs_tag)::value;
+    constexpr auto kfn =
+        log_softmax_wg_1pass_kernel<scalar_t, accscalar_t, kVec, kMaxV>;
+    const int64_t slm_per_sg = 2 * static_cast<int64_t>(sizeof(accscalar_t));
+    const int64_t wg = bound_wg_size<kfn>(info, dwg, slm_per_sg);
+    if (wg < info.min_sg_size || nv > static_cast<uint32_t>(wg * kMaxV)) {
+      return false;
+    }
+    const size_t slm = static_cast<size_t>(
+        at::ceil_div<int64_t>(wg, info.min_sg_size) * slm_per_sg);
+    sycl_kernel_submit<kfn>(
+        outer_size * wg, wg, stream, slm, in_p, out_p, dim_size, nv);
+    return true;
+  };
   if (nv <= static_cast<uint32_t>(half_wg)) {
-    return launch_wg_1pass<scalar_t, accscalar_t, kVec, 1>(
-        in_p, out_p, outer_size, dim_size, nv, half_wg, info, stream);
+    return run(std::integral_constant<int, 1>{}, half_wg);
   }
   if (nv <= static_cast<uint32_t>(core_wg)) {
-    return launch_wg_1pass<scalar_t, accscalar_t, kVec, 1>(
-        in_p, out_p, outer_size, dim_size, nv, core_wg, info, stream);
+    return run(std::integral_constant<int, 1>{}, core_wg);
   }
-  if (nv <= static_cast<uint32_t>(2 * core_wg)) {
-    return launch_wg_1pass<scalar_t, accscalar_t, kVec, 2>(
-        in_p, out_p, outer_size, dim_size, nv, core_wg, info, stream);
-  }
-  return nv <= static_cast<uint32_t>(4 * core_wg) &&
-      launch_wg_1pass<scalar_t, accscalar_t, kVec, 4>(
-             in_p, out_p, outer_size, dim_size, nv, core_wg, info, stream);
-}
-
-template <typename accscalar_t>
-inline void push_scalar_online(accscalar_t& m, accscalar_t& s, accscalar_t v) {
-  constexpr accscalar_t kMax = std::numeric_limits<accscalar_t>::max();
-  if (v > m) {
-    s = s * std::exp(m - v) + accscalar_t(1);
-    m = v;
-  } else {
-    s += std::exp(v - std::fmax(m, -kMax));
-  }
-}
-
-template <typename inscalar_t, typename accscalar_t, int kVec, int kCount>
-inline void push_vecs_online(
-    accscalar_t& m,
-    accscalar_t& s,
-    const memory::aligned_vector<inscalar_t, kVec> (&vecs)[kCount]) {
-  constexpr accscalar_t kMax = std::numeric_limits<accscalar_t>::max();
-  accscalar_t vals[kCount * kVec];
-  accscalar_t nm = m;
-#pragma unroll
-  for (int c = 0; c < kCount; ++c) {
-#pragma unroll
-    for (int k = 0; k < kVec; ++k) {
-      const accscalar_t v = static_cast<accscalar_t>(vecs[c][k]);
-      vals[c * kVec + k] = v;
-      nm = std::fmax(nm, v);
-    }
-  }
-  if (nm > m) {
-    s *= std::exp(m - nm);
-    m = nm;
-  }
-  const accscalar_t ms = std::fmax(m, -kMax);
-#pragma unroll
-  for (int i = 0; i < kCount * kVec; ++i) {
-    s += std::exp(vals[i] - ms);
-  }
+  return nv <= static_cast<uint32_t>(2 * core_wg)
+      ? run(std::integral_constant<int, 2>{}, core_wg)
+      : (nv <= static_cast<uint32_t>(4 * core_wg) &&
+         run(std::integral_constant<int, 4>{}, core_wg));
 }
 
 struct RowPeelInfo {
@@ -2835,21 +2517,19 @@ inline RowPeelInfo compute_row_peel(
     const outscalar_t* out_row,
     uint32_t dim_size,
     uint32_t cl_bytes) {
-  constexpr uint32_t in_vb = static_cast<uint32_t>(sizeof(inscalar_t) * kVec);
-  constexpr uint32_t out_vb = static_cast<uint32_t>(sizeof(outscalar_t) * kVec);
-  const uintptr_t in_a = reinterpret_cast<uintptr_t>(in_row);
-  const uintptr_t out_a = reinterpret_cast<uintptr_t>(out_row);
-  const uint32_t cl_m = cl_bytes - 1u;
-  const uint32_t rem = static_cast<uint32_t>(in_a & cl_m);
-  const uint32_t pb = (cl_bytes - rem) & cl_m;
-  if (pb % static_cast<uint32_t>(sizeof(inscalar_t)) != 0u) {
+  constexpr uint32_t kIn = sizeof(inscalar_t), kOut = sizeof(outscalar_t);
+  const auto ia = reinterpret_cast<uintptr_t>(in_row),
+             oa = reinterpret_cast<uintptr_t>(out_row);
+  const uint32_t m = cl_bytes - 1u, pb = (cl_bytes - (ia & m)) & m;
+  if (pb % kIn != 0u) {
     return {dim_size, false, false};
   }
-  const uint32_t peel = std::min<uint32_t>(
-      pb / static_cast<uint32_t>(sizeof(inscalar_t)), dim_size);
-  const bool vi = ((in_a + peel * sizeof(inscalar_t)) & (in_vb - 1u)) == 0u;
-  const bool vo = ((out_a + peel * sizeof(outscalar_t)) & (out_vb - 1u)) == 0u;
-  return {vi ? peel : dim_size, vi, vi && vo};
+  const uint32_t p = std::min(pb / kIn, dim_size);
+  const bool vi = ((ia + p * kIn) & (kIn * kVec - 1u)) == 0u;
+  return {
+      vi ? p : dim_size,
+      vi,
+      vi && (((oa + p * kOut) & (kOut * kVec - 1u)) == 0u)};
 }
 
 template <typename inscalar_t, typename accscalar_t, int kVec>
@@ -2857,34 +2537,54 @@ inline void row_pass1_strided(
     const inscalar_t* RESTRICT in_row,
     uint32_t dim_size,
     const RowPeelInfo& pi,
-    uint32_t item_idx,
-    uint32_t vec_start,
+    uint32_t lid,
     uint32_t stride,
     accscalar_t& m,
     accscalar_t& s) {
   using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
-  for (uint32_t i = item_idx; i < pi.peel; i += stride) {
-    push_scalar_online(m, s, static_cast<accscalar_t>(in_row[i]));
+  constexpr accscalar_t kMax = std::numeric_limits<accscalar_t>::max();
+  auto push_s = [&](inscalar_t raw) {
+    const auto v = static_cast<accscalar_t>(raw);
+    s = v > m ? (s * std::exp(m - v) + accscalar_t(1))
+              : (s + std::exp(v - std::fmax(m, -kMax)));
+    m = v > m ? v : m;
+  };
+  for (uint32_t i = lid; i < pi.peel; i += stride) {
+    push_s(in_row[i]);
   }
   if (!pi.vec_in) {
     return;
   }
   const auto* RESTRICT iv = reinterpret_cast<const in_vec_t*>(in_row + pi.peel);
-  const uint32_t nv = (dim_size - pi.peel) / static_cast<uint32_t>(kVec);
-  uint32_t vi = vec_start;
+  const uint32_t nv = (dim_size - pi.peel) / kVec;
+  auto push_v = [&]<int kC>(uint32_t base_vi) {
+    accscalar_t vals[kC * kVec], nm = m;
+#pragma unroll
+    for (int c = 0; c < kC; ++c) {
+      const in_vec_t vec = iv[base_vi + c * stride];
+#pragma unroll
+      for (int k = 0; k < kVec; ++k) {
+        vals[c * kVec + k] = static_cast<accscalar_t>(vec[k]);
+        nm = std::fmax(nm, vals[c * kVec + k]);
+      }
+    }
+    s = nm > m ? (s * std::exp(m - nm)) : s;
+    m = nm > m ? nm : m;
+    const accscalar_t ms = std::fmax(m, -kMax);
+#pragma unroll
+    for (int i = 0; i < kC * kVec; ++i) {
+      s += std::exp(vals[i] - ms);
+    }
+  };
+  uint32_t vi = lid;
   for (; vi + 3u * stride < nv; vi += 4u * stride) {
-    const in_vec_t vs[4] = {
-        iv[vi], iv[vi + stride], iv[vi + 2u * stride], iv[vi + 3u * stride]};
-    push_vecs_online<inscalar_t, accscalar_t, kVec, 4>(m, s, vs);
+    push_v.template operator()<4>(vi);
   }
   for (; vi < nv; vi += stride) {
-    const in_vec_t vs[1] = {iv[vi]};
-    push_vecs_online<inscalar_t, accscalar_t, kVec, 1>(m, s, vs);
+    push_v.template operator()<1>(vi);
   }
-  for (uint32_t i = pi.peel + nv * static_cast<uint32_t>(kVec) + item_idx;
-       i < dim_size;
-       i += stride) {
-    push_scalar_online(m, s, static_cast<accscalar_t>(in_row[i]));
+  for (uint32_t i = pi.peel + nv * kVec + lid; i < dim_size; i += stride) {
+    push_s(in_row[i]);
   }
 }
 
@@ -2898,60 +2598,52 @@ inline void row_pass2_strided(
     outscalar_t* RESTRICT out_row,
     uint32_t dim_size,
     const RowPeelInfo& pi,
-    uint32_t item_idx,
-    uint32_t vec_start,
+    uint32_t lid,
     uint32_t stride,
     accscalar_t row_max,
     accscalar_t log_sum) {
   using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
-  for (uint32_t i = item_idx; i < pi.peel; i += stride) {
-    out_row[i] = static_cast<outscalar_t>(
-        (static_cast<accscalar_t>(in_row[i]) - row_max) - log_sum);
+  using out_vec_t = memory::aligned_vector<outscalar_t, kVec>;
+  auto xform = [&](inscalar_t v) {
+    return static_cast<outscalar_t>(
+        (static_cast<accscalar_t>(v) - row_max) - log_sum);
+  };
+  for (uint32_t i = lid; i < pi.peel; i += stride) {
+    out_row[i] = xform(in_row[i]);
   }
   if (!pi.vec_in) {
     return;
   }
   const auto* RESTRICT iv = reinterpret_cast<const in_vec_t*>(in_row + pi.peel);
   outscalar_t* RESTRICT oa = out_row + pi.peel;
-  const uint32_t nv = (dim_size - pi.peel) / static_cast<uint32_t>(kVec);
-  if (pi.vec_out) {
-    uint32_t vi = vec_start;
-    for (; vi + 3u * stride < nv; vi += 4u * stride) {
-      const in_vec_t v0 = iv[vi], v1 = iv[vi + stride],
-                     v2 = iv[vi + 2u * stride], v3 = iv[vi + 3u * stride];
-      store_log_softmax_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
-          oa, vi, v0, row_max, log_sum);
-      store_log_softmax_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
-          oa, vi + stride, v1, row_max, log_sum);
-      store_log_softmax_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
-          oa, vi + 2u * stride, v2, row_max, log_sum);
-      store_log_softmax_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
-          oa, vi + 3u * stride, v3, row_max, log_sum);
-    }
-    for (; vi < nv; vi += stride) {
-      store_log_softmax_vec<inscalar_t, outscalar_t, accscalar_t, kVec>(
-          oa, vi, iv[vi], row_max, log_sum);
-    }
-  } else {
-    for (uint32_t vi = vec_start; vi < nv; vi += stride) {
-      const in_vec_t v = iv[vi];
+  const uint32_t nv = (dim_size - pi.peel) / kVec;
+  auto store = [&](uint32_t idx, const in_vec_t& v) {
+    out_vec_t ov;
 #pragma unroll
-      for (int k = 0; k < kVec; ++k) {
-        oa[vi * static_cast<uint32_t>(kVec) + k] = static_cast<outscalar_t>(
-            (static_cast<accscalar_t>(v[k]) - row_max) - log_sum);
-      }
+    for (int k = 0; k < kVec; ++k) {
+      ov[k] = xform(v[k]);
+    }
+    if (pi.vec_out) {
+      reinterpret_cast<out_vec_t*>(oa)[idx] = ov;
+    } else {
+      std::copy_n(&ov[0], kVec, oa + idx * kVec);
+    }
+  };
+  uint32_t vi = lid;
+  for (; vi + 3u * stride < nv; vi += 4u * stride) {
+#pragma unroll
+    for (uint32_t c = 0; c < 4u; ++c) {
+      store(vi + c * stride, iv[vi + c * stride]);
     }
   }
-  for (uint32_t i = pi.peel + nv * static_cast<uint32_t>(kVec) + item_idx;
-       i < dim_size;
-       i += stride) {
-    out_row[i] = static_cast<outscalar_t>(
-        (static_cast<accscalar_t>(in_row[i]) - row_max) - log_sum);
+  for (; vi < nv; vi += stride) {
+    store(vi, iv[vi]);
+  }
+  for (uint32_t i = pi.peel + nv * kVec + lid; i < dim_size; i += stride) {
+    out_row[i] = xform(in_row[i]);
   }
 }
 
-// Persistent 2-pass online log_softmax WG-per-row kernel with double-buffered
-// SLM reduction and optional subgroup chunk rotation (subgroup-size agnostic).
 template <
     typename inscalar_t,
     typename outscalar_t,
@@ -2963,49 +2655,51 @@ void log_softmax_2pass_persistent_kernel(
     outscalar_t* RESTRICT out_data,
     int64_t outer_size,
     int64_t dim_size,
-    bool rotate_chunks,
     uint32_t cl_bytes) {
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-  auto wg = item.get_group();
   auto sg = item.get_sub_group();
-  const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
-  const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
-  const uint32_t sg_size = static_cast<uint32_t>(sg.get_local_range()[0]);
-  const uint32_t num_sgs = static_cast<uint32_t>(sg.get_group_range()[0]);
-  const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_linear_id());
-  const uint32_t sg_lid = static_cast<uint32_t>(sg.get_local_linear_id());
-  const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
+  const uint32_t lid = item.get_local_linear_id(),
+                 wg_sz = item.get_local_range(0),
+                 num_sgs = sg.get_group_range()[0], dim_u32 = dim_size;
   accscalar_t* slm_base = local_scratch_ptr<accscalar_t>();
-  uint32_t bank = 0u;
-  const int64_t num_wgs = static_cast<int64_t>(item.get_group_range(0));
-  for (int64_t row = static_cast<int64_t>(item.get_group(0)); row < outer_size;
-       row += num_wgs, bank ^= 1u) {
-    const inscalar_t* RESTRICT in_row = in_data + row * dim_size;
-    outscalar_t* RESTRICT out_row = out_data + row * dim_size;
-    const RowPeelInfo pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
+  const int64_t num_wgs = item.get_group_range(0);
+  for (int64_t row = item.get_group(0), bank = 0; row < outer_size;
+       row += num_wgs, bank ^= 1) {
+    const auto* RESTRICT in_row = in_data + row * dim_size;
+    auto* RESTRICT out_row = out_data + row * dim_size;
+    const auto pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
         in_row, out_row, dim_u32, cl_bytes);
-    const uint32_t vs = rotate_chunks
-        ? (((sg_id + static_cast<uint32_t>(row)) % num_sgs) * sg_size + sg_lid)
-        : lid;
-    accscalar_t lm = -kInf, ls = accscalar_t(0);
+    accscalar_t lm = -std::numeric_limits<accscalar_t>::infinity(), ls = 0, rm,
+                rs;
     row_pass1_strided<inscalar_t, accscalar_t, kVec>(
-        in_row, dim_u32, pi, lid, vs, wg_size, lm, ls);
-    sg_reduce_online(sg, lm, ls);
-    accscalar_t* slm_m = slm_base + bank * (2u * num_sgs);
-    accscalar_t rm, rs;
+        in_row, dim_u32, pi, lid, wg_sz, lm, ls);
+    for (uint32_t m = sg.get_local_range()[0] >> 1; m >= 1u; m >>= 1) {
+      combine_online(
+          lm,
+          ls,
+          sycl::permute_group_by_xor(sg, lm, m),
+          sycl::permute_group_by_xor(sg, ls, m));
+    }
     wg_reduce_online_slm(
-        sg, wg, lm, ls, slm_m, slm_m + num_sgs, num_sgs, rm, rs);
+        sg,
+        item.get_group(),
+        lm,
+        ls,
+        slm_base + bank * (2u * num_sgs),
+        num_sgs,
+        rm,
+        rs);
     row_pass2_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
         in_row,
         out_row,
         dim_u32,
         pi,
         lid,
-        vs,
-        wg_size,
+        wg_sz,
         rm,
-        finalize_log_sum(rm, rs));
+        (!std::isfinite(rm) || std::isnan(rs) || rs <= accscalar_t(0))
+            ? std::numeric_limits<accscalar_t>::quiet_NaN()
+            : std::log(rs));
   }
 }
 
@@ -3017,58 +2711,42 @@ inline bool launch_2pass_persistent(
     int64_t dim_size,
     const DeviceLaunchInfo& info,
     at::xpu::XPUStream stream) {
-  constexpr int kMaxElem = sizeof(inscalar_t) > sizeof(outscalar_t)
-      ? sizeof(inscalar_t)
-      : sizeof(outscalar_t);
-  constexpr int kVec = kVecBytes / kMaxElem;
+  constexpr int kVec =
+      kVecBytes / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   constexpr auto kfn = log_softmax_2pass_persistent_kernel<
       inscalar_t,
       outscalar_t,
       accscalar_t,
       kVec>;
-  const int64_t slm_per_sg = 4 * static_cast<int64_t>(sizeof(accscalar_t));
-  const int64_t med_max =
-      2 * std::max<int64_t>(info.min_sg_size, info.core_wg_size) * kVec;
-  const bool is_med = dim_size <= med_max;
-  const int64_t desired_wg =
-      is_med ? info.core_wg_size : concurrency_wg_size(info, 2);
-  const int64_t wg = bound_wg_size<kfn>(info, desired_wg, slm_per_sg);
+  constexpr int64_t kSlmPerSg = 4 * sizeof(accscalar_t);
+  const auto target = std::max<int64_t>(
+      info.min_sg_size, (info.slots_per_core * info.min_sg_size) / 2);
+  const int64_t wg = bound_wg_size<kfn>(
+      info, std::bit_floor(static_cast<uint64_t>(target)), kSlmPerSg);
   if (wg < info.min_sg_size) {
     return false;
   }
-  const int64_t slm_bytes =
-      at::ceil_div<int64_t>(wg, info.min_sg_size) * slm_per_sg;
   int64_t num_wgs = outer_size;
-  if (is_med) {
-    const int64_t max_wgs = std::max<int64_t>(
-        1, info.max_work_items / wg * kPersistentOversubFactor);
-    num_wgs = std::min<int64_t>(outer_size, max_wgs);
-  } else if (info.llc_bytes > 0) {
-    const int64_t in_bytes =
-        dim_size * static_cast<int64_t>(sizeof(inscalar_t));
-    const int64_t full_wgs = info.xe_cores *
+  if (info.llc_bytes > 0) {
+    const int64_t full = info.xe_cores *
         std::max<int64_t>(1, (info.slots_per_core * info.min_sg_size) / wg);
-    if (in_bytes * full_wgs > info.llc_bytes / kLlcReadBudgetDiv) {
-      const int64_t active_bytes = dim_size *
-          static_cast<int64_t>(sizeof(inscalar_t) + sizeof(outscalar_t));
-      num_wgs = std::min<int64_t>(
-          outer_size,
-          std::min<int64_t>(
-              full_wgs,
-              std::max<int64_t>(
-                  1, info.llc_bytes / std::max<int64_t>(1, active_bytes))));
+    const int64_t in_b = dim_size * static_cast<int64_t>(sizeof(inscalar_t));
+    const int64_t act =
+        std::max<int64_t>(1, in_b + dim_size * int64_t(sizeof(outscalar_t)));
+    if (in_b * full > info.llc_bytes / 2) {
+      num_wgs = std::min(
+          {outer_size, full, std::max<int64_t>(1, info.llc_bytes / act)});
     }
   }
   sycl_kernel_submit<kfn>(
       num_wgs * wg,
       wg,
       stream,
-      static_cast<size_t>(slm_bytes),
+      at::ceil_div<int64_t>(wg, info.min_sg_size) * kSlmPerSg,
       in_p,
       out_p,
       outer_size,
       dim_size,
-      !is_med,
       info.cache_line_bytes);
   return true;
 }
@@ -3090,31 +2768,40 @@ void log_softmax_split_pass1_kernel(
     int64_t row_start,
     int64_t split_wgs,
     uint32_t cl_bytes) {
-  constexpr accscalar_t kInf = std::numeric_limits<accscalar_t>::infinity();
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
-  auto wg = item.get_group();
   auto sg = item.get_sub_group();
   const int64_t gid = static_cast<int64_t>(item.get_group(0));
-  const int64_t local_row = gid / split_wgs;
-  const int64_t split_id = gid % split_wgs;
-  const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
-  const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
-  const uint32_t num_sgs = static_cast<uint32_t>(sg.get_group_range()[0]);
-  const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
+  const int64_t local_row = gid / split_wgs, split_id = gid % split_wgs;
+  const uint32_t lid = item.get_local_linear_id(),
+                 wg_sz = item.get_local_range(0),
+                 num_sgs = sg.get_group_range()[0], dim_u32 = dim_size;
   const int64_t row = row_start + local_row;
-  const inscalar_t* RESTRICT in_row = in_data + row * dim_size;
-  const outscalar_t* RESTRICT out_row = out_data + row * dim_size;
-  const RowPeelInfo pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
+  const auto* RESTRICT in_row = in_data + row * dim_size;
+  const auto* RESTRICT out_row = out_data + row * dim_size;
+  const auto pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
       in_row, out_row, dim_u32, cl_bytes);
-  const uint32_t split_item = static_cast<uint32_t>(split_id) * wg_size + lid;
-  const uint32_t split_stride = static_cast<uint32_t>(split_wgs) * wg_size;
-  accscalar_t lm = -kInf, ls = accscalar_t(0);
+  const uint32_t split_item = static_cast<uint32_t>(split_id) * wg_sz + lid;
+  const uint32_t split_stride = static_cast<uint32_t>(split_wgs) * wg_sz;
+  accscalar_t lm = -std::numeric_limits<accscalar_t>::infinity(), ls = 0, pm,
+              ps;
   row_pass1_strided<inscalar_t, accscalar_t, kVec>(
-      in_row, dim_u32, pi, split_item, split_item, split_stride, lm, ls);
-  sg_reduce_online(sg, lm, ls);
-  accscalar_t* slm_m = local_scratch_ptr<accscalar_t>();
-  accscalar_t pm, ps;
-  wg_reduce_online_slm(sg, wg, lm, ls, slm_m, slm_m + num_sgs, num_sgs, pm, ps);
+      in_row, dim_u32, pi, split_item, split_stride, lm, ls);
+  for (uint32_t m = sg.get_local_range()[0] >> 1; m >= 1u; m >>= 1) {
+    combine_online(
+        lm,
+        ls,
+        sycl::permute_group_by_xor(sg, lm, m),
+        sycl::permute_group_by_xor(sg, ls, m));
+  }
+  wg_reduce_online_slm(
+      sg,
+      item.get_group(),
+      lm,
+      ls,
+      local_scratch_ptr<accscalar_t>(),
+      num_sgs,
+      pm,
+      ps);
   if (lid == 0u) {
     part_max[local_row * split_wgs + split_id] = pm;
     part_sum[local_row * split_wgs + split_id] = ps;
@@ -3140,33 +2827,32 @@ void log_softmax_split_pass2_kernel(
     uint32_t cl_bytes) {
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
   const int64_t gid = static_cast<int64_t>(item.get_group(0));
-  const int64_t local_row = gid / split_wgs;
-  const int64_t split_id = gid % split_wgs;
-  const uint32_t lid = static_cast<uint32_t>(item.get_local_linear_id());
-  const uint32_t wg_size = static_cast<uint32_t>(item.get_local_range(0));
-  const uint32_t dim_u32 = static_cast<uint32_t>(dim_size);
+  const int64_t local_row = gid / split_wgs, split_id = gid % split_wgs;
+  const uint32_t lid = item.get_local_linear_id(),
+                 wg_sz = item.get_local_range(0), dim_u32 = dim_size;
   const int64_t pbase = local_row * split_wgs;
   accscalar_t rm = part_max[pbase], rs = part_sum[pbase];
   for (int64_t s = 1; s < split_wgs; ++s) {
     combine_online(rm, rs, part_max[pbase + s], part_sum[pbase + s]);
   }
   const int64_t row = row_start + local_row;
-  const inscalar_t* RESTRICT in_row = in_data + row * dim_size;
-  outscalar_t* RESTRICT out_row = out_data + row * dim_size;
-  const RowPeelInfo pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
+  const auto* RESTRICT in_row = in_data + row * dim_size;
+  auto* RESTRICT out_row = out_data + row * dim_size;
+  const auto pi = compute_row_peel<inscalar_t, outscalar_t, kVec>(
       in_row, out_row, dim_u32, cl_bytes);
-  const uint32_t split_item = static_cast<uint32_t>(split_id) * wg_size + lid;
-  const uint32_t split_stride = static_cast<uint32_t>(split_wgs) * wg_size;
+  const uint32_t split_item = static_cast<uint32_t>(split_id) * wg_sz + lid;
+  const uint32_t split_stride = static_cast<uint32_t>(split_wgs) * wg_sz;
   row_pass2_strided<inscalar_t, outscalar_t, accscalar_t, kVec>(
       in_row,
       out_row,
       dim_u32,
       pi,
       split_item,
-      split_item,
       split_stride,
       rm,
-      finalize_log_sum(rm, rs));
+      (!std::isfinite(rm) || std::isnan(rs) || rs <= accscalar_t(0))
+          ? std::numeric_limits<accscalar_t>::quiet_NaN()
+          : std::log(rs));
 }
 
 template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
@@ -3178,14 +2864,11 @@ inline bool try_dispatch_2pass_split(
     int64_t dim_size,
     const DeviceLaunchInfo& info,
     at::xpu::XPUStream stream) {
-  constexpr int kMaxElem = sizeof(inscalar_t) > sizeof(outscalar_t)
-      ? sizeof(inscalar_t)
-      : sizeof(outscalar_t);
-  constexpr int kVec = kVecBytes / kMaxElem;
+  constexpr int kVec =
+      kVecBytes / std::max(sizeof(inscalar_t), sizeof(outscalar_t));
   const int64_t in_bytes = dim_size * static_cast<int64_t>(sizeof(inscalar_t));
-  const int64_t llc_budget = info.llc_bytes / kLlcReadBudgetDiv;
   if (info.llc_bytes <= 0 || in_bytes <= 0 || outer_size < 4 ||
-      in_bytes * info.xe_cores <= llc_budget) {
+      in_bytes * info.xe_cores <= info.llc_bytes) {
     return false;
   }
   constexpr auto p1 = log_softmax_split_pass1_kernel<
@@ -3198,28 +2881,29 @@ inline bool try_dispatch_2pass_split(
       outscalar_t,
       accscalar_t,
       kVec>;
-  const int64_t slm_per_sg = 2 * static_cast<int64_t>(sizeof(accscalar_t));
-  const int64_t desired_wg = concurrency_wg_size(info, 4);
-  const int64_t wg = std::min<int64_t>(
-      bound_wg_size<p1>(info, desired_wg, slm_per_sg),
+  constexpr int64_t kSlmPerSg = 2 * sizeof(accscalar_t);
+  const auto target = std::max<int64_t>(
+      info.min_sg_size, (info.slots_per_core * info.min_sg_size) / 4);
+  const int64_t desired_wg =
+      static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(target)));
+  const int64_t wg = std::min(
+      bound_wg_size<p1>(info, desired_wg, kSlmPerSg),
       bound_wg_size<p2>(info, desired_wg, 0));
   if (wg < info.min_sg_size) {
     return false;
   }
-  const int64_t slm_bytes =
-      at::ceil_div<int64_t>(wg, info.min_sg_size) * slm_per_sg;
-  if (slm_bytes > info.local_mem_bytes) {
-    return false;
-  }
+  const size_t slm = static_cast<size_t>(
+      at::ceil_div<int64_t>(wg, info.min_sg_size) * kSlmPerSg);
   const int64_t wgs_per_core =
       std::max<int64_t>(1, (info.slots_per_core * info.min_sg_size) / wg);
   const int64_t max_res = info.xe_cores * wgs_per_core;
-  const int64_t max_split = std::min<int64_t>(
+  const int64_t max_split = std::min(
       max_res,
       at::ceil_div<int64_t>(dim_size, static_cast<int64_t>(kVec) * wg * 4));
   if (max_split < 2) {
     return false;
   }
+  const int64_t llc_budget = info.llc_bytes / 2;
   const int64_t rows_in_llc = std::max<int64_t>(1, llc_budget / in_bytes);
   const int64_t target_wgs = info.xe_cores * std::min<int64_t>(2, wgs_per_core);
   const int64_t needed = at::ceil_div<int64_t>(target_wgs, rows_in_llc);
@@ -3228,21 +2912,20 @@ inline bool try_dispatch_2pass_split(
           std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(2, needed)))),
       2,
       static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(max_split))));
-  const int64_t chunk_rows = std::min<int64_t>(
+  const int64_t chunk_rows = std::min(
       {outer_size, std::max<int64_t>(1, max_res / split_wgs), rows_in_llc});
-  const auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
-  at::Tensor partials =
-      at::empty({2 * chunk_rows * split_wgs}, input.options().dtype(acc_dtype));
+  at::Tensor partials = at::empty(
+      {2 * chunk_rows * split_wgs},
+      input.options().dtype(c10::CppTypeToScalarType<accscalar_t>::value));
   accscalar_t* pm = partials.mutable_data_ptr<accscalar_t>();
   accscalar_t* ps = pm + chunk_rows * split_wgs;
   for (int64_t rs = 0; rs < outer_size; rs += chunk_rows) {
-    const int64_t rows = std::min<int64_t>(chunk_rows, outer_size - rs);
-    const int64_t gr = rows * split_wgs * wg;
+    const int64_t gr = std::min(chunk_rows, outer_size - rs) * split_wgs * wg;
     sycl_kernel_submit<p1>(
         gr,
         wg,
         stream,
-        static_cast<size_t>(slm_bytes),
+        slm,
         in_p,
         out_p,
         pm,
@@ -3273,16 +2956,12 @@ inline bool try_log_softmax_fwd(
     int64_t dim_,
     bool half_to_float,
     const at::Tensor& output) {
-  if (half_to_float) {
-    TORCH_CHECK(
-        input_contig.scalar_type() == at::ScalarType::Half,
-        "conversion is supported for Half type only");
-  }
+  TORCH_CHECK(
+      !half_to_float || input_contig.scalar_type() == at::ScalarType::Half,
+      "conversion is supported for Half type only");
   const int64_t ndim = input_contig.dim() == 0 ? 1 : input_contig.dim();
   const int64_t dim = at::maybe_wrap_dim(dim_, ndim);
-  TORCH_CHECK(
-      dim >= 0 && dim < ndim,
-      "dim must be non-negative and less than input dimensions");
+  TORCH_CHECK(dim >= 0 && dim < ndim, "dim out of range");
   if (input_contig.numel() == 0) {
     return true;
   }
@@ -3290,15 +2969,18 @@ inline bool try_log_softmax_fwd(
   if (!at::native::canUse32BitIndexMath(input_contig) ||
       !at::native::canUse32BitIndexMath(output) || !output.is_contiguous() ||
       input_contig.is_alias_of(output) ||
+      (dtype != at::ScalarType::Float && dtype != at::ScalarType::BFloat16 &&
+       dtype != at::ScalarType::Half) ||
       (input_contig.dim() > dim + 1 &&
        c10::multiply_integers(input_contig.sizes().slice(dim + 1)) != 1)) {
     return false;
   }
-  at::Tensor in = input_contig.dim() == 0 ? input_contig.view(1) : input_contig;
+  const auto& in =
+      input_contig.dim() == 0 ? input_contig.view(1) : input_contig;
   const int64_t outer_size = c10::multiply_integers(in.sizes().slice(0, dim));
   const int64_t dim_size = in.size(dim);
   auto stream = getCurrentXPUStream();
-  const DeviceLaunchInfo info = query_device_launch_info(stream.device_index());
+  const auto info = query_device_launch_info(stream.device_index());
   bool launched = false;
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::BFloat16,
@@ -3306,42 +2988,32 @@ inline bool try_log_softmax_fwd(
       dtype,
       "log_softmax_xpu_opt",
       [&] {
-        using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
-        if constexpr (std::is_same_v<scalar_t, at::Half>) {
-          if (half_to_float) {
-            const auto* in_p = in.const_data_ptr<scalar_t>();
-            auto* out_p = output.mutable_data_ptr<acc_t>();
-            launched =
-                try_dispatch_2pass_split<scalar_t, acc_t, acc_t>(
-                    in, in_p, out_p, outer_size, dim_size, info, stream) ||
-                launch_2pass_persistent<scalar_t, acc_t, acc_t>(
-                    in_p, out_p, outer_size, dim_size, info, stream);
-            return;
-          }
-        }
-        const auto* in_p = in.const_data_ptr<scalar_t>();
-        auto* out_p = output.mutable_data_ptr<scalar_t>();
         if constexpr (sizeof(scalar_t) <= 4) {
-          constexpr int kVec = kVecBytes / sizeof(scalar_t);
-          if (info.preferred_sg == kSubgroupSize32) {
-            launched =
-                try_dispatch_sg_full<scalar_t, acc_t, kVec, kSubgroupSize32>(
-                    in_p, out_p, outer_size, dim_size, info, stream);
-          } else if (info.preferred_sg == kSubgroupSize16) {
-            launched =
-                try_dispatch_sg_full<scalar_t, acc_t, kVec, kSubgroupSize16>(
-                    in_p, out_p, outer_size, dim_size, info, stream);
+          using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+          constexpr int kVec = kVecBytes / static_cast<int>(sizeof(scalar_t));
+          if constexpr (std::is_same_v<scalar_t, at::Half>) {
+            if (half_to_float) {
+              const auto* ip = in.const_data_ptr<scalar_t>();
+              auto* op = output.mutable_data_ptr<acc_t>();
+              launched = try_dispatch_2pass_split<scalar_t, acc_t, acc_t>(
+                             in, ip, op, outer_size, dim_size, info, stream) ||
+                  launch_2pass_persistent<scalar_t, acc_t, acc_t>(
+                             ip, op, outer_size, dim_size, info, stream);
+              return;
+            }
           }
-          if (!launched) {
-            launched = try_dispatch_wg_1pass<scalar_t, acc_t, kVec>(
-                in_p, out_p, outer_size, dim_size, info, stream);
+          const auto* ip = in.const_data_ptr<scalar_t>();
+          auto* op = output.mutable_data_ptr<scalar_t>();
+          launched = try_dispatch_wg_1pass<scalar_t, acc_t, kVec>(
+              ip, op, outer_size, dim_size, info, stream);
+          if (!launched &&
+              dim_size >
+                  4 * std::max(info.min_sg_size, info.core_wg_size) * kVec) {
+            launched = try_dispatch_2pass_split<scalar_t, scalar_t, acc_t>(
+                           in, ip, op, outer_size, dim_size, info, stream) ||
+                launch_2pass_persistent<scalar_t, scalar_t, acc_t>(
+                           ip, op, outer_size, dim_size, info, stream);
           }
-        }
-        if (!launched) {
-          launched = try_dispatch_2pass_split<scalar_t, scalar_t, acc_t>(
-                         in, in_p, out_p, outer_size, dim_size, info, stream) ||
-              launch_2pass_persistent<scalar_t, scalar_t, acc_t>(
-                         in_p, out_p, outer_size, dim_size, info, stream);
         }
       });
   return launched;
@@ -3354,12 +3026,11 @@ void _log_softmax_kernel(
     const int64_t dim,
     const bool half_to_float,
     const Tensor& output) {
-  Tensor input_contig = input.contiguous();
-  if (log_softmax_fwd_opt::try_log_softmax_fwd(
-          input_contig, dim, half_to_float, output)) {
-    return;
+  Tensor in = input.contiguous();
+  if (!log_softmax_fwd_opt::try_log_softmax_fwd(
+          in, dim, half_to_float, output)) {
+    host_softmax<true>(in, dim, half_to_float, output);
   }
-  host_softmax<true>(input_contig, dim, half_to_float, output);
 }
 
 void _softmax_backward_kernel(
@@ -3510,3 +3181,4 @@ Tensor masked_softmax_backward_kernel(
 } // namespace xpu
 } // namespace native
 } // namespace at
+     
