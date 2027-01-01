@@ -67,6 +67,7 @@ void foreach_unary_op_(TensorList tensors) {
           /* r_args_depth */ 1,
           /* res_arg_index */ 0>(),
       Op<opmath_t>());
+  increment_version(tensors);
 }
 
 template <template <class> class Op>
@@ -515,6 +516,7 @@ void foreach_tensor_zero_kernel(TensorList& tensors) {
                 /* r_args_depth */ 1,
                 /* res_arg_index */ 0>());
       });
+  increment_version(tensors);
 }
 
 } // namespace at::native::xpu

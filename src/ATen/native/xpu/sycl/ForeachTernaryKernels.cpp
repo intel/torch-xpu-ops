@@ -134,6 +134,7 @@ void foreach_lerp_scalar_kernel_(
             LerpFunctor<opmath_t>(),
             weight.to<opmath_t>());
       });
+  increment_version(tensors1);
 }
 
 void foreach_lerp_scalarlist_kernel(
@@ -187,6 +188,7 @@ void foreach_lerp_scalarlist_kernel_(
                 /* res_arg_index */ 0>(),
             LerpFunctor<opmath_t>());
       });
+  increment_version(tensors1);
 };
 
 } // namespace at::native::xpu
