@@ -10,7 +10,10 @@
 
 import torch
 import torch.nn.functional as F
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
 
@@ -86,6 +89,18 @@ class TestCol2Im(TestCase):
             x_alias_xpu, (2, 2), (1, 1), (1, 1), (0, 0), (1, 1), out=x_alias_xpu
         )
         self.assertEqual(x_alias_xpu.cpu(), ref_alias, atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_col2im_acc_type_precision(self, device, dtype):
+        # 9x9 kernel stride 1 accumulates 81 terms per pixel; low-precision
+        # accumulation drifts while fp32 acc_type_device stays exact.
+        c, k = 1, 9
+        h, w = 17, 17
+        blocks = _num_blocks((h, w), (k, k), (1, 1), (0, 0), (1, 1))
+        x_cpu = torch.full((1, c * k * k, blocks), 0.1, dtype=dtype)
+        ref = F.fold(x_cpu.float(), output_size=(h, w), kernel_size=(k, k)).to(dtype)
+        out = F.fold(x_cpu.to(device), output_size=(h, w), kernel_size=(k, k))
+        self.assertEqual(out.cpu(), ref, atol=0, rtol=0)
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
