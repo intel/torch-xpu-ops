@@ -170,6 +170,11 @@ def _test_peak_memory_foreach(self, device, dtype, optim_info):
                 # When maximize is True, Adafactor also tracks device_grad
                 nintermediates = 3
 
+        elif optim_cls.__name__ == "Muon":
+            # Muon holds the updates, their norms and the clamped norms at the same time.
+            # The norms are 0-dim, but each one still takes a whole 512-byte block.
+            nintermediates = 3
+
         # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
         # which makes the foreach memory check fail
         if TEST_WITH_TORCHDYNAMO:
