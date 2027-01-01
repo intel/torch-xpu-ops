@@ -260,7 +260,7 @@ C10_ALWAYS_INLINE scalar_t eval_mse_phase1(
   return d;
 }
 
-template <typename scalar_t, int GoMode, bool FullTile>
+template <typename scalar_t, int GoMode>
 C10_ALWAYS_INLINE void load_and_store_vec8_to_slm(
     const memory::aligned_vector<scalar_t, kTile2BVecElems>* RESTRICT in_vecs,
     const memory::aligned_vector<scalar_t, kTile2BVecElems>* RESTRICT tgt_vecs,
@@ -273,18 +273,18 @@ C10_ALWAYS_INLINE void load_and_store_vec8_to_slm(
     memory::aligned_vector<scalar_t, 2>* RESTRICT slm_ptr,
     uint32_t c_off,
     uint32_t swz) {
-  using Vec8 = memory::aligned_vector<scalar_t, kTile2BVecElems>;
+  using vec_t = memory::aligned_vector<scalar_t, kTile2BVecElems>;
   using Pair = memory::aligned_vector<scalar_t, 2>;
-  const Vec8 in0 = in_vecs[v_off0];
-  const Vec8 tgt0 = tgt_vecs[v_off0];
-  Vec8 g0;
+  const vec_t in0 = in_vecs[v_off0];
+  const vec_t tgt0 = tgt_vecs[v_off0];
+  vec_t g0;
   if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
     g0 = go_vecs[v_off0];
   }
-  if (FullTile || has_s1) {
-    const Vec8 in1 = in_vecs[v_off0 + c_vec_stride];
-    const Vec8 tgt1 = tgt_vecs[v_off0 + c_vec_stride];
-    Vec8 g1;
+  if (has_s1) {
+    const vec_t in1 = in_vecs[v_off0 + c_vec_stride];
+    const vec_t tgt1 = tgt_vecs[v_off0 + c_vec_stride];
+    vec_t g1;
     if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
       g1 = go_vecs[v_off0 + c_vec_stride];
     }
@@ -337,9 +337,9 @@ void mse_bwd_cl_to_nchw_2b_kernel(
     bool vec_read,
     bool aligned_write) {
   using namespace mse_bwd_detail;
-  using Vec8 = memory::aligned_vector<scalar_t, kTile2BVecElems>;
+  using vec_t = memory::aligned_vector<scalar_t, kTile2BVecElems>;
   using Pair = memory::aligned_vector<scalar_t, 2>;
-  static_assert(sizeof(Vec8) == kVecBytes && alignof(Vec8) == kVecBytes);
+  static_assert(sizeof(vec_t) == kVecBytes && alignof(vec_t) == kVecBytes);
   static_assert(sizeof(Pair) == 4 && alignof(Pair) == 4);
 
   auto item = syclext::this_work_item::get_nd_item<1>();
@@ -366,57 +366,31 @@ void mse_bwd_cl_to_nchw_2b_kernel(
           sycl::access::decorated::no>(
           static_cast<Pair*>(syclexp::get_work_group_scratch_memory()))
           .get();
-  const bool full_tile =
-      (c_base + kTile2BC <= channels) && (s_base + kTile2BS <= spatial_size);
 
   if (vec_read) {
-    const Vec8* RESTRICT in_vecs = reinterpret_cast<const Vec8*>(in_ptr);
-    const Vec8* RESTRICT tgt_vecs = reinterpret_cast<const Vec8*>(tgt_ptr);
-    const Vec8* RESTRICT go_vecs = reinterpret_cast<const Vec8*>(go_ptr);
+    const vec_t* RESTRICT in_vecs = reinterpret_cast<const vec_t*>(in_ptr);
+    const vec_t* RESTRICT tgt_vecs = reinterpret_cast<const vec_t*>(tgt_ptr);
+    const vec_t* RESTRICT go_vecs = reinterpret_cast<const vec_t*>(go_ptr);
     const uint32_t c_vec_stride = channels / kTile2BVecElems;
-    if (full_tile) {
-#pragma unroll
-      for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
-        const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
+    for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
+      const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
+      const uint32_t s0 = s_base + 2u * sr;
+      if (s0 < spatial_size && c_idx < channels) {
         const uint32_t swz = sr ^ (col_grp << kTile2BSwzShift);
-        const uint32_t v_off0 =
-            (batch_idx * spatial_size + (s_base + 2u * sr)) * c_vec_stride +
+        const uint32_t v_off0 = (batch_idx * spatial_size + s0) * c_vec_stride +
             (c_idx / kTile2BVecElems);
-        load_and_store_vec8_to_slm<scalar_t, GoMode, true>(
+        load_and_store_vec8_to_slm<scalar_t, GoMode>(
             in_vecs,
             tgt_vecs,
             go_vecs,
             v_off0,
             c_vec_stride,
-            true,
+            s0 + 1u < spatial_size,
             alpha,
             go_scalar,
             slm_ptr,
             c_off,
             swz);
-      }
-    } else {
-      for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
-        const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
-        const uint32_t s0 = s_base + 2u * sr;
-        if (s0 < spatial_size && c_idx < channels) {
-          const uint32_t swz = sr ^ (col_grp << kTile2BSwzShift);
-          const uint32_t v_off0 =
-              (batch_idx * spatial_size + s0) * c_vec_stride +
-              (c_idx / kTile2BVecElems);
-          load_and_store_vec8_to_slm<scalar_t, GoMode, false>(
-              in_vecs,
-              tgt_vecs,
-              go_vecs,
-              v_off0,
-              c_vec_stride,
-              s0 + 1u < spatial_size,
-              alpha,
-              go_scalar,
-              slm_ptr,
-              c_off,
-              swz);
-        }
       }
     }
   } else {
@@ -459,6 +433,10 @@ void mse_bwd_cl_to_nchw_2b_kernel(
 
   const uint32_t sg_id = local_id / kSubgroupSize;
   const uint32_t sg_local_id = local_id & (kSubgroupSize - 1u);
+  Pair* RESTRICT out_pairs = reinterpret_cast<Pair*>(out_ptr);
+  const Pair* RESTRICT go_pairs = reinterpret_cast<const Pair*>(go_ptr);
+  const bool full_tile =
+      (c_base + kTile2BC <= channels) && (s_base + kTile2BS <= spatial_size);
   if (aligned_write && full_tile) {
     // Decompose each 256 B (64-pair) row write around 64 B cache-line
     // boundaries so middle transactions are 64 B aligned even when spatial_size
@@ -468,23 +446,22 @@ void mse_bwd_cl_to_nchw_2b_kernel(
       const uint32_t c_local = step * kTile2BNumSubgroups + sg_id;
       const uint32_t c = c_base + c_local;
       const uint32_t swz_mask = (c_local / kTile2BVecElems) << kTile2BSwzShift;
-      const size_t row_off =
-          (static_cast<size_t>(batch_idx) * channels + c) * spatial_size +
-          s_base;
-      Pair* RESTRICT out_pairs = reinterpret_cast<Pair*>(out_ptr + row_off);
-      const Pair* RESTRICT go_pairs =
-          reinterpret_cast<const Pair*>(go_ptr + row_off);
+      const size_t row_pair_off =
+          ((static_cast<size_t>(batch_idx) * channels + c) * spatial_size +
+           s_base) /
+          2;
       auto write_pair = [&](uint32_t sr) {
         Pair pair = slm_ptr[c_local * kTile2BPairsPerRow + (sr ^ swz_mask)];
         if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-          const Pair go_pair = go_pairs[sr];
+          const Pair go_pair = go_pairs[row_pair_off + sr];
           pair[0] = pair[0] * go_pair[0];
           pair[1] = pair[1] * go_pair[1];
         }
-        out_pairs[sr] = pair;
+        out_pairs[row_pair_off + sr] = pair;
       };
       const uint32_t misalign_pairs = static_cast<uint32_t>(
-          (reinterpret_cast<uintptr_t>(out_pairs) & (kCacheLineBytes - 1u)) /
+          (reinterpret_cast<uintptr_t>(out_pairs + row_pair_off) &
+           (kCacheLineBytes - 1u)) /
           sizeof(Pair));
       if (misalign_pairs == 0u) {
         write_pair(sg_local_id);
@@ -523,12 +500,11 @@ void mse_bwd_cl_to_nchw_2b_kernel(
             const size_t elem_off = row_base + s;
             if (aligned_write) {
               if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-                const Pair go_pair =
-                    *reinterpret_cast<const Pair*>(go_ptr + elem_off);
+                const Pair go_pair = go_pairs[elem_off / 2];
                 pair[0] = pair[0] * go_pair[0];
                 pair[1] = pair[1] * go_pair[1];
               }
-              *reinterpret_cast<Pair*>(out_ptr + elem_off) = pair;
+              out_pairs[elem_off / 2] = pair;
             } else {
               if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
                 pair[0] = pair[0] * go_ptr[elem_off];
@@ -851,9 +827,8 @@ inline bool check_slm_transpose_occupancy(
       1, (xve_per_core * threads_per_xve) / (wg_size / kSubgroupSize));
   const int64_t target_wgs =
       std::min<int64_t>(concurrent_wgs, kTargetWgsPerXeCore);
-  const size_t slm_budget =
+  return slm_bytes <=
       at::xpu::getDeviceLocalMemSize(dev_id) / static_cast<size_t>(target_wgs);
-  return slm_bytes <= slm_budget;
 }
 
 template <typename scalar_t, int GoMode>
