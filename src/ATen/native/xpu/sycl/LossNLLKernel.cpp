@@ -114,24 +114,27 @@ constexpr int kSubgroupSize16 = 16;
 constexpr int kSubgroupSize32 = 32;
 
 inline int select_subgroup_size(const at::xpu::DeviceProp* dev_prop) {
-  const auto& sub_group_sizes = dev_prop->sub_group_sizes;
-  if (sub_group_sizes.empty()) {
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  auto supports = [&](size_t s) {
+    return std::find(sg_sizes.begin(), sg_sizes.end(), s) != sg_sizes.end();
+  };
+  // Prefer subgroup size 32 on {16, 32} architectures and subgroup size 16 on
+  // {8, 16, 32} architectures; fall back to whichever of {32, 16} is supported.
+  if (supports(kSubgroupSize32) && !supports(8)) {
     return kSubgroupSize32;
   }
-  // sub_group_sizes is sorted ascending: index 1 picks subgroup size 32 on
-  // {16, 32} devices and subgroup size 16 on {8, 16, 32} devices.
-  const int preferred = static_cast<int>(
-      sub_group_sizes.size() > 1 ? sub_group_sizes[1] : sub_group_sizes[0]);
-  return preferred <= kSubgroupSize16 ? kSubgroupSize16 : kSubgroupSize32;
+  if (supports(kSubgroupSize16)) {
+    return kSubgroupSize16;
+  }
+  return kSubgroupSize32;
 }
 
-template <auto* KernelFn, typename accscalar_t, int kSubgroupSize>
-inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
+template <auto* KernelFn, int kSubgroupSize>
+inline int64_t select_max_work_group_size(
+    at::DeviceIndex dev_id,
+    int64_t xve_per_core) {
   const int64_t kernel_max_wg = static_cast<int64_t>(
       at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
-  // Legacy API name: getDeviceEUCountPerXeCore returns XVE count per Xe-core.
-  const int64_t xve_per_core = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
   // One subgroup per XVE in an Xe-core naturally sizes the work-group across
   // architectures, while two_level_limit guarantees the cross-subgroup
   // reduction fits in a single subgroup (num_subgroups <= kSubgroupSize).
@@ -139,14 +142,8 @@ inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
       static_cast<int64_t>(kSubgroupSize) * xve_per_core;
   const int64_t two_level_limit =
       static_cast<int64_t>(kSubgroupSize) * static_cast<int64_t>(kSubgroupSize);
-  const int64_t dev_slm_bytes =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
-  const int64_t slm_max_subgroups = std::max<int64_t>(
-      1, dev_slm_bytes / static_cast<int64_t>(2 * sizeof(accscalar_t)));
-  const int64_t slm_limit =
-      slm_max_subgroups * static_cast<int64_t>(kSubgroupSize);
   const int64_t bounded =
-      std::min({kernel_max_wg, preferred_wg, two_level_limit, slm_limit});
+      std::min({kernel_max_wg, preferred_wg, two_level_limit});
   return std::max<int64_t>(
       kSubgroupSize, (bounded / kSubgroupSize) * kSubgroupSize);
 }
@@ -167,7 +164,9 @@ inline int64_t select_single_wg_size(
 // Multi-work-group 2D NLL loss reduction Stage 1.
 // Distributes gather rows across work-groups scaled to device resident XVE
 // thread capacity, then merges within each subgroup and across subgroups via
-// Shared Local Memory (SLM).
+// Shared Local Memory (SLM). When `partials != nullptr`, writes interleaved
+// `(loss, weight)` pairs at `partials[2 * wg_id]` and `partials[2 * wg_id +
+// 1]`.
 template <
     typename scalar_t,
     typename index_t,
@@ -190,18 +189,14 @@ void nll_loss_forward_reduce2d_stage1_kernel(
     bool size_average) {
   auto item = syclext::this_work_item::get_nd_item<1>();
   const int64_t wg_id = static_cast<int64_t>(item.get_group(0));
-  const int64_t num_wgs = static_cast<int64_t>(item.get_group_range(0));
-  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
-  const int64_t grid_stride = num_wgs * wg_size;
   const bool has_weight = (weights != nullptr);
 
   accscalar_t loss_acc = accscalar_t{0};
   accscalar_t weight_acc = accscalar_t{0};
   uint64_t valid_count = 0;
 
-  for (int64_t row = wg_id * wg_size + local_id; row < nframe;
-       row += grid_stride) {
+  XPU_KERNEL_LOOP_TYPE(item, row, nframe, int64_t) {
     const index_t cur_target = target[row];
     if (cur_target != ignore_index) {
       CHECK_INDEX_IN_CLASS(cur_target, n_classes);
@@ -258,13 +253,15 @@ void nll_loss_forward_reduce2d_stage1_kernel(
       *output =
           static_cast<scalar_t>(size_average ? (wg_loss / wg_weight) : wg_loss);
     } else {
+      // Interleaved (loss, weight) pair layout consumed by Stage 2.
       partials[2 * wg_id] = wg_loss;
       partials[2 * wg_id + 1] = wg_weight;
     }
   }
 }
 
-// Stage 2: Single-subgroup reduction over Stage 1 work-group partials.
+// Stage 2: Single-subgroup reduction over Stage 1 interleaved (loss, weight)
+// work-group partials.
 template <typename scalar_t, typename accscalar_t, int kSubgroupSize>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
@@ -318,34 +315,39 @@ static void launch_nll_loss_forward_reduce2d(
 
   const auto dev_id = stream.device_index();
   const int64_t nframe = input.size(0);
-  const int64_t max_wg_size = nll_loss_detail::
-      select_max_work_group_size<stage1_kfn, accscalar_t, kSubgroupSize>(
-          dev_id);
+  // Legacy API name: getDeviceEUCountPerXeCore returns XVE count per Xe-core.
+  const int64_t xve_per_core = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t max_wg_size =
+      nll_loss_detail::select_max_work_group_size<stage1_kfn, kSubgroupSize>(
+          dev_id, xve_per_core);
 
   int64_t wg_size = max_wg_size;
   int64_t num_wgs = 1;
-  if (nframe <= max_wg_size) {
+  // Keep small/mid batches (up to 4 rows per work-item in one work-group) on
+  // the single-launch path to avoid partials allocation and Stage 2 overhead.
+  constexpr int64_t kSingleWgRowsPerItem = 4;
+  if (nframe <= max_wg_size * kSingleWgRowsPerItem) {
     wg_size = nll_loss_detail::select_single_wg_size(
         nframe, max_wg_size, kSubgroupSize);
   } else {
     const int64_t xe_cores = std::max<int64_t>(
         1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
-    // Legacy API names: EU -> XVE, hw_threads_per_eu -> XVE threads.
-    const int64_t xve_per_core = std::max<int64_t>(
-        1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+    // Legacy API name: gpu_hw_threads_per_eu returns XVE threads per XVE.
     const int64_t xve_threads = std::max<int64_t>(
         1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
     const int64_t num_subgroups = std::max<int64_t>(1, wg_size / kSubgroupSize);
     const int64_t max_work_groups = std::max<int64_t>(
         1, (xe_cores * xve_per_core * xve_threads) / num_subgroups);
-    num_wgs = std::clamp<int64_t>(
-        at::ceil_div(nframe, wg_size), 1, max_work_groups);
+    num_wgs =
+        std::clamp<int64_t>(at::ceil_div(nframe, wg_size), 1, max_work_groups);
   }
 
   Tensor partials;
   accscalar_t* partials_ptr = nullptr;
   if (num_wgs > 1) {
     constexpr auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
+    // Two elements per work-group: interleaved (loss, weight) pairs.
     partials = at::empty({num_wgs * 2}, input.options().dtype(acc_dtype));
     partials_ptr = partials.mutable_data_ptr<accscalar_t>();
   }
