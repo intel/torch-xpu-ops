@@ -324,6 +324,14 @@ constexpr int kVecBytes = 16;
 constexpr int kVecShift = 4;
 constexpr uint32_t kVecAlignMask = kVecBytes - 1;
 constexpr int kCacheLineBytes = 64;
+// Cap work-group size at 8 sub-groups of 32 (256 work-items) so per-WG
+// register/SLM footprints match target_slm = dev_slm / xve_threads_per_xve
+// and preserve multi-WG Xe-core occupancy on devices with > 8 XVEs/Xe-core.
+constexpr int kMaxWorkGroupSize = 256;
+// Target halo_factor = 1.25 => row_tile >= (kernel_h - 1) / 0.25 = 4*(kh - 1).
+constexpr int kHaloRowMultiple = 4;
+// Minimum per-channel-tile staging width (bytes) for coalesced 16B loads.
+constexpr int kMinChTileBytes = 256;
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
 
@@ -793,10 +801,7 @@ bool try_col2im_fast_path(
     }
   } else if (
       !input.transpose(1, 2).is_contiguous() ||
-      (col_channels * elem_bytes) % col2im_detail::kVecBytes != 0 || kh > sh) {
-    // Overlapping channel-last shapes (kh > sh, e.g. ConvBERT 9x1/s1) require
-    // halo-aware row_tile sizing to avoid SLM occupancy
-    // collapse; keep them on col2im_ff_kernel<IsPermuted=true> here.
+      (col_channels * elem_bytes) % col2im_detail::kVecBytes != 0) {
     return false;
   }
   const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
@@ -815,10 +820,12 @@ bool try_col2im_fast_path(
       std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore());
   const int64_t xve_threads_per_xve =
       std::max<int64_t>(1, dev_prop->gpu_hw_threads_per_eu);
-  const int wg_size =
-      (std::min<int>(
-           xve_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
-       kSubgroupSize) *
+  const int wg_size = (std::min<int>(
+                           kMaxWorkGroupSize,
+                           std::min<int>(
+                               xve_per_xc * kSubgroupSize,
+                               at::xpu::getDeviceMaxWorkGroupSize())) /
+                       kSubgroupSize) *
       kSubgroupSize;
   if (dev_slm <= 0 || wg_size < kSubgroupSize) {
     return false;
@@ -899,23 +906,58 @@ bool try_col2im_fast_path(
       }
     }
   } else {
+    // O(1) analytical channel-last tile sizing (no search, no cache):
+    // When kernel_h > stride_h, set row_tile from target halo_factor = 1.25
+    // (row_tile >= 4 * (kernel_h - 1)) and size ch_tile to fit target_slm.
     const int ch_q = static_cast<int>(
         kVecBytes / std::gcd<int64_t>(kVecBytes, kernel_area * elem_bytes));
     const int row_q = vec_elems / std::gcd(vec_elems, static_cast<int>(out_w));
-    const int64_t data_budget =
-        std::max<int64_t>(kVecBytes, target_slm - zero_b - col_tbl_b);
     const int64_t row_ch_bytes = col_w * kernel_area * elem_bytes;
-    ch_tile = static_cast<int>(std::min<int64_t>(
-        channels,
-        std::max<int64_t>(
-            ch_q,
-            ((data_budget / std::max<int64_t>(1, row_ch_bytes)) / ch_q) *
-                ch_q)));
-    const int64_t ch_row_bytes = static_cast<int64_t>(ch_tile) * row_ch_bytes;
-    const int max_in_r = static_cast<int>(
-        std::max<int64_t>(1, data_budget / std::max<int64_t>(1, ch_row_bytes)));
-    row_tile = static_cast<int>(std::min<int64_t>(
-        out_h, std::max<int64_t>(row_q, ((max_in_r * sh) / row_q) * row_q)));
+    if (kh > sh) {
+      row_tile = static_cast<int>(std::min<int64_t>(
+          out_h, ceil_div(kHaloRowMultiple * (kh - 1), row_q) * row_q));
+      const int64_t row_tbl_b = has_tables ? static_cast<int64_t>(row_tile) *
+              max_cov_h * static_cast<int64_t>(sizeof(int))
+                                           : 0;
+      const int64_t data_budget = std::max<int64_t>(
+          kVecBytes, target_slm - zero_b - col_tbl_b - row_tbl_b);
+      const int in_r = static_cast<int>(ceil_div(row_tile + kh - 1, sh));
+      const int64_t max_ch = data_budget /
+          std::max<int64_t>(1, static_cast<int64_t>(in_r) * row_ch_bytes);
+      const int64_t min_ch_req = std::min<int64_t>(
+          channels,
+          std::max<int64_t>(
+              ch_q, ceil_div(kMinChTileBytes, kernel_area * elem_bytes)));
+      const int64_t min_ch =
+          min_ch_req < channels ? ceil_div(min_ch_req, ch_q) * ch_q : channels;
+      if (max_ch >= min_ch) {
+        ch_tile = static_cast<int>(std::min<int64_t>(
+            channels,
+            max_ch < channels ? std::max<int64_t>(ch_q, (max_ch / ch_q) * ch_q)
+                              : channels));
+      } else {
+        ch_tile = static_cast<int>(min_ch);
+        const int max_in_r = static_cast<int>(std::max<int64_t>(
+            1, data_budget / std::max<int64_t>(1, ch_tile * row_ch_bytes)));
+        row_tile = static_cast<int>(std::min<int64_t>(
+            out_h,
+            std::max<int64_t>(row_q, ((max_in_r * sh) / row_q) * row_q)));
+      }
+    } else {
+      const int64_t data_budget =
+          std::max<int64_t>(kVecBytes, target_slm - zero_b - col_tbl_b);
+      ch_tile = static_cast<int>(std::min<int64_t>(
+          channels,
+          std::max<int64_t>(
+              ch_q,
+              ((data_budget / std::max<int64_t>(1, row_ch_bytes)) / ch_q) *
+                  ch_q)));
+      const int64_t ch_row_bytes = static_cast<int64_t>(ch_tile) * row_ch_bytes;
+      const int max_in_r = static_cast<int>(std::max<int64_t>(
+          1, data_budget / std::max<int64_t>(1, ch_row_bytes)));
+      row_tile = static_cast<int>(std::min<int64_t>(
+          out_h, std::max<int64_t>(row_q, ((max_in_r * sh) / row_q) * row_q)));
+    }
     const int num_rt = static_cast<int>(ceil_div(out_h, row_tile));
     int actual_in_r = 0;
     for (int i = 0; i < num_rt; ++i) {
