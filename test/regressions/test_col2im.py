@@ -248,6 +248,46 @@ class TestCol2Im(TestCase):
             device=device,
         )
 
+    @toleranceOverride({torch.float16: tol(atol=1e-2, rtol=1e-2)})
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_permuted_inputs(self, device, dtype):
+        # Channel-last [N, L, CK].transpose(1, 2) inputs (TNT / ConvBERT pattern)
+        # must be read directly without an extra .contiguous() copy.
+        configs = [
+            (4, 16, 16, 16, 4, 4, 1, 1, 0, 0, 4, 4),
+            (2, 32, 1, 64, 1, 9, 1, 1, 0, 4, 1, 1),
+            (3, 12, 9, 11, 3, 3, 2, 1, 1, 1, 1, 2),
+        ]
+        for n, c, h, w, kh, kw, dh, dw, ph, pw, sh, sw in configs:
+            blocks = _num_blocks((h, w), (kh, kw), (dh, dw), (ph, pw), (sh, sw))
+            raw = make_tensor((n, blocks, c * kh * kw), dtype=dtype, device="cpu")
+            x_cpu = raw.transpose(1, 2)
+            x_xpu = raw.to(device).transpose(1, 2)
+            self.assertFalse(x_xpu.is_contiguous())
+            self._assert_col2im_matches_cpu(
+                x_cpu,
+                output_size=(h, w),
+                kernel_size=(kh, kw),
+                dilation=(dh, dw),
+                padding=(ph, pw),
+                stride=(sh, sw),
+                device=device,
+                x_xpu=x_xpu,
+            )
+
+        # Unbatched 2-D transposed input [L, CK].transpose(0, 1).
+        blocks_2d = _num_blocks((8, 8), (3, 3), (1, 1), (1, 1), (1, 1))
+        raw_2d = make_tensor((blocks_2d, 8 * 9), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(
+            raw_2d.transpose(0, 1),
+            output_size=(8, 8),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+            x_xpu=raw_2d.to(device).transpose(0, 1),
+        )
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
