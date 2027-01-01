@@ -111,10 +111,15 @@ struct unroll {
 // Assumption:
 // 1. tensors could be contiguous, that is: stride == sizeof(type).
 // 2. tensors could be broadcasted.
-template <int vec_size, typename data_t, typename inp_calc_t>
+template <
+    int vec_size,
+    typename data_t,
+    typename inp_calc_t,
+    typename out_calc_t = TrivialOffsetCalculator<1>>
 struct vectorized {
   data_t data;
   inp_calc_t input_offset_calculator;
+  out_calc_t output_offset_calculator;
   int item_idx;
   int group_idx;
   int num_items_per_group;
@@ -123,11 +128,13 @@ struct vectorized {
   vectorized(
       data_t data,
       inp_calc_t ic,
+      out_calc_t oc,
       int item_idx,
       int group_idx,
       int num_items_per_group)
       : data(data),
         input_offset_calculator(ic),
+        output_offset_calculator(oc),
         item_idx(item_idx),
         group_idx(group_idx),
         num_items_per_group(num_items_per_group),
@@ -167,15 +174,16 @@ struct vectorized {
   template <typename scalar_t>
   inline void store(scalar_t* from) {
     using vec_t = aligned_vector<scalar_t, vec_size>;
-    scalar_t* to =
-        reinterpret_cast<scalar_t*>(data[0]) + group_work_size * group_idx;
-    vec_t* to_ = reinterpret_cast<vec_t*>(to);
+    // Each vec_size group is dense along dim 0, so one lookup covers it.
+    auto linear_idx = group_work_size * group_idx + item_idx * vec_size;
+    scalar_t* to = reinterpret_cast<scalar_t*>(data[0]) +
+        output_offset_calculator.get(linear_idx)[0];
     vec_t v;
 #pragma unroll
     for (int j = 0; j < vec_size; j++) {
       v.val[j] = from[j];
     }
-    to_[item_idx] = v;
+    *reinterpret_cast<vec_t*>(to) = v;
   }
 };
 

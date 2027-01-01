@@ -111,6 +111,7 @@ template <
     typename func_t,
     typename array_t,
     typename in_calc_t,
+    typename out_calc_t,
     bool full_tile,
     int work_group_size = 0>
 struct VectorizedElementwiseKernel {
@@ -119,11 +120,13 @@ struct VectorizedElementwiseKernel {
       const func_t& f,
       array_t data,
       in_calc_t ic,
+      out_calc_t oc,
       uint32_t lid,
       uint32_t grpid,
       uint32_t grpsz) {
-    auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
-        data, ic, lid, grpid, grpsz);
+    auto policy =
+        memory::policies::vectorized<width, array_t, in_calc_t, out_calc_t>(
+            data, ic, oc, lid, grpid, grpsz);
     elementwise_kernel_helper<width>(f, policy);
   }
 
@@ -133,16 +136,17 @@ struct VectorizedElementwiseKernel {
     const uint32_t grpid = item.get_group(0);
     const uint32_t lid = item.get_local_id(0);
     if constexpr (full_tile) {
-      apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
+      apply<vec_size>(f_, data_, ic_, oc_, lid, grpid, grpsz);
     } else {
       const uint32_t numel = numel_;
       if (grpid * grpsz + lid < numel / vec_size) {
-        apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
+        apply<vec_size>(f_, data_, ic_, oc_, lid, grpid, grpsz);
       }
       // The last group's first numel % vec_size work-items handle the tail.
       // With group 0 and size 1, apply<1> uses the absolute element index.
       if (grpid == numel / (vec_size * grpsz) && lid < numel % vec_size) {
-        apply<1>(f_, data_, ic_, (numel / vec_size) * vec_size + lid, 0, 1);
+        apply<1>(
+            f_, data_, ic_, oc_, (numel / vec_size) * vec_size + lid, 0, 1);
       }
     }
   }
@@ -151,8 +155,9 @@ struct VectorizedElementwiseKernel {
       int numel,
       const func_t& f,
       array_t data,
-      in_calc_t ic)
-      : f_(f), data_(data), ic_(ic) {
+      in_calc_t ic,
+      out_calc_t oc)
+      : f_(f), data_(data), ic_(ic), oc_(oc) {
     if constexpr (!full_tile) {
       numel_ = numel;
     }
@@ -163,6 +168,7 @@ struct VectorizedElementwiseKernel {
   XPU_NO_UNIQUE_ADDRESS func_t f_;
   array_t data_;
   XPU_NO_UNIQUE_ADDRESS in_calc_t ic_;
+  XPU_NO_UNIQUE_ADDRESS out_calc_t oc_;
 };
 
 template <
@@ -460,13 +466,18 @@ static inline bool broadcast_overlaps_output(
   return broadcast &&
       overlaps_dense_output(iter, output, input_begin, input_end);
 }
-template <typename func_t, typename array_t, typename in_calc_t>
+template <
+    typename func_t,
+    typename array_t,
+    typename in_calc_t,
+    typename out_calc_t = TrivialOffsetCalculator<1>>
 static inline void launch_vectorized_kernel(
     int64_t N,
     const func_t& f,
     array_t data,
     in_calc_t input_calc,
-    int vec_size) {
+    int vec_size,
+    out_calc_t vec_output_calc = out_calc_t()) {
   constexpr auto max_scalar_bytes = max_scalar_size<func_t>();
   // Common wg_sz from getDeviceMaxSubGroupSize() * getDeviceEUCountPerXeCore()
   // (e.g., 32 * 8 on PVC/BMG), specialized for compile-time offset math.
@@ -487,8 +498,10 @@ static inline void launch_vectorized_kernel(
               func_t,                                               \
               array_t,                                              \
               in_calc_t,                                            \
+              out_calc_t,                                           \
               decltype(full_tile)::value,                           \
-              decltype(group_size)::value>(N, f, data, input_calc); \
+              decltype(group_size)::value>(                         \
+              N, f, data, input_calc, vec_output_calc);             \
           int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);  \
           sycl_kernel_submit(                                       \
               wg_sz* num_wg, wg_sz, getCurrentXPUStream(), ker);    \
@@ -1133,7 +1146,16 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
     if constexpr (enable_broadcast_vec) {
       if (can_vectorize_for_non_contigouous<func_t>(iter, data, vec_size)) {
         auto input_calc = make_input_offset_calculator<traits::arity>(iter);
-        launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
+        // Dense output: the linear index is already the element offset, so the
+        // default trivial calculator suffices. With gaps (e.g. a split
+        // sub-iterator), map each vector's linear index to its real offset.
+        if (has_dense_output(iter, sizeof(arg0_t))) {
+          launch_vectorized_kernel(numel, f, data, input_calc, vec_size);
+        } else {
+          auto output_calc = make_output_offset_calculator<1>(iter);
+          launch_vectorized_kernel(
+              numel, f, data, input_calc, vec_size, output_calc);
+        }
         return;
       }
     }
