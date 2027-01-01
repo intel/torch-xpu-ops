@@ -952,6 +952,43 @@ struct BroadcastElementwiseKernel {
   layout_t layout_;
 };
 
+// Interleave row blocks so neighboring work-items store adjacent vectors.
+template <int rows, int columns, int broadcast_arg, typename T, typename func_t>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void sliced_outer_kernel(
+    memory::aligned_vector<T, columns>* RESTRICT out,
+    const T* RESTRICT cols,
+    const T* RESTRICT row_ptr,
+    const func_t f,
+    uint32_t count,
+    uint32_t step,
+    at::detail::IntDivider<uint32_t> matrix,
+    OffsetCalculator<2> ic) {
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t i = item.get_global_linear_id();
+  if (i >= count) {
+    return;
+  }
+  const uint32_t pitch = matrix.divisor;
+  const uint32_t first = i + matrix.div(i) * (rows - 1) * pitch;
+  const auto offsets = ic.get(first * columns);
+  T values[columns];
+#pragma unroll
+  for (int c = 0; c < columns; ++c) {
+    values[c] = c10::load(cols + offsets[1 - broadcast_arg] + c);
+  }
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+    const auto v = c10::load(row_ptr + offsets[broadcast_arg] + r * step);
+    memory::aligned_vector<T, columns> result;
+#pragma unroll
+    for (int c = 0; c < columns; ++c) {
+      result.val[c] = broadcast_arg == 0 ? f(v, values[c]) : f(values[c], v);
+    }
+    out[first + r * pitch] = result;
+  }
+}
+
 template <typename func_t, int broadcast_arg, bool single_element>
 struct BroadcastLaunchConfig {
   using traits = function_traits<func_t>;
@@ -1047,6 +1084,45 @@ struct BroadcastLaunchConfig {
     return true;
   }
 
+  // Handle opposing broadcasts when row vectorization fails.
+  template <int rows, int columns, typename array_t>
+  static bool try_sliced_outer(
+      TensorIteratorBase& iter,
+      const func_t& f,
+      const array_t& data,
+      int64_t numel) {
+    const auto width = iter.shape()[0];
+    const auto height = iter.shape()[1];
+    if (width % columns || height % rows || iter.strides(dense)[1] != 0 ||
+        iter.strides(broadcast_arg + 1)[1] != sizeof(broadcast_t) ||
+        reinterpret_cast<uintptr_t>(data[0]) % (columns * output_bytes)) {
+      return false;
+    }
+
+    using pack_t = memory::aligned_vector<output_t, columns>;
+    const uint32_t step = height / rows;
+    const uint32_t pitch = step * (width / columns);
+    const uint32_t count = numel / (rows * columns);
+    // Match the work-group size used for vectorized broadcasts.
+    constexpr int wg = 256;
+    constexpr auto kernel =
+        &sliced_outer_kernel<rows, columns, broadcast_arg, output_t, func_t>;
+    sycl_kernel_submit<kernel>(
+        ceil_div<int64_t>(count, wg) * wg,
+        wg,
+        getCurrentXPUStream(),
+        0,
+        reinterpret_cast<pack_t*>(data[0]),
+        reinterpret_cast<const dense_t*>(data[dense]),
+        reinterpret_cast<const broadcast_t*>(data[broadcast_arg + 1]),
+        f,
+        count,
+        step,
+        at::detail::IntDivider<uint32_t>(pitch),
+        make_input_offset_calculator<2>(iter));
+    return true;
+  }
+
   template <typename array_t>
   static bool dispatch(
       TensorIteratorBase& iter,
@@ -1067,7 +1143,24 @@ struct BroadcastLaunchConfig {
           return false;
         }
       }
-      return launch_vector<max_vec>(iter, f, data, numel);
+      if (launch_vector<max_vec>(iter, f, data, numel)) {
+        return true;
+      }
+      if constexpr (
+          !single_element && std::is_same_v<dense_t, broadcast_t> &&
+          std::is_same_v<dense_t, output_t> &&
+          (std::is_same_v<dense_t, Half> ||
+           std::is_same_v<dense_t, BFloat16>)) {
+        // Prefer two row blocks when only halves align to full cache lines.
+        constexpr int line_bytes = 64;
+        const auto bytes = iter.shape()[0] * iter.shape()[1] * output_bytes;
+        if (bytes % (2 * line_bytes) == 0 && bytes % (4 * line_bytes) != 0 &&
+            try_sliced_outer<2, 8>(iter, f, data, numel)) {
+          return true;
+        }
+        return try_sliced_outer<4, 4>(iter, f, data, numel);
+      }
+      return false;
     }
   }
 };
