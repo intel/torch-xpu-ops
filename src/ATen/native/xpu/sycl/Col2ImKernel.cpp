@@ -577,10 +577,10 @@ bool try_col2im_fast_path(
   constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
   const int64_t batch_size = input.size(0), col_channels = input.size(1),
                 num_blocks = input.size(2), kernel_area = kh * kw;
-  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 ||
-      out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt || kw > kMaxInt ||
-      sh > kMaxInt || sw > kMaxInt || ph > kMaxInt || pw > kMaxInt ||
-      out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
+  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 || out_h <= 0 ||
+      out_w <= 0 || out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt ||
+      kw > kMaxInt || sh > kMaxInt || sw > kMaxInt || ph > kMaxInt ||
+      pw > kMaxInt || out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
       out_h + ph + sh > kMaxInt || out_w + pw + sw > kMaxInt ||
       kh > kMaxInt / kw || out_h > kMaxInt / out_w || batch_size > kMaxInt ||
       col_channels > kMaxInt || num_blocks > kMaxInt ||
@@ -611,19 +611,19 @@ bool try_col2im_fast_path(
   const int64_t col_h = (out_h + 2 * ph - kh) / sh + 1;
   const int64_t col_w = (out_w + 2 * pw - kw) / sw + 1;
   const int64_t dev_slm = at::xpu::getDeviceLocalMemSize();
-  const int64_t eu_per_xc =
+  const int64_t xve_per_xc =
       std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore());
-  const int64_t hw_threads =
+  const int64_t xve_threads_per_xve =
       std::max<int64_t>(1, dev_prop->gpu_hw_threads_per_eu);
   const int wg_size =
       (std::min<int>(
-           eu_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
+           xve_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
        kSubgroupSize) *
       kSubgroupSize;
   if (dev_slm <= 0 || wg_size < kSubgroupSize) {
     return false;
   }
-  const int64_t target_slm = dev_slm / hw_threads;
+  const int64_t target_slm = dev_slm / xve_threads_per_xve;
   const int64_t unit_ch_bytes = kernel_area * num_blocks * elem_bytes;
   int row_tile = static_cast<int>(out_h);
   int ch_tile = 1;
