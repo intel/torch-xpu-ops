@@ -201,6 +201,7 @@ namespace intelex = sycl::ext::intel::experimental;
 
 constexpr int kSubgroupSize = 32;
 constexpr int kVecBytes = 16;
+constexpr size_t kCacheLineBytes = 64;
 constexpr size_t kMinNhwcChannelBytes = 32;
 constexpr int kDenseVecsPerItem = 2;
 
@@ -213,6 +214,7 @@ constexpr uint32_t kTile2BS = 128;
 constexpr uint32_t kTile2BC = 64;
 constexpr uint32_t kTile2BVecElems = kVecBytes / 2;
 constexpr uint32_t kTile2BPairsPerRow = kTile2BS / 2;
+constexpr uint32_t kTile2BCacheLinePairs = kCacheLineBytes / sizeof(uint32_t);
 constexpr size_t kTile2BSlmBytes =
     kTile2BC * kTile2BPairsPerRow * sizeof(uint32_t);
 constexpr uint32_t kTile2BNumSubgroups = kTile2BWgSize / kSubgroupSize;
@@ -441,38 +443,87 @@ void mse_bwd_cl_to_nchw_2b_kernel(
 
   const uint32_t sg_id = local_id / kSubgroupSize;
   const uint32_t sg_local_id = local_id & (kSubgroupSize - 1u);
-  for (uint32_t step = 0; step < kTile2BWriteSteps; ++step) {
-    const uint32_t c_local = step * kTile2BNumSubgroups + sg_id;
-    const uint32_t c = c_base + c_local;
-    if (c < channels) {
-      const uint32_t swz_mask = (c_local / kTile2BVecElems) << kTile2BSwzShift;
-      const size_t row_base =
-          (static_cast<size_t>(batch_idx) * channels + c) * spatial_size;
+  if (aligned_write && full_tile) {
+    // Decompose each 256 B (64-pair) row write around 64 B cache-line
+    // boundaries so middle transactions are 64 B aligned even when spatial_size
+    // is not a multiple of 32 elements (e.g. 44x44 = 1936 = 60.5 cache lines).
 #pragma unroll
-      for (uint32_t half = 0; half < kTile2BWriteHalves; ++half) {
-        const uint32_t sr = half * kSubgroupSize + sg_local_id;
-        const uint32_t s = s_base + 2u * sr;
-        if (s < spatial_size) {
-          Pair pair = slm_ptr[c_local * kTile2BPairsPerRow + (sr ^ swz_mask)];
-          const size_t elem_off = row_base + s;
-          if (aligned_write) {
-            if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-              const Pair go_pair =
-                  *reinterpret_cast<const Pair*>(go_ptr + elem_off);
-              pair[0] = pair[0] * go_pair[0];
-              pair[1] = pair[1] * go_pair[1];
-            }
-            *reinterpret_cast<Pair*>(out_ptr + elem_off) = pair;
-          } else {
-            if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-              pair[0] = pair[0] * go_ptr[elem_off];
-            }
-            out_ptr[elem_off] = pair[0];
-            if (s + 1u < spatial_size) {
+    for (uint32_t step = 0; step < kTile2BWriteSteps; ++step) {
+      const uint32_t c_local = step * kTile2BNumSubgroups + sg_id;
+      const uint32_t c = c_base + c_local;
+      const uint32_t swz_mask = (c_local / kTile2BVecElems) << kTile2BSwzShift;
+      const size_t row_off =
+          (static_cast<size_t>(batch_idx) * channels + c) * spatial_size +
+          s_base;
+      Pair* RESTRICT out_pairs = reinterpret_cast<Pair*>(out_ptr + row_off);
+      const Pair* RESTRICT go_pairs =
+          reinterpret_cast<const Pair*>(go_ptr + row_off);
+      auto write_pair = [&](uint32_t sr) {
+        Pair pair = slm_ptr[c_local * kTile2BPairsPerRow + (sr ^ swz_mask)];
+        if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
+          const Pair go_pair = go_pairs[sr];
+          pair[0] = pair[0] * go_pair[0];
+          pair[1] = pair[1] * go_pair[1];
+        }
+        out_pairs[sr] = pair;
+      };
+      const uint32_t misalign_pairs = static_cast<uint32_t>(
+          (reinterpret_cast<uintptr_t>(out_pairs) & (kCacheLineBytes - 1u)) /
+          sizeof(Pair));
+      if (misalign_pairs == 0u) {
+        write_pair(sg_local_id);
+        write_pair(kSubgroupSize + sg_local_id);
+      } else {
+        const uint32_t lead = kTile2BCacheLinePairs - misalign_pairs;
+        if (sg_local_id < lead) {
+          write_pair(sg_local_id);
+        }
+        write_pair(lead + sg_local_id);
+        if (sg_local_id < kTile2BCacheLinePairs) {
+          write_pair(lead + kSubgroupSize + sg_local_id);
+        }
+        const uint32_t tail_sr =
+            lead + kSubgroupSize + kTile2BCacheLinePairs + sg_local_id;
+        if (tail_sr < kTile2BPairsPerRow) {
+          write_pair(tail_sr);
+        }
+      }
+    }
+  } else {
+    for (uint32_t step = 0; step < kTile2BWriteSteps; ++step) {
+      const uint32_t c_local = step * kTile2BNumSubgroups + sg_id;
+      const uint32_t c = c_base + c_local;
+      if (c < channels) {
+        const uint32_t swz_mask = (c_local / kTile2BVecElems)
+            << kTile2BSwzShift;
+        const size_t row_base =
+            (static_cast<size_t>(batch_idx) * channels + c) * spatial_size;
+#pragma unroll
+        for (uint32_t half = 0; half < kTile2BWriteHalves; ++half) {
+          const uint32_t sr = half * kSubgroupSize + sg_local_id;
+          const uint32_t s = s_base + 2u * sr;
+          if (s < spatial_size) {
+            Pair pair = slm_ptr[c_local * kTile2BPairsPerRow + (sr ^ swz_mask)];
+            const size_t elem_off = row_base + s;
+            if (aligned_write) {
               if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-                pair[1] = pair[1] * go_ptr[elem_off + 1u];
+                const Pair go_pair =
+                    *reinterpret_cast<const Pair*>(go_ptr + elem_off);
+                pair[0] = pair[0] * go_pair[0];
+                pair[1] = pair[1] * go_pair[1];
               }
-              out_ptr[elem_off + 1u] = pair[1];
+              *reinterpret_cast<Pair*>(out_ptr + elem_off) = pair;
+            } else {
+              if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
+                pair[0] = pair[0] * go_ptr[elem_off];
+              }
+              out_ptr[elem_off] = pair[0];
+              if (s + 1u < spatial_size) {
+                if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
+                  pair[1] = pair[1] * go_ptr[elem_off + 1u];
+                }
+                out_ptr[elem_off + 1u] = pair[1];
+              }
             }
           }
         }
