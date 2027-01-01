@@ -90,16 +90,23 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
         self._assert_fwd_matches_cpu(x)
 
     def test_log_softmax_forward_specials_and_edge_cases(self, device):
-        x = torch.randn((32, 256), device=device, dtype=torch.float32)
-        x[0, 0] = float("nan")
-        x[1, :] = float("-inf")
-        x[2, 0] = float("inf")
-        self._assert_fwd_matches_cpu(x)
+        for dtype in (torch.float32, torch.bfloat16):
+            for cols in (2048, 4096):
+                x = torch.randn((8, cols), device=device, dtype=dtype)
+                # Place NaN and +inf in the last subgroup (not subgroup 0)
+                x[0, -1] = float("nan")
+                x[1, :] = float("-inf")
+                x[2, -1] = float("inf")
+                x[3, :] = float("-inf")
+                x[3, -1] = 1.0
+                self._assert_fwd_matches_cpu(x)
         self._assert_fwd_matches_cpu(torch.tensor(2.0, device=device), dim=0)
         self._assert_fwd_matches_cpu(torch.empty((0, 64), device=device))
 
 
-instantiate_device_type_tests(TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu")
+instantiate_device_type_tests(
+    TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
