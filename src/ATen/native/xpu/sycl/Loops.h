@@ -67,44 +67,66 @@ template <
     typename in_calc_t,
     typename out_calc_t,
     typename loader_t,
-    typename storer_t>
-struct UnrolledElementwiseKernel {
-  static constexpr int item_work_size = 4;
+    typename storer_t,
+    int item_work_size>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void unrolled_elementwise_kernel(
+    int numel,
+    func_t f,
+    array_t data,
+    in_calc_t ic,
+    out_calc_t oc,
+    loader_t l,
+    storer_t s) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int grpsz = item.get_local_range(0);
+  int grpid = item.get_group(0);
+  int lid = item.get_local_id(0);
+  int remaining = numel - item_work_size * grpsz * grpid;
+  auto policy = at::native::memory::policies::unroll<
+      item_work_size,
+      array_t,
+      in_calc_t,
+      out_calc_t,
+      loader_t,
+      storer_t>(data, remaining, ic, oc, l, s, lid, grpid, grpsz);
+  elementwise_kernel_helper<item_work_size>(f, policy);
+}
 
-  void operator()(sycl::nd_item<1> item) const {
-    int grpsz = item.get_local_range(0);
-    int grpid = item.get_group(0);
-    int lid = item.get_local_id(0);
-    int remaining = numel_ - item_work_size * grpsz * grpid;
-    auto policy = at::native::memory::policies::unroll<
-        item_work_size,
-        array_t,
-        in_calc_t,
-        out_calc_t,
-        loader_t,
-        storer_t>(data_, remaining, ic_, oc_, l_, s_, lid, grpid, grpsz);
-    elementwise_kernel_helper<item_work_size>(f_, policy);
-  };
+struct EmptyKernelArg {};
 
-  UnrolledElementwiseKernel(
-      int numel,
-      func_t f,
-      array_t data,
-      in_calc_t ic,
-      out_calc_t oc,
-      loader_t l,
-      storer_t s)
-      : numel_(numel), f_(f), data_(data), ic_(ic), oc_(oc), l_(l), s_(s) {}
+template <typename func_t, typename array_t, typename in_calc_t, bool full_tile>
+struct VectorizedElementwiseKernelArgs {
+  XPU_NO_UNIQUE_ADDRESS std::conditional_t<full_tile, EmptyKernelArg, int>
+      numel;
+  XPU_NO_UNIQUE_ADDRESS func_t f;
+  array_t data;
+  XPU_NO_UNIQUE_ADDRESS in_calc_t ic;
 
- private:
-  int numel_;
-  func_t f_;
-  array_t data_;
-  in_calc_t ic_;
-  out_calc_t oc_;
-  loader_t l_;
-  storer_t s_;
+  VectorizedElementwiseKernelArgs(
+      int numel_,
+      const func_t& f_,
+      array_t data_,
+      in_calc_t ic_)
+      : f(f_), data(data_), ic(ic_) {
+    if constexpr (!full_tile) {
+      numel = numel_;
+    }
+  }
 };
+
+template <int width, typename func_t, typename array_t, typename in_calc_t>
+static inline void vectorized_elementwise_apply(
+    const func_t& f,
+    array_t data,
+    in_calc_t ic,
+    uint32_t lid,
+    uint32_t grpid,
+    uint32_t grpsz) {
+  auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
+      data, ic, lid, grpid, grpsz);
+  elementwise_kernel_helper<width>(f, policy);
+}
 
 template <
     int vec_size,
@@ -113,177 +135,95 @@ template <
     typename in_calc_t,
     bool full_tile,
     int work_group_size = 0>
-struct VectorizedElementwiseKernel {
-  template <int width>
-  static inline void apply(
-      const func_t& f,
-      array_t data,
-      in_calc_t ic,
-      uint32_t lid,
-      uint32_t grpid,
-      uint32_t grpsz) {
-    auto policy = memory::policies::vectorized<width, array_t, in_calc_t>(
-        data, ic, lid, grpid, grpsz);
-    elementwise_kernel_helper<width>(f, policy);
-  }
-
-  void operator()(sycl::nd_item<1> item) const {
-    const uint32_t grpsz =
-        work_group_size ? work_group_size : item.get_local_range(0);
-    const uint32_t grpid = item.get_group(0);
-    const uint32_t lid = item.get_local_id(0);
-    if constexpr (full_tile) {
-      apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
-    } else {
-      const uint32_t numel = numel_;
-      if (grpid * grpsz + lid < numel / vec_size) {
-        apply<vec_size>(f_, data_, ic_, lid, grpid, grpsz);
-      }
-      // The last group's first numel % vec_size work-items handle the tail.
-      // With group 0 and size 1, apply<1> uses the absolute element index.
-      if (grpid == numel / (vec_size * grpsz) && lid < numel % vec_size) {
-        apply<1>(f_, data_, ic_, (numel / vec_size) * vec_size + lid, 0, 1);
-      }
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void vectorized_elementwise_kernel(
+    VectorizedElementwiseKernelArgs<func_t, array_t, in_calc_t, full_tile>
+        args) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t grpsz =
+      work_group_size ? work_group_size : item.get_local_range(0);
+  const uint32_t grpid = item.get_group(0);
+  const uint32_t lid = item.get_local_id(0);
+  if constexpr (full_tile) {
+    vectorized_elementwise_apply<vec_size>(
+        args.f, args.data, args.ic, lid, grpid, grpsz);
+  } else {
+    const uint32_t numel = args.numel;
+    if (grpid * grpsz + lid < numel / vec_size) {
+      vectorized_elementwise_apply<vec_size>(
+          args.f, args.data, args.ic, lid, grpid, grpsz);
+    }
+    // The last group's first numel % vec_size work-items handle the tail.
+    // With group 0 and size 1, apply<1> uses the absolute element index.
+    if (grpid == numel / (vec_size * grpsz) && lid < numel % vec_size) {
+      vectorized_elementwise_apply<1>(
+          args.f,
+          args.data,
+          args.ic,
+          (numel / vec_size) * vec_size + lid,
+          0,
+          1);
     }
   }
-
-  VectorizedElementwiseKernel(
-      int numel,
-      const func_t& f,
-      array_t data,
-      in_calc_t ic)
-      : f_(f), data_(data), ic_(ic) {
-    if constexpr (!full_tile) {
-      numel_ = numel;
-    }
-  }
-
- private:
-  XPU_NO_UNIQUE_ADDRESS std::conditional_t<full_tile, std::tuple<>, int> numel_;
-  XPU_NO_UNIQUE_ADDRESS func_t f_;
-  array_t data_;
-  XPU_NO_UNIQUE_ADDRESS in_calc_t ic_;
-};
+}
 
 template <
     int num_outputs,
     typename func_t,
     typename array_t,
     typename in_calc_t,
-    typename out_calc_t>
-struct UnrolledElementwiseForMultiOutputsKernel {
-  static constexpr int item_work_size = 4;
-
-  void operator()(sycl::nd_item<1> item_id) const {
-    int grpsz = item_id.get_local_range(0);
-    int grpid = item_id.get_group(0);
-    int lid = item_id.get_local_id(0);
-    int remaining = numel_ - item_work_size * grpsz * grpid;
-    auto policy = at::native::memory::policies::multi_outputs_unroll<
-        item_work_size,
-        array_t,
-        in_calc_t,
-        out_calc_t,
-        num_outputs>(data_, remaining, ic_, oc_, lid, grpid, grpsz);
-    elementwise_kernel_helper<item_work_size>(f_, policy);
-  };
-
-  UnrolledElementwiseForMultiOutputsKernel(
-      int numel,
-      func_t f,
-      array_t data,
-      in_calc_t ic,
-      out_calc_t oc)
-      : numel_(numel), f_(f), data_(data), ic_(ic), oc_(oc) {}
-
- private:
-  int numel_;
-  func_t f_;
-  array_t data_;
-  in_calc_t ic_;
-  out_calc_t oc_;
-};
-
-template <
-    int num_outputs,
-    typename func_t,
-    typename array_t,
-    typename in_calc_t,
-    typename out_calc_t>
-struct UnrolledElementwiseKernelForMultiOutputs {
-  static constexpr int item_work_size = 4;
-
-  void operator()(sycl::nd_item<1> item) const {
-    int grpsz = item.get_local_range(0);
-    int grpid = item.get_group(0);
-    int lid = item.get_local_id(0);
-    int remaining = numel_ - item_work_size * grpsz * grpid;
-    auto policy = at::native::memory::policies::multi_outputs_unroll<
-        item_work_size,
-        array_t,
-        in_calc_t,
-        out_calc_t,
-        num_outputs>(data_, remaining, ic_, oc_, lid, grpid, grpsz);
-    elementwise_kernel_helper<item_work_size>(f_, policy);
-  };
-
-  UnrolledElementwiseKernelForMultiOutputs(
-      int numel,
-      func_t f,
-      array_t data,
-      in_calc_t ic,
-      out_calc_t oc)
-      : numel_(numel), f_(f), data_(data), ic_(ic), oc_(oc) {}
-
- private:
-  int numel_;
-  func_t f_;
-  array_t data_;
-  in_calc_t ic_;
-  out_calc_t oc_;
-};
+    typename out_calc_t,
+    int item_work_size>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void unrolled_elementwise_for_multi_outputs_kernel(
+    int numel,
+    func_t f,
+    array_t data,
+    in_calc_t ic,
+    out_calc_t oc) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int grpsz = item.get_local_range(0);
+  int grpid = item.get_group(0);
+  int lid = item.get_local_id(0);
+  int remaining = numel - item_work_size * grpsz * grpid;
+  auto policy = at::native::memory::policies::multi_outputs_unroll<
+      item_work_size,
+      array_t,
+      in_calc_t,
+      out_calc_t,
+      num_outputs>(data, remaining, ic, oc, lid, grpid, grpsz);
+  elementwise_kernel_helper<item_work_size>(f, policy);
+}
 
 template <int vec_size, typename func_t>
-struct ElementwiseGroupRangeKernel {
-  void operator()(sycl::nd_item<1> item) const {
-    int wg_sz = item.get_local_range(0);
-    int group_work_size = wg_sz * vec_size;
-    int idx = group_work_size * item.get_group(0) + item.get_local_id(0);
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void elementwise_group_range_kernel(int numel, func_t f) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int wg_sz = item.get_local_range(0);
+  int group_work_size = wg_sz * vec_size;
+  int idx = group_work_size * item.get_group(0) + item.get_local_id(0);
 #pragma unroll
-    for (int i = 0; i < vec_size; i++) {
-      if (idx < numel_) {
-        f_(idx);
-        idx += wg_sz;
-      }
+  for (int i = 0; i < vec_size; i++) {
+    if (idx < numel) {
+      f(idx);
+      idx += wg_sz;
     }
-  };
-
-  ElementwiseGroupRangeKernel(int numel, func_t f) : numel_(numel), f_(f) {}
-
- private:
-  int numel_;
-  func_t f_;
-};
+  }
+}
 
 template <typename func_t>
-struct ElementwiseGlobalRangeKernel {
-  void operator()(sycl::nd_item<1> item) const {
-    int linear_idx =
-        item.get_group(0) * item.get_local_range(0) + item.get_local_id(0);
-    for (int idx = linear_idx; idx < numel_;
-         idx += item.get_group_range(0) * item.get_local_range(0)) {
-      if (idx < numel_) {
-        f_(idx);
-      }
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void elementwise_global_range_kernel(int numel, func_t f) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  int linear_idx =
+      item.get_group(0) * item.get_local_range(0) + item.get_local_id(0);
+  for (int idx = linear_idx; idx < numel;
+       idx += item.get_group_range(0) * item.get_local_range(0)) {
+    if (idx < numel) {
+      f(idx);
     }
-  };
-
-  ElementwiseGlobalRangeKernel(int numel, func_t f) : numel_(numel), f_(f) {}
-
- private:
-  int numel_;
-  func_t f_;
-};
+  }
+}
 
 template <
     typename arg0_t,
@@ -306,7 +246,7 @@ struct LegacyKernelScalarFunctor {
  private:
   at::detail::Array<char*, ntensors> data_;
   offset_calc_t offset_calc_;
-  const func_t f_;
+  func_t f_;
 };
 
 template <
@@ -334,7 +274,7 @@ struct LegacyKernelWithCastScalarFunctor {
   at::detail::Array<char*, ntensors> data_;
   at::detail::Array<ScalarType, ntensors> dtypes_;
   offset_calc_t offset_calc_;
-  const func_t f_;
+  func_t f_;
 };
 
 template <int vec_size, typename func_t>
@@ -344,12 +284,11 @@ static void launch_legacy_group_range_kernel(int64_t N, const func_t& f) {
     return;
   }
 
-  auto ker = ElementwiseGroupRangeKernel<vec_size, func_t>(N, f);
-
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
+  sycl_kernel_submit<elementwise_group_range_kernel<vec_size, func_t>>(
+      wg_sz * num_wg, wg_sz, getCurrentXPUStream(), 0, N, f);
 }
 
 template <typename func_t>
@@ -359,14 +298,13 @@ static void launch_legacy_global_range_kernel(int64_t N, const func_t& f) {
     return;
   }
 
-  auto ker = ElementwiseGlobalRangeKernel<func_t>(N, f);
-
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
   int64_t num_wg = ceil_div<int64_t>(N, wg_sz);
   int64_t hw_max_num_wg = at::xpu::getDeviceMaxWorkItems() / wg_sz;
   num_wg = num_wg > hw_max_num_wg ? hw_max_num_wg : num_wg;
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
+  sycl_kernel_submit<elementwise_global_range_kernel<func_t>>(
+      wg_sz * num_wg, wg_sz, getCurrentXPUStream(), 0, N, f);
 }
 
 template <
@@ -386,13 +324,29 @@ static inline void launch_unrolled_kernel(
     storer_t s) {
   TORCH_INTERNAL_ASSERT(N > 0 && N <= std::numeric_limits<int32_t>::max());
 
-  auto ker = UnrolledElementwiseKernel(N, f, data, ic, oc, l, s);
-  using ker_t = decltype(ker);
-
+  static constexpr int item_work_size = 4;
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
-  int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
+  int64_t num_wg = ceil_div<int64_t>(N, wg_sz * item_work_size);
+  sycl_kernel_submit<unrolled_elementwise_kernel<
+      func_t,
+      array_t,
+      in_calc_t,
+      out_calc_t,
+      loader_t,
+      storer_t,
+      item_work_size>>(
+      wg_sz * num_wg,
+      wg_sz,
+      getCurrentXPUStream(),
+      0,
+      N,
+      f,
+      data,
+      ic,
+      oc,
+      l,
+      s);
 }
 
 constexpr int max_scalar_size_(std::tuple<>) {
@@ -476,35 +430,41 @@ static inline void launch_vectorized_kernel(
   int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
       at::xpu::getDeviceEUCountPerXeCore();
 
-#define VEC_KER(vec_size)                                           \
-  {                                                                 \
-    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                  \
-    if constexpr (max_scalar_bytes * vec_size <= 16) {              \
-      auto submit = [&](auto group_size) {                          \
-        auto launch = [&](auto full_tile) {                         \
-          auto ker = VectorizedElementwiseKernel<                   \
-              vec_size,                                             \
-              func_t,                                               \
-              array_t,                                              \
-              in_calc_t,                                            \
-              decltype(full_tile)::value,                           \
-              decltype(group_size)::value>(N, f, data, input_calc); \
-          int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);  \
-          sycl_kernel_submit(                                       \
-              wg_sz* num_wg, wg_sz, getCurrentXPUStream(), ker);    \
-        };                                                          \
-        if (N % (wg_sz * vec_size) == 0) {                          \
-          launch(std::true_type{});                                 \
-        } else {                                                    \
-          launch(std::false_type{});                                \
-        }                                                           \
-      };                                                            \
-      if (wg_sz == specialized_wg_size) {                           \
-        submit(std::integral_constant<int, specialized_wg_size>{}); \
-      } else {                                                      \
-        submit(std::integral_constant<int, 0>{});                   \
-      }                                                             \
-    }                                                               \
+#define VEC_KER(vec_size)                                             \
+  {                                                                   \
+    TORCH_CHECK(max_scalar_bytes* vec_size <= 16);                    \
+    if constexpr (max_scalar_bytes * vec_size <= 16) {                \
+      auto submit = [&](auto group_size) {                            \
+        auto launch = [&](auto full_tile) {                           \
+          constexpr bool is_full_tile = decltype(full_tile)::value;   \
+          constexpr int k_wg_size = decltype(group_size)::value;      \
+          auto args = VectorizedElementwiseKernelArgs<                \
+              func_t,                                                 \
+              array_t,                                                \
+              in_calc_t,                                              \
+              is_full_tile>(N, f, data, input_calc);                  \
+          int64_t num_wg = ceil_div<int64_t>(N, wg_sz * vec_size);    \
+          sycl_kernel_submit<vectorized_elementwise_kernel<           \
+              vec_size,                                               \
+              func_t,                                                 \
+              array_t,                                                \
+              in_calc_t,                                              \
+              is_full_tile,                                           \
+              k_wg_size>>(                                            \
+              wg_sz * num_wg, wg_sz, getCurrentXPUStream(), 0, args); \
+        };                                                            \
+        if (N % (wg_sz * vec_size) == 0) {                            \
+          launch(std::true_type{});                                   \
+        } else {                                                      \
+          launch(std::false_type{});                                  \
+        }                                                             \
+      };                                                              \
+      if (wg_sz == specialized_wg_size) {                             \
+        submit(std::integral_constant<int, specialized_wg_size>{});   \
+      } else {                                                        \
+        submit(std::integral_constant<int, 0>{});                     \
+      }                                                               \
+    }                                                                 \
   }
 
   switch (vec_size) {
@@ -521,17 +481,37 @@ static inline void launch_vectorized_kernel(
       VEC_KER(2);
       break;
     case 1: {
-      auto input_calc = TrivialOffsetCalculator<traits::arity>();
-      auto output_calc = TrivialOffsetCalculator<1>();
-      auto loader = memory::LoadWithoutCast();
-      auto storer = memory::StoreWithoutCast();
+      using in_calc_trivial_t = TrivialOffsetCalculator<traits::arity>;
+      using out_calc_trivial_t = TrivialOffsetCalculator<1>;
+      using loader_t = memory::LoadWithoutCast;
+      using storer_t = memory::StoreWithoutCast;
 
-      auto ker = UnrolledElementwiseKernel(
-          N, f, data, input_calc, output_calc, loader, storer);
-      using ker_t = decltype(ker);
+      auto input_calc = in_calc_trivial_t();
+      auto output_calc = out_calc_trivial_t();
+      auto loader = loader_t();
+      auto storer = storer_t();
 
-      int64_t num_wg = ceil_div<int64_t>(N, wg_sz * ker_t::item_work_size);
-      sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
+      static constexpr int item_work_size = 4;
+      int64_t num_wg = ceil_div<int64_t>(N, wg_sz * item_work_size);
+      sycl_kernel_submit<unrolled_elementwise_kernel<
+          func_t,
+          array_t,
+          in_calc_trivial_t,
+          out_calc_trivial_t,
+          loader_t,
+          storer_t,
+          item_work_size>>(
+          wg_sz * num_wg,
+          wg_sz,
+          getCurrentXPUStream(),
+          0,
+          N,
+          f,
+          data,
+          input_calc,
+          output_calc,
+          loader,
+          storer);
       break;
     }
     default:
@@ -553,18 +533,18 @@ static inline void launch_unrolled_kernel_for_multi_outputs(
     out_calc_t oc) {
   TORCH_INTERNAL_ASSERT(N > 0 && N <= std::numeric_limits<int32_t>::max());
 
-  auto ker = UnrolledElementwiseForMultiOutputsKernel<
+  static constexpr int item_work_size = 4;
+  int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
+      at::xpu::getDeviceEUCountPerXeCore();
+  int64_t num_wg = ceil_div<int64_t>(N, item_work_size * wg_sz);
+  sycl_kernel_submit<unrolled_elementwise_for_multi_outputs_kernel<
       num_outputs,
       func_t,
       array_t,
       in_calc_t,
-      out_calc_t>(N, f, data, ic, oc);
-  using ker_t = decltype(ker);
-
-  int64_t wg_sz = at::xpu::getDeviceMaxSubGroupSize() *
-      at::xpu::getDeviceEUCountPerXeCore();
-  int64_t num_wg = ceil_div<int64_t>(N, ker_t::item_work_size * wg_sz);
-  sycl_kernel_submit(wg_sz * num_wg, wg_sz, getCurrentXPUStream(), ker);
+      out_calc_t,
+      item_work_size>>(
+      wg_sz * num_wg, wg_sz, getCurrentXPUStream(), 0, N, f, data, ic, oc);
 }
 
 template <typename func_t, typename data_t>
