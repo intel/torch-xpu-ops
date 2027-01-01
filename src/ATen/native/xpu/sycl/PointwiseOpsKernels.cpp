@@ -242,6 +242,61 @@ C10_ALWAYS_INLINE scalar_t eval_mse_phase1(
   return d;
 }
 
+template <typename scalar_t, int GoMode>
+C10_ALWAYS_INLINE void load_and_store_vec8_to_slm(
+    const memory::aligned_vector<scalar_t, kTile2BVecElems>* RESTRICT in_vecs,
+    const memory::aligned_vector<scalar_t, kTile2BVecElems>* RESTRICT tgt_vecs,
+    const memory::aligned_vector<scalar_t, kTile2BVecElems>* RESTRICT go_vecs,
+    uint32_t v_off0,
+    uint32_t c_vec_stride,
+    bool has_s1,
+    scalar_t alpha,
+    scalar_t go_scalar,
+    memory::aligned_vector<scalar_t, 2>* RESTRICT slm_ptr,
+    uint32_t c_off,
+    uint32_t swz) {
+  using vec_t = memory::aligned_vector<scalar_t, kTile2BVecElems>;
+  using Pair = memory::aligned_vector<scalar_t, 2>;
+  const vec_t in0 = in_vecs[v_off0];
+  const vec_t tgt0 = tgt_vecs[v_off0];
+  vec_t g0;
+  if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
+    g0 = go_vecs[v_off0];
+  }
+  if (has_s1) {
+    const vec_t in1 = in_vecs[v_off0 + c_vec_stride];
+    const vec_t tgt1 = tgt_vecs[v_off0 + c_vec_stride];
+    vec_t g1;
+    if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
+      g1 = go_vecs[v_off0 + c_vec_stride];
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < kTile2BVecElems; ++k) {
+      Pair pair;
+      const scalar_t gv0 =
+          (GoMode == static_cast<int>(GradOutMode::Nhwc)) ? g0[k] : scalar_t{};
+      const scalar_t gv1 =
+          (GoMode == static_cast<int>(GradOutMode::Nhwc)) ? g1[k] : scalar_t{};
+      pair[0] = eval_mse_phase1<scalar_t, GoMode>(
+          in0[k], tgt0[k], gv0, alpha, go_scalar);
+      pair[1] = eval_mse_phase1<scalar_t, GoMode>(
+          in1[k], tgt1[k], gv1, alpha, go_scalar);
+      slm_ptr[(c_off + k) * kTile2BPairsPerRow + swz] = pair;
+    }
+  } else {
+#pragma unroll
+    for (uint32_t k = 0; k < kTile2BVecElems; ++k) {
+      Pair pair;
+      const scalar_t gv0 =
+          (GoMode == static_cast<int>(GradOutMode::Nhwc)) ? g0[k] : scalar_t{};
+      pair[0] = eval_mse_phase1<scalar_t, GoMode>(
+          in0[k], tgt0[k], gv0, alpha, go_scalar);
+      pair[1] = scalar_t{};
+      slm_ptr[(c_off + k) * kTile2BPairsPerRow + swz] = pair;
+    }
+  }
+}
+
 } // namespace mse_bwd_detail
 
 // 2-byte (BFloat16 / Half) 4D NHWC [N, S, C] -> NCHW [N, C, S] SLM
@@ -261,9 +316,12 @@ void mse_bwd_cl_to_nchw_2b_kernel(
     at::detail::IntDivider<uint32_t> cs_div,
     at::detail::IntDivider<uint32_t> s_div,
     scalar_t alpha,
+    bool vec_read,
     bool aligned_write) {
   using namespace mse_bwd_detail;
+  using vec_t = memory::aligned_vector<scalar_t, kTile2BVecElems>;
   using Pair = memory::aligned_vector<scalar_t, 2>;
+  static_assert(sizeof(vec_t) == kVecBytes && alignof(vec_t) == kVecBytes);
   static_assert(sizeof(Pair) == 4 && alignof(Pair) == 4);
 
   auto item = syclext::this_work_item::get_nd_item<1>();
@@ -291,35 +349,63 @@ void mse_bwd_cl_to_nchw_2b_kernel(
           static_cast<Pair*>(syclexp::get_work_group_scratch_memory()))
           .get();
 
-  for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
-    const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
-    const uint32_t s0 = s_base + 2u * sr;
-    if (s0 < spatial_size && c_idx < channels) {
-      const bool has_s1 = (s0 + 1u < spatial_size);
-      const uint32_t swz = sr ^ (col_grp << kTile2BSwzShift);
-      const size_t off0 =
-          (static_cast<size_t>(batch_idx) * spatial_size + s0) * channels +
-          c_idx;
-      for (uint32_t k = 0; k < kTile2BVecElems; ++k) {
-        if (c_idx + k < channels) {
-          Pair pair;
-          scalar_t g0{}, g1{};
-          if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
-            g0 = go_ptr[off0 + k];
-            if (has_s1) {
-              g1 = go_ptr[off0 + channels + k];
+  if (vec_read) {
+    const vec_t* RESTRICT in_vecs = reinterpret_cast<const vec_t*>(in_ptr);
+    const vec_t* RESTRICT tgt_vecs = reinterpret_cast<const vec_t*>(tgt_ptr);
+    const vec_t* RESTRICT go_vecs = reinterpret_cast<const vec_t*>(go_ptr);
+    const uint32_t c_vec_stride = channels / kTile2BVecElems;
+    for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
+      const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
+      const uint32_t s0 = s_base + 2u * sr;
+      if (s0 < spatial_size && c_idx < channels) {
+        const uint32_t swz = sr ^ (col_grp << kTile2BSwzShift);
+        const uint32_t v_off0 = (batch_idx * spatial_size + s0) * c_vec_stride +
+            (c_idx / kTile2BVecElems);
+        load_and_store_vec8_to_slm<scalar_t, GoMode>(
+            in_vecs,
+            tgt_vecs,
+            go_vecs,
+            v_off0,
+            c_vec_stride,
+            s0 + 1u < spatial_size,
+            alpha,
+            go_scalar,
+            slm_ptr,
+            c_off,
+            swz);
+      }
+    }
+  } else {
+    for (uint32_t step = 0; step < kTile2BReadSteps; ++step) {
+      const uint32_t sr = sr_grp + step * kTile2BRowsPerStep;
+      const uint32_t s0 = s_base + 2u * sr;
+      if (s0 < spatial_size && c_idx < channels) {
+        const bool has_s1 = (s0 + 1u < spatial_size);
+        const uint32_t swz = sr ^ (col_grp << kTile2BSwzShift);
+        const size_t off0 =
+            (static_cast<size_t>(batch_idx) * spatial_size + s0) * channels +
+            c_idx;
+        for (uint32_t k = 0; k < kTile2BVecElems; ++k) {
+          if (c_idx + k < channels) {
+            Pair pair;
+            scalar_t g0{}, g1{};
+            if constexpr (GoMode == static_cast<int>(GradOutMode::Nhwc)) {
+              g0 = go_ptr[off0 + k];
+              if (has_s1) {
+                g1 = go_ptr[off0 + channels + k];
+              }
             }
+            pair[0] = eval_mse_phase1<scalar_t, GoMode>(
+                in_ptr[off0 + k], tgt_ptr[off0 + k], g0, alpha, go_scalar);
+            pair[1] = has_s1 ? eval_mse_phase1<scalar_t, GoMode>(
+                                   in_ptr[off0 + channels + k],
+                                   tgt_ptr[off0 + channels + k],
+                                   g1,
+                                   alpha,
+                                   go_scalar)
+                             : scalar_t{};
+            slm_ptr[(c_off + k) * kTile2BPairsPerRow + swz] = pair;
           }
-          pair[0] = eval_mse_phase1<scalar_t, GoMode>(
-              in_ptr[off0 + k], tgt_ptr[off0 + k], g0, alpha, go_scalar);
-          pair[1] = has_s1 ? eval_mse_phase1<scalar_t, GoMode>(
-                                 in_ptr[off0 + channels + k],
-                                 tgt_ptr[off0 + channels + k],
-                                 g1,
-                                 alpha,
-                                 go_scalar)
-                           : scalar_t{};
-          slm_ptr[(c_off + k) * kTile2BPairsPerRow + swz] = pair;
         }
       }
     }
@@ -555,10 +641,17 @@ inline bool dispatch_cl_to_nchw_2b(
           stream.device_index(), dev_prop, kTile2BWgSize, kTile2BSlmBytes)) {
     return false;
   }
+  const auto* in_ptr = input.const_data_ptr<scalar_t>();
+  const auto* tgt_ptr = target.const_data_ptr<scalar_t>();
   const auto* go_ptr = grad_output.const_data_ptr<scalar_t>();
   auto* out_ptr = grad_input.mutable_data_ptr<scalar_t>();
   const uint32_t s_tiles = at::ceil_div(spatial_size, kTile2BS);
   const uint32_t cs_tiles = at::ceil_div(channels, kTile2BC) * s_tiles;
+  const bool vec_read = (channels % kTile2BVecElems == 0u) &&
+      is_vec_aligned<scalar_t, kTile2BVecElems>(in_ptr) &&
+      is_vec_aligned<scalar_t, kTile2BVecElems>(tgt_ptr) &&
+      (GoMode != static_cast<int>(GradOutMode::Nhwc) ||
+       is_vec_aligned<scalar_t, kTile2BVecElems>(go_ptr));
   const bool aligned_write = is_vec_aligned<scalar_t, 2>(out_ptr) &&
       (spatial_size % 2u == 0u) &&
       (GoMode != static_cast<int>(GradOutMode::Nchw) ||
@@ -568,8 +661,8 @@ inline bool dispatch_cl_to_nchw_2b(
       kTile2BWgSize,
       stream,
       kTile2BSlmBytes,
-      input.const_data_ptr<scalar_t>(),
-      target.const_data_ptr<scalar_t>(),
+      in_ptr,
+      tgt_ptr,
       go_ptr,
       out_ptr,
       channels,
@@ -577,6 +670,7 @@ inline bool dispatch_cl_to_nchw_2b(
       at::detail::IntDivider<uint32_t>(cs_tiles),
       at::detail::IntDivider<uint32_t>(s_tiles),
       alpha,
+      vec_read,
       aligned_write);
   return true;
 }
