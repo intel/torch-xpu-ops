@@ -108,18 +108,22 @@ constexpr int kSubgroupSize16 = 16;
 constexpr int kSubgroupSize32 = 32;
 
 inline int select_subgroup_size(const at::xpu::DeviceProp* dev_prop) {
-  const auto& sub_group_sizes = dev_prop->sub_group_sizes;
-  if (sub_group_sizes.empty()) {
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  auto supports = [&](size_t s) {
+    return std::find(sg_sizes.begin(), sg_sizes.end(), s) != sg_sizes.end();
+  };
+  // Prefer subgroup size 32 on {16, 32} architectures and subgroup size 16 on
+  // {8, 16, 32} architectures; fall back to whichever of {32, 16} is supported.
+  if (supports(kSubgroupSize32) && !supports(8)) {
     return kSubgroupSize32;
   }
-  // sub_group_sizes is sorted ascending: index 1 picks subgroup size 32 on
-  // {16, 32} devices and subgroup size 16 on {8, 16, 32} devices.
-  const int preferred = static_cast<int>(
-      sub_group_sizes.size() > 1 ? sub_group_sizes[1] : sub_group_sizes[0]);
-  return preferred <= kSubgroupSize16 ? kSubgroupSize16 : kSubgroupSize32;
+  if (supports(kSubgroupSize16)) {
+    return kSubgroupSize16;
+  }
+  return kSubgroupSize32;
 }
 
-template <auto* KernelFn, typename accscalar_t, int kSubgroupSize>
+template <auto* KernelFn, int kSubgroupSize>
 inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   const int64_t kernel_max_wg = static_cast<int64_t>(
       at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
@@ -127,14 +131,7 @@ inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   // subgroup (num_subgroups <= kSubgroupSize).
   const int64_t two_level_limit =
       static_cast<int64_t>(kSubgroupSize) * static_cast<int64_t>(kSubgroupSize);
-  const int64_t dev_slm_bytes =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
-  const int64_t slm_max_subgroups = std::max<int64_t>(
-      1, dev_slm_bytes / static_cast<int64_t>(2 * sizeof(accscalar_t)));
-  const int64_t slm_limit =
-      slm_max_subgroups * static_cast<int64_t>(kSubgroupSize);
-  const int64_t bounded =
-      std::min({kernel_max_wg, two_level_limit, slm_limit});
+  const int64_t bounded = std::min(kernel_max_wg, two_level_limit);
   return std::max<int64_t>(
       kSubgroupSize, (bounded / kSubgroupSize) * kSubgroupSize);
 }
@@ -152,9 +149,8 @@ inline int64_t select_single_wg_size(
 
 } // namespace nll_loss_detail
 
-// 2D NLL loss reduction kernel: accumulates in registers, reads strided 2D
-// inputs directly, and merges within each subgroup and across subgroups via
-// Shared Local Memory (SLM).
+// 2D NLL loss reduction kernel: accumulates in registers and merges within each
+// subgroup and across subgroups via Shared Local Memory (SLM).
 template <
     typename scalar_t,
     typename index_t,
@@ -169,13 +165,11 @@ void nll_loss_forward_reduce2d_stage1_kernel(
     const index_t* RESTRICT target,
     const scalar_t* RESTRICT weights,
     int64_t nframe,
-    int64_t in_stride0,
-    int64_t in_stride1,
+    int64_t ndim,
     int64_t n_classes,
     int64_t ignore_index,
     bool size_average) {
   auto item = syclext::this_work_item::get_nd_item<1>();
-  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
   const bool has_weight = (weights != nullptr);
 
@@ -183,12 +177,12 @@ void nll_loss_forward_reduce2d_stage1_kernel(
   accscalar_t weight_acc = accscalar_t{0};
   uint64_t valid_count = 0;
 
-  for (int64_t row = local_id; row < nframe; row += wg_size) {
+  XPU_KERNEL_LOOP_TYPE(item, row, nframe, int64_t) {
     const index_t cur_target = target[row];
     if (cur_target != ignore_index) {
       CHECK_INDEX_IN_CLASS(cur_target, n_classes);
       const int64_t target_col = static_cast<int64_t>(cur_target);
-      const int64_t offset = row * in_stride0 + target_col * in_stride1;
+      const int64_t offset = row * ndim + target_col;
       if (has_weight) {
         const scalar_t cur_weight = weights[target_col];
         loss_acc -= static_cast<accscalar_t>(input[offset] * cur_weight);
@@ -261,8 +255,8 @@ static void launch_nll_loss_forward_reduce2d(
 
   const auto dev_id = stream.device_index();
   const int64_t nframe = input.size(0);
-  const int64_t max_wg_size = nll_loss_detail::
-      select_max_work_group_size<stage1_kfn, accscalar_t, kSubgroupSize>(
+  const int64_t max_wg_size =
+      nll_loss_detail::select_max_work_group_size<stage1_kfn, kSubgroupSize>(
           dev_id);
   const int64_t wg_size = nll_loss_detail::select_single_wg_size(
       nframe, max_wg_size, kSubgroupSize);
@@ -281,8 +275,7 @@ static void launch_nll_loss_forward_reduce2d(
       target.const_data_ptr<index_t>(),
       weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr,
       nframe,
-      input.stride(0),
-      input.stride(1),
+      input.size(1),
       n_classes,
       ignore_index,
       size_average);
@@ -396,19 +389,20 @@ void nll_loss_forward_kernel(
     const Tensor& weight,
     int64_t reduction,
     int64_t ignore_index) {
+  auto input = *input_.expect_contiguous();
   auto target = *target_.expect_contiguous();
 
-  int64_t n_classes = input_.size(-1);
-  int64_t n_dims = input_.dim();
-  int64_t batch_size = n_dims == 1 ? 1 : input_.size(0);
+  int64_t n_classes = input.size(-1);
+  int64_t n_dims = input.dim();
+  int64_t batch_size = n_dims == 1 ? 1 : input.size(0);
 
   auto weight_ = weight.defined() ? weight.contiguous() : weight;
 
   if (weight_.defined()) {
     TORCH_CHECK(
-        input_.scalar_type() == weight_.scalar_type(),
+        input.scalar_type() == weight_.scalar_type(),
         "expected scalar type ",
-        input_.scalar_type(),
+        input.scalar_type(),
         " but found ",
         weight_.scalar_type());
   }
@@ -422,7 +416,6 @@ void nll_loss_forward_kernel(
       return;
     }
 
-    auto input = *input_.expect_contiguous();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
@@ -467,7 +460,6 @@ void nll_loss_forward_kernel(
   }
 
   if (n_dims == 1) {
-    auto input = *input_.expect_contiguous();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
@@ -505,7 +497,7 @@ void nll_loss_forward_kernel(
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,
-        input_.scalar_type(),
+        input.scalar_type(),
         "nll_loss_forward_reduce_xpu_kernel_2d",
         [&] {
           AT_DISPATCH_NLL_LOSS_INDEX_TYPES(
@@ -519,7 +511,7 @@ void nll_loss_forward_kernel(
                       nll_loss_detail::kSubgroupSize32>(
                       output,
                       total_weight,
-                      input_,
+                      input,
                       target,
                       weight_,
                       n_classes,
@@ -533,7 +525,7 @@ void nll_loss_forward_kernel(
                       nll_loss_detail::kSubgroupSize16>(
                       output,
                       total_weight,
-                      input_,
+                      input,
                       target,
                       weight_,
                       n_classes,
