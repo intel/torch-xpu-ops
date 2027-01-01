@@ -2286,18 +2286,18 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       std::max<int64_t>(8, at::xpu::getDeviceMinSubGroupSize(dev_id));
   const auto max_sg =
       std::max<int64_t>(min_sg, at::xpu::getDeviceMaxSubGroupSize(dev_id));
-  const uint64_t raw_cl = prop->global_mem_cache_line_size;
+  const auto xe = std::max<int64_t>(1, at::xpu::getDeviceXeCoreCount(dev_id));
+  const uint64_t cl = prop->global_mem_cache_line_size;
   return {
       dev_id,
       slm,
       min_sg,
       static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(max_sg * xve))),
-      std::max<int64_t>(1, at::xpu::getDeviceXeCoreCount(dev_id)),
-      xve * std::max<int64_t>(1, prop->gpu_hw_threads_per_eu),
+      xe,
+      // Legacy API-boundary name (HWThreads = XVE threads).
+      std::max<int64_t>(1, at::xpu::getDeviceHWThreads(dev_id) / xe),
       static_cast<int64_t>(prop->global_mem_cache_size),
-      raw_cl >= static_cast<uint64_t>(kVecBytes)
-          ? static_cast<uint32_t>(std::bit_floor(raw_cl))
-          : static_cast<uint32_t>(kVecBytes)};
+      cl >= kVecBytes ? static_cast<uint32_t>(std::bit_floor(cl)) : kVecBytes};
 }
 
 template <auto* KernelFn>
