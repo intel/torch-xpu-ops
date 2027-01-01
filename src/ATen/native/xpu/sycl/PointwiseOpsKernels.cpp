@@ -20,6 +20,7 @@
 
 #include <ATen/native/xpu/sycl/DeviceAddCmulCdiv.h>
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/PointwiseOpsKernels.h>
@@ -208,6 +209,7 @@ constexpr int kDenseVecsPerItem = 2;
 // 64 x 128 elements = 16 KB SLM with WG=256 (8 subgroups), fitting 4 WGs/core
 // on 64 KB SLM GPUs and 8 WGs/core (full thread-slot occupancy) on 128 KB GPUs.
 constexpr int kTile2BWgSize = 256;
+constexpr int64_t kTargetWgsPerXeCore = 4;
 constexpr uint32_t kTile2BS = 128;
 constexpr uint32_t kTile2BC = 64;
 constexpr uint32_t kTile2BVecElems = kVecBytes / 2;
@@ -739,6 +741,9 @@ void mse_bwd_dense_1d_kernel(
       return out_vec;
     };
 
+    // Custom 2-vector-per-item work-group span mapping (differs from
+    // XPU_KERNEL_LOOP so each work-group issues two coalesced 16 B vector
+    // transactions per iteration before advancing by grid stride).
     const int64_t vecs_per_wg = wg_size * kDenseVecsPerItem;
     const int64_t stride_vecs = num_wgs * vecs_per_wg;
     for (int64_t base_v = wg_id * vecs_per_wg; base_v < total_vecs;
@@ -761,8 +766,7 @@ void mse_bwd_dense_1d_kernel(
       }
     }
   } else {
-    const int64_t stride = num_wgs * wg_size;
-    for (int64_t idx = wg_id * wg_size + local_id; idx < numel; idx += stride) {
+    XPU_KERNEL_LOOP_TYPE(item, idx, numel, int64_t) {
       const scalar_t g_val = GoScalar ? c_scalar : go_ptr[idx];
       out_ptr[idx] = (alpha * (in_ptr[idx] - tgt_ptr[idx])) * g_val;
     }
@@ -840,11 +844,13 @@ inline bool check_slm_transpose_occupancy(
   }
   const int64_t xve_per_core = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
-  const int64_t hw_threads = std::max<int64_t>(
+  // gpu_hw_threads_per_eu is the legacy DeviceProp field name for XVE threads.
+  const int64_t threads_per_xve = std::max<int64_t>(
       1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
   const int64_t concurrent_wgs = std::max<int64_t>(
-      1, (xve_per_core * hw_threads) / (wg_size / kSubgroupSize));
-  const int64_t target_wgs = std::min<int64_t>(concurrent_wgs, 4);
+      1, (xve_per_core * threads_per_xve) / (wg_size / kSubgroupSize));
+  const int64_t target_wgs =
+      std::min<int64_t>(concurrent_wgs, kTargetWgsPerXeCore);
   const size_t slm_budget =
       at::xpu::getDeviceLocalMemSize(dev_id) / static_cast<size_t>(target_wgs);
   return slm_bytes <= slm_budget;
@@ -955,8 +961,7 @@ inline bool dispatch_dense_1d(
     scalar_t* out_ptr,
     int64_t numel,
     scalar_t alpha,
-    at::xpu::XPUStream stream,
-    const at::xpu::DeviceProp* dev_prop) {
+    at::xpu::XPUStream stream) {
   constexpr int kVecElems = kVecBytes / sizeof(scalar_t);
   constexpr auto kfn = mse_bwd_dense_1d_kernel<scalar_t, GoScalar>;
   const auto dev_id = stream.device_index();
@@ -971,22 +976,14 @@ inline bool dispatch_dense_1d(
     return false;
   }
 
-  const int64_t xe_cores = std::max<int64_t>(
-      1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
-  const int64_t hw_threads_per_xve = std::max<int64_t>(
-      1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
-  // Cap grid at total device XVE hardware thread count so streaming kernels
-  // keep full latency-hiding residency without excessive grid-stride startup.
-  const int64_t max_wgs =
-      std::max<int64_t>(1, xe_cores * xve_per_core * hw_threads_per_xve);
   const bool vec_aligned = is_vec_aligned<scalar_t, kVecElems>(in_ptr) &&
       is_vec_aligned<scalar_t, kVecElems>(tgt_ptr) &&
       is_vec_aligned<scalar_t, kVecElems>(out_ptr) &&
       (GoScalar || is_vec_aligned<scalar_t, kVecElems>(go_ptr));
-  const int64_t elems_per_wg =
-      vec_aligned ? (wg_size * kDenseVecsPerItem * kVecElems) : wg_size;
-  const int64_t num_wgs =
-      std::clamp<int64_t>(at::ceil_div(numel, elems_per_wg), 1, max_wgs);
+  const int64_t work_items = vec_aligned
+      ? at::ceil_div(numel, static_cast<int64_t>(kDenseVecsPerItem * kVecElems))
+      : numel;
+  const int64_t num_wgs = xpuKernelLoopGroupRange(work_items, wg_size);
 
   sycl_kernel_submit<kfn>(
       num_wgs * wg_size,
@@ -1070,10 +1067,10 @@ inline bool try_mse_backward_fast_path(
             const scalar_t alpha = value.to<scalar_t>();
             if (go_scalar) {
               launched = dispatch_dense_1d<scalar_t, true>(
-                  in_p, tgt_p, go_p, out_p, numel, alpha, stream, dev_prop);
+                  in_p, tgt_p, go_p, out_p, numel, alpha, stream);
             } else {
               launched = dispatch_dense_1d<scalar_t, false>(
-                  in_p, tgt_p, go_p, out_p, numel, alpha, stream, dev_prop);
+                  in_p, tgt_p, go_p, out_p, numel, alpha, stream);
             }
           }
         });
