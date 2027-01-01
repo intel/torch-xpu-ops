@@ -767,10 +767,10 @@ bool try_col2im_fast_path(
   constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
   const int64_t batch_size = input.size(0), col_channels = input.size(1),
                 num_blocks = input.size(2), kernel_area = kh * kw;
-  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 ||
-      out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt || kw > kMaxInt ||
-      sh > kMaxInt || sw > kMaxInt || ph > kMaxInt || pw > kMaxInt ||
-      out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
+  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 || out_h <= 0 ||
+      out_w <= 0 || out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt ||
+      kw > kMaxInt || sh > kMaxInt || sw > kMaxInt || ph > kMaxInt ||
+      pw > kMaxInt || out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
       out_h + ph + sh > kMaxInt || out_w + pw + sw > kMaxInt ||
       kh > kMaxInt / kw || out_h > kMaxInt / out_w || batch_size > kMaxInt ||
       col_channels > kMaxInt || num_blocks > kMaxInt ||
@@ -795,7 +795,7 @@ bool try_col2im_fast_path(
       !input.transpose(1, 2).is_contiguous() ||
       (col_channels * elem_bytes) % col2im_detail::kVecBytes != 0 || kh > sh) {
     // Overlapping channel-last shapes (kh > sh, e.g. ConvBERT 9x1/s1) require
-    // halo-aware row_tile sizing (added in PR 12/12) to avoid SLM occupancy
+    // halo-aware row_tile sizing to avoid SLM occupancy
     // collapse; keep them on col2im_ff_kernel<IsPermuted=true> here.
     return false;
   }
@@ -811,19 +811,19 @@ bool try_col2im_fast_path(
   const int64_t col_h = (out_h + 2 * ph - kh) / sh + 1;
   const int64_t col_w = (out_w + 2 * pw - kw) / sw + 1;
   const int64_t dev_slm = at::xpu::getDeviceLocalMemSize();
-  const int64_t eu_per_xc =
+  const int64_t xve_per_xc =
       std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore());
-  const int64_t hw_threads =
+  const int64_t xve_threads_per_xve =
       std::max<int64_t>(1, dev_prop->gpu_hw_threads_per_eu);
   const int wg_size =
       (std::min<int>(
-           eu_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
+           xve_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
        kSubgroupSize) *
       kSubgroupSize;
   if (dev_slm <= 0 || wg_size < kSubgroupSize) {
     return false;
   }
-  const int64_t target_slm = dev_slm / hw_threads;
+  const int64_t target_slm = dev_slm / xve_threads_per_xve;
   const int req_h = static_cast<int>((kh - 1) / sh + 1);
   const int req_w = static_cast<int>((kw - 1) / sw + 1);
   int cover_cls = -1, max_cov_h = 0, max_cov_w = 0;
