@@ -310,6 +310,16 @@ class TestCol2Im(TestCase):
             x_xpu=x_view_xpu,
         )
 
+    @parametrize("output_size", ((0, 4), (4, 0)))
+    def test_col2im_zero_output_dim(self, device, output_size):
+        # Zero output dimensions are rejected by col2im_shape_check (and guarded
+        # in try_col2im_fast_path) with a RuntimeError rather than SIGFPE.
+        x_xpu = make_tensor((1, 4, 12), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected output spatial size to be positive"
+        ):
+            F.fold(x_xpu, output_size=output_size, kernel_size=(1, 1), padding=(1, 1))
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
