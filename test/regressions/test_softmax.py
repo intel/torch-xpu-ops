@@ -126,7 +126,7 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
 
 
 instantiate_device_type_tests(
-    TestLogSoftmaxBackwardFastPaths, globals(), only_for="xpu"
+    TestLogSoftmaxBackwardFastPaths, globals(), only_for="xpu", allow_xpu=True
 )
 
 if __name__ == "__main__":
