@@ -2265,7 +2265,7 @@ constexpr int kSubgroupSize = 32;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t total_hw_threads, min_sg_size;
+  int64_t total_xve_threads, min_sg_size;
   int64_t core_wg_size, half_core_wg_size;
   bool has_sg32;
 };
@@ -2275,9 +2275,10 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   const bool has_sg32 =
       std::find(sgs.begin(), sgs.end(), static_cast<size_t>(kSubgroupSize)) !=
       sgs.end();
+  // Legacy API-boundary names (EU/HWThreads map to XVE/XVE threads).
   const int64_t xve = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
-  const int64_t hw = std::max<int64_t>(
+  const int64_t xve_threads = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
   const int64_t min_sg = std::max<int64_t>(
       8, static_cast<int64_t>(at::xpu::getDeviceMinSubGroupSize(dev_id)));
@@ -2285,7 +2286,7 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       std::bit_floor(static_cast<uint64_t>(kSubgroupSize * xve)));
   return {
       dev_id,
-      hw,
+      xve_threads,
       min_sg,
       core_wg,
       std::max<int64_t>(kSubgroupSize, core_wg / 2),
@@ -2467,7 +2468,7 @@ inline bool launch_sg_vec(
     at::xpu::XPUStream stream) {
   constexpr auto kfn =
       softmax_sg_vec_kernel<scalar_t, scalar_t, accscalar_t, kVec, kMaxVecs>;
-  const int64_t desired = (outer_size >= info.total_hw_threads * 2)
+  const int64_t desired = (outer_size >= info.total_xve_threads * 2)
       ? info.core_wg_size
       : info.half_core_wg_size;
   const int64_t wg = bound_wg_size<kfn>(info, desired);
