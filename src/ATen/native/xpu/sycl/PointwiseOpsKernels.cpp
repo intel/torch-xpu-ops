@@ -329,6 +329,8 @@ void mse_bwd_cl_to_nchw_2b_kernel(
 
   const uint32_t sg_id = local_id / kSubgroupSize;
   const uint32_t sg_local_id = local_id & (kSubgroupSize - 1u);
+  Pair* RESTRICT out_pairs = reinterpret_cast<Pair*>(out_ptr);
+  const Pair* RESTRICT go_pairs = reinterpret_cast<const Pair*>(go_ptr);
   for (uint32_t step = 0; step < kTile2BWriteSteps; ++step) {
     const uint32_t c_local = step * kTile2BNumSubgroups + sg_id;
     const uint32_t c = c_base + c_local;
@@ -345,12 +347,11 @@ void mse_bwd_cl_to_nchw_2b_kernel(
           const size_t elem_off = row_base + s;
           if (aligned_write) {
             if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
-              const Pair go_pair =
-                  *reinterpret_cast<const Pair*>(go_ptr + elem_off);
+              const Pair go_pair = go_pairs[elem_off / 2];
               pair[0] = pair[0] * go_pair[0];
               pair[1] = pair[1] * go_pair[1];
             }
-            *reinterpret_cast<Pair*>(out_ptr + elem_off) = pair;
+            out_pairs[elem_off / 2] = pair;
           } else {
             if constexpr (GoMode == static_cast<int>(GradOutMode::Nchw)) {
               pair[0] = pair[0] * go_ptr[elem_off];
@@ -533,9 +534,8 @@ inline bool check_slm_transpose_occupancy(
       1, (xve_per_core * threads_per_xve) / (wg_size / kSubgroupSize));
   const int64_t target_wgs =
       std::min<int64_t>(concurrent_wgs, kTargetWgsPerXeCore);
-  const size_t slm_budget =
+  return slm_bytes <=
       at::xpu::getDeviceLocalMemSize(dev_id) / static_cast<size_t>(target_wgs);
-  return slm_bytes <= slm_budget;
 }
 
 template <typename scalar_t, int GoMode>
