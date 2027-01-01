@@ -127,6 +127,25 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
         out_sp[1, 0] = float("-inf")
         self._assert_bwd_matches_cpu(grad, out_sp, -1, torch.float32)
 
+    def test_log_softmax_backward_2pass_persistent_and_misaligned(self, device):
+        # Persistent multi-row loop under LLC cap (outer_size > xe_cores & llc_wgs)
+        x = torch.randn((256, 50265), device=device, dtype=torch.float32)
+        out = F.log_softmax(x, dim=-1)
+        grad = torch.randn_like(x)
+        self._assert_bwd_matches_cpu(grad, out, -1, torch.float32)
+
+        # Storage-offset misaligned grad_input (out=) and grad_output/output
+        for dtype in (torch.float32, torch.float16):
+            n, d = 4, 8192
+            x2 = torch.randn((n, d), device=device, dtype=dtype)
+            out2 = F.log_softmax(x2, dim=-1)
+            grad2 = torch.randn_like(x2)
+            out_buf = torch.empty(n * d + 1, device=device, dtype=dtype)[1:].view(n, d)
+            self._assert_bwd_matches_cpu(grad2, out2, -1, dtype, out_buf=out_buf)
+            grad_off = torch.empty(n * d + 1, device=device, dtype=dtype)[1:].view(n, d)
+            grad_off.copy_(grad2)
+            self._assert_bwd_matches_cpu(grad_off, out2, -1, dtype)
+
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     def test_log_softmax_backward_chunked_split(self, device, dtype):
         props = torch.xpu.get_device_properties(device)
@@ -142,7 +161,7 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
 
 
 instantiate_device_type_tests(
-    TestLogSoftmaxBackwardFastPaths, globals(), only_for="xpu"
+    TestLogSoftmaxBackwardFastPaths, globals(), only_for="xpu", allow_xpu=True
 )
 
 if __name__ == "__main__":
