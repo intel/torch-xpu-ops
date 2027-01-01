@@ -82,7 +82,6 @@ custom_headers:
       - "test/xpu/test_binary_ufuncs_xpu.py"
       - "test/xpu/test_distributions_xpu.py"
       - "test/xpu/test_modules_xpu.py"
-      - "test/xpu/test_nestedtensor_xpu.py"
       - "test/xpu/test_nn_xpu.py"
       - "test/xpu/test_sparse_csr_xpu.py"
       - "test/xpu/test_sparse_xpu.py"

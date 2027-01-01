@@ -70,7 +70,7 @@ skip_files_list = [
     "test_meta_xpu.py",
     "test_native_functions_xpu.py",
     f"{PYTORCH_TEST_DIR}/test_native_mha.py",
-    "test_nestedtensor_xpu.py",
+    f"{PYTORCH_TEST_DIR}/test_nestedtensor.py",
     "test_nn_xpu.py",
     f"{PYTORCH_TEST_DIR}/test_ops_fwd_gradients.py",
     # f"{PYTORCH_TEST_DIR}/test_ops_gradients.py",
