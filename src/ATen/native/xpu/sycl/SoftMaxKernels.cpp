@@ -2265,7 +2265,7 @@ constexpr int kSubgroupSize = 32;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t total_hw_threads, local_mem_bytes, min_sg_size;
+  int64_t total_xve_threads, local_mem_bytes, min_sg_size;
   int64_t core_wg_size, half_core_wg_size;
   bool has_sg32;
 };
@@ -2275,9 +2275,10 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   const bool has_sg32 =
       std::find(sgs.begin(), sgs.end(), static_cast<size_t>(kSubgroupSize)) !=
       sgs.end();
+  // Legacy API-boundary names (EU/HWThreads map to XVE/XVE threads).
   const int64_t xve = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
-  const int64_t hw = std::max<int64_t>(
+  const int64_t xve_threads = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
   const int64_t slm =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
@@ -2287,7 +2288,7 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
       std::bit_floor(static_cast<uint64_t>(kSubgroupSize * xve)));
   return {
       dev_id,
-      hw,
+      xve_threads,
       slm,
       min_sg,
       core_wg,
@@ -2570,7 +2571,7 @@ inline bool launch_sg_vec(
     at::xpu::XPUStream stream) {
   constexpr auto kfn =
       softmax_sg_vec_kernel<scalar_t, scalar_t, accscalar_t, kVec, kMaxVecs>;
-  const int64_t desired = (outer_size >= info.total_hw_threads * 2)
+  const int64_t desired = (outer_size >= info.total_xve_threads * 2)
       ? info.core_wg_size
       : info.half_core_wg_size;
   const int64_t wg = bound_wg_size<kfn>(info, desired);
@@ -2981,10 +2982,10 @@ inline bool try_softmax_fwd(
     int64_t dim_,
     bool half_to_float,
     const Tensor& output) {
-  if (input.numel() == 0 || !input.is_contiguous() || !output.is_contiguous() ||
-      input.is_alias_of(output) || !at::native::canUse32BitIndexMath(input) ||
-      !at::native::canUse32BitIndexMath(output) ||
-      (half_to_float && input.scalar_type() != at::ScalarType::Half)) {
+  if (half_to_float || input.numel() == 0 || !input.is_contiguous() ||
+      !output.is_contiguous() || input.is_alias_of(output) ||
+      !at::native::canUse32BitIndexMath(input) ||
+      !at::native::canUse32BitIndexMath(output)) {
     return false;
   }
   const int64_t ndim = input.dim() == 0 ? 1 : input.dim();
@@ -3009,22 +3010,10 @@ inline bool try_softmax_fwd(
       in.scalar_type(),
       "softmax_xpu_opt",
       [&] {
-        using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
-        if constexpr (std::is_same_v<scalar_t, at::Half>) {
-          if (half_to_float) {
-            launched = dispatch_wg_1pass<scalar_t, acc_t, acc_t>(
-                in.const_data_ptr<scalar_t>(),
-                output.mutable_data_ptr<acc_t>(),
-                outer_size,
-                dim_size,
-                info,
-                stream);
-            return;
-          }
-        }
-        const auto* in_p = in.const_data_ptr<scalar_t>();
-        auto* out_p = output.mutable_data_ptr<scalar_t>();
         if constexpr (sizeof(scalar_t) <= 4) {
+          using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+          const auto* in_p = in.const_data_ptr<scalar_t>();
+          auto* out_p = output.mutable_data_ptr<scalar_t>();
           constexpr int kVec = kVecBytes / sizeof(scalar_t);
           const bool ptr_al =
               ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) == 0u) &&
@@ -3079,9 +3068,11 @@ inline bool try_softmax_fwd(
               return;
             }
           }
+          if (dim_size > 2 * kSubgroupSize * kVec) {
+            launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
+                in_p, out_p, outer_size, dim_size, info, stream);
+          }
         }
-        launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
-            in_p, out_p, outer_size, dim_size, info, stream);
       });
   return launched;
 }
