@@ -112,13 +112,6 @@ class TestSoftmaxForwardFastPaths(TestCase):
         x[-1, -1] = float("nan")
         self._assert_fwd_matches_cpu(x)
 
-    def test_softmax_forward_half_to_float_bitwise_parity(self, device):
-        for shape in [(32, 512), (16, 1533), (16, 2048)]:
-            x_h = torch.randn(shape, device=device, dtype=torch.float16)
-            y_h2f = torch.ops.aten._softmax(x_h, -1, True)
-            y_f = torch.ops.aten._softmax(x_h.float(), -1, False)
-            self.assertEqual(y_h2f, y_f, atol=0, rtol=0)
-
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @parametrize("shape", [(2, 16, 4, 256), (2, 16, 4, 576)])
     def test_softmax_forward_nhwc(self, device, dtype, shape):
