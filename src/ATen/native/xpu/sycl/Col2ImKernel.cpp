@@ -43,20 +43,43 @@ namespace {
 bool can_use_32bit_index(
     int64_t total_threads,
     int64_t in_numel,
+    int64_t channels,
     int64_t height,
     int64_t width,
+    int64_t output_height,
+    int64_t output_width,
+    int64_t kernel_h,
+    int64_t kernel_w,
     int64_t pad_h,
     int64_t pad_w,
     int64_t stride_h,
     int64_t stride_w,
     int64_t dilation_h,
     int64_t dilation_w) {
-  constexpr int64_t kMax32 =
-      static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
-  return total_threads <= kMax32 && in_numel <= kMax32 &&
-      height + pad_h <= kMax32 && width + pad_w <= kMax32 &&
-      stride_h <= kMax32 && stride_w <= kMax32 && dilation_h <= kMax32 &&
-      dilation_w <= kMax32;
+  // col2im_shape_check guarantees positive height/width/output_height/
+  // output_width/kernel/stride/dilation and non-negative padding.
+  // IntDivider<uint32_t> requires dividends <= INT32_MAX and divisors in
+  // [1, INT32_MAX] (the device-side (mul_hi(m1, n) + n) >> shift wraps in
+  // 32 bits for n > INT32_MAX, and divisor > INT32_MAX makes shift == 32).
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (channels <= 0 || total_threads > kMaxInt32 || in_numel > kMaxInt32 ||
+      output_height > kMaxInt32 || output_width > kMaxInt32 ||
+      kernel_h > kMaxInt32 || kernel_w > kMaxInt32 || stride_h > kMaxInt32 ||
+      stride_w > kMaxInt32 || dilation_h > kMaxInt32 ||
+      dilation_w > kMaxInt32) {
+    return false;
+  }
+  if (height > kMaxInt32 - pad_h || width > kMaxInt32 - pad_w) {
+    return false;
+  }
+  if (kernel_h - 1 > (kMaxInt32 - 1) / dilation_h ||
+      kernel_w - 1 > (kMaxInt32 - 1) / dilation_w) {
+    return false;
+  }
+  if (channels > kMaxInt32 / kernel_h) {
+    return false;
+  }
+  return true;
 }
 
 } // namespace
@@ -241,8 +264,13 @@ static void col2im_kernel(
   const bool use_32bit = can_use_32bit_index(
       total_threads,
       in_numel,
+      channels,
       height,
       width,
+      output_height,
+      output_width,
+      kernel_h,
+      kernel_w,
       pad_h,
       pad_w,
       stride_h,
@@ -764,7 +792,10 @@ bool try_col2im_fast_path(
     }
   } else if (
       !input.transpose(1, 2).is_contiguous() ||
-      (col_channels * elem_bytes) % col2im_detail::kVecBytes != 0) {
+      (col_channels * elem_bytes) % col2im_detail::kVecBytes != 0 || kh > sh) {
+    // Overlapping channel-last shapes (kh > sh, e.g. ConvBERT 9x1/s1) require
+    // halo-aware row_tile sizing (added in PR 12/12) to avoid SLM occupancy
+    // collapse; keep them on col2im_ff_kernel<IsPermuted=true> here.
     return false;
   }
   const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
@@ -872,9 +903,6 @@ bool try_col2im_fast_path(
             ch_q,
             ((data_budget / std::max<int64_t>(1, row_ch_bytes)) / ch_q) *
                 ch_q)));
-    if (ch_tile < channels) {
-      ch_tile = std::max(ch_q, (ch_tile / ch_q) * ch_q);
-    }
     const int64_t ch_row_bytes = static_cast<int64_t>(ch_tile) * row_ch_bytes;
     const int max_in_r = static_cast<int>(
         std::max<int64_t>(1, data_budget / std::max<int64_t>(1, ch_row_bytes)));
