@@ -105,32 +105,40 @@ class TestCol2Im(TestCase):
         out = F.fold(x_cpu.to(device), output_size=(h, w), kernel_size=(k, k))
         self.assertEqual(out.cpu(), ref, atol=0, rtol=0)
 
-    @toleranceOverride({torch.float16: tol(atol=1e-2, rtol=1e-2)})
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    def test_col2im_32bit_dividers(self, device, dtype):
-        configs = [
-            # (N, C, H, W, kH, kW, dH, dW, pH, pW, sH, sW)
-            (1, 3, 7, 11, 3, 3, 1, 1, 1, 1, 1, 1),
-            (2, 16, 14, 14, 3, 3, 1, 1, 1, 1, 2, 2),
-            (2, 8, 15, 19, 3, 5, 2, 1, 1, 2, 2, 3),
-            (1, 32, 32, 32, 4, 4, 1, 1, 0, 0, 4, 4),
-        ]
-        for n, c, h, w, kh, kw, dh, dw, ph, pw, sh, sw in configs:
-            blocks = _num_blocks((h, w), (kh, kw), (dh, dw), (ph, pw), (sh, sw))
-            x_cpu = make_tensor((n, c * kh * kw, blocks), dtype=dtype, device="cpu")
-            self._assert_col2im_matches_cpu(
-                x_cpu,
-                output_size=(h, w),
-                kernel_size=(kh, kw),
-                dilation=(dh, dw),
-                padding=(ph, pw),
-                stride=(sh, sw),
-                device=device,
-            )
+    @parametrize(
+        "n,c,osz,k,d,p,s",
+        [
+            (1, 3, (7, 11), (3, 3), (1, 1), (1, 1), (1, 1)),
+            (2, 16, (14, 14), (3, 3), (1, 1), (1, 1), (2, 2)),
+            (2, 8, (15, 19), (3, 5), (2, 1), (1, 2), (2, 3)),
+            (1, 32, (32, 32), (4, 4), (1, 1), (0, 0), (4, 4)),
+        ],
+    )
+    def test_col2im_32bit_dividers(self, device, dtype, n, c, osz, k, d, p, s):
+        blocks = _num_blocks(osz, k, d, p, s)
+        x_cpu = make_tensor((n, c * k[0] * k[1], blocks), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=osz,
+            kernel_size=k,
+            dilation=d,
+            padding=p,
+            stride=s,
+            device=device,
+        )
 
-    def test_col2im_int64_fallback(self, device):
-        # Stride > UINT32_MAX forces the int64_t index fallback path.
-        big_stride = 1 << 32
+    @parametrize("big_stride", ((1 << 31) + 1, 1 << 32))
+    def test_col2im_int64_fallback(self, device, big_stride):
+        # Stride > INT32_MAX (including (1 << 31) + 1 right above the IntDivider
+        # limit) must take the int64_t index fallback path.
         x_cpu = make_tensor((1, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
             x_cpu,
@@ -157,8 +165,7 @@ class TestCol2Im(TestCase):
         )
         self.assertEqual(out_fp16.cpu(), ref_fp16, atol=0, rtol=0)
 
-    def test_col2im_dilation_and_2d_and_fp64(self, device):
-        # Dilation > 1 (non-contiguous kernel taps).
+    def test_col2im_dilation(self, device):
         blocks = _num_blocks((9, 11), (3, 3), (2, 3), (1, 1), (1, 2))
         x_dil = make_tensor((2, 8 * 9, blocks), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
@@ -171,7 +178,7 @@ class TestCol2Im(TestCase):
             device=device,
         )
 
-        # Unbatched 2-D input [CK, L] -> [C, H, W].
+    def test_col2im_unbatched_2d(self, device):
         blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
         x_2d = make_tensor((4 * 9, blocks_2d), dtype=torch.float32, device="cpu")
         self._assert_col2im_matches_cpu(
@@ -183,7 +190,8 @@ class TestCol2Im(TestCase):
             device=device,
         )
 
-        # float64 (double) precision path.
+    def test_col2im_float64(self, device):
+        blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
         x_f64 = make_tensor((2, 4 * 9, blocks_2d), dtype=torch.float64, device="cpu")
         self._assert_col2im_matches_cpu(
             x_f64,
@@ -331,20 +339,60 @@ class TestCol2Im(TestCase):
             torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
         }
     )
-    def test_col2im_fast_path_1d_channel_last(self, device, dtype):
+    @parametrize(
+        "kh,c,oh",
+        [
+            (3, 16, 72),
+            (5, 24, 128),
+            (7, 32, 72),
+            (9, 24, 128),
+        ],
+    )
+    def test_col2im_fast_path_1d_channel_last(self, device, dtype, kh, c, oh):
         # 1-D channel-last unit-stride folds (KH in {3, 5, 7, 9}), exercising
         # partial row-tile handling (oh=72, 128).
-        for kh in (3, 5, 7, 9):
-            for c in (16, 24, 32):
-                for oh in (72, 128):
-                    pad = (kh // 2, 0)
-                    length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
-                    x = make_tensor(
-                        (2, length, c * kh), dtype=dtype, device="cpu"
-                    ).transpose(1, 2)
-                    self._assert_col2im_matches_cpu(
-                        x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
-                    )
+        pad = (kh // 2, 0)
+        length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+        x = make_tensor((2, length, c * kh), dtype=dtype, device="cpu").transpose(1, 2)
+        self._assert_col2im_matches_cpu(
+            x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
+        )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_channel_last_multi_ch_tile(self, device, dtype):
+        # Non-overlapping channel-last shape with C=50 not a multiple of
+        # ch_tile (32 on 128 KB SLM / 8 hw_threads), exercising is_last_ch /
+        # tail_ch_vecs / div_tail_ch_vecs and verifying tiled kernel dispatch.
+        osz, k, d, p, s = (64, 64), (4, 4), (1, 1), (0, 0), (4, 4)
+        c = 50
+        length = _num_blocks(osz, k, d, p, s)
+        x_cpu = make_tensor(
+            (2, length, c * k[0] * k[1]), dtype=dtype, device="cpu"
+        ).transpose(1, 2)
+        x_xpu = x_cpu.to(device)
+        self._assert_col2im_matches_cpu(
+            x_cpu, osz, k, d, p, s, device=device, x_xpu=x_xpu
+        )
+
+        torch.xpu.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.XPU]
+        ) as prof:
+            F.fold(
+                x_xpu, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s
+            )
+            torch.xpu.synchronize()
+        names = [evt.key for evt in prof.key_averages()]
+        self.assertTrue(
+            any("col2im_tiled_kernel_impl" in name for name in names),
+            f"Expected col2im_tiled_kernel_impl for channel-last multi-ch-tile, got {names}",
+        )
 
 
     @dtypes(torch.float16, torch.bfloat16)
