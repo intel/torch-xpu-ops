@@ -56,7 +56,7 @@ TEST_MULTIGPU = TEST_XPU and torch.xpu.device_count() >= 2
 
 class ProcessGroupXCCLOpTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:
         return "xccl"
 
     # @classmethod
@@ -964,6 +964,20 @@ class ProcessGroupXCCLOpTest(MultiProcContinuousTest):
         out_tensor = out_tensor.to(device)
         dist.all_to_all_single(out_tensor, in_tensor, out_splits, in_splits)
         self.assertEqual(out_tensor, expected_tensor)
+
+    @requires_xccl()
+    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "XCCL test requires 2+ GPUs")
+    def test_all_to_all_single_empty_input(self):
+        device = self.rank_to_GPU[self.rank][0]
+        send = [int(self.rank != 0)] * self.world_size
+        recv = [0] + [1] * (self.world_size - 1)
+        x = torch.full((sum(send),), self.rank, device=device, dtype=torch.float32)
+        y = x.new_full((sum(recv),), -1)
+        dist.all_to_all_single(y, x, recv, send)
+        self.assertEqual(y.cpu(), torch.arange(1, self.world_size, dtype=x.dtype))
+        z = torch.empty_like(x)
+        dist.all_to_all_single(z, y, send, recv)
+        self.assertEqual(z, x)
 
     @requires_xccl()
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "XCCL test requires 2+ GPUs")
