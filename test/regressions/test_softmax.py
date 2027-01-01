@@ -83,30 +83,59 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
             (32, 1024),
             (32, 2048),
             (16, 4096),
-            (8, 32005),
-            (4, 128112),
         ],
     )
     def test_log_softmax_forward_sg_1pass(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
         self._assert_fwd_matches_cpu(x)
 
-    def test_log_softmax_forward_half_to_float(self, device):
-        for shape in [(32, 256), (8, 32005)]:
-            x = torch.randn(shape, device=device, dtype=torch.float16)
-            self._assert_fwd_matches_cpu(x, half_to_float=True)
-
     def test_log_softmax_forward_specials_and_edge_cases(self, device):
-        x = torch.randn((32, 256), device=device, dtype=torch.float32)
-        x[0, 0] = float("nan")
-        x[1, :] = float("-inf")
-        x[2, 0] = float("inf")
-        self._assert_fwd_matches_cpu(x)
+        for dtype in (torch.float32, torch.bfloat16):
+            for cols in (2048, 4096):
+                x = torch.randn((8, cols), device=device, dtype=dtype)
+                # Place NaN and +inf in the last subgroup (not subgroup 0)
+                x[0, -1] = float("nan")
+                x[1, :] = float("-inf")
+                x[2, -1] = float("inf")
+                x[3, :] = float("-inf")
+                x[3, -1] = 1.0
+                self._assert_fwd_matches_cpu(x)
         self._assert_fwd_matches_cpu(torch.tensor(2.0, device=device), dim=0)
         self._assert_fwd_matches_cpu(torch.empty((0, 64), device=device))
 
+    def test_log_softmax_forward_wide_2pass_and_persistent_loop(self, device):
+        # Wide rows exercising cache-line peeling, LLC grid capping, and
+        # multi-row persistent WG loops + half_to_float + special values.
+        for shape, dtype in (
+            ((512, 32005), torch.float16),
+            ((4, 128112), torch.float16),
+            ((4, 128112), torch.bfloat16),
+            ((4, 65537), torch.float32),
+            ((4, 1024), torch.float64),
+        ):
+            x = torch.randn(shape, device=device, dtype=dtype)
+            self._assert_fwd_matches_cpu(x)
+        # half_to_float on persistent multi-row & unaligned shapes
+        for shape in ((512, 32005), (4, 128112)):
+            x = torch.randn(shape, device=device, dtype=torch.float16)
+            out = torch._log_softmax(x, -1, True)
+            ref = torch._log_softmax(x.cpu().float(), -1, False)
+            self.assertEqual(out.dtype, torch.float32)
+            self.assertEqual(out.cpu(), ref, atol=5e-3, rtol=5e-3)
+        # Special values on wide 2-pass and half_to_float
+        x_sp = torch.randn((4, 128112), device=device, dtype=torch.float16)
+        x_sp[0, -1] = float("nan")
+        x_sp[1, :] = float("-inf")
+        x_sp[2, -1] = float("inf")
+        self._assert_fwd_matches_cpu(x_sp)
+        out_sp = torch._log_softmax(x_sp, -1, True)
+        ref_sp = torch._log_softmax(x_sp.cpu().float(), -1, False)
+        self.assertEqual(out_sp.cpu(), ref_sp, atol=5e-3, rtol=5e-3, equal_nan=True)
 
-instantiate_device_type_tests(TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu")
+
+instantiate_device_type_tests(
+    TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
