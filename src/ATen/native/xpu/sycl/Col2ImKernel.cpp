@@ -33,6 +33,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 
 namespace at::native::xpu {
@@ -327,15 +328,40 @@ constexpr int kLoadUnroll = 4;
 struct Col2ImTileParams {
   const char* in_ptr;
   char* out_ptr;
-  int channels, out_width, col_height, col_width;
+  int channels, out_height, out_width, col_height, col_width;
   int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w;
   int num_blocks, kernel_area, col_channels;
-  int channels_per_tile, num_channel_tiles, wg_size, out_vecs_per_ch;
-  U32Divider div_out_width, div_stride_h, div_stride_w, div_out_vecs;
+  int channels_per_tile, rows_per_tile, num_channel_tiles, num_row_tiles;
+  int wg_size, slot_vecs, full_out_vecs, tail_out_vecs, out_vecs_per_ch;
+  U32Divider div_out_width, div_stride_h, div_stride_w;
+  U32Divider div_full_out_vecs, div_tail_out_vecs, div_slot_vecs;
+  U32Divider div_kernel_area, div_kernel_w;
 };
 
 inline int64_t ceil_div(int64_t a, int64_t b) {
   return (a + b - 1) / b;
+}
+
+inline int compute_cf_slot_vecs(
+    int64_t rows_per_tile,
+    int64_t stride_h,
+    int64_t col_width,
+    int64_t elem_bytes) {
+  const int64_t slice_bytes =
+      ceil_div(rows_per_tile, stride_h) * col_width * elem_bytes;
+  return static_cast<int>(
+      std::max<int64_t>(1, (slice_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+}
+
+inline uint32_t cf_col_h_lo(
+    uint32_t row_start,
+    int pad_h,
+    uint32_t kh,
+    int stride_h,
+    const U32Divider& div_stride_h) {
+  const int lo = static_cast<int>(row_start) + pad_h - static_cast<int>(kh);
+  return lo > 0 ? div_stride_h.div(static_cast<uint32_t>(lo + stride_h - 1))
+                : 0u;
 }
 
 } // namespace col2im_detail
@@ -356,10 +382,22 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
   const uint32_t group_id = static_cast<uint32_t>(item.get_group(0));
   const uint32_t wg_size = static_cast<uint32_t>(p.wg_size);
   const uint32_t ch_tile_idx = group_id % p.num_channel_tiles;
-  const uint32_t batch_idx = group_id / p.num_channel_tiles;
+  const uint32_t rem = group_id / p.num_channel_tiles;
+  const uint32_t row_tile_idx = rem % p.num_row_tiles;
+  const uint32_t batch_idx = rem / p.num_row_tiles;
   const uint32_t ch_start = ch_tile_idx * p.channels_per_tile;
   const uint32_t valid_ch = std::min<uint32_t>(
       p.channels_per_tile, static_cast<uint32_t>(p.channels) - ch_start);
+  const uint32_t row_start = row_tile_idx * p.rows_per_tile;
+  const uint32_t valid_rows = std::min<uint32_t>(
+      p.rows_per_tile, static_cast<uint32_t>(p.out_height) - row_start);
+  const bool is_last_row =
+      row_tile_idx + 1u == static_cast<uint32_t>(p.num_row_tiles);
+  const uint32_t out_vecs_per_ch =
+      static_cast<uint32_t>(is_last_row ? p.tail_out_vecs : p.full_out_vecs);
+  const auto div_out_vecs =
+      is_last_row ? p.div_tail_out_vecs : p.div_full_out_vecs;
+  const bool h_tiled = p.rows_per_tile < p.out_height;
 
   auto* slm_raw =
       static_cast<Vec16B*>(syclexp::get_work_group_scratch_memory());
@@ -368,32 +406,70 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
                                 sycl::access::decorated::no>(slm_raw)
                                 .get();
 
-  // Stage channel-first [N, CK, L] tile into SLM via 4x-unrolled 16B loads.
-  const size_t byte_off = (static_cast<size_t>(batch_idx) * p.col_channels +
-                           static_cast<size_t>(ch_start) * p.kernel_area) *
-      static_cast<size_t>(p.num_blocks) * kElemBytes;
-  const uint32_t misalign = (reinterpret_cast<uintptr_t>(p.in_ptr) + byte_off) &
-      col2im_detail::kVecAlignMask;
-  const Vec16B* RESTRICT src =
-      reinterpret_cast<const Vec16B*>(p.in_ptr + (byte_off - misalign));
-  const uint32_t slm_base_elem = misalign / kElemBytes;
-  const uint32_t total_vecs =
-      (misalign + valid_ch * p.kernel_area * p.num_blocks * kElemBytes +
-       col2im_detail::kVecAlignMask) >>
-      col2im_detail::kVecShift;
-  for (uint32_t base = local_id; base < total_vecs;
-       base += wg_size * col2im_detail::kLoadUnroll) {
-    std::array<Vec16B, col2im_detail::kLoadUnroll> tmp{};
+  uint32_t slm_base_elem = 0;
+  if (!h_tiled) {
+    // Full-height channel-first: single bulk 4x-unrolled 16B load.
+    const size_t byte_off = (static_cast<size_t>(batch_idx) * p.col_channels +
+                             static_cast<size_t>(ch_start) * p.kernel_area) *
+        static_cast<size_t>(p.num_blocks) * kElemBytes;
+    const uint32_t misalign =
+        (reinterpret_cast<uintptr_t>(p.in_ptr) + byte_off) &
+        col2im_detail::kVecAlignMask;
+    const Vec16B* RESTRICT src =
+        reinterpret_cast<const Vec16B*>(p.in_ptr + (byte_off - misalign));
+    slm_base_elem = misalign / kElemBytes;
+    const uint32_t total_vecs =
+        (misalign + valid_ch * p.kernel_area * p.num_blocks * kElemBytes +
+         col2im_detail::kVecAlignMask) >>
+        col2im_detail::kVecShift;
+    for (uint32_t base = local_id; base < total_vecs;
+         base += wg_size * col2im_detail::kLoadUnroll) {
+      std::array<Vec16B, col2im_detail::kLoadUnroll> tmp{};
 #pragma unroll
-    for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
-      if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
-        tmp[u] = src[idx];
+      for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
+        if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
+          tmp[u] = src[idx];
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
+        if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
+          slm_tile[idx] = tmp[u];
+        }
       }
     }
-#pragma unroll
-    for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
-      if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
-        slm_tile[idx] = tmp[u];
+  } else {
+    // H-tiled channel-first: load only the contiguous col_h range per
+    // (c_local, kh, kw) mapping into [row_start, row_start + valid_rows).
+    const Vec16B* RESTRICT src = reinterpret_cast<const Vec16B*>(p.in_ptr);
+    const uint32_t total_vecs =
+        valid_ch * static_cast<uint32_t>(p.kernel_area * p.slot_vecs);
+    for (uint32_t idx = local_id; idx < total_vecs; idx += wg_size) {
+      const auto s_dm = p.div_slot_vecs.divmod(idx);
+      const uint32_t slice = s_dm.div;
+      const uint32_t kh = p.div_kernel_w.div(p.div_kernel_area.mod(slice));
+      const uint32_t lo = col2im_detail::cf_col_h_lo(
+          row_start, p.pad_h, kh, p.stride_h, p.div_stride_h);
+      const int hi_num = static_cast<int>(row_start + valid_rows - 1) +
+          p.pad_h - static_cast<int>(kh);
+      if (hi_num < 0) {
+        continue;
+      }
+      const uint32_t hi = std::min<uint32_t>(
+          p.col_height - 1, p.div_stride_h.div(static_cast<uint32_t>(hi_num)));
+      if (hi < lo) {
+        continue;
+      }
+      const size_t elem_off =
+          (static_cast<size_t>(batch_idx) * p.col_channels +
+           static_cast<size_t>(ch_start) * p.kernel_area + slice) *
+              p.num_blocks +
+          static_cast<size_t>(lo) * p.col_width;
+      const uint32_t mis = static_cast<uint32_t>(elem_off & (kVecElems - 1));
+      const uint32_t slice_vecs =
+          (mis + (hi - lo + 1u) * p.col_width + kVecElems - 1u) / kVecElems;
+      if (s_dm.mod < slice_vecs) {
+        slm_tile[idx] = src[(elem_off / kVecElems) + s_dm.mod];
       }
     }
   }
@@ -401,13 +477,14 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
 
   const T* RESTRICT slm_elems = reinterpret_cast<const T*>(slm_tile);
   OutVec* RESTRICT out_vecs = reinterpret_cast<OutVec*>(p.out_ptr);
-  const uint32_t total_out_vecs =
-      valid_ch * static_cast<uint32_t>(p.out_vecs_per_ch);
+  const uint32_t total_out_vecs = valid_ch * out_vecs_per_ch;
   const uint32_t out_w = static_cast<uint32_t>(p.out_width);
+  const uint32_t row_start_vec = (row_start * out_w) / kVecElems;
+  const uint32_t slot_elems = static_cast<uint32_t>(p.slot_vecs) * kVecElems;
 
   for (uint32_t vec_idx = local_id; vec_idx < total_out_vecs;
        vec_idx += wg_size) {
-    const auto ch_dm = p.div_out_vecs.divmod(vec_idx);
+    const auto ch_dm = div_out_vecs.divmod(vec_idx);
     const uint32_t ch_local = ch_dm.div;
     const uint32_t ch_vec = ch_dm.mod;
     const auto px_dm = p.div_out_width.divmod(ch_vec * kVecElems);
@@ -419,7 +496,7 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
     OutVec out_vec;
 #pragma unroll
     for (int j = 0; j < kVecElems; ++j) {
-      const uint32_t h_im = row_rel + p.pad_h;
+      const uint32_t h_im = row_start + row_rel + p.pad_h;
       const uint32_t w_im = col_idx + p.pad_w;
       const uint32_t h_lo = h_im < static_cast<uint32_t>(p.kernel_h)
           ? 0u
@@ -435,10 +512,28 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
       acc_t acc = static_cast<acc_t>(0);
       for (uint32_t ch_h = h_lo; ch_h < h_hi; ++ch_h) {
         const uint32_t kh = h_im - ch_h * p.stride_h;
+        const uint32_t lo_h = h_tiled
+            ? col2im_detail::cf_col_h_lo(
+                  row_start, p.pad_h, kh, p.stride_h, p.div_stride_h)
+            : 0u;
         for (uint32_t ch_w = w_lo; ch_w < w_hi; ++ch_w) {
           const uint32_t kw = w_im - ch_w * p.stride_w;
-          const uint32_t slm_idx = ch_slm_base +
-              (kh * p.kernel_w + kw) * p.num_blocks + ch_h * p.col_width + ch_w;
+          uint32_t slm_idx;
+          if (h_tiled) {
+            const uint32_t slice =
+                ch_local * p.kernel_area + kh * p.kernel_w + kw;
+            const size_t elem_off =
+                (static_cast<size_t>(batch_idx) * p.col_channels +
+                 static_cast<size_t>(ch_start) * p.kernel_area + slice) *
+                    p.num_blocks +
+                static_cast<size_t>(lo_h) * p.col_width;
+            slm_idx = slice * slot_elems +
+                static_cast<uint32_t>(elem_off & (kVecElems - 1)) +
+                (ch_h - lo_h) * p.col_width + ch_w;
+          } else {
+            slm_idx = ch_slm_base + (kh * p.kernel_w + kw) * p.num_blocks +
+                ch_h * p.col_width + ch_w;
+          }
           acc += static_cast<acc_t>(slm_elems[slm_idx]);
         }
       }
@@ -452,7 +547,7 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
     const size_t out_vec_idx =
         static_cast<size_t>(batch_idx * p.channels + ch_start + ch_local) *
             p.out_vecs_per_ch +
-        ch_vec;
+        row_start_vec + ch_vec;
     out_vecs[out_vec_idx] = out_vec;
   }
 }
@@ -530,24 +625,59 @@ bool try_col2im_fast_path(
   }
   const int64_t target_slm = dev_slm / xve_threads_per_xve;
   const int64_t unit_ch_bytes = kernel_area * num_blocks * elem_bytes;
-  const int64_t budget = std::max<int64_t>(0, target_slm - 2 * kVecBytes);
-  const int ch_tile = static_cast<int>(std::max<int64_t>(
-      1, std::min<int64_t>(channels, budget / unit_ch_bytes)));
-  const int slm_vecs = static_cast<int>(std::max<int64_t>(
-      1, (ch_tile * unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+  int row_tile = static_cast<int>(out_h);
+  int ch_tile = 1;
+  int slot_vecs = 1;
+  int slm_vecs = 0;
+  if (unit_ch_bytes + 2 * kVecBytes <= target_slm) {
+    const int64_t budget = std::max<int64_t>(0, target_slm - 2 * kVecBytes);
+    ch_tile = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>(channels, budget / unit_ch_bytes)));
+    slm_vecs = static_cast<int>(std::max<int64_t>(
+        1, (ch_tile * unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+  } else {
+    // Slice output along H so SLM per channel shrinks from K*L to
+    // ~K * ceil(row_tile / stride_h) * col_w (zero halo).
+    const int row_q = vec_elems / std::gcd(vec_elems, static_cast<int>(out_w));
+    const int64_t row_bytes = kernel_area * col_w * elem_bytes;
+    const int64_t max_in_rows = std::max<int64_t>(
+        1, (target_slm / std::max<int64_t>(1, row_bytes)) - 1);
+    row_tile = static_cast<int>(std::min<int64_t>(
+        out_h, std::max<int64_t>(row_q, ((max_in_rows * sh) / row_q) * row_q)));
+    if (row_tile >= out_h) {
+      row_tile = static_cast<int>(out_h);
+      slm_vecs = static_cast<int>(std::max<int64_t>(
+          1, (unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+    } else {
+      slot_vecs = compute_cf_slot_vecs(row_tile, sh, col_w, elem_bytes);
+      const int64_t ch_vecs = kernel_area * slot_vecs;
+      ch_tile = static_cast<int>(std::max<int64_t>(
+          1,
+          std::min<int64_t>(
+              channels,
+              (target_slm / kVecBytes) / std::max<int64_t>(1, ch_vecs))));
+      slm_vecs = static_cast<int>(ch_tile * ch_vecs);
+    }
+  }
   const int num_ch_tiles = static_cast<int>(ceil_div(channels, ch_tile));
-  const int64_t num_tasks = batch_size * num_ch_tiles;
+  const int num_row_tiles = static_cast<int>(ceil_div(out_h, row_tile));
+  const int64_t num_tasks = batch_size * num_ch_tiles * num_row_tiles;
   const size_t slm_bytes = static_cast<size_t>(slm_vecs) * kVecBytes;
   if (static_cast<int64_t>(slm_bytes) > dev_slm ||
       num_tasks >= (int64_t(1) << 31)) {
     return false;
   }
 
+  const int tail_rows =
+      static_cast<int>(out_h) - (num_row_tiles - 1) * row_tile;
+  const int full_out_vecs = static_cast<int>(row_tile * out_w / vec_elems);
+  const int tail_out_vecs = static_cast<int>(tail_rows * out_w / vec_elems);
   const int out_vecs_per_ch = static_cast<int>(out_h * out_w / vec_elems);
   Col2ImTileParams p{
       static_cast<const char*>(input.const_data_ptr()),
       static_cast<char*>(output.data_ptr()),
       static_cast<int>(channels),
+      static_cast<int>(out_h),
       static_cast<int>(out_w),
       static_cast<int>(col_h),
       static_cast<int>(col_w),
@@ -561,13 +691,22 @@ bool try_col2im_fast_path(
       static_cast<int>(kernel_area),
       static_cast<int>(col_channels),
       ch_tile,
+      row_tile,
       num_ch_tiles,
+      num_row_tiles,
       wg_size,
+      slot_vecs,
+      full_out_vecs,
+      tail_out_vecs,
       out_vecs_per_ch,
       U32Divider(out_w),
       U32Divider(sh),
       U32Divider(sw),
-      U32Divider(out_vecs_per_ch)};
+      U32Divider(full_out_vecs),
+      U32Divider(tail_out_vecs),
+      U32Divider(slot_vecs),
+      U32Divider(kernel_area),
+      U32Divider(kw)};
 
   const auto stream = at::xpu::getCurrentXPUStream();
   auto launch = [&](auto tag) -> bool {
