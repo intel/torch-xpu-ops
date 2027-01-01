@@ -342,6 +342,68 @@ class TestCol2Im(TestCase):
             x = make_tensor((2, 4 * k[0] * k[1], length), dtype=dtype, device="cpu")
             self._assert_col2im_matches_cpu(x, osz, k, (1, 1), p, s, device=device)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    @parametrize(
+        "kh,c,oh",
+        [
+            (3, 16, 72),
+            (5, 24, 128),
+            (7, 32, 72),
+            (9, 24, 128),
+        ],
+    )
+    def test_col2im_fast_path_1d_channel_last(self, device, dtype, kh, c, oh):
+        # 1-D channel-last unit-stride folds (KH in {3, 5, 7, 9}), exercising
+        # partial row-tile handling (oh=72, 128).
+        pad = (kh // 2, 0)
+        length = _num_blocks((oh, 1), (kh, 1), (1, 1), pad, (1, 1))
+        x = make_tensor((2, length, c * kh), dtype=dtype, device="cpu").transpose(1, 2)
+        self._assert_col2im_matches_cpu(
+            x, (oh, 1), (kh, 1), (1, 1), pad, (1, 1), device=device
+        )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_channel_last_multi_ch_tile(self, device, dtype):
+        # Non-overlapping channel-last shape with C=50 not a multiple of
+        # ch_tile (32 on 128 KB SLM / 8 XVE threads per XVE), exercising is_last_ch /
+        # tail_ch_vecs / div_tail_ch_vecs and verifying tiled kernel dispatch.
+        osz, k, d, p, s = (64, 64), (4, 4), (1, 1), (0, 0), (4, 4)
+        c = 50
+        length = _num_blocks(osz, k, d, p, s)
+        x_cpu = make_tensor(
+            (2, length, c * k[0] * k[1]), dtype=dtype, device="cpu"
+        ).transpose(1, 2)
+        x_xpu = x_cpu.to(device)
+        self._assert_col2im_matches_cpu(
+            x_cpu, osz, k, d, p, s, device=device, x_xpu=x_xpu
+        )
+
+        torch.xpu.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.XPU]
+        ) as prof:
+            F.fold(
+                x_xpu, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s
+            )
+            torch.xpu.synchronize()
+        names = [evt.key for evt in prof.key_averages()]
+        self.assertTrue(
+            any("col2im_tiled_kernel_impl" in name for name in names),
+            f"Expected col2im_tiled_kernel_impl for channel-last multi-ch-tile, got {names}",
+        )
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
