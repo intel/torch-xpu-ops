@@ -2757,6 +2757,226 @@ inline bool launch_slm_multirow(
   return true;
 }
 
+// Multi-subgroup single-pass hoisted vector work-group softmax (2 SLM barriers,
+// 1 exp per element) with head/tail alignment peel.
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecs>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_wg_vec_kernel(
+    const inscalar_t* RESTRICT in_ptr,
+    outscalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int dim_size,
+    int cols_per_row,
+    int rows_per_wg) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int sgs_per_row = cols_per_row / kSubgroupSize;
+  const int lid_row = (rows_per_wg == 1) ? 0 : (lid / cols_per_row);
+  const int lid_col = (rows_per_wg == 1) ? lid : (lid - lid_row * cols_per_row);
+  const int sg_in_row = lid_col / kSubgroupSize;
+  const int64_t row =
+      static_cast<int64_t>(item.get_group(0)) * rows_per_wg + lid_row;
+  const bool valid = row < outer_size;
+  accscalar_t* slm_max = local_scratch_ptr<accscalar_t>();
+  accscalar_t* slm_sum = slm_max + rows_per_wg * sgs_per_row;
+  const int64_t row_off = valid ? (row * dim_size) : 0;
+  const inscalar_t* RESTRICT in_row = in_ptr + row_off;
+  outscalar_t* RESTRICT out_row = out_ptr + row_off;
+  const int mis = valid ? static_cast<int>(row_off & (kVec - 1)) : 0;
+  const int peel =
+      valid ? std::min<int>((mis == 0) ? 0 : (kVec - mis), dim_size) : 0;
+  const int num_vecs = valid ? ((dim_size - peel) / kVec) : 0;
+  const int tail_start = peel + num_vecs * kVec;
+  const int tail = valid ? (dim_size - tail_start) : 0;
+  accscalar_t head_rf[kVec], tail_rf[kVec], rf[kMaxVecs][kVec];
+  accscalar_t max_val = kNegInf;
+  if (valid) {
+    if (lid_col == 0) {
+      for (int c = 0; c < peel; ++c) {
+        head_rf[c] = static_cast<accscalar_t>(in_row[c]);
+        max_val = max_propagate_nan(max_val, head_rf[c]);
+      }
+      for (int c = 0; c < tail; ++c) {
+        tail_rf[c] = static_cast<accscalar_t>(in_row[tail_start + c]);
+        max_val = max_propagate_nan(max_val, tail_rf[c]);
+      }
+    }
+    const auto* RESTRICT iv = reinterpret_cast<const in_vec_t*>(in_row + peel);
+#pragma unroll
+    for (int s = 0; s < kMaxVecs; ++s) {
+      const int v = lid_col + s * cols_per_row;
+      if (v < num_vecs) {
+        const in_vec_t p = iv[v];
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          rf[s][k] = static_cast<accscalar_t>(p[k]);
+          max_val = max_propagate_nan(max_val, rf[s][k]);
+        }
+      }
+    }
+  }
+  max_val = sg_reduce_max_nan(sg, max_val);
+  if (sg_lid == 0) {
+    slm_max[lid_row * sgs_per_row + sg_in_row] = max_val;
+  }
+  sycl::group_barrier(item.get_group());
+  accscalar_t row_max = kNegInf;
+  for (int s = 0; s < sgs_per_row; ++s) {
+    row_max = max_propagate_nan(row_max, slm_max[lid_row * sgs_per_row + s]);
+  }
+  accscalar_t sum_val = accscalar_t(0);
+  if (valid) {
+    if (lid_col == 0) {
+      for (int c = 0; c < peel; ++c) {
+        head_rf[c] = exp_diff_safe(head_rf[c], row_max);
+        sum_val += head_rf[c];
+      }
+      for (int c = 0; c < tail; ++c) {
+        tail_rf[c] = exp_diff_safe(tail_rf[c], row_max);
+        sum_val += tail_rf[c];
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < kMaxVecs; ++s) {
+      const int v = lid_col + s * cols_per_row;
+      if (v < num_vecs) {
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          rf[s][k] = exp_diff_safe(rf[s][k], row_max);
+          sum_val += rf[s][k];
+        }
+      }
+    }
+  }
+  sum_val = sycl::reduce_over_group(sg, sum_val, sycl::plus<accscalar_t>());
+  if (sg_lid == 0) {
+    slm_sum[lid_row * sgs_per_row + sg_in_row] = sum_val;
+  }
+  sycl::group_barrier(item.get_group());
+  accscalar_t row_sum = accscalar_t(0);
+  for (int s = 0; s < sgs_per_row; ++s) {
+    row_sum += slm_sum[lid_row * sgs_per_row + s];
+  }
+  if (valid) {
+    const accscalar_t inv_sum = safe_inv_sum(row_sum);
+    outscalar_t* RESTRICT out_al = out_row + peel;
+#pragma unroll
+    for (int s = 0; s < kMaxVecs; ++s) {
+      const int v = lid_col + s * cols_per_row;
+      if (v < num_vecs) {
+        store_normalized_vec<outscalar_t, accscalar_t, kVec>(
+            out_al, v, rf[s], inv_sum);
+      }
+    }
+    if (lid_col == 0) {
+      for (int c = 0; c < peel; ++c) {
+        out_row[c] = static_cast<outscalar_t>(head_rf[c] * inv_sum);
+      }
+      for (int c = 0; c < tail; ++c) {
+        out_row[tail_start + c] =
+            static_cast<outscalar_t>(tail_rf[c] * inv_sum);
+      }
+    }
+  }
+}
+
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kMaxVecs>
+inline bool launch_wg_vec(
+    const inscalar_t* in_p,
+    outscalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    int64_t cols_per_row,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr auto kfn = softmax_wg_vec_kernel<
+      inscalar_t,
+      outscalar_t,
+      accscalar_t,
+      kVec,
+      kMaxVecs>;
+  const int64_t max_wg = bound_wg_size<kfn>(info, info.core_wg_size);
+  if (max_wg < cols_per_row) {
+    return false;
+  }
+  const int64_t rpw = std::max<int64_t>(1, max_wg / cols_per_row);
+  const int64_t wg = rpw * cols_per_row;
+  const int64_t slm_bytes =
+      2 * rpw * (cols_per_row / kSubgroupSize) * sizeof(accscalar_t);
+  if (slm_bytes > info.local_mem_bytes) {
+    return false;
+  }
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      static_cast<size_t>(slm_bytes),
+      in_p,
+      out_p,
+      outer_size,
+      static_cast<int>(dim_size),
+      static_cast<int>(cols_per_row),
+      static_cast<int>(rpw));
+  return true;
+}
+
+template <typename inscalar_t, typename outscalar_t, typename accscalar_t>
+inline bool dispatch_wg_1pass(
+    const inscalar_t* in_p,
+    outscalar_t* out_p,
+    int64_t outer_size,
+    int64_t dim_size,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr int kMaxElem = sizeof(inscalar_t) > sizeof(outscalar_t)
+      ? sizeof(inscalar_t)
+      : sizeof(outscalar_t);
+  constexpr int kVec = kVecBytes / kMaxElem;
+  constexpr uintptr_t in_mask =
+      sizeof(memory::aligned_vector<inscalar_t, kVec>) - 1;
+  constexpr uintptr_t out_mask =
+      sizeof(memory::aligned_vector<outscalar_t, kVec>) - 1;
+  if (((reinterpret_cast<uintptr_t>(in_p) & in_mask) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(out_p) & out_mask) != 0u)) {
+    return false;
+  }
+  const int64_t max_vecs = at::ceil_div<int64_t>(dim_size, kVec);
+  const int64_t core_wg = std::max<int64_t>(kSubgroupSize, info.core_wg_size);
+  if (max_vecs > 4 * core_wg) {
+    return false;
+  }
+  const int64_t cols = std::clamp<int64_t>(
+      static_cast<int64_t>(std::bit_ceil(
+          static_cast<uint64_t>(at::ceil_div<int64_t>(max_vecs, 2)))),
+      static_cast<int64_t>(2 * kSubgroupSize),
+      core_wg);
+  if (max_vecs <= cols) {
+    return launch_wg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 1>(
+        in_p, out_p, outer_size, dim_size, cols, info, stream);
+  }
+  if (max_vecs <= 2 * cols) {
+    return launch_wg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 2>(
+        in_p, out_p, outer_size, dim_size, cols, info, stream);
+  }
+  return launch_wg_vec<inscalar_t, outscalar_t, accscalar_t, kVec, 4>(
+      in_p, out_p, outer_size, dim_size, cols, info, stream);
+}
+
 inline bool try_softmax_fwd(
     const Tensor& input,
     int64_t dim_,
@@ -2792,16 +3012,13 @@ inline bool try_softmax_fwd(
       [&] {
         if constexpr (sizeof(scalar_t) <= 4) {
           using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
-          constexpr int kVec = kVecBytes / sizeof(scalar_t);
           const auto* in_p = in.const_data_ptr<scalar_t>();
           auto* out_p = output.mutable_data_ptr<scalar_t>();
+          constexpr int kVec = kVecBytes / sizeof(scalar_t);
           const bool ptr_al =
               ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) == 0u) &&
               ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) == 0u);
-          if (!ptr_al || dim_size > 2 * kSubgroupSize * kVec) {
-            return;
-          }
-          if ((dim_size % kVec) == 0 && dim_size <= 16 * kVec) {
+          if (ptr_al && (dim_size % kVec) == 0 && dim_size <= 16 * kVec) {
             const int nv = static_cast<int>(dim_size / kVec);
             if (nv <= 1) {
               launched = launch_subrow_vec<scalar_t, acc_t, kVec, 1>(
@@ -2824,7 +3041,7 @@ inline bool try_softmax_fwd(
             }
           }
           if constexpr (sizeof(scalar_t) == 2) {
-            if ((dim_size % kVec) != 0 && dim_size <= 128) {
+            if (ptr_al && (dim_size % kVec) != 0 && dim_size <= 128) {
               if (dim_size <= 16) {
                 launched = launch_slm_multirow<scalar_t, acc_t, 64, 4, 4>(
                     in_p, out_p, outer_size, dim_size, info, stream);
@@ -2840,14 +3057,21 @@ inline bool try_softmax_fwd(
               }
             }
           }
-          if (dim_size < kSubgroupSize * kVec / 2) {
-            return;
+          if (ptr_al && dim_size >= kSubgroupSize * kVec / 2 &&
+              dim_size <= 2 * kSubgroupSize * kVec) {
+            launched = (dim_size <= kSubgroupSize * kVec)
+                ? launch_sg_vec<scalar_t, acc_t, kVec, 1>(
+                      in_p, out_p, outer_size, dim_size, info, stream)
+                : launch_sg_vec<scalar_t, acc_t, kVec, 2>(
+                      in_p, out_p, outer_size, dim_size, info, stream);
+            if (launched) {
+              return;
+            }
           }
-          launched = (dim_size <= kSubgroupSize * kVec)
-              ? launch_sg_vec<scalar_t, acc_t, kVec, 1>(
-                    in_p, out_p, outer_size, dim_size, info, stream)
-              : launch_sg_vec<scalar_t, acc_t, kVec, 2>(
-                    in_p, out_p, outer_size, dim_size, info, stream);
+          if (dim_size > 2 * kSubgroupSize * kVec) {
+            launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
+                in_p, out_p, outer_size, dim_size, info, stream);
+          }
         }
       });
   return launched;
