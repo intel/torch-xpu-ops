@@ -144,6 +144,57 @@ class TestSimpleBinary(TestCase):
             torch.le(dense.to(xpu_device), row.to(xpu_device)).cpu(), dense <= row
         )
 
+    def test_le_outer_broadcast_int64(self):
+        limits = torch.iinfo(torch.int64)
+        for rows, cols in [(1024, 1024), (2048, 2048), (1032, 1280), (1025, 1024)]:
+            with self.subTest(rows=rows, cols=cols):
+                lhs = torch.arange(cols) * (1 << 32)
+                rhs = torch.arange(rows).flip(0) * (1 << 32)
+                lhs[:3] = rhs[:3] = torch.tensor([limits.min, -1, limits.max])
+                lhs = lhs.view(1, 1, 1, cols)
+                rhs = rhs.view(1, 1, rows, 1)
+                x, y = lhs.to(xpu_device), rhs.to(xpu_device)
+                actual = torch.le(x, y)
+                self.assertEqual(actual.cpu(), lhs <= rhs)
+                if rows == 1024:
+                    self.assertEqual(torch.le(y, x).cpu(), rhs <= lhs)
+
+    def test_ne_batched_outer_broadcast_int64(self):
+        limits = torch.iinfo(torch.int64)
+        for batches, rows, cols, pad in [
+            (128, 64, 128, 0),
+            (512, 64, 128, 0),
+            (128, 65, 128, 0),
+            (128, 64, 128, 4),
+        ]:
+            with self.subTest(batches=batches, rows=rows, cols=cols, pad=pad):
+                batch = torch.arange(batches).view(2, -1, 1, 1)
+                lhs = batch + (torch.arange(rows).view(-1, 1) << 32)
+                rhs = batch + ((torch.arange(cols + pad) + batch % 7) << 32)
+                lhs[..., 0, 0] = rhs[..., 0, 0] = limits.min
+                lhs[..., 1, 0] = rhs[..., 0, 1] = limits.max
+                x, y = lhs.to(xpu_device), rhs.to(xpu_device)[..., :cols]
+                expected = lhs != rhs[..., :cols]
+                self.assertEqual(torch.ne(x, y).cpu(), expected)
+                if batches == 512:
+                    self.assertEqual(torch.ne(y, x).cpu(), expected)
+                    shared = x[:1, :1]
+                    self.assertEqual(torch.ne(shared, y).cpu(), lhs[:1, :1] != rhs)
+
+    def test_ne_outer_broadcast_offsets(self):
+        lhs = (torch.arange(128 * 64) % 64).view(128, 64, 1)
+        rhs = torch.arange(128 * 128 + 1) % 128
+        x, y = lhs.to(xpu_device), rhs.to(xpu_device)
+        self.assertEqual(
+            torch.ne(x, y[1:].view(128, 1, 128)).cpu(),
+            lhs != rhs[1:].view(128, 1, 128),
+        )
+        backing = torch.zeros(128 * 64 * 128 + 2, dtype=torch.bool)
+        actual = backing.to(xpu_device)
+        torch.ne(x, y[:-1].view(128, 1, 128), out=actual[1:-1].view(128, 64, 128))
+        backing[1:-1] = (lhs != rhs[:-1].view(128, 1, 128)).flatten()
+        self.assertEqual(actual.cpu(), backing)
+
     def test_sub_broadcast_overlapping_bounds(self):
         dense = torch.arange(2048, dtype=torch.float32).view(2, -1)
         row_stride = 4 + dense.numel()
