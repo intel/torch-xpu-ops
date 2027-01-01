@@ -145,6 +145,23 @@ class TestSoftmaxForwardFastPaths(TestCase):
         x = torch.randn(shape, device=device, dtype=dtype)
         self._assert_fwd_matches_cpu(x, dim=1)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("dim_size", [197, 513])
+    def test_softmax_forward_strided_spatial(self, device, dtype, dim_size):
+        # Permute only dims before dim=2 so inner dims are densely packed and
+        # build_strided_spatial_desc accepts the layout. Covers both <=256
+        # (register-cached) and >256 (online 2-pass) branches.
+        x = torch.randn((8, 4, dim_size, 40), device=device, dtype=dtype).transpose(
+            0, 1
+        )
+        self._assert_fwd_matches_cpu(x, dim=2)
+        # Specials on strided spatial path: NaN, +inf, and an all -inf fiber
+        x_sp = x.clone()
+        x_sp[0, 0, 0, 0] = float("nan")
+        x_sp[0, 1, :, 1] = float("-inf")
+        x_sp[0, 2, 0, 2] = float("inf")
+        self._assert_fwd_matches_cpu(x_sp, dim=2)
+
     def test_softmax_forward_specials_and_edge_cases(self, device):
         x = torch.randn((32, 196), device=device, dtype=torch.float32)
         x[0, 0] = float("nan")
