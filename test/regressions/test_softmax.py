@@ -132,6 +132,14 @@ class TestLogSoftmaxForwardFastPaths(TestCase):
         ref_sp = torch._log_softmax(x_sp.cpu().float(), -1, False)
         self.assertEqual(out_sp.cpu(), ref_sp, atol=5e-3, rtol=5e-3, equal_nan=True)
 
+    def test_log_softmax_forward_split_row_2pass(self, device):
+        # Ultra-wide fp32 rows (> LLC / xe_cores) exercising chunked split-row
+        x = torch.randn((8, 256008), device=device, dtype=torch.float32)
+        x[0, -1] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, -1] = float("inf")
+        self._assert_fwd_matches_cpu(x)
+
 
 instantiate_device_type_tests(
     TestLogSoftmaxForwardFastPaths, globals(), only_for="xpu", allow_xpu=True
