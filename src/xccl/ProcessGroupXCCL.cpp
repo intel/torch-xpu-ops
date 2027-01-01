@@ -80,7 +80,7 @@ ReduceOp applyPreMulSumIfNeeded(
     // the surrounding copy/collective, silently dropping the factor.
     c10::StreamGuard guard(stream);
     const auto* preMulSupplement =
-        reinterpret_cast<NCCLPreMulSumSupplement*>(reduceOp.supplement_.get());
+        reinterpret_cast<PreMulSumSupplement*>(reduceOp.supplement_.get());
     if (preMulSupplement->tensor_factor.defined()) {
       // The factor tensor may have been allocated/used on another stream;
       // record the XCCL stream with the caching allocator so its memory
