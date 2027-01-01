@@ -128,11 +128,25 @@ class TestLogSoftmaxBackwardFastPaths(TestCase):
         self._assert_bwd_matches_cpu(grad, out_sp, -1, torch.float32)
 
     def test_log_softmax_backward_2pass_persistent_and_misaligned(self, device):
-        # Persistent multi-row loop under LLC cap (outer_size > xe_cores & llc_wgs)
-        x = torch.randn((256, 50265), device=device, dtype=torch.float32)
+        # Derive cols from device LLC/Xe-cores so row_bytes * xe > llc / 2 is
+        # guaranteed to trigger the LLC cap and persistent row += num_wgs loop.
+        props = torch.xpu.get_device_properties(device)
+        xe = max(1, props.gpu_subslice_count)
+        llc = props.last_level_cache_size
+        cols = max(50265, (llc // (2 * xe) // 4) + 1024) if llc > 0 else 50265
+        rows = max(64, 2 * xe)
+        if llc > 0:
+            self.assertGreater(cols * 4 * xe, llc // 2)
+        x = torch.randn((rows, cols), device=device, dtype=torch.float32)
         out = F.log_softmax(x, dim=-1)
         grad = torch.randn_like(x)
         self._assert_bwd_matches_cpu(grad, out, -1, torch.float32)
+
+        # Wide half_to_float (fp32 grad/out -> fp16 grad_input) exercising mixed-size peel
+        x_h = torch.randn((8, 50265), device=device, dtype=torch.float16)
+        out_h = torch._log_softmax(x_h, -1, True)
+        grad_h = torch.randn_like(out_h)
+        self._assert_bwd_matches_cpu(grad_h, out_h, -1, torch.float16)
 
         # Storage-offset misaligned grad_input (out=) and grad_output/output
         for dtype in (torch.float32, torch.float16):
