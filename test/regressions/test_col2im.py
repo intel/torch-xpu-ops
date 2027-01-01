@@ -404,7 +404,6 @@ class TestCol2Im(TestCase):
             f"Expected col2im_tiled_kernel_impl for channel-last multi-ch-tile, got {names}",
         )
 
-
     @dtypes(torch.float16, torch.bfloat16)
     @toleranceOverride(
         {
@@ -440,6 +439,39 @@ class TestCol2Im(TestCase):
         self._assert_col2im_matches_cpu(
             x_single, (28, 28), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
+
+    def test_col2im_fast_path_dispatched(self, device):
+        # Verify the tiled fast-path kernel runs for each cover class rather
+        # than silently falling back to col2im_ff_kernel.
+        cover_configs = [
+            ("(1,1)", 4, 24, "ch_last", (56, 56), (4, 4), (1, 1), (0, 0), (4, 4)),
+            ("(2,2)", 4, 24, "ch_first", (28, 28), (3, 3), (1, 1), (1, 1), (2, 2)),
+            ("(9,1)", 2, 16, "ch_last", (72, 1), (9, 1), (1, 1), (4, 0), (1, 1)),
+            ("(4,4)", 2, 16, "ch_first", (28, 28), (3, 3), (1, 1), (1, 1), (1, 1)),
+        ]
+        for label, n, c, layout, osz, k, d, p, s in cover_configs:
+            length = _num_blocks(osz, k, d, p, s)
+            ck = c * k[0] * k[1]
+            if layout == "ch_last":
+                x = make_tensor(
+                    (n, length, ck), dtype=torch.bfloat16, device=device
+                ).transpose(1, 2)
+            else:
+                x = make_tensor((n, ck, length), dtype=torch.bfloat16, device=device)
+            F.fold(x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s)
+            torch.xpu.synchronize()
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU]
+            ) as prof:
+                F.fold(
+                    x, output_size=osz, kernel_size=k, dilation=d, padding=p, stride=s
+                )
+                torch.xpu.synchronize()
+            names = [evt.key for evt in prof.key_averages()]
+            self.assertTrue(
+                any("col2im_tiled_kernel_impl" in name for name in names),
+                f"Expected col2im_tiled_kernel_impl for cover class {label}, got {names}",
+            )
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
