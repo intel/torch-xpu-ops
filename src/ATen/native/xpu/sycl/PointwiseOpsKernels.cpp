@@ -12,11 +12,22 @@
 
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
+#include <ATen/ceil_div.h>
 #include <ATen/native/TensorIterator.h>
+#include <ATen/xpu/XPUContext.h>
+#include <comm/SYCLContext.h>
+#include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/DeviceAddCmulCdiv.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/PointwiseOpsKernels.h>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <utility>
 
 namespace at::native::xpu {
 
@@ -183,6 +194,279 @@ void addcdiv_kernel(TensorIteratorBase& iter, const Scalar& value) {
   }
 }
 
+namespace mse_bwd_detail {
+
+namespace intelex = sycl::ext::intel::experimental;
+
+constexpr int kSubgroupSize = 32;
+constexpr int kVecBytes = 16;
+constexpr int kDenseVecsPerItem = 2;
+
+} // namespace mse_bwd_detail
+
+// Matching dense 1D vectorized streaming kernel (16 B per work-item,
+// 2 vectors per work-item with unit-stride subgroup spans).
+template <typename scalar_t, bool GoScalar>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<mse_bwd_detail::kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((mse_bwd_detail::intelex::grf_size<128>))
+void mse_bwd_dense_1d_kernel(
+    const scalar_t* RESTRICT in_ptr,
+    const scalar_t* RESTRICT tgt_ptr,
+    const scalar_t* RESTRICT go_ptr,
+    scalar_t* RESTRICT out_ptr,
+    int64_t numel,
+    scalar_t alpha,
+    bool vec_aligned) {
+  using namespace mse_bwd_detail;
+  constexpr int kVecElems = kVecBytes / sizeof(scalar_t);
+  using VecT = memory::aligned_vector<scalar_t, kVecElems>;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t wg_id = static_cast<int64_t>(item.get_group(0));
+  const int64_t num_wgs = static_cast<int64_t>(item.get_group_range(0));
+  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
+  const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
+
+  scalar_t c_scalar{};
+  if constexpr (GoScalar) {
+    c_scalar = *go_ptr;
+  }
+
+  if (vec_aligned) {
+    const int64_t total_vecs = numel / kVecElems;
+    const VecT* RESTRICT in_vecs = reinterpret_cast<const VecT*>(in_ptr);
+    const VecT* RESTRICT tgt_vecs = reinterpret_cast<const VecT*>(tgt_ptr);
+    const VecT* RESTRICT go_vecs = reinterpret_cast<const VecT*>(go_ptr);
+    VecT* RESTRICT out_vecs = reinterpret_cast<VecT*>(out_ptr);
+
+    auto eval_vec_at = [&](VecT a_vec, VecT b_vec, int64_t idx) -> VecT {
+      VecT out_vec;
+      if constexpr (GoScalar) {
+#pragma unroll
+        for (int i = 0; i < kVecElems; ++i) {
+          out_vec[i] = (alpha * (a_vec[i] - b_vec[i])) * c_scalar;
+        }
+      } else {
+        const VecT g_vec = go_vecs[idx];
+#pragma unroll
+        for (int i = 0; i < kVecElems; ++i) {
+          out_vec[i] = (alpha * (a_vec[i] - b_vec[i])) * g_vec[i];
+        }
+      }
+      return out_vec;
+    };
+
+    // Custom 2-vector-per-item work-group span mapping (differs from
+    // XPU_KERNEL_LOOP so each work-group issues two coalesced 16 B vector
+    // transactions per iteration before advancing by grid stride).
+    const int64_t vecs_per_wg = wg_size * kDenseVecsPerItem;
+    const int64_t stride_vecs = num_wgs * vecs_per_wg;
+    for (int64_t base_v = wg_id * vecs_per_wg; base_v < total_vecs;
+         base_v += stride_vecs) {
+      const int64_t v0 = base_v + local_id;
+      const int64_t v1 = v0 + wg_size;
+      if (v1 < total_vecs) {
+        out_vecs[v0] = eval_vec_at(in_vecs[v0], tgt_vecs[v0], v0);
+        out_vecs[v1] = eval_vec_at(in_vecs[v1], tgt_vecs[v1], v1);
+      } else if (v0 < total_vecs) {
+        out_vecs[v0] = eval_vec_at(in_vecs[v0], tgt_vecs[v0], v0);
+      }
+    }
+
+    const int64_t tail_start = total_vecs * kVecElems;
+    if (wg_id == 0) {
+      for (int64_t idx = tail_start + local_id; idx < numel; idx += wg_size) {
+        const scalar_t g_val = GoScalar ? c_scalar : go_ptr[idx];
+        out_ptr[idx] = (alpha * (in_ptr[idx] - tgt_ptr[idx])) * g_val;
+      }
+    }
+  } else {
+    XPU_KERNEL_LOOP_TYPE(item, idx, numel, int64_t) {
+      const scalar_t g_val = GoScalar ? c_scalar : go_ptr[idx];
+      out_ptr[idx] = (alpha * (in_ptr[idx] - tgt_ptr[idx])) * g_val;
+    }
+  }
+}
+
+namespace mse_bwd_detail {
+
+inline bool same_effective_strides(const Tensor& a, const Tensor& b) {
+  if (a.dim() != b.dim()) {
+    return false;
+  }
+  const auto sizes = a.sizes();
+  const auto sa = a.strides();
+  const auto sb = b.strides();
+  for (int64_t d = 0; d < a.dim(); ++d) {
+    if (sizes[d] != b.size(d)) {
+      return false;
+    }
+    if (sizes[d] > 1 && sa[d] != sb[d]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <auto* KernelFn>
+inline int64_t cached_kernel_max_wg_size(at::DeviceIndex dev_id) {
+  static thread_local std::pair<at::DeviceIndex, int64_t> cached{-1, 0};
+  if (C10_LIKELY(cached.first == dev_id && cached.second > 0)) {
+    return cached.second;
+  }
+  const int64_t max_wg = static_cast<int64_t>(
+      at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
+  cached = {dev_id, max_wg};
+  return max_wg;
+}
+
+inline bool device_supports_subgroup_size(
+    const at::xpu::DeviceProp* dev_prop,
+    int target_sg_size) {
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  return std::find(sg_sizes.begin(), sg_sizes.end(), target_sg_size) !=
+      sg_sizes.end();
+}
+
+template <typename scalar_t, int kVecElems>
+inline bool is_vec_aligned(const void* ptr) {
+  return memory::can_vectorize_up_to<scalar_t>(const_cast<char*>(
+             reinterpret_cast<const char*>(ptr))) >= kVecElems;
+}
+
+template <typename scalar_t, bool GoScalar>
+inline bool dispatch_dense_1d(
+    const scalar_t* in_ptr,
+    const scalar_t* tgt_ptr,
+    const scalar_t* go_ptr,
+    scalar_t* out_ptr,
+    int64_t numel,
+    scalar_t alpha,
+    at::xpu::XPUStream stream) {
+  constexpr int kVecElems = kVecBytes / sizeof(scalar_t);
+  constexpr auto kfn = mse_bwd_dense_1d_kernel<scalar_t, GoScalar>;
+  const auto dev_id = stream.device_index();
+  const int64_t kernel_max_wg = cached_kernel_max_wg_size<kfn>(dev_id);
+  const int64_t xve_per_core = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  const int64_t preferred_wg =
+      static_cast<int64_t>(kSubgroupSize) * xve_per_core;
+  const int64_t wg_size =
+      (std::min(kernel_max_wg, preferred_wg) / kSubgroupSize) * kSubgroupSize;
+  if (wg_size < kSubgroupSize) {
+    return false;
+  }
+
+  const bool vec_aligned = is_vec_aligned<scalar_t, kVecElems>(in_ptr) &&
+      is_vec_aligned<scalar_t, kVecElems>(tgt_ptr) &&
+      is_vec_aligned<scalar_t, kVecElems>(out_ptr) &&
+      (GoScalar || is_vec_aligned<scalar_t, kVecElems>(go_ptr));
+  const int64_t work_items = vec_aligned
+      ? at::ceil_div(numel, static_cast<int64_t>(kDenseVecsPerItem * kVecElems))
+      : numel;
+  const int64_t num_wgs = xpuKernelLoopGroupRange(work_items, wg_size);
+
+  sycl_kernel_submit<kfn>(
+      num_wgs * wg_size,
+      wg_size,
+      stream,
+      0,
+      in_ptr,
+      tgt_ptr,
+      go_ptr,
+      out_ptr,
+      numel,
+      alpha,
+      vec_aligned);
+  return true;
+}
+
+inline bool try_mse_backward_fast_path(
+    TensorIterator& iter,
+    const Scalar& value) {
+  if (iter.ntensors() != 4 || iter.noutputs() != 1) {
+    return false;
+  }
+  const Tensor& grad_input = iter.tensor(0);
+  const Tensor& input = iter.tensor(1);
+  const Tensor& target = iter.tensor(2);
+  const Tensor& grad_output = iter.tensor(3);
+
+  const auto st = grad_input.scalar_type();
+  const int64_t numel = grad_input.numel();
+  if ((st != at::ScalarType::BFloat16 && st != at::ScalarType::Half &&
+       st != at::ScalarType::Float) ||
+      numel <= 0 ||
+      numel > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      !grad_input.is_xpu() || !input.is_xpu() || !target.is_xpu() ||
+      !grad_output.is_xpu() || input.scalar_type() != st ||
+      target.scalar_type() != st || grad_output.scalar_type() != st ||
+      input.device() != grad_input.device() ||
+      target.device() != grad_input.device() ||
+      grad_output.device() != grad_input.device() ||
+      input.sizes() != grad_input.sizes() ||
+      target.sizes() != grad_input.sizes()) {
+    return false;
+  }
+
+  if (grad_input.is_alias_of(input) || grad_input.is_alias_of(target) ||
+      grad_input.is_alias_of(grad_output)) {
+    return false;
+  }
+
+  const auto stream = at::xpu::getCurrentXPUStream();
+  const auto* dev_prop = at::xpu::getDeviceProperties(stream.device_index());
+  if (!device_supports_subgroup_size(dev_prop, kSubgroupSize)) {
+    return false;
+  }
+
+  const bool go_scalar = (grad_output.numel() == 1);
+
+  // Matching non-overlapping dense 1D layout.
+  const bool all_contig = grad_input.is_contiguous() && input.is_contiguous() &&
+      target.is_contiguous();
+  const bool matching_dense = all_contig ||
+      (grad_input.is_non_overlapping_and_dense() &&
+       same_effective_strides(input, grad_input) &&
+       same_effective_strides(target, grad_input));
+
+  if (matching_dense &&
+      (go_scalar ||
+       (!all_contig && same_effective_strides(grad_output, grad_input)))) {
+    bool launched = false;
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        st,
+        "mse_backward_dense_xpu",
+        [&]() {
+          if constexpr (sizeof(scalar_t) <= 4) {
+            const auto* in_p = input.const_data_ptr<scalar_t>();
+            const auto* tgt_p = target.const_data_ptr<scalar_t>();
+            const auto* go_p = grad_output.const_data_ptr<scalar_t>();
+            auto* out_p = grad_input.mutable_data_ptr<scalar_t>();
+            const scalar_t alpha = value.to<scalar_t>();
+            if (go_scalar) {
+              launched = dispatch_dense_1d<scalar_t, true>(
+                  in_p, tgt_p, go_p, out_p, numel, alpha, stream);
+            } else {
+              launched = dispatch_dense_1d<scalar_t, false>(
+                  in_p, tgt_p, go_p, out_p, numel, alpha, stream);
+            }
+          }
+        });
+    if (launched) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+} // namespace mse_bwd_detail
+
 template <typename scalar_t>
 struct MSEBackwardFunctor {
   scalar_t operator()(scalar_t a, scalar_t b, scalar_t c) const {
@@ -195,6 +479,9 @@ struct MSEBackwardFunctor {
 };
 
 void mse_backward_kernel(TensorIterator& iter, const Scalar& value) {
+  if (mse_bwd_detail::try_mse_backward_fast_path(iter, value)) {
+    return;
+  }
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,
