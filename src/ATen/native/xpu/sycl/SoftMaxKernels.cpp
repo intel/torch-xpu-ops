@@ -2355,6 +2355,97 @@ inline void store_normalized_vec(
   reinterpret_cast<out_vec_t*>(dst_base)[vec_idx] = out_vec;
 }
 
+// Sub-subgroup multi-row vectorized kernel: packs kSubgroupSize / kItemsPerRow
+// narrow rows per subgroup using XOR butterfly reductions (zero SLM/barriers).
+template <
+    typename inscalar_t,
+    typename outscalar_t,
+    typename accscalar_t,
+    int kVec,
+    int kItemsPerRow>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void softmax_subrow_vec_kernel(
+    const inscalar_t* RESTRICT in_ptr,
+    outscalar_t* RESTRICT out_ptr,
+    int64_t outer_size,
+    int num_vecs) {
+  using in_vec_t = memory::aligned_vector<inscalar_t, kVec>;
+  constexpr accscalar_t kNegInf = -std::numeric_limits<accscalar_t>::infinity();
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int rpw = static_cast<int>(item.get_local_range(0)) / kItemsPerRow;
+  const int lid = static_cast<int>(item.get_local_linear_id());
+  const int sg_lid = static_cast<int>(sg.get_local_linear_id());
+  const int64_t row =
+      static_cast<int64_t>(item.get_group(0)) * rpw + (lid / kItemsPerRow);
+  const int lane = sg_lid & (kItemsPerRow - 1);
+  const bool valid = (row < outer_size) && (lane < num_vecs);
+  accscalar_t rf[kVec];
+  accscalar_t max_val = (row < outer_size) ? kNegInf : accscalar_t(0);
+  if (valid) {
+    const in_vec_t p =
+        reinterpret_cast<const in_vec_t*>(in_ptr)[row * num_vecs + lane];
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      rf[k] = static_cast<accscalar_t>(p[k]);
+      max_val = max_propagate_nan(max_val, rf[k]);
+    }
+  }
+#pragma unroll
+  for (int m = 1; m < kItemsPerRow; m <<= 1) {
+    max_val =
+        max_propagate_nan(max_val, sycl::permute_group_by_xor(sg, max_val, m));
+  }
+  accscalar_t sum_val = (row < outer_size) ? accscalar_t(0) : accscalar_t(1);
+  if (valid) {
+#pragma unroll
+    for (int k = 0; k < kVec; ++k) {
+      rf[k] = exp_diff_safe(rf[k], max_val);
+      sum_val += rf[k];
+    }
+  }
+#pragma unroll
+  for (int m = 1; m < kItemsPerRow; m <<= 1) {
+    sum_val += sycl::permute_group_by_xor(sg, sum_val, m);
+  }
+  if (valid) {
+    store_normalized_vec<outscalar_t, accscalar_t, kVec>(
+        out_ptr, row * num_vecs + lane, rf, safe_inv_sum(sum_val));
+  }
+}
+
+template <typename scalar_t, typename accscalar_t, int kVec, int kItemsPerRow>
+inline bool launch_subrow_vec(
+    const scalar_t* in_p,
+    scalar_t* out_p,
+    int64_t outer_size,
+    int num_vecs,
+    const DeviceLaunchInfo& info,
+    at::xpu::XPUStream stream) {
+  constexpr auto kfn = softmax_subrow_vec_kernel<
+      scalar_t,
+      scalar_t,
+      accscalar_t,
+      kVec,
+      kItemsPerRow>;
+  const int64_t wg = bound_wg_size<kfn>(info, info.core_wg_size);
+  if (wg < kSubgroupSize) {
+    return false;
+  }
+  const int64_t rpw = wg / kItemsPerRow;
+  sycl_kernel_submit<kfn>(
+      at::ceil_div<int64_t>(outer_size, rpw) * wg,
+      wg,
+      stream,
+      0,
+      in_p,
+      out_p,
+      outer_size,
+      num_vecs);
+  return true;
+}
+
 // Single-pass subgroup kernel with head/tail peel (no SLM or WG barrier).
 template <
     typename inscalar_t,
@@ -2529,8 +2620,32 @@ inline bool try_softmax_fwd(
           const bool ptr_al =
               ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) == 0u) &&
               ((reinterpret_cast<uintptr_t>(out_p) & (kVecBytes - 1)) == 0u);
-          if (!ptr_al || dim_size < kSubgroupSize * kVec / 2 ||
-              dim_size > 2 * kSubgroupSize * kVec) {
+          if (!ptr_al || dim_size > 2 * kSubgroupSize * kVec) {
+            return;
+          }
+          if ((dim_size % kVec) == 0 && dim_size <= 16 * kVec) {
+            const int nv = static_cast<int>(dim_size / kVec);
+            if (nv <= 1) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 1>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 2) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 2>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 4) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 4>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else if (nv <= 8) {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 8>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            } else {
+              launched = launch_subrow_vec<scalar_t, acc_t, kVec, 16>(
+                  in_p, out_p, outer_size, nv, info, stream);
+            }
+            if (launched) {
+              return;
+            }
+          }
+          if (dim_size < kSubgroupSize * kVec / 2) {
             return;
           }
           launched = (dim_size <= kSubgroupSize * kVec)
