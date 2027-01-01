@@ -112,11 +112,15 @@ def main() -> None:
                 names = set(parse_string_list(args.model_only))
                 tasks = [t for t in tasks if t.model in names]
             if not tasks:
-                sys.exit(f"No valid tasks found in {path}.")
+                if len(task_files) == 1:
+                    sys.exit(f"No valid tasks found in {path}.")
+                continue
             label = None
             if len(task_files) > 1:
                 label = Path(path).parent.name if Path(path).stem == "config" else Path(path).stem
             runs.append((label, tasks))
+        if not runs:
+            sys.exit(f"No valid tasks found in {args.task_file}.")
         all_tasks = [t for _, ts in runs for t in ts]
         suites = sorted({t.suite for t in all_tasks})
         dts = sorted({t.dt for t in all_tasks})

@@ -346,6 +346,10 @@ jobs:
     name: linux-e2e-summary
     needs: [config, linux-e2e]
     if: ${{ !cancelled() && !endsWith(needs.linux-e2e.result, 'ed') }}
+    secrets:
+      E2E_DB_PASSWORD: ${{ secrets.E2E_DB_PASSWORD }}
+      E2E_DB_READ_PASSWORD: ${{ secrets.E2E_DB_READ_PASSWORD }}
+      E2E_ENV_KEY: ${{ secrets.E2E_ENV_KEY }}
     permissions:
       actions: read
       contents: read

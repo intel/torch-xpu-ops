@@ -83,6 +83,7 @@ def collect_metadata(
     torch_name="pytorch",
     pytorch_dir="pytorch",
     torchbench_dir="benchmark",
+    runner_label=None,
     torch_mod=None,
 ):
     if torch_mod is None:
@@ -123,6 +124,7 @@ def collect_metadata(
         or None
     )
     return {
+        "runner": runner_label or None,
         "host": host,
         "container": container,
         "torch": {
@@ -163,6 +165,10 @@ def main():
     )
     parser.add_argument("--pytorch-dir", default="pytorch")
     parser.add_argument("--torchbench-dir", default="benchmark")
+    parser.add_argument(
+        "--runner-label",
+        help="runs-on label of the job, e.g. bmg-b60 or bmg (any BMG)",
+    )
     args = parser.parse_args()
 
     meta = collect_metadata(
@@ -171,6 +177,7 @@ def main():
         torch_name=args.torch_name,
         pytorch_dir=args.pytorch_dir,
         torchbench_dir=args.torchbench_dir,
+        runner_label=args.runner_label,
     )
     args.output.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
