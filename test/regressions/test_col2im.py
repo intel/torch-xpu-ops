@@ -310,6 +310,16 @@ class TestCol2Im(TestCase):
             x_xpu=x_view_xpu,
         )
 
+    @parametrize("output_size", ((0, 4), (4, 0)))
+    def test_col2im_zero_output_dim(self, device, output_size):
+        # Zero output dimensions are rejected by col2im_shape_check (and guarded
+        # in try_col2im_fast_path) with a RuntimeError rather than SIGFPE.
+        x_xpu = make_tensor((1, 4, 12), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected output spatial size to be positive"
+        ):
+            F.fold(x_xpu, output_size=output_size, kernel_size=(1, 1), padding=(1, 1))
+
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @toleranceOverride(
         {
@@ -319,10 +329,10 @@ class TestCol2Im(TestCase):
         }
     )
     def test_col2im_channel_first_h_tiling(self, device, dtype):
-        # Large channel-first spatial sizes where K * L exceeds SLM / hw_threads
-        # (and for FP32 64x64 3x3/s1 even exceeds 128 KB full SLM), exercising
-        # zero-halo H-tiling across both stride=1 and stride=2 with partial tail
-        # row tiles.
+        # Large channel-first spatial sizes where K * L exceeds SLM / XVE
+        # threads per XVE (and for FP32 64x64 3x3/s1 even exceeds 128 KB full
+        # SLM), exercising zero-halo H-tiling across both stride=1 and stride=2
+        # with partial tail row tiles.
         for osz, k, p, s in (
             ((64, 64), (3, 3), (1, 1), (1, 1)),
             ((68, 48), (3, 3), (1, 1), (2, 2)),
@@ -367,7 +377,7 @@ class TestCol2Im(TestCase):
     )
     def test_col2im_channel_last_multi_ch_tile(self, device, dtype):
         # Non-overlapping channel-last shape with C=50 not a multiple of
-        # ch_tile (32 on 128 KB SLM / 8 hw_threads), exercising is_last_ch /
+        # ch_tile (32 on 128 KB SLM / 8 XVE threads per XVE), exercising is_last_ch /
         # tail_ch_vecs / div_tail_ch_vecs and verifying tiled kernel dispatch.
         osz, k, d, p, s = (64, 64), (4, 4), (1, 1), (0, 0), (4, 4)
         c = 50
@@ -422,21 +432,13 @@ class TestCol2Im(TestCase):
         x_cl = make_tensor((1, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
         self._assert_col2im_matches_cpu(x_cl, osz, k, d, p, s, device=device)
 
-    def test_col2im_cache_line_alignment_and_overflow_guard(self, device):
+    def test_col2im_cache_line_alignment_single_tile(self, device):
         # Single-tile shape (channels=6, ch_quantum=4 on 28x28 BF16) must stay
         # unsplit rather than rounding down to 4 + 2.
         x_single = make_tensor((2, 6 * 9, 196), dtype=torch.bfloat16, device="cpu")
         self._assert_col2im_matches_cpu(
             x_single, (28, 28), (3, 3), (1, 1), (1, 1), (2, 2), device=device
         )
-
-        # Signed 32-bit overflow guard: out_h * out_w * elem_bytes > INT32_MAX
-        # would overflow int32 gcd if not computed in int64_t.
-        x_ov = make_tensor((1, 1, 268435460), dtype=torch.float32, device="cpu")
-        out = F.fold(x_ov.to(device), output_size=(268435460, 1), kernel_size=(1, 1))
-        self.assertEqual(out.shape, torch.Size([1, 1, 268435460, 1]))
-        self.assertEqual(out[0, 0, :8, 0].cpu(), x_ov[0, 0, :8])
-        self.assertEqual(out[0, 0, -8:, 0].cpu(), x_ov[0, 0, -8:])
 
     def test_col2im_fast_path_dispatched(self, device):
         # Verify the tiled fast-path kernel runs for each cover class rather

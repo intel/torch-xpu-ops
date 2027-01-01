@@ -324,6 +324,14 @@ constexpr int kVecBytes = 16;
 constexpr int kVecShift = 4;
 constexpr uint32_t kVecAlignMask = kVecBytes - 1;
 constexpr int kCacheLineBytes = 64;
+// Cap work-group size at 8 sub-groups of 32 (256 work-items) so per-WG
+// register/SLM footprints match target_slm = dev_slm / xve_threads_per_xve
+// and preserve multi-WG Xe-core occupancy on devices with > 8 XVEs/Xe-core.
+constexpr int kMaxWorkGroupSize = 256;
+// Target halo_factor = 1.25 => row_tile >= (kernel_h - 1) / 0.25 = 4*(kh - 1).
+constexpr int kHaloRowMultiple = 4;
+// Minimum per-channel-tile staging width (bytes) for coalesced 16B loads.
+constexpr int kMinChTileBytes = 256;
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
 
@@ -767,10 +775,10 @@ bool try_col2im_fast_path(
   constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
   const int64_t batch_size = input.size(0), col_channels = input.size(1),
                 num_blocks = input.size(2), kernel_area = kh * kw;
-  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 ||
-      out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt || kw > kMaxInt ||
-      sh > kMaxInt || sw > kMaxInt || ph > kMaxInt || pw > kMaxInt ||
-      out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
+  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 || out_h <= 0 ||
+      out_w <= 0 || out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt ||
+      kw > kMaxInt || sh > kMaxInt || sw > kMaxInt || ph > kMaxInt ||
+      pw > kMaxInt || out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
       out_h + ph + sh > kMaxInt || out_w + pw + sw > kMaxInt ||
       kh > kMaxInt / kw || out_h > kMaxInt / out_w || batch_size > kMaxInt ||
       col_channels > kMaxInt || num_blocks > kMaxInt ||
@@ -808,21 +816,21 @@ bool try_col2im_fast_path(
   const int64_t col_h = (out_h + 2 * ph - kh) / sh + 1;
   const int64_t col_w = (out_w + 2 * pw - kw) / sw + 1;
   const int64_t dev_slm = at::xpu::getDeviceLocalMemSize();
-  const int64_t eu_per_xc =
+  const int64_t xve_per_xc =
       std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore());
-  const int64_t hw_threads =
+  const int64_t xve_threads_per_xve =
       std::max<int64_t>(1, dev_prop->gpu_hw_threads_per_eu);
   const int wg_size = (std::min<int>(
-                           256,
+                           kMaxWorkGroupSize,
                            std::min<int>(
-                               eu_per_xc * kSubgroupSize,
+                               xve_per_xc * kSubgroupSize,
                                at::xpu::getDeviceMaxWorkGroupSize())) /
                        kSubgroupSize) *
       kSubgroupSize;
   if (dev_slm <= 0 || wg_size < kSubgroupSize) {
     return false;
   }
-  const int64_t target_slm = dev_slm / hw_threads;
+  const int64_t target_slm = dev_slm / xve_threads_per_xve;
   const int req_h = static_cast<int>((kh - 1) / sh + 1);
   const int req_w = static_cast<int>((kw - 1) / sw + 1);
   int cover_cls = -1, max_cov_h = 0, max_cov_w = 0;
@@ -906,11 +914,11 @@ bool try_col2im_fast_path(
     const int row_q = vec_elems / std::gcd(vec_elems, static_cast<int>(out_w));
     const int64_t row_ch_bytes = col_w * kernel_area * elem_bytes;
     if (kh > sh) {
-      row_tile = static_cast<int>(
-          std::min<int64_t>(out_h, ceil_div(4 * (kh - 1), row_q) * row_q));
-      const int64_t row_tbl_b = has_tables
-          ? row_tile * max_cov_h * static_cast<int64_t>(sizeof(int))
-          : 0;
+      row_tile = static_cast<int>(std::min<int64_t>(
+          out_h, ceil_div(kHaloRowMultiple * (kh - 1), row_q) * row_q));
+      const int64_t row_tbl_b = has_tables ? static_cast<int64_t>(row_tile) *
+              max_cov_h * static_cast<int64_t>(sizeof(int))
+                                           : 0;
       const int64_t data_budget = std::max<int64_t>(
           kVecBytes, target_slm - zero_b - col_tbl_b - row_tbl_b);
       const int in_r = static_cast<int>(ceil_div(row_tile + kh - 1, sh));
@@ -918,7 +926,8 @@ bool try_col2im_fast_path(
           std::max<int64_t>(1, static_cast<int64_t>(in_r) * row_ch_bytes);
       const int64_t min_ch_req = std::min<int64_t>(
           channels,
-          std::max<int64_t>(ch_q, ceil_div(256, kernel_area * elem_bytes)));
+          std::max<int64_t>(
+              ch_q, ceil_div(kMinChTileBytes, kernel_area * elem_bytes)));
       const int64_t min_ch =
           min_ch_req < channels ? ceil_div(min_ch_req, ch_q) * ch_q : channels;
       if (max_ch >= min_ch) {
