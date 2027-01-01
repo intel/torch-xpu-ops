@@ -120,6 +120,25 @@ class TestSoftmaxForwardFastPaths(TestCase):
         )
         self._assert_fwd_matches_cpu(x, dim=-1)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("dim_size", [100, 256, 300, 512, 513, 1500, 4000])
+    def test_softmax_forward_outer_strided(self, device, dtype, dim_size):
+        x = torch.randn((4, 8, 6, dim_size), device=device, dtype=dtype).permute(
+            0, 2, 1, 3
+        )
+        self._assert_fwd_matches_cpu(x, dim=-1)
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_softmax_forward_outer_strided_views(self, device, dtype):
+        base = torch.randn((4, 6, 8, 300), device=device, dtype=dtype)
+        # Non-permutation sliced view with stride gaps
+        self._assert_fwd_matches_cpu(base[:, :, ::2, :], dim=-1)
+        # Padded last-dim slice (stride(dim) == 1, outer stride != dim_size)
+        self._assert_fwd_matches_cpu(base[..., :197], dim=-1)
+        # Exceeds kMaxOuterDims (8) -> exercises fallback cleanly
+        hi = torch.randn((2,) * 9 + (64,), device=device, dtype=dtype)
+        self._assert_fwd_matches_cpu(hi.transpose(0, 1), dim=-1)
+
     def test_softmax_forward_specials_and_edge_cases(self, device):
         x = torch.randn((32, 196), device=device, dtype=torch.float32)
         x[0, 0] = float("nan")
