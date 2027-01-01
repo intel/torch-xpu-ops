@@ -499,6 +499,7 @@ SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<2>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
 void vectorized_layer_norm_kernel_impl(
     const int N,
+    const int64_t input_pitch,
     T_ACC eps,
     const T* RESTRICT X,
     const T* gamma,
@@ -511,7 +512,7 @@ void vectorized_layer_norm_kernel_impl(
       reinterpret_cast<T_ACC*>(syclexp::get_work_group_scratch_memory());
 
   auto i1 = item_id.get_group(1);
-  const T* block_row = X + i1 * N;
+  const T* block_row = X + i1 * input_pitch;
   WelfordDataLN wd =
       compute_stats<T, T_ACC, rms_norm>(block_row, N, buf, item_id);
 
@@ -600,6 +601,7 @@ SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<SIMD>))
 void vectorized_layer_norm_small_kernel_impl(
     const int N,
+    const int64_t input_pitch,
     const int64_t M,
     T_ACC eps,
     const T* RESTRICT X,
@@ -625,7 +627,8 @@ void vectorized_layer_norm_small_kernel_impl(
   // Lanes of a row past M must still take part in the sub-group shuffles.
   const bool row_valid = row < M;
   const int n_vec_to_read = N / vec_size<T>;
-  const vec_t* X_vec = reinterpret_cast<const vec_t*>(X + row * N);
+  const vec_t* X_vec =
+      reinterpret_cast<const vec_t*>(X + (row_valid ? row * input_pitch : 0));
 
   WelfordDataLN wd(0.f, 0.f, 0.f);
   if (row_valid) {
@@ -742,6 +745,7 @@ int64_t layer_norm_wg_size_select(
 template <typename T, typename T_ACC, bool rms_norm, int ROWS_PER_WG>
 void launch_vectorized_layer_norm_small_kernel(
     int N,
+    int64_t input_pitch,
     int64_t M,
     T_ACC eps,
     const T* X_data,
@@ -760,6 +764,7 @@ void launch_vectorized_layer_norm_small_kernel(
       getCurrentXPUStream(),
       0,
       N,
+      input_pitch,
       M,
       eps,
       X_data,
@@ -773,6 +778,7 @@ void launch_vectorized_layer_norm_small_kernel(
 template <typename T, typename T_ACC, bool rms_norm>
 void launch_vectorized_layer_norm_kernel(
     int N,
+    int64_t input_pitch,
     int64_t M,
     T_ACC eps,
     const T* X_data,
@@ -807,6 +813,7 @@ void launch_vectorized_layer_norm_kernel(
   case ROWS:                                                             \
     launch_vectorized_layer_norm_small_kernel<T, T_ACC, rms_norm, ROWS>( \
         N,                                                               \
+        input_pitch,                                                     \
         M,                                                               \
         eps,                                                             \
         X_data,                                                          \
@@ -845,6 +852,7 @@ void launch_vectorized_layer_norm_kernel(
       queue,
       slm_sz,
       N,
+      input_pitch,
       eps,
       X_data,
       gamma_data,
@@ -877,7 +885,9 @@ void do_layer_norm_kernel(
 
   constexpr int num_vec_elems = vec_size<T>;
   constexpr int alignment = num_vec_elems * sizeof(T);
-  bool can_vec_X = can_vectorize(X_data, alignment);
+  const int64_t input_pitch = X.is_contiguous() ? N : X.stride(0);
+  bool can_vec_X =
+      can_vectorize(X_data, alignment) && input_pitch % num_vec_elems == 0;
   bool can_vec_Y = can_vectorize(Y_data, alignment);
   bool can_vec_gamma =
       gamma.defined() ? can_vectorize(gamma_data, alignment) : true;
@@ -891,6 +901,7 @@ void do_layer_norm_kernel(
       can_vec_beta) {
     launch_vectorized_layer_norm_kernel<T, T_ACC, rms_norm>(
         static_cast<int>(N),
+        input_pitch,
         M,
         eps,
         X_data,
@@ -899,6 +910,9 @@ void do_layer_norm_kernel(
         Y_data,
         mean_data,
         rstd_data);
+  } else if (!X.is_contiguous()) {
+    do_layer_norm_kernel<T, T_ACC, rms_norm>(
+        X.contiguous(), gamma, beta, M, N, eps, Y, mean, rstd);
   } else {
     launch_layer_norm_rowwise_moments_kernel<T, T_ACC, rms_norm>(
         N, M, eps, X_data, mean_data, rstd_data);

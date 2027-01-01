@@ -59,7 +59,10 @@ namespace native {
       input, normalized_shape, weight, bias);
   auto M = M_N.first;
   auto N = M_N.second;
-  auto X = input.expect_contiguous();
+  const bool pitched = input.dim() == 2 && normalized_shape.size() == 1 &&
+      input.stride(1) == 1 && input.stride(0) > N && input.numel() > 0;
+  auto X = pitched ? c10::MaybeOwned<Tensor>::borrowed(input)
+                   : input.expect_contiguous();
   auto gamma = weight.expect_contiguous();
   auto beta = bias.expect_contiguous();
 
