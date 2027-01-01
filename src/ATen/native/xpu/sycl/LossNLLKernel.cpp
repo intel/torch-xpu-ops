@@ -108,18 +108,22 @@ constexpr int kSubgroupSize16 = 16;
 constexpr int kSubgroupSize32 = 32;
 
 inline int select_subgroup_size(const at::xpu::DeviceProp* dev_prop) {
-  const auto& sub_group_sizes = dev_prop->sub_group_sizes;
-  if (sub_group_sizes.empty()) {
+  const auto& sg_sizes = dev_prop->sub_group_sizes;
+  auto supports = [&](size_t s) {
+    return std::find(sg_sizes.begin(), sg_sizes.end(), s) != sg_sizes.end();
+  };
+  // Prefer subgroup size 32 on {16, 32} architectures and subgroup size 16 on
+  // {8, 16, 32} architectures; fall back to whichever of {32, 16} is supported.
+  if (supports(kSubgroupSize32) && !supports(8)) {
     return kSubgroupSize32;
   }
-  // sub_group_sizes is sorted ascending: index 1 picks subgroup size 32 on
-  // {16, 32} devices and subgroup size 16 on {8, 16, 32} devices.
-  const int preferred = static_cast<int>(
-      sub_group_sizes.size() > 1 ? sub_group_sizes[1] : sub_group_sizes[0]);
-  return preferred <= kSubgroupSize16 ? kSubgroupSize16 : kSubgroupSize32;
+  if (supports(kSubgroupSize16)) {
+    return kSubgroupSize16;
+  }
+  return kSubgroupSize32;
 }
 
-template <auto* KernelFn, typename accscalar_t, int kSubgroupSize>
+template <auto* KernelFn, int kSubgroupSize>
 inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   const int64_t kernel_max_wg = static_cast<int64_t>(
       at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
@@ -127,14 +131,7 @@ inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   // subgroup (num_subgroups <= kSubgroupSize).
   const int64_t two_level_limit =
       static_cast<int64_t>(kSubgroupSize) * static_cast<int64_t>(kSubgroupSize);
-  const int64_t dev_slm_bytes =
-      static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
-  const int64_t slm_max_subgroups = std::max<int64_t>(
-      1, dev_slm_bytes / static_cast<int64_t>(2 * sizeof(accscalar_t)));
-  const int64_t slm_limit =
-      slm_max_subgroups * static_cast<int64_t>(kSubgroupSize);
-  const int64_t bounded =
-      std::min({kernel_max_wg, two_level_limit, slm_limit});
+  const int64_t bounded = std::min(kernel_max_wg, two_level_limit);
   return std::max<int64_t>(
       kSubgroupSize, (bounded / kSubgroupSize) * kSubgroupSize);
 }
@@ -152,9 +149,8 @@ inline int64_t select_single_wg_size(
 
 } // namespace nll_loss_detail
 
-// 2D NLL loss reduction kernel: accumulates in registers, reads strided 2D
-// inputs directly, and merges within each subgroup and across subgroups via
-// Shared Local Memory (SLM).
+// 2D NLL loss reduction kernel: accumulates in registers and merges within each
+// subgroup and across subgroups via Shared Local Memory (SLM).
 template <
     typename scalar_t,
     typename index_t,
@@ -175,7 +171,6 @@ void nll_loss_forward_reduce2d_stage1_kernel(
     int64_t ignore_index,
     bool size_average) {
   auto item = syclext::this_work_item::get_nd_item<1>();
-  const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
   const bool has_weight = (weights != nullptr);
 
@@ -183,7 +178,7 @@ void nll_loss_forward_reduce2d_stage1_kernel(
   accscalar_t weight_acc = accscalar_t{0};
   uint64_t valid_count = 0;
 
-  for (int64_t row = local_id; row < nframe; row += wg_size) {
+  XPU_KERNEL_LOOP_TYPE(item, row, nframe, int64_t) {
     const index_t cur_target = target[row];
     if (cur_target != ignore_index) {
       CHECK_INDEX_IN_CLASS(cur_target, n_classes);
@@ -261,8 +256,8 @@ static void launch_nll_loss_forward_reduce2d(
 
   const auto dev_id = stream.device_index();
   const int64_t nframe = input.size(0);
-  const int64_t max_wg_size = nll_loss_detail::
-      select_max_work_group_size<stage1_kfn, accscalar_t, kSubgroupSize>(
+  const int64_t max_wg_size =
+      nll_loss_detail::select_max_work_group_size<stage1_kfn, kSubgroupSize>(
           dev_id);
   const int64_t wg_size = nll_loss_detail::select_single_wg_size(
       nframe, max_wg_size, kSubgroupSize);
