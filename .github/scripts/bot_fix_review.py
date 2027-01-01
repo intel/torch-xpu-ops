@@ -72,12 +72,16 @@ Gate these checks:
    issue (intel/torch-xpu-ops#N) in the skip.""",
     "general": """Issue profile: general torch-xpu-ops issue.
 Gate these checks:
-1. Root cause, environment and platform: verify whether the bug is platform-specific (PVC, BMG,
-   PTL, LNL, Windows) and whether verification matches the reported environment (WRONG_ROOT_CAUSE
-   if misdiagnosed; NEED_EVIDENCE if the report names a specific environment/platform that
-   verification did not address; NEEDS_HUMAN if specific to a platform unavailable on this runner).
-2. Real fix only: do not accept workarounds. Reject added skips, xfails, weakened tests/assertions,
-   unjustified tolerance loosening, or band-aid workarounds (REQUEST_CHANGES).
+1. Root cause, environment and platform: verify whether the bug is platform- or version-specific
+   (PVC, BMG, PTL, LNL, Windows, or a specific driver/OMIX/Python version) and whether verification
+   covers it (WRONG_ROOT_CAUSE if misdiagnosed; NEEDS_HUMAN if specific to a platform unavailable
+   on this runner; NEED_EVIDENCE if a platform- or version-specific report was not addressed).
+   Do not reject generic code, op, or test fixes merely because the runner uses a newer Python,
+   OS, or OMIX image than the original report.
+2. Real fix only: do not accept workarounds. Reject added XPU-specific skips, xfails, weakened
+   tests/assertions, unjustified tolerance loosening, or band-aid workarounds (REQUEST_CHANGES).
+   Reusing an existing upstream device-generic test prerequisite guard (such as a missing optional
+   test library in wheels) is allowed when it preserves upstream behavior.
 3. External dependency: check whether the failure is caused by an external dependency (oneDNN,
    oneAPI, driver, IGC, Triton, XCCL). Never APPROVE a forced workaround for an external
    dependency; return NEEDS_HUMAN naming the exact dependency and asking for a minimal reproducer
@@ -109,6 +113,10 @@ def fetch_upstream_issue_title(issue_num):
             if exc.code == 404:
                 return None
             if attempt == 2 or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            time.sleep(2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, HTTPException, ConnectionError):
+            if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
 
@@ -233,6 +241,10 @@ def converse(model, payload, prompt):
             if attempt == 2 or exc.code not in (429, 500, 502, 503, 504):
                 raise
             exc.close()
+            time.sleep(2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, HTTPException, ConnectionError):
+            if attempt == 2:
+                raise
             time.sleep(2 ** attempt)
 
 

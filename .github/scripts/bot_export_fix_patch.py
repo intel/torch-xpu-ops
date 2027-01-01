@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -140,7 +141,14 @@ def export_one(fr, d, out, approved_head):
     dest.mkdir(parents=True)
     head = approved_head or branch
     r = git(repo, "format-patch", f"--base={base}", f"{base}..{head}", "-o", str(dest))
-    if r.returncode or not any(dest.glob("*.patch")):
+    if r.returncode:
+        raise ValueError(f"format-patch failed ({base}..{head}): {r.stderr.strip()}")
+    if not any(dest.glob("*.patch")):
+        if not passed:
+            dest.rmdir()
+            with suppress(OSError):
+                dest.parent.rmdir()
+            return None
         raise ValueError(f"format-patch failed ({base}..{head}): {r.stderr.strip()}")
     print(f"{fr}: {'exported' if passed else 'salvaged UNVERIFIED'} {branch} ({base[:12]}..)")
     return dest
