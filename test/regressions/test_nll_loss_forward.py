@@ -159,6 +159,43 @@ class TestNllLossForward(TestCase):
         ).to(torch.float16)
         self.assertEqual(out_fp16.cpu(), expected)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.float64)
+    @parametrize("reduction", ["none", "mean", "sum"])
+    @parametrize("weighted", [False, True])
+    def test_nll_loss_non_contiguous_inputs(self, device, dtype, reduction, weighted):
+        torch.manual_seed(1)
+        ignore_index = -100
+        for nframe, nclasses in [(64, 17), (1024 + 17, 17)]:
+            # 1) Column-major transposed view: stride(1) != 1
+            base_t = make_tensor(
+                (nclasses, nframe), dtype=dtype, device=device, low=-0.3, high=0.3
+            )
+            x_t_dev = base_t.t()
+            self.assertNotEqual(x_t_dev.stride(1), 1)
+
+            # 2) Column-sliced non-contiguous view: stride(1) == 2
+            base_s = make_tensor(
+                (nframe, nclasses * 2), dtype=dtype, device=device, low=-0.3, high=0.3
+            )
+            x_s_dev = base_s[:, ::2]
+            self.assertEqual(x_s_dev.stride(1), 2)
+
+            target = make_tensor(
+                (nframe,), dtype=torch.int64, device=device, low=0, high=nclasses
+            )
+            target[3] = ignore_index
+            target[-1] = ignore_index
+            weight = (
+                make_tensor((nclasses,), dtype=dtype, device=device, low=0.5, high=1.5)
+                if weighted
+                else None
+            )
+
+            for x_dev in (x_t_dev, x_s_dev):
+                self._assert_nll_loss_matches_cpu(
+                    x_dev, target, weight, reduction, ignore_index=ignore_index
+                )
+
 
 instantiate_device_type_tests(
     TestNllLossForward, globals(), only_for="xpu", allow_xpu=True
