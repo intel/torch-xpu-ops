@@ -161,6 +161,7 @@ void foreach_pointwise_template_(
                 /* res_arg_index */ 0>(),
             Op<opmath_t>());
       });
+  increment_version(input);
 }
 
 // Instantiate templates in kernel sources.
