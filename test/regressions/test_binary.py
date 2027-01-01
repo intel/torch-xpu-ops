@@ -447,6 +447,19 @@ class TestAlignedRowBinary(TestCase):
         self.assertEqual(actual.stride(), (1, cols))
         self.assertEqual(actual.cpu(), apply(a, b))
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_sliced_binary_rows(self, device, dtype):
+        a = torch.randn(261, 11, dtype=dtype)
+        b = torch.randn(261, 13, dtype=dtype)
+        # Stay above the small-tensor cutoff. Packs cross seven-element rows
+        # at 260 rows. With 261 rows the whole tensor falls back.
+        for rows in (260, 261):
+            x = a.to(device)[:rows, 1:8]
+            y = b.to(device)[:rows, 2:9]
+            expected = a[:rows, 1:8] - b[:rows, 2:9]
+            self.assertEqual((x - y).cpu(), expected)
+            self.assertEqual(x.contiguous().sub_(y).cpu(), expected)
+
     def test_inplace_outer_broadcast(self, device):
         x = torch.randn(16, 128, 32, 32, dtype=torch.float16).contiguous(
             memory_format=torch.channels_last
