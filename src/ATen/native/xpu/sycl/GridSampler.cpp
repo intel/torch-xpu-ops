@@ -684,6 +684,7 @@ void grid_sampler_2d_backward_kernel(
     bool align_corners,
     std::array<bool, 2> output_mask) {
   check_grid_sampler_2d_backward(input, grid, grad_output);
+  check_grid_sampler_backward(input, grid, grad_output);
 
   globalContext().alertNotDeterministic("grid_sampler_2d_backward_xpu");
   auto N = input.size(0);
