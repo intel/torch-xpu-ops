@@ -1904,7 +1904,21 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::reduce(
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
         const int root = opts.rootRank + opts.rootTensor;
-        xccl::onecclReduce(input, output, comm, opts.reduceOp, root, stream);
+        at::Tensor sendTensor = input;
+        if (opts.reduceOp == ReduceOp::PREMUL_SUM) {
+          // Scale a copy so the caller's input is left unchanged,
+          // matching NCCL's native PREMUL_SUM.
+          c10::StreamGuard guard(stream);
+          sendTensor = input.clone();
+          if (coalescing_state_) {
+            std::vector<at::Tensor> keepAlive{sendTensor};
+            coalescedTensors_.stash(keepAlive);
+          }
+        }
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(sendTensor, opts.reduceOp, stream);
+        xccl::onecclReduce(
+            sendTensor, output, comm, actualReduceOp, root, stream);
         return;
       },
       OpType::REDUCE,
@@ -1928,7 +1942,21 @@ c10::intrusive_ptr<Work> ProcessGroupXCCL::_reduce_oop(
           onecclComm_t& comm,
           at::xpu::XPUStream& stream) {
         const int root = opts.rootRank + opts.rootTensor;
-        xccl::onecclReduce(input, output, comm, opts.reduceOp, root, stream);
+        at::Tensor sendTensor = input;
+        if (opts.reduceOp == ReduceOp::PREMUL_SUM) {
+          // Scale a copy so the caller's input is left unchanged,
+          // matching NCCL's native PREMUL_SUM.
+          c10::StreamGuard guard(stream);
+          sendTensor = input.clone();
+          if (coalescing_state_) {
+            std::vector<at::Tensor> keepAlive{sendTensor};
+            coalescedTensors_.stash(keepAlive);
+          }
+        }
+        auto actualReduceOp =
+            applyPreMulSumIfNeeded(sendTensor, opts.reduceOp, stream);
+        xccl::onecclReduce(
+            sendTensor, output, comm, actualReduceOp, root, stream);
         return;
       },
       OpType::REDUCE,
