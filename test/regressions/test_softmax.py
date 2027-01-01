@@ -87,6 +87,8 @@ class TestSoftmaxForwardFastPaths(TestCase):
             (64, 196),
             (64, 256),
             (32, 512),
+            (32, 1533),
+            (16, 2048),
         ],
     )
     def test_softmax_forward_row_regimes(self, device, dtype, shape):
