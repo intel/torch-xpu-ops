@@ -14,6 +14,7 @@
 #include <ATen/ceil_div.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/TensorIterator.h>
+#include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/Loops.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/xpu/XPUContext.h>
@@ -2271,7 +2272,7 @@ constexpr int kStridedSpatialRegLimit = 8;
 
 struct DeviceLaunchInfo {
   at::DeviceIndex dev_id;
-  int64_t slots_per_core, total_hw_threads, local_mem_bytes, min_sg_size;
+  int64_t slots_per_core, total_xve_threads, local_mem_bytes, min_sg_size;
   int64_t core_wg_size, half_core_wg_size;
   bool has_sg32;
 };
@@ -2282,11 +2283,12 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   const bool has_sg32 =
       std::find(sgs.begin(), sgs.end(), static_cast<size_t>(kSubgroupSize)) !=
       sgs.end();
+  // Legacy API-boundary names (EU/HWThreads map to XVE/XVE threads).
   const int64_t xve = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
   const int64_t tpx =
       std::max<int64_t>(1, static_cast<int64_t>(prop->gpu_hw_threads_per_eu));
-  const int64_t hw = std::max<int64_t>(
+  const int64_t xve_threads = std::max<int64_t>(
       1, static_cast<int64_t>(at::xpu::getDeviceHWThreads(dev_id)));
   const int64_t slm =
       static_cast<int64_t>(at::xpu::getDeviceLocalMemSize(dev_id));
@@ -2297,7 +2299,7 @@ inline DeviceLaunchInfo query_device_launch_info(at::DeviceIndex dev_id) {
   return {
       dev_id,
       xve * tpx,
-      hw,
+      xve_threads,
       slm,
       min_sg,
       core_wg,
@@ -2589,7 +2591,7 @@ inline bool launch_sg_vec(
     at::xpu::XPUStream stream) {
   constexpr auto kfn =
       softmax_sg_vec_kernel<scalar_t, scalar_t, accscalar_t, kVec, kMaxVecs>;
-  const int64_t desired = (outer_size >= info.total_hw_threads * 2)
+  const int64_t desired = (outer_size >= info.total_xve_threads * 2)
       ? info.core_wg_size
       : info.half_core_wg_size;
   const int64_t wg = bound_wg_size<kfn>(info, desired);
@@ -3403,10 +3405,7 @@ void softmax_spatial_vec_kernel(
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
   const auto* RESTRICT in_v = reinterpret_cast<const vec_t*>(in_ptr);
   auto* RESTRICT out_v = reinterpret_cast<vec_t*>(out_ptr);
-  const int64_t gstride = static_cast<int64_t>(item.get_global_range(0));
-  for (int64_t idx = static_cast<int64_t>(item.get_global_linear_id());
-       idx < total_vecs;
-       idx += gstride) {
+  XPU_KERNEL_LOOP_TYPE(item, idx, total_vecs, int64_t) {
     int64_t oi, iv;
     if (use_u32) {
       const auto dm = inner_div.divmod(static_cast<unsigned int>(idx));
@@ -3486,7 +3485,7 @@ inline bool launch_spatial_vec(
   // Avoid serial dim_size walks on low-parallelism or uncoalesced shapes; fall
   // back to spatial_softmax_forward which splits dim_size across a work-group.
   if (dim_size > 8 &&
-      (total_vecs < info.total_hw_threads * info.min_sg_size ||
+      (total_vecs < info.total_xve_threads * info.min_sg_size ||
        inner_vecs < info.min_sg_size)) {
     return false;
   }
@@ -3499,9 +3498,7 @@ inline bool launch_spatial_vec(
   const auto div = use_u32 ? at::detail::IntDivider<unsigned int>(
                                  static_cast<unsigned int>(inner_vecs))
                            : at::detail::IntDivider<unsigned int>(1u);
-  const int64_t max_wgs = std::max<int64_t>(1, info.total_hw_threads * 4);
-  const int64_t num_wgs =
-      std::min<int64_t>(at::ceil_div<int64_t>(total_vecs, wg), max_wgs);
+  const int64_t num_wgs = xpuKernelLoopGroupRange(total_vecs, wg);
   sycl_kernel_submit<kfn>(
       num_wgs * wg,
       wg,
@@ -3780,10 +3777,9 @@ inline bool try_softmax_fwd(
     int64_t dim_,
     bool half_to_float,
     const Tensor& output) {
-  if (input.numel() == 0 || !output.is_contiguous() ||
+  if (half_to_float || input.numel() == 0 || !output.is_contiguous() ||
       input.is_alias_of(output) || !at::native::canUse32BitIndexMath(input) ||
-      !at::native::canUse32BitIndexMath(output) ||
-      (half_to_float && input.scalar_type() != at::ScalarType::Half)) {
+      !at::native::canUse32BitIndexMath(output)) {
     return false;
   }
   const int64_t ndim = input.dim() == 0 ? 1 : input.dim();
@@ -3929,22 +3925,10 @@ inline bool try_softmax_fwd(
       in.scalar_type(),
       "softmax_xpu_opt",
       [&] {
-        using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
-        if constexpr (std::is_same_v<scalar_t, at::Half>) {
-          if (half_to_float) {
-            launched = dispatch_wg_1pass<scalar_t, acc_t, acc_t>(
-                in.const_data_ptr<scalar_t>(),
-                output.mutable_data_ptr<acc_t>(),
-                outer_size,
-                dim_size,
-                info,
-                stream);
-            return;
-          }
-        }
-        const auto* in_p = in.const_data_ptr<scalar_t>();
-        auto* out_p = output.mutable_data_ptr<scalar_t>();
         if constexpr (sizeof(scalar_t) <= 4) {
+          using acc_t = at::acc_type_device<scalar_t, at::kXPU>;
+          const auto* in_p = in.const_data_ptr<scalar_t>();
+          auto* out_p = output.mutable_data_ptr<scalar_t>();
           constexpr int kVec = kVecBytes / sizeof(scalar_t);
           const bool ptr_al =
               ((reinterpret_cast<uintptr_t>(in_p) & (kVecBytes - 1)) == 0u) &&
@@ -3999,9 +3983,11 @@ inline bool try_softmax_fwd(
               return;
             }
           }
+          if (dim_size > 2 * kSubgroupSize * kVec) {
+            launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
+                in_p, out_p, outer_size, dim_size, info, stream);
+          }
         }
-        launched = dispatch_wg_1pass<scalar_t, scalar_t, acc_t>(
-            in_p, out_p, outer_size, dim_size, info, stream);
       });
   return launched;
 }
