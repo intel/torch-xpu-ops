@@ -323,6 +323,7 @@ constexpr int kSubgroupSize = 32;
 constexpr int kVecBytes = 16;
 constexpr int kVecShift = 4;
 constexpr uint32_t kVecAlignMask = kVecBytes - 1;
+constexpr int kCacheLineBytes = 64;
 constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
 
@@ -857,8 +858,15 @@ bool try_col2im_fast_path(
     const int64_t unit_ch_bytes = kernel_area * num_blocks * elem_bytes;
     if (unit_ch_bytes + 2 * kVecBytes <= avail) {
       const int64_t budget = std::max<int64_t>(0, avail - 2 * kVecBytes);
-      ch_tile = static_cast<int>(std::max<int64_t>(
+      // Align multi-tile channel-first tiles to 64-byte output cache lines;
+      // keep single-tile shapes (max_ch == channels) unsplit.
+      const int ch_q = static_cast<int>(
+          kCacheLineBytes /
+          std::gcd<int64_t>(kCacheLineBytes, out_h * out_w * elem_bytes));
+      const int max_ch = static_cast<int>(std::max<int64_t>(
           1, std::min<int64_t>(channels, budget / unit_ch_bytes)));
+      ch_tile = (max_ch < channels && max_ch >= ch_q) ? (max_ch / ch_q) * ch_q
+                                                      : max_ch;
       slm_vecs = static_cast<int>(std::max<int64_t>(
           1, (ch_tile * unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
     } else if (has_tables) {
