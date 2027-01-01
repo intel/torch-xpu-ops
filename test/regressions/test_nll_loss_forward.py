@@ -62,18 +62,24 @@ class TestNllLossForward(TestCase):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
     @parametrize("reduction", ["mean", "sum"])
     @parametrize("weighted", [False, True])
-    def test_nll_loss_single_wg_and_subgroup_reduction(
+    def test_nll_loss_large_multi_wg_and_grid_stride(
         self, device, dtype, reduction, weighted
     ):
         torch.manual_seed(0)
-        # Cover 1-subgroup and multi-subgroup single-WG reductions.
+        # Cover:
+        # 1) single-WG small batches exercising 1-subgroup and multi-subgroup direct writes
+        # 2) multi-WG + partial last tile: nframe = 2048 * 3 + 17
+        # 3) grid-stride loop wrap across 160-WG and 512-WG device topologies
         shapes = [
             (1, 7),
             (19, 11),
             (256, 13),
             (513, 17),
-            (2048 + 17, 19),
+            (2048 * 3 + 17, 19),
+            (160 * 2048 + 5, 13),
         ]
+        if dtype != torch.float64:
+            shapes.append((512 * 2048 + 5, 8))
 
         ignore_index = -100
         for nframe, nclasses in shapes:
@@ -81,6 +87,9 @@ class TestNllLossForward(TestCase):
             target = torch.randint(0, nclasses, (nframe,), dtype=torch.int64)
             if nframe > 1:
                 target[0] = ignore_index
+            if nframe > 2048:
+                target[2047] = ignore_index
+                target[2048] = ignore_index
             if nframe > 17:
                 target[-1] = ignore_index
                 target[-17] = ignore_index
@@ -175,8 +184,8 @@ class TestNllLossForward(TestCase):
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64])
     def test_nll_loss_all_ignored_and_float16_weighted_precision(self, device, dtype):
-        # All rows ignored: Mean -> NaN, Sum -> 0
-        nframe, nclasses = 512 + 7, 11
+        # All rows ignored across multiple work-groups: Mean -> NaN, Sum -> 0
+        nframe, nclasses = 2048 * 2 + 7, 11
         x = torch.randn((nframe, nclasses), dtype=dtype)
         target = torch.full((nframe,), -100, dtype=torch.int64)
         weight = torch.rand(nclasses, dtype=dtype) + 0.5
@@ -215,6 +224,33 @@ class TestNllLossForward(TestCase):
                 (x_fp16[0, 1] * w_fp16[1]).float() + (x_fp16[1, 0] * w_fp16[0]).float()
             ).to(torch.float16)
             self.assertEqual(out_fp16.cpu(), expected)
+
+    def test_nll_loss_concurrent_two_streams(self, device):
+        torch.manual_seed(2)
+        s1 = torch.xpu.Stream()
+        s2 = torch.xpu.Stream()
+        x1 = torch.randn((2048 * 4 + 13, 29), dtype=torch.float16) * 0.1
+        t1 = torch.randint(0, 29, (2048 * 4 + 13,), dtype=torch.int64)
+        w1 = torch.rand(29, dtype=torch.float16) + 0.5
+        x2 = torch.randn((2048 * 5 + 31, 23), dtype=torch.bfloat16) * 0.1
+        t2 = torch.randint(0, 23, (2048 * 5 + 31,), dtype=torch.int64)
+
+        x1_dev, t1_dev, w1_dev = x1.to(device), t1.to(device), w1.to(device)
+        x2_dev, t2_dev = x2.to(device), t2.to(device)
+        torch.xpu.synchronize()
+
+        with torch.xpu.stream(s1):
+            out1 = F.nll_loss(x1_dev, t1_dev, weight=w1_dev, reduction="mean")
+        with torch.xpu.stream(s2):
+            out2 = F.nll_loss(x2_dev, t2_dev, reduction="sum")
+        torch.xpu.synchronize()
+
+        ref1 = F.nll_loss(x1.float(), t1, weight=w1.float(), reduction="mean").to(
+            torch.float16
+        )
+        ref2 = F.nll_loss(x2.float(), t2, reduction="sum").to(torch.bfloat16)
+        self.assertEqual(out1.cpu(), ref1, atol=1e-2, rtol=5e-3)
+        self.assertEqual(out2.cpu(), ref2, atol=5e-1, rtol=2e-2)
 
 
 instantiate_device_type_tests(

@@ -18,6 +18,12 @@
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 
+#ifndef AT_PER_OPERATOR_HEADERS
+#include <ATen/Functions.h>
+#else
+#include <ATen/ops/empty.h>
+#endif
+
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
@@ -123,8 +129,14 @@ template <auto* KernelFn, typename accscalar_t, int kSubgroupSize>
 inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   const int64_t kernel_max_wg = static_cast<int64_t>(
       at::xpu::getKernelMaxWorkGroupSize<KernelFn>(dev_id));
-  // two_level_limit guarantees the cross-subgroup reduction fits in a single
-  // subgroup (num_subgroups <= kSubgroupSize).
+  // Legacy API name: getDeviceEUCountPerXeCore returns XVE count per Xe-core.
+  const int64_t xve_per_core = std::max<int64_t>(
+      1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+  // One subgroup per XVE in an Xe-core naturally sizes the work-group across
+  // architectures, while two_level_limit guarantees the cross-subgroup
+  // reduction fits in a single subgroup (num_subgroups <= kSubgroupSize).
+  const int64_t preferred_wg =
+      static_cast<int64_t>(kSubgroupSize) * xve_per_core;
   const int64_t two_level_limit =
       static_cast<int64_t>(kSubgroupSize) * static_cast<int64_t>(kSubgroupSize);
   const int64_t dev_slm_bytes =
@@ -134,7 +146,7 @@ inline int64_t select_max_work_group_size(at::DeviceIndex dev_id) {
   const int64_t slm_limit =
       slm_max_subgroups * static_cast<int64_t>(kSubgroupSize);
   const int64_t bounded =
-      std::min({kernel_max_wg, two_level_limit, slm_limit});
+      std::min({kernel_max_wg, preferred_wg, two_level_limit, slm_limit});
   return std::max<int64_t>(
       kSubgroupSize, (bounded / kSubgroupSize) * kSubgroupSize);
 }
@@ -152,8 +164,9 @@ inline int64_t select_single_wg_size(
 
 } // namespace nll_loss_detail
 
-// 2D NLL loss reduction kernel: accumulates in registers, reads strided 2D
-// inputs directly, and merges within each subgroup and across subgroups via
+// Multi-work-group 2D NLL loss reduction Stage 1.
+// Distributes gather rows across work-groups scaled to device resident XVE
+// thread capacity, then merges within each subgroup and across subgroups via
 // Shared Local Memory (SLM).
 template <
     typename scalar_t,
@@ -168,6 +181,7 @@ void nll_loss_forward_reduce2d_stage1_kernel(
     const scalar_t* RESTRICT input,
     const index_t* RESTRICT target,
     const scalar_t* RESTRICT weights,
+    accscalar_t* RESTRICT partials,
     int64_t nframe,
     int64_t in_stride0,
     int64_t in_stride1,
@@ -175,15 +189,19 @@ void nll_loss_forward_reduce2d_stage1_kernel(
     int64_t ignore_index,
     bool size_average) {
   auto item = syclext::this_work_item::get_nd_item<1>();
+  const int64_t wg_id = static_cast<int64_t>(item.get_group(0));
+  const int64_t num_wgs = static_cast<int64_t>(item.get_group_range(0));
   const int64_t local_id = static_cast<int64_t>(item.get_local_id(0));
   const int64_t wg_size = static_cast<int64_t>(item.get_local_range(0));
+  const int64_t grid_stride = num_wgs * wg_size;
   const bool has_weight = (weights != nullptr);
 
   accscalar_t loss_acc = accscalar_t{0};
   accscalar_t weight_acc = accscalar_t{0};
   uint64_t valid_count = 0;
 
-  for (int64_t row = local_id; row < nframe; row += wg_size) {
+  for (int64_t row = wg_id * wg_size + local_id; row < nframe;
+       row += grid_stride) {
     const index_t cur_target = target[row];
     if (cur_target != ignore_index) {
       CHECK_INDEX_IN_CLASS(cur_target, n_classes);
@@ -235,9 +253,43 @@ void nll_loss_forward_reduce2d_stage1_kernel(
   }
 
   if (sg_id == 0 && sg_local_id == 0) {
-    *total_weight = static_cast<scalar_t>(wg_weight);
-    *output =
-        static_cast<scalar_t>(size_average ? (wg_loss / wg_weight) : wg_loss);
+    if (partials == nullptr) {
+      *total_weight = static_cast<scalar_t>(wg_weight);
+      *output =
+          static_cast<scalar_t>(size_average ? (wg_loss / wg_weight) : wg_loss);
+    } else {
+      partials[2 * wg_id] = wg_loss;
+      partials[2 * wg_id + 1] = wg_weight;
+    }
+  }
+}
+
+// Stage 2: Single-subgroup reduction over Stage 1 work-group partials.
+template <typename scalar_t, typename accscalar_t, int kSubgroupSize>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::sub_group_size<kSubgroupSize>))
+void nll_loss_forward_reduce2d_stage2_kernel(
+    const accscalar_t* RESTRICT partials,
+    scalar_t* RESTRICT output,
+    scalar_t* RESTRICT total_weight,
+    int64_t num_partials,
+    bool size_average) {
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  auto sg = item.get_sub_group();
+  const int64_t sg_local_id = static_cast<int64_t>(sg.get_local_linear_id());
+  accscalar_t tot_loss = accscalar_t{0};
+  accscalar_t tot_weight = accscalar_t{0};
+  for (int64_t idx = sg_local_id; idx < num_partials; idx += kSubgroupSize) {
+    tot_loss += partials[2 * idx];
+    tot_weight += partials[2 * idx + 1];
+  }
+  tot_loss = sycl::reduce_over_group(sg, tot_loss, sycl::plus<accscalar_t>{});
+  tot_weight =
+      sycl::reduce_over_group(sg, tot_weight, sycl::plus<accscalar_t>{});
+  if (sg_local_id == 0) {
+    *total_weight = static_cast<scalar_t>(tot_weight);
+    *output = static_cast<scalar_t>(
+        size_average ? (tot_loss / tot_weight) : tot_loss);
   }
 }
 
@@ -251,11 +303,16 @@ static void launch_nll_loss_forward_reduce2d(
     int64_t n_classes,
     int64_t ignore_index,
     bool size_average,
-    at::xpu::XPUStream stream) {
+    at::xpu::XPUStream stream,
+    const at::xpu::DeviceProp* dev_prop) {
   using accscalar_t = at::acc_type_device<scalar_t, kXPU>;
   constexpr auto stage1_kfn = nll_loss_forward_reduce2d_stage1_kernel<
       scalar_t,
       index_t,
+      accscalar_t,
+      kSubgroupSize>;
+  constexpr auto stage2_kfn = nll_loss_forward_reduce2d_stage2_kernel<
+      scalar_t,
       accscalar_t,
       kSubgroupSize>;
 
@@ -264,14 +321,40 @@ static void launch_nll_loss_forward_reduce2d(
   const int64_t max_wg_size = nll_loss_detail::
       select_max_work_group_size<stage1_kfn, accscalar_t, kSubgroupSize>(
           dev_id);
-  const int64_t wg_size = nll_loss_detail::select_single_wg_size(
-      nframe, max_wg_size, kSubgroupSize);
+
+  int64_t wg_size = max_wg_size;
+  int64_t num_wgs = 1;
+  if (nframe <= max_wg_size) {
+    wg_size = nll_loss_detail::select_single_wg_size(
+        nframe, max_wg_size, kSubgroupSize);
+  } else {
+    const int64_t xe_cores = std::max<int64_t>(
+        1, static_cast<int64_t>(at::xpu::getDeviceXeCoreCount(dev_id)));
+    // Legacy API names: EU -> XVE, hw_threads_per_eu -> XVE threads.
+    const int64_t xve_per_core = std::max<int64_t>(
+        1, static_cast<int64_t>(at::xpu::getDeviceEUCountPerXeCore(dev_id)));
+    const int64_t xve_threads = std::max<int64_t>(
+        1, static_cast<int64_t>(dev_prop->gpu_hw_threads_per_eu));
+    const int64_t num_subgroups = std::max<int64_t>(1, wg_size / kSubgroupSize);
+    const int64_t max_work_groups = std::max<int64_t>(
+        1, (xe_cores * xve_per_core * xve_threads) / num_subgroups);
+    num_wgs = std::clamp<int64_t>(
+        at::ceil_div(nframe, wg_size), 1, max_work_groups);
+  }
+
+  Tensor partials;
+  accscalar_t* partials_ptr = nullptr;
+  if (num_wgs > 1) {
+    constexpr auto acc_dtype = c10::CppTypeToScalarType<accscalar_t>::value;
+    partials = at::empty({num_wgs * 2}, input.options().dtype(acc_dtype));
+    partials_ptr = partials.mutable_data_ptr<accscalar_t>();
+  }
 
   const int64_t num_subgroups = wg_size / kSubgroupSize;
   const size_t slm_bytes =
       static_cast<size_t>(2 * num_subgroups) * sizeof(accscalar_t);
   sycl_kernel_submit<stage1_kfn>(
-      wg_size,
+      num_wgs * wg_size,
       wg_size,
       stream,
       slm_bytes,
@@ -280,12 +363,26 @@ static void launch_nll_loss_forward_reduce2d(
       input.const_data_ptr<scalar_t>(),
       target.const_data_ptr<index_t>(),
       weight.defined() ? weight.const_data_ptr<scalar_t>() : nullptr,
+      partials_ptr,
       nframe,
       input.stride(0),
       input.stride(1),
       n_classes,
       ignore_index,
       size_average);
+
+  if (num_wgs > 1) {
+    sycl_kernel_submit<stage2_kfn>(
+        kSubgroupSize,
+        kSubgroupSize,
+        stream,
+        0,
+        partials_ptr,
+        output.mutable_data_ptr<scalar_t>(),
+        total_weight.mutable_data_ptr<scalar_t>(),
+        num_wgs,
+        size_average);
+  }
 }
 
 template <typename scalar_t, typename index_t>
@@ -525,7 +622,8 @@ void nll_loss_forward_kernel(
                       n_classes,
                       ignore_index,
                       size_average,
-                      stream);
+                      stream,
+                      dev_prop);
                 } else {
                   launch_nll_loss_forward_reduce2d<
                       scalar_t,
@@ -539,7 +637,8 @@ void nll_loss_forward_kernel(
                       n_classes,
                       ignore_index,
                       size_average,
-                      stream);
+                      stream,
+                      dev_prop);
                 }
               });
         });
