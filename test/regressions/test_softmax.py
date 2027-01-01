@@ -69,9 +69,32 @@ class TestSoftmaxForwardFastPaths(TestCase):
         self.assertEqual(actual.cpu(), ref, **_DTYPE_TOLERANCES[out_dtype])
 
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
-    @parametrize("shape", [(64, 16), (64, 49), (64, 196), (64, 256), (32, 512)])
+    @parametrize(
+        "shape",
+        [
+            (64, 16),
+            (1000, 4),
+            (1000, 8),
+            (1000, 12),
+            (1000, 24),
+            (1000, 72),
+            (1000, 128),
+            (64, 49),
+            (64, 196),
+            (64, 256),
+            (32, 512),
+        ],
+    )
     def test_softmax_forward_row_regimes(self, device, dtype, shape):
         x = torch.randn(shape, device=device, dtype=dtype)
+        self._assert_fwd_matches_cpu(x)
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_softmax_forward_subrow_specials(self, device, dtype):
+        x = torch.randn((37, 16), device=device, dtype=dtype)
+        x[0, 0] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, 0] = float("inf")
         self._assert_fwd_matches_cpu(x)
 
     def test_softmax_forward_specials_and_edge_cases(self, device):
