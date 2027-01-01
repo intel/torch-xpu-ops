@@ -57,6 +57,109 @@ class TestMseLossBackward(TestCase):
         atol, rtol = self._tolerances(in_cpu.dtype)
         self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("reduction", ["none", "mean", "sum"])
+    def test_mse_backward_nhwc_to_nchw_tiles_and_go_modes(
+        self, device, dtype, reduction
+    ):
+        torch.manual_seed(0)
+        # Cover:
+        # - C in {16, 20, 24, 64, 136} (multiple-of-8 and non-multiple-of-8 C)
+        # - H*W < 1 tile (35 odd, 48 even), == 1 tile (128), > 1 tile (195 odd, 192 even)
+        # - GoMode: scalar (mean/sum), channels_last (NHWC), contiguous (NCHW)
+        c_list = [16, 20, 24, 64, 136]
+        hw_list = [(5, 7), (6, 8), (8, 16), (13, 15), (16, 12)]
+        for c in c_list:
+            for h, w in hw_list:
+                n = 2
+                in_dev = make_tensor((n, c, h, w), device=device, dtype=dtype).to(
+                    memory_format=torch.channels_last
+                )
+                tgt_dev = make_tensor((n, c, h, w), device=device, dtype=dtype).to(
+                    memory_format=torch.channels_last
+                )
+                if reduction == "none":
+                    for go_fmt in (torch.channels_last, torch.contiguous_format):
+                        go_dev = make_tensor(
+                            (n, c, h, w), device=device, dtype=dtype
+                        ).to(memory_format=go_fmt)
+                        self._run_and_compare(
+                            go_dev.cpu(),
+                            in_dev.cpu(),
+                            tgt_dev.cpu(),
+                            go_dev,
+                            in_dev,
+                            tgt_dev,
+                            reduction,
+                        )
+                else:
+                    go_dev = make_tensor((), device=device, dtype=dtype)
+                    self._run_and_compare(
+                        go_dev.cpu(),
+                        in_dev.cpu(),
+                        tgt_dev.cpu(),
+                        go_dev,
+                        in_dev,
+                        tgt_dev,
+                        reduction,
+                    )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("reduction", ["none", "mean", "sum"])
+    def test_mse_backward_nhwc_to_nchw_storage_offsets(self, device, dtype, reduction):
+        torch.manual_seed(1)
+        shape = (2, 72, 10, 14)  # C > 64 (partial C tile), S = 140 > 128 (partial S)
+        n, c, h, w = shape
+        numel = math.prod(shape)
+
+        def make_nhwc(offset):
+            return (
+                make_tensor((offset + numel,), device=device, dtype=dtype)[offset:]
+                .view(n, h, w, c)
+                .permute(0, 3, 1, 2)
+            )
+
+        def make_nchw(offset):
+            return make_tensor((offset + numel,), device=device, dtype=dtype)[
+                offset:
+            ].view(n, c, h, w)
+
+        for in_off, tgt_off, go_off, out_off in [
+            (0, 0, 0, 2),
+            (0, 0, 0, 1),
+            (1, 0, 1, 2),
+            (0, 1, 2, 1),
+        ]:
+            in_dev = make_nhwc(in_off)
+            tgt_dev = make_nhwc(tgt_off)
+            out_dev = make_nchw(out_off)
+            if reduction == "none":
+                for go_dev in (make_nhwc(go_off), make_nchw(go_off)):
+                    self._run_and_compare(
+                        go_dev.cpu(),
+                        in_dev.cpu(),
+                        tgt_dev.cpu(),
+                        go_dev,
+                        in_dev,
+                        tgt_dev,
+                        reduction,
+                        out_dev=out_dev,
+                    )
+            else:
+                go_dev = make_tensor((go_off + 1,), device=device, dtype=dtype)[
+                    go_off : go_off + 1
+                ].reshape(())
+                self._run_and_compare(
+                    go_dev.cpu(),
+                    in_dev.cpu(),
+                    tgt_dev.cpu(),
+                    go_dev,
+                    in_dev,
+                    tgt_dev,
+                    reduction,
+                    out_dev=out_dev,
+                )
+
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("reduction", ["none", "mean", "sum"])
     def test_mse_backward_dense_1d_and_tail(self, device, dtype, reduction):
@@ -143,6 +246,24 @@ class TestMseLossBackward(TestCase):
 
     def test_mse_backward_fallbacks(self, device):
         torch.manual_seed(3)
+        # 0) Tiny-channel NHWC (C * elem_size < 32) fallback
+        in_rgb = make_tensor((2, 3, 16, 16), device=device, dtype=torch.bfloat16).to(
+            memory_format=torch.channels_last
+        )
+        tgt_rgb = make_tensor((2, 3, 16, 16), device=device, dtype=torch.bfloat16).to(
+            memory_format=torch.channels_last
+        )
+        go_rgb = make_tensor((), device=device, dtype=torch.bfloat16)
+        self._run_and_compare(
+            go_rgb.cpu(),
+            in_rgb.cpu(),
+            tgt_rgb.cpu(),
+            go_rgb,
+            in_rgb,
+            tgt_rgb,
+            "mean",
+        )
+
         # 1) float64 fallback
         in_f64 = make_tensor((2, 32, 8, 8), device=device, dtype=torch.float64)
         tgt_f64 = make_tensor((2, 32, 8, 8), device=device, dtype=torch.float64)
