@@ -13,7 +13,6 @@
  */
 
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
-
 #include <ATen/AccumulateType.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
@@ -25,6 +24,7 @@
 #include <ATen/native/xpu/sycl/IntegerDivider.h>
 #include <ATen/native/xpu/sycl/KernelUtils.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/xpu/XPUContext.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
@@ -1519,6 +1519,190 @@ void avg_pool2d_kernel(
   }
 }
 
+namespace {
+constexpr int kMixedRows = 8;
+constexpr int kMixedChannels = 32;
+constexpr int kMixedGroupSize = kMixedRows * kMixedChannels;
+
+template <int Stride>
+constexpr int kGradRows = kMixedRows / Stride + (Stride == 1 ? 2 : 1);
+
+template <typename scalar_t, int Stride>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void avg_pool2d_backward_mixed_kernel(
+    const scalar_t* RESTRICT grad_output,
+    scalar_t* RESTRICT grad_input,
+    int channels,
+    int height,
+    int grad_height,
+    at::detail::IntDivider<uint32_t> channel_tiles,
+    at::detail::IntDivider<uint32_t> row_tiles,
+    at::detail::IntDivider<uint32_t> width,
+    at::detail::IntDivider<uint32_t> grad_width) {
+  using Pack = memory::aligned_vector<scalar_t, 4>;
+  using Pair = memory::aligned_vector<scalar_t, 2>;
+  const auto item = syclext::this_work_item::get_nd_item<1>();
+  const int lane = item.get_local_linear_id();
+  const int group = item.get_group_linear_id();
+  const int batch_tile = row_tiles.div(group);
+  const int first_row = row_tiles.mod(group) * kMixedRows;
+  const int batch = channel_tiles.div(batch_tile);
+  const int first_channel = channel_tiles.mod(batch_tile) * kMixedChannels;
+  const int first_grad_row = first_row / Stride - (Stride == 1 ? 1 : 0);
+  const int columns = width.divisor;
+  const int grad_columns = grad_width.divisor;
+  const int plane = kGradRows<Stride> * grad_columns + 1;
+  auto* tile = static_cast<uint32_t*>(syclexp::get_work_group_scratch_memory());
+  constexpr int packs = kMixedChannels / 4;
+  for (int index = lane; index < kGradRows<Stride> * grad_columns * packs;
+       index += kMixedGroupSize) {
+    const int channel = index % packs * 4;
+    const int position = index / packs;
+    const int row = first_grad_row + grad_width.div(position);
+    const int column = grad_width.mod(position);
+    Pack values{};
+    if (row >= 0 && row < grad_height) {
+      const int offset =
+          ((batch * grad_height + row) * grad_columns + column) * channels +
+          first_channel + channel;
+      values = *reinterpret_cast<const Pack*>(grad_output + offset);
+      int divisor = 9;
+      if constexpr (Stride == 1) {
+        divisor = (row == 0 || row == height - 1 ? 2 : 3) *
+            (column == 0 || column == columns - 1 ? 2 : 3);
+      }
+#pragma unroll
+      for (int element = 0; element < 4; ++element) {
+        values[element] = scalar_t(float(values[element]) / divisor);
+      }
+    }
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+      Pair pair{{values[2 * part], values[2 * part + 1]}};
+      tile[(channel / 2 + part) * plane + position] =
+          sycl::bit_cast<uint32_t>(pair);
+    }
+  }
+  sycl::group_barrier(item.get_group());
+  for (int index = lane;
+       index < kMixedChannels * (kMixedRows / Stride) * (columns / 2);
+       index += kMixedGroupSize) {
+    const int line = width.div(2 * index);
+    const int column = width.mod(2 * index);
+    const int channel = line / (kMixedRows / Stride);
+    const int local_row = line % (kMixedRows / Stride);
+    const int row = first_row + local_row * Stride;
+    if (row >= height) {
+      continue;
+    }
+    auto read = [&](int position) {
+      return float(sycl::bit_cast<Pair>(
+          tile[channel / 2 * plane + position])[channel % 2]);
+    };
+    auto* dest = grad_input +
+        ((batch * channels + first_channel + channel) * height + row) *
+            columns +
+        column;
+    Pair result;
+    if constexpr (Stride == 1) {
+#pragma unroll
+      for (int element = 0; element < 2; ++element) {
+        float sum = 0.f;
+#pragma unroll
+        for (int dy = 0; dy < 3; ++dy) {
+#pragma unroll
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int source = column + element + dx;
+            if (source >= 0 && source < columns) {
+              sum += read((local_row + dy) * columns + source);
+            }
+          }
+        }
+        result[element] = scalar_t(sum);
+      }
+      *reinterpret_cast<Pair*>(dest) = result;
+    } else {
+      const int position = local_row * grad_columns + column / 2;
+      const bool right = column / 2 + 1 < grad_columns;
+      const float left = read(position);
+      const float both = right ? left + read(position + 1) : left;
+      result = {{scalar_t(left), scalar_t(both)}};
+      *reinterpret_cast<Pair*>(dest) = result;
+      if (row + 1 < height) {
+        if (row / 2 + 1 < grad_height) {
+          const float below = read(position + grad_columns);
+          const float sum = both + below;
+          result = {
+              {scalar_t(left + below),
+               scalar_t(
+                   right ? sum + read(position + grad_columns + 1) : sum)}};
+        }
+        *reinterpret_cast<Pair*>(dest + columns) = result;
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int Stride>
+bool launch_mixed_backward(const Tensor& grad, const Tensor& out) {
+  constexpr auto kernel = avg_pool2d_backward_mixed_kernel<scalar_t, Stride>;
+  const auto device = grad.get_device();
+  const size_t bytes = kMixedChannels / 2 * sizeof(uint32_t) *
+      (kGradRows<Stride> * grad.size(3) + 1);
+  if (bytes > at::xpu::getDeviceProperties(device)->local_mem_size ||
+      at::xpu::getKernelMaxWorkGroupSize<kernel>(device) < kMixedGroupSize) {
+    return false;
+  }
+  const int row_tiles = at::ceil_div(out.size(2), int64_t{kMixedRows});
+  const int channel_tiles = out.size(1) / kMixedChannels;
+  using Divider = at::detail::IntDivider<uint32_t>;
+  sycl_kernel_submit<kernel>(
+      out.size(0) * channel_tiles * row_tiles * kMixedGroupSize,
+      kMixedGroupSize,
+      at::xpu::getCurrentXPUStream(),
+      bytes,
+      grad.const_data_ptr<scalar_t>(),
+      out.mutable_data_ptr<scalar_t>(),
+      int(out.size(1)),
+      int(out.size(2)),
+      int(grad.size(2)),
+      Divider(channel_tiles),
+      Divider(row_tiles),
+      Divider(out.size(3)),
+      Divider(grad.size(3)));
+  return true;
+}
+
+bool try_mixed_backward(
+    const Tensor& grad,
+    const Tensor& input,
+    const Tensor& out,
+    int stride,
+    bool include) {
+  if (input.dim() != 4 || input.numel() == 0 ||
+      input.size(1) % kMixedChannels || input.size(3) % 2 ||
+      (stride == 1 && input.size(2) < 2) ||
+      !((stride == 1 && !include) || (stride == 2 && include)) ||
+      (input.scalar_type() != kHalf && input.scalar_type() != kBFloat16) ||
+      grad.scalar_type() != input.scalar_type() ||
+      out.scalar_type() != input.scalar_type() ||
+      !grad.is_contiguous(MemoryFormat::ChannelsLast) || grad.is_contiguous() ||
+      !out.is_contiguous() || out.sizes() != input.sizes() ||
+      !canUse32BitIndexMath(out) || !canUse32BitIndexMath(grad) ||
+      reinterpret_cast<uintptr_t>(grad.const_data_ptr()) % 16 ||
+      reinterpret_cast<uintptr_t>(out.const_data_ptr()) % 16 ||
+      grad.is_alias_of(out)) {
+    return false;
+  }
+  if (input.scalar_type() == kHalf) {
+    return stride == 1 ? launch_mixed_backward<c10::Half, 1>(grad, out)
+                       : launch_mixed_backward<c10::Half, 2>(grad, out);
+  }
+  return stride == 1 ? launch_mixed_backward<c10::BFloat16, 1>(grad, out)
+                     : launch_mixed_backward<c10::BFloat16, 2>(grad, out);
+}
+} // namespace
+
 void avg_pool2d_backward_kernel(
     const Tensor& gradOutput_,
     const Tensor& input_,
@@ -1543,6 +1727,12 @@ void avg_pool2d_backward_kernel(
       padding.size() == 1 ? padH : c10::safe_conv<int>(padding[1], "int");
 
   const auto memory_format = input_.suggest_memory_format();
+  if (memory_format == MemoryFormat::Contiguous && kH == 3 && kW == 3 &&
+      padH == 1 && padW == 1 && dH == dW && !ceil_mode && !divisor_override &&
+      try_mixed_backward(
+          gradOutput_, input_, gradInput, dH, count_include_pad)) {
+    return;
+  }
   const Tensor input = input_.contiguous(memory_format);
   const Tensor gradOutput = gradOutput_.contiguous(memory_format);
 
