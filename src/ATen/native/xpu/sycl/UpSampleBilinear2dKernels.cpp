@@ -435,14 +435,14 @@ void upsample_bilinear2d_backward_kernel(
     const int h2 = index_temp % output_height;
     const size_t nc = index_temp / output_height;
 
-    const accscalar_t h1r = area_pixel_compute_source_index<scalar_t>(
+    const accscalar_t h1r = area_pixel_compute_source_index<accscalar_t>(
         rheight, h2, align_corners, /*cubic=*/false);
     const int h1 = h1r;
     const int h1p = (h1 < input_height - 1) ? 1 : 0;
     const accscalar_t h1lambda = h1r - h1;
     const accscalar_t h0lambda = static_cast<accscalar_t>(1) - h1lambda;
 
-    const accscalar_t w1r = area_pixel_compute_source_index<scalar_t>(
+    const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
         rwidth, w2, align_corners, /*cubic=*/false);
     const int w1 = w1r;
     const int w1p = (w1 < input_width - 1) ? 1 : 0;
@@ -987,9 +987,9 @@ void upsample_bilinear2d_backward_out_kernel(
           scalar_t* idata = grad_input_c.mutable_data_ptr<scalar_t>();
           const scalar_t* odata = grad_output.const_data_ptr<scalar_t>();
 
-          const accscalar_t rheight = area_pixel_compute_scale<scalar_t>(
+          const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
               input_height, output_height, align_corners, scales_h);
-          const accscalar_t rwidth = area_pixel_compute_scale<scalar_t>(
+          const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
               input_width, output_width, align_corners, scales_w);
 
           launch_upsample_bilinear2d_backward_kernel<scalar_t, accscalar_t>(
