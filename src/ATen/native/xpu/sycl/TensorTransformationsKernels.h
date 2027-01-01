@@ -22,4 +22,15 @@ TORCH_XPU_API void flip_kernel(TensorIterator& iter, bool quantized);
 TORCH_XPU_API Tensor
 roll_kernel(const Tensor& input, IntArrayRef shifts, IntArrayRef dims);
 
+// Writes `input` at offset `lo` (per dim) into the dense `output`, and
+// `value` around it, in a single pass. `input` has the negative pads already
+// narrowed away. Returns false, without writing, if the shape is not
+// supported (64-bit indexing, or more than 6 dims left after merging
+// unpadded neighbouring dims).
+TORCH_XPU_API bool constant_pad_nd_kernel(
+    const Tensor& input,
+    Tensor& output,
+    IntArrayRef lo,
+    const Scalar& value);
+
 } // namespace at::native::xpu
