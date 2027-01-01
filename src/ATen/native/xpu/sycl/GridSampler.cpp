@@ -388,7 +388,11 @@ void grid_sampler_2d_backward_kernel_func(
     scalar_t sw = (ix_ne - ix) * (iy - iy_ne);
     scalar_t se = (ix - ix_nw) * (iy - iy_nw);
 
-    scalar_t gix = static_cast<scalar_t>(0), giy = static_cast<scalar_t>(0);
+    // distances to the neighbors, for grad_grid
+    const opmath_t dy_s = iy_se - iy, dy_n = iy - iy_nw;
+    const opmath_t dx_e = ix_se - ix, dx_w = ix - ix_nw;
+
+    opmath_t gix = static_cast<opmath_t>(0), giy = static_cast<opmath_t>(0);
     const scalar_t* gOut_ptr_NCHW =
         grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
     index_t NC_offset = n * gInp_sN;
@@ -398,6 +402,7 @@ void grid_sampler_2d_backward_kernel_func(
                  NC_offset += gInp_sC,
                  gOut_ptr_NCHW += gOut_sC) {
       const scalar_t gOut = *gOut_ptr_NCHW;
+      const opmath_t gOut_acc = gOut;
 
       if (input_requires_grad) {
         // calculate and set grad_input
@@ -445,24 +450,24 @@ void grid_sampler_2d_backward_kernel_func(
 
       // calculate grad_grid
       if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
-        scalar_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
-        gix -= nw_val * (iy_se - iy) * gOut;
-        giy -= nw_val * (ix_se - ix) * gOut;
+        opmath_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
+        gix -= nw_val * dy_s * gOut_acc;
+        giy -= nw_val * dx_e * gOut_acc;
       }
       if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
-        scalar_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
-        gix += ne_val * (iy_sw - iy) * gOut;
-        giy -= ne_val * (ix - ix_sw) * gOut;
+        opmath_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
+        gix += ne_val * dy_s * gOut_acc;
+        giy -= ne_val * dx_w * gOut_acc;
       }
       if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
-        scalar_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
-        gix -= sw_val * (iy - iy_ne) * gOut;
-        giy += sw_val * (ix_ne - ix) * gOut;
+        opmath_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
+        gix -= sw_val * dy_n * gOut_acc;
+        giy += sw_val * dx_e * gOut_acc;
       }
       if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
-        scalar_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
-        gix += se_val * (iy - iy_nw) * gOut;
-        giy += se_val * (ix - ix_nw) * gOut;
+        opmath_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
+        gix += se_val * dy_n * gOut_acc;
+        giy += se_val * dx_w * gOut_acc;
       }
     }
 
@@ -471,8 +476,10 @@ void grid_sampler_2d_backward_kernel_func(
     //   1. use index with gGrid_sW to directly compute gGrid_ptr_NHW
     //   2. directly assign to gGrid_ptr_NHW[0], gGrid_ptr_NHW[1]
     scalar_t* gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-    gGrid_ptr_NHW[0] = gix_mult * gix;
-    gGrid_ptr_NHW[1] = giy_mult * giy;
+    gGrid_ptr_NHW[0] =
+        static_cast<scalar_t>(static_cast<opmath_t>(gix_mult) * gix);
+    gGrid_ptr_NHW[1] =
+        static_cast<scalar_t>(static_cast<opmath_t>(giy_mult) * giy);
   } else if (interpolation_mode == GridSamplerInterpolation::Nearest) {
     if (input_requires_grad) {
       index_t ix_nearest = static_cast<index_t>(
@@ -529,8 +536,8 @@ void grid_sampler_2d_backward_kernel_func(
     get_cubic_coefficients_grad<scalar_t>(x_coeffs_grad, tx);
     get_cubic_coefficients_grad<scalar_t>(y_coeffs_grad, ty);
 
-    scalar_t gix = static_cast<scalar_t>(0);
-    scalar_t giy = static_cast<scalar_t>(0);
+    opmath_t gix = static_cast<opmath_t>(0);
+    opmath_t giy = static_cast<opmath_t>(0);
 
     const scalar_t* gOut_ptr_NCHW =
         grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
@@ -542,6 +549,7 @@ void grid_sampler_2d_backward_kernel_func(
                  NC_offset += gInp_sC,
                  inp_ptr_NC += inp_sC) {
       const scalar_t gOut = *gOut_ptr_NCHW;
+      const opmath_t gOut_acc = gOut;
 
 #pragma unroll 4
       for (index_t i = 0; i < 4; ++i) {
@@ -563,7 +571,7 @@ void grid_sampler_2d_backward_kernel_func(
           }
 
           // set grid gradient
-          scalar_t val = get_value_bounded<scalar_t>(
+          opmath_t val = get_value_bounded<scalar_t>(
               inp_ptr_NC,
               ix_nw - 1 + i,
               iy_nw - 1 + j,
@@ -574,15 +582,17 @@ void grid_sampler_2d_backward_kernel_func(
               padding_mode,
               align_corners);
 
-          gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut;
-          giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut;
+          gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut_acc;
+          giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut_acc;
         }
       }
     }
 
     scalar_t* gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-    gGrid_ptr_NHW[0] = gix_mult * gix;
-    gGrid_ptr_NHW[1] = giy_mult * giy;
+    gGrid_ptr_NHW[0] =
+        static_cast<scalar_t>(static_cast<opmath_t>(gix_mult) * gix);
+    gGrid_ptr_NHW[1] =
+        static_cast<scalar_t>(static_cast<opmath_t>(giy_mult) * giy);
   }
 }
 
