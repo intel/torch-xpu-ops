@@ -20,6 +20,8 @@ readonly USER_ENV="${CI_USER_ENV:-/etc/ci-runner-user.env}"
 readonly HOME_DIR=/github/home
 readonly SHARED_CACHE=/github/home/.cache
 readonly SHARED_DATASET=/opt/_dataset
+# pip running as root (install steps) ignores a cache it does not own, so this one stays root's.
+readonly ROOT_PIP_CACHE="${SHARED_CACHE}/pip"
 
 log() {
   printf '[container-user] %s\n' "$*" >&2
@@ -91,7 +93,8 @@ join_gpu_groups() {
   done
 }
 
-# chown everything under the given paths that is not owned by $1 (uid:gid); symlinks are not followed.
+# chown everything under the given paths that is not owned by $1 (uid:gid); symlinks are not
+# followed. The root pip cache is skipped.
 hand_over() {
   local owner="$1" path targets=()
   shift
@@ -99,8 +102,14 @@ hand_over() {
     [ -e "${path}" ] && targets+=("${path}")
   done
   (( ${#targets[@]} > 0 )) || return 0
-  find "${targets[@]}" \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) \
-    -exec chown -h "${owner}" {} +
+  find "${targets[@]}" -path "${ROOT_PIP_CACHE}" -prune -o \
+    \( ! -user "${owner%%:*}" -o ! -group "${owner##*:}" \) -exec chown -h "${owner}" {} +
+}
+
+# Give the pip cache back to root; earlier jobs handed it to the runner user.
+claim_pip_cache() {
+  [ -d "${ROOT_PIP_CACHE}" ] || return 0
+  find "${ROOT_PIP_CACHE}" \( ! -user 0 -o ! -group 0 \) -exec chown -h 0:0 {} +
 }
 
 prepare_dirs() {
@@ -110,6 +119,7 @@ prepare_dirs() {
   # Earlier root jobs leave root-owned entries in the shared mounts.
   hand_over "${uid}:${gid}" "${SHARED_CACHE}" "${SHARED_DATASET}" \
     || log "warning: could not hand ${SHARED_CACHE} / ${SHARED_DATASET} to ${uid}:${gid}"
+  claim_pip_cache || log "warning: could not give ${ROOT_PIP_CACHE} to root"
 }
 
 cmd_setup() {
