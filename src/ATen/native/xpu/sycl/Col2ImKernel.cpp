@@ -27,8 +27,10 @@
 #include <comm/SYCLHelpers.h>
 
 #include <ATen/native/xpu/sycl/Col2ImKernel.h>
+#include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -312,6 +314,278 @@ static void col2im_kernel(
   }
 }
 
+namespace col2im_detail {
+
+using Vec16B = memory::aligned_vector<uint32_t, 4>;
+using U32Divider = at::detail::IntDivider<uint32_t>;
+constexpr int kSubgroupSize = 32;
+constexpr int kVecBytes = 16;
+constexpr int kVecShift = 4;
+constexpr uint32_t kVecAlignMask = kVecBytes - 1;
+constexpr int kLoadUnroll = 4;
+
+struct Col2ImTileParams {
+  const char* in_ptr;
+  char* out_ptr;
+  int channels, out_width, col_height, col_width;
+  int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w;
+  int num_blocks, kernel_area, col_channels;
+  int channels_per_tile, num_channel_tiles, wg_size, out_vecs_per_ch;
+  U32Divider div_out_width, div_stride_h, div_stride_w, div_out_vecs;
+};
+
+inline int64_t ceil_div(int64_t a, int64_t b) {
+  return (a + b - 1) / b;
+}
+
+} // namespace col2im_detail
+
+template <typename T>
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
+    (syclexp::sub_group_size<col2im_detail::kSubgroupSize>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
+void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
+  constexpr int kElemBytes = sizeof(T);
+  constexpr int kVecElems = col2im_detail::kVecBytes / kElemBytes;
+  using Vec16B = col2im_detail::Vec16B;
+  using OutVec = memory::aligned_vector<T, kVecElems>;
+  using acc_t = at::acc_type_device<T, at::kXPU>;
+
+  auto item = syclext::this_work_item::get_nd_item<1>();
+  const uint32_t local_id = static_cast<uint32_t>(item.get_local_id(0));
+  const uint32_t group_id = static_cast<uint32_t>(item.get_group(0));
+  const uint32_t wg_size = static_cast<uint32_t>(p.wg_size);
+  const uint32_t ch_tile_idx = group_id % p.num_channel_tiles;
+  const uint32_t batch_idx = group_id / p.num_channel_tiles;
+  const uint32_t ch_start = ch_tile_idx * p.channels_per_tile;
+  const uint32_t valid_ch = std::min<uint32_t>(
+      p.channels_per_tile, static_cast<uint32_t>(p.channels) - ch_start);
+
+  auto* slm_raw =
+      static_cast<Vec16B*>(syclexp::get_work_group_scratch_memory());
+  auto* RESTRICT slm_tile = sycl::address_space_cast<
+                                sycl::access::address_space::local_space,
+                                sycl::access::decorated::no>(slm_raw)
+                                .get();
+
+  // Stage channel-first [N, CK, L] tile into SLM via 4x-unrolled 16B loads.
+  const size_t byte_off = (static_cast<size_t>(batch_idx) * p.col_channels +
+                           static_cast<size_t>(ch_start) * p.kernel_area) *
+      static_cast<size_t>(p.num_blocks) * kElemBytes;
+  const uint32_t misalign = (reinterpret_cast<uintptr_t>(p.in_ptr) + byte_off) &
+      col2im_detail::kVecAlignMask;
+  const Vec16B* RESTRICT src =
+      reinterpret_cast<const Vec16B*>(p.in_ptr + (byte_off - misalign));
+  const uint32_t slm_base_elem = misalign / kElemBytes;
+  const uint32_t total_vecs =
+      (misalign + valid_ch * p.kernel_area * p.num_blocks * kElemBytes +
+       col2im_detail::kVecAlignMask) >>
+      col2im_detail::kVecShift;
+  for (uint32_t base = local_id; base < total_vecs;
+       base += wg_size * col2im_detail::kLoadUnroll) {
+    std::array<Vec16B, col2im_detail::kLoadUnroll> tmp{};
+#pragma unroll
+    for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
+      if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
+        tmp[u] = src[idx];
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < col2im_detail::kLoadUnroll; ++u) {
+      if (const uint32_t idx = base + u * wg_size; idx < total_vecs) {
+        slm_tile[idx] = tmp[u];
+      }
+    }
+  }
+  sycl::group_barrier(item.get_group());
+
+  const T* RESTRICT slm_elems = reinterpret_cast<const T*>(slm_tile);
+  OutVec* RESTRICT out_vecs = reinterpret_cast<OutVec*>(p.out_ptr);
+  const uint32_t total_out_vecs =
+      valid_ch * static_cast<uint32_t>(p.out_vecs_per_ch);
+  const uint32_t out_w = static_cast<uint32_t>(p.out_width);
+
+  for (uint32_t vec_idx = local_id; vec_idx < total_out_vecs;
+       vec_idx += wg_size) {
+    const auto ch_dm = p.div_out_vecs.divmod(vec_idx);
+    const uint32_t ch_local = ch_dm.div;
+    const uint32_t ch_vec = ch_dm.mod;
+    const auto px_dm = p.div_out_width.divmod(ch_vec * kVecElems);
+    uint32_t row_rel = px_dm.div;
+    uint32_t col_idx = px_dm.mod;
+    const uint32_t ch_slm_base = slm_base_elem +
+        ch_local * static_cast<uint32_t>(p.kernel_area * p.num_blocks);
+
+    OutVec out_vec;
+#pragma unroll
+    for (int j = 0; j < kVecElems; ++j) {
+      const uint32_t h_im = row_rel + p.pad_h;
+      const uint32_t w_im = col_idx + p.pad_w;
+      const uint32_t h_lo = h_im < static_cast<uint32_t>(p.kernel_h)
+          ? 0u
+          : p.div_stride_h.div(h_im - p.kernel_h) + 1u;
+      const uint32_t h_hi =
+          std::min<uint32_t>(p.div_stride_h.div(h_im) + 1u, p.col_height);
+      const uint32_t w_lo = w_im < static_cast<uint32_t>(p.kernel_w)
+          ? 0u
+          : p.div_stride_w.div(w_im - p.kernel_w) + 1u;
+      const uint32_t w_hi =
+          std::min<uint32_t>(p.div_stride_w.div(w_im) + 1u, p.col_width);
+
+      acc_t acc = static_cast<acc_t>(0);
+      for (uint32_t ch_h = h_lo; ch_h < h_hi; ++ch_h) {
+        const uint32_t kh = h_im - ch_h * p.stride_h;
+        for (uint32_t ch_w = w_lo; ch_w < w_hi; ++ch_w) {
+          const uint32_t kw = w_im - ch_w * p.stride_w;
+          const uint32_t slm_idx = ch_slm_base +
+              (kh * p.kernel_w + kw) * p.num_blocks + ch_h * p.col_width + ch_w;
+          acc += static_cast<acc_t>(slm_elems[slm_idx]);
+        }
+      }
+      out_vec[j] = static_cast<T>(acc);
+      if (++col_idx == out_w) {
+        col_idx = 0;
+        ++row_rel;
+      }
+    }
+
+    const size_t out_vec_idx =
+        static_cast<size_t>(batch_idx * p.channels + ch_start + ch_local) *
+            p.out_vecs_per_ch +
+        ch_vec;
+    out_vecs[out_vec_idx] = out_vec;
+  }
+}
+
+namespace {
+
+bool try_col2im_fast_path(
+    const Tensor& input,
+    const Tensor& output,
+    int64_t out_h,
+    int64_t out_w,
+    int64_t kh,
+    int64_t kw,
+    int64_t dh,
+    int64_t dw,
+    int64_t ph,
+    int64_t pw,
+    int64_t sh,
+    int64_t sw) {
+  TORCH_INTERNAL_ASSERT(!output.is_alias_of(input));
+  const auto dtype = input.scalar_type();
+  if (dh != 1 || dw != 1 || input.dim() != 3 || !input.is_contiguous() ||
+      !output.is_contiguous() || output.scalar_type() != dtype ||
+      (dtype != at::kHalf && dtype != at::kBFloat16 && dtype != at::kFloat)) {
+    return false;
+  }
+  constexpr int64_t kMaxInt = (int64_t(1) << 30) - 1;
+  const int64_t batch_size = input.size(0), col_channels = input.size(1),
+                num_blocks = input.size(2), kernel_area = kh * kw;
+  if (batch_size <= 0 || col_channels <= 0 || num_blocks <= 0 || out_h <= 0 ||
+      out_w <= 0 || out_h > kMaxInt || out_w > kMaxInt || kh > kMaxInt ||
+      kw > kMaxInt || sh > kMaxInt || sw > kMaxInt || ph > kMaxInt ||
+      pw > kMaxInt || out_h + 2 * ph > kMaxInt || out_w + 2 * pw > kMaxInt ||
+      out_h + ph + sh > kMaxInt || out_w + pw + sw > kMaxInt ||
+      kh > kMaxInt / kw || out_h > kMaxInt / out_w || batch_size > kMaxInt ||
+      col_channels > kMaxInt || num_blocks > kMaxInt ||
+      input.numel() >= (int64_t(1) << 31) ||
+      output.numel() >= (int64_t(1) << 31)) {
+    return false;
+  }
+  const int elem_bytes = static_cast<int>(input.element_size());
+  const int vec_elems = col2im_detail::kVecBytes / elem_bytes;
+  if ((out_h * out_w) % vec_elems != 0 || input.numel() % vec_elems != 0 ||
+      reinterpret_cast<uintptr_t>(input.const_data_ptr()) %
+              col2im_detail::kVecBytes !=
+          0 ||
+      reinterpret_cast<uintptr_t>(output.data_ptr()) %
+              col2im_detail::kVecBytes !=
+          0) {
+    return false;
+  }
+  const auto* dev_prop = at::xpu::getCurrentDeviceProperties();
+  const auto& sgs = dev_prop->sub_group_sizes;
+  if (std::find(sgs.begin(), sgs.end(), col2im_detail::kSubgroupSize) ==
+      sgs.end()) {
+    return false;
+  }
+
+  using namespace col2im_detail;
+  const int64_t channels = col_channels / kernel_area;
+  const int64_t col_h = (out_h + 2 * ph - kh) / sh + 1;
+  const int64_t col_w = (out_w + 2 * pw - kw) / sw + 1;
+  const int64_t dev_slm = at::xpu::getDeviceLocalMemSize();
+  const int64_t xve_per_xc =
+      std::max<int64_t>(1, at::xpu::getDeviceEUCountPerXeCore());
+  const int64_t xve_threads_per_xve =
+      std::max<int64_t>(1, dev_prop->gpu_hw_threads_per_eu);
+  const int wg_size =
+      (std::min<int>(
+           xve_per_xc * kSubgroupSize, at::xpu::getDeviceMaxWorkGroupSize()) /
+       kSubgroupSize) *
+      kSubgroupSize;
+  if (dev_slm <= 0 || wg_size < kSubgroupSize) {
+    return false;
+  }
+  const int64_t target_slm = dev_slm / xve_threads_per_xve;
+  const int64_t unit_ch_bytes = kernel_area * num_blocks * elem_bytes;
+  const int64_t budget = std::max<int64_t>(0, target_slm - 2 * kVecBytes);
+  const int ch_tile = static_cast<int>(std::max<int64_t>(
+      1, std::min<int64_t>(channels, budget / unit_ch_bytes)));
+  const int slm_vecs = static_cast<int>(std::max<int64_t>(
+      1, (ch_tile * unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+  const int num_ch_tiles = static_cast<int>(ceil_div(channels, ch_tile));
+  const int64_t num_tasks = batch_size * num_ch_tiles;
+  const size_t slm_bytes = static_cast<size_t>(slm_vecs) * kVecBytes;
+  if (static_cast<int64_t>(slm_bytes) > dev_slm ||
+      num_tasks >= (int64_t(1) << 31)) {
+    return false;
+  }
+
+  const int out_vecs_per_ch = static_cast<int>(out_h * out_w / vec_elems);
+  Col2ImTileParams p{
+      static_cast<const char*>(input.const_data_ptr()),
+      static_cast<char*>(output.data_ptr()),
+      static_cast<int>(channels),
+      static_cast<int>(out_w),
+      static_cast<int>(col_h),
+      static_cast<int>(col_w),
+      static_cast<int>(kh),
+      static_cast<int>(kw),
+      static_cast<int>(sh),
+      static_cast<int>(sw),
+      static_cast<int>(ph),
+      static_cast<int>(pw),
+      static_cast<int>(num_blocks),
+      static_cast<int>(kernel_area),
+      static_cast<int>(col_channels),
+      ch_tile,
+      num_ch_tiles,
+      wg_size,
+      out_vecs_per_ch,
+      U32Divider(out_w),
+      U32Divider(sh),
+      U32Divider(sw),
+      U32Divider(out_vecs_per_ch)};
+
+  const auto stream = at::xpu::getCurrentXPUStream();
+  auto launch = [&](auto tag) -> bool {
+    constexpr auto kfn = col2im_tiled_kernel_impl<decltype(tag)>;
+    if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
+            stream.device_index())) < wg_size) {
+      return false;
+    }
+    sycl_kernel_submit<kfn>(num_tasks * wg_size, wg_size, stream, slm_bytes, p);
+    return true;
+  };
+  return dtype == at::kHalf
+      ? launch(c10::Half{})
+      : (dtype == at::kBFloat16 ? launch(c10::BFloat16{}) : launch(float{}));
+}
+
+} // namespace
+
 void col2im_kernel(
     Tensor& output,
     const Tensor& input_,
@@ -386,6 +660,27 @@ void col2im_kernel(
   auto num_blocks = input.size(2);
   auto n_output_plane = n_input_plane / (kernel_width * kernel_height);
 
+  output.resize_({batch_size, n_output_plane, output_height, output_width});
+
+  if (try_col2im_fast_path(
+          input,
+          output,
+          output_height,
+          output_width,
+          kernel_height,
+          kernel_width,
+          dilation_height,
+          dilation_width,
+          pad_height,
+          pad_width,
+          stride_height,
+          stride_width)) {
+    if (!batched_input) {
+      output.resize_({n_output_plane, output_height, output_width});
+    }
+    return;
+  }
+
   bool is_permuted = false;
   if (!input.is_contiguous()) {
     if (input.stride(1) == 1 && input.stride(2) == n_input_plane &&
@@ -395,8 +690,6 @@ void col2im_kernel(
       input = input.contiguous();
     }
   }
-
-  output.resize_({batch_size, n_output_plane, output_height, output_width});
 
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND3(
       at::ScalarType::BFloat16,
