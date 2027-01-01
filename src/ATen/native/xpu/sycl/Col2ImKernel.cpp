@@ -323,6 +323,7 @@ constexpr int kSubgroupSize = 32;
 constexpr int kVecBytes = 16;
 constexpr int kVecShift = 4;
 constexpr uint32_t kVecAlignMask = kVecBytes - 1;
+constexpr uint32_t kInvalidOffset = 1u << 28;
 constexpr int kLoadUnroll = 4;
 
 struct Col2ImTileParams {
@@ -332,7 +333,7 @@ struct Col2ImTileParams {
   int kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w;
   int num_blocks, kernel_area, col_channels, is_channel_last;
   int channels_per_tile, rows_per_tile, num_channel_tiles, num_row_tiles;
-  int wg_size, slot_vecs, slm_row_vecs, global_row_vecs;
+  int wg_size, slm_tile_vecs, slot_vecs, slm_row_vecs, global_row_vecs;
   int full_ch_vecs, tail_ch_vecs, full_out_vecs, tail_out_vecs, out_vecs_per_ch;
   int slm_kh_stride, slm_kw_stride, slm_oh_stride, slm_ow_stride, slm_ch_stride;
   U32Divider div_out_width, div_stride_h, div_stride_w;
@@ -342,6 +343,55 @@ struct Col2ImTileParams {
 
 inline int64_t ceil_div(int64_t a, int64_t b) {
   return (a + b - 1) / b;
+}
+
+inline int64_t compute_tile_slm_bytes(
+    int64_t slm_tile_vecs,
+    int64_t out_width,
+    int64_t rows_per_tile,
+    int64_t max_cover_h,
+    int64_t max_cover_w) {
+  if (max_cover_h <= 0 || max_cover_w <= 0) {
+    return slm_tile_vecs * static_cast<int64_t>(sizeof(Vec16B));
+  }
+  return (slm_tile_vecs + 1) * static_cast<int64_t>(sizeof(Vec16B)) +
+      (out_width * max_cover_w + rows_per_tile * max_cover_h) *
+      static_cast<int64_t>(sizeof(int));
+}
+
+template <int kMaxCoverH, int kMaxCoverW>
+inline void build_axis_offset_tables(
+    const Col2ImTileParams& p,
+    uint32_t local_id,
+    uint32_t row_start,
+    uint32_t valid_rows,
+    uint32_t col_h_base,
+    int* RESTRICT slm_table) {
+  const uint32_t wg_size = static_cast<uint32_t>(p.wg_size);
+  const uint32_t out_w = static_cast<uint32_t>(p.out_width);
+  for (uint32_t e = local_id; e < out_w * kMaxCoverW; e += wg_size) {
+    const uint32_t c = e / kMaxCoverW, wc = e - c * kMaxCoverW;
+    const auto dm = p.div_stride_w.divmod(c + p.pad_w);
+    const int cw = static_cast<int>(dm.div) - static_cast<int>(wc);
+    const uint32_t kw = dm.mod + wc * p.stride_w;
+    slm_table[e] =
+        (static_cast<uint32_t>(cw) < static_cast<uint32_t>(p.col_width) &&
+         kw < static_cast<uint32_t>(p.kernel_w))
+        ? static_cast<int>(kw * p.slm_kw_stride + cw * p.slm_ow_stride)
+        : static_cast<int>(kInvalidOffset);
+  }
+  for (uint32_t e = local_id; e < valid_rows * kMaxCoverH; e += wg_size) {
+    const uint32_t r = e / kMaxCoverH, hc = e - r * kMaxCoverH;
+    const auto dm = p.div_stride_h.divmod(row_start + r + p.pad_h);
+    const int ch = static_cast<int>(dm.div) - static_cast<int>(hc);
+    const uint32_t kh = dm.mod + hc * p.stride_h;
+    slm_table[out_w * kMaxCoverW + e] =
+        (static_cast<uint32_t>(ch) < static_cast<uint32_t>(p.col_height) &&
+         kh < static_cast<uint32_t>(p.kernel_h))
+        ? static_cast<int>(
+              kh * p.slm_kh_stride + (ch - col_h_base) * p.slm_oh_stride)
+        : static_cast<int>(kInvalidOffset);
+  }
 }
 
 inline int input_rows_for_slice(
@@ -382,7 +432,7 @@ inline uint32_t cf_col_h_lo(
 
 } // namespace col2im_detail
 
-template <typename T>
+template <typename T, int kMaxCoverH, int kMaxCoverW>
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(
     (syclexp::sub_group_size<col2im_detail::kSubgroupSize>))
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
@@ -536,6 +586,17 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
       }
     }
   }
+  int* RESTRICT slm_table =
+      reinterpret_cast<int*>(slm_tile + (p.slm_tile_vecs + 1));
+  if constexpr (kMaxCoverH > 0 && kMaxCoverW > 0) {
+    if (local_id == 0) {
+      Vec16B zero_vec;
+      zero_vec[0] = zero_vec[1] = zero_vec[2] = zero_vec[3] = 0u;
+      slm_tile[p.slm_tile_vecs] = zero_vec;
+    }
+    col2im_detail::build_axis_offset_tables<kMaxCoverH, kMaxCoverW>(
+        p, local_id, row_start, valid_rows, col_h_base, slm_table);
+  }
   sycl::group_barrier(item.get_group());
 
   const T* RESTRICT slm_elems = reinterpret_cast<const T*>(slm_tile);
@@ -544,6 +605,8 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
   const uint32_t out_w = static_cast<uint32_t>(p.out_width);
   const uint32_t row_start_vec = (row_start * out_w) / kVecElems;
   const uint32_t slot_elems = static_cast<uint32_t>(p.slot_vecs) * kVecElems;
+  const uint32_t zero_slot_elem =
+      static_cast<uint32_t>(p.slm_tile_vecs) * kVecElems;
 
   for (uint32_t vec_idx = local_id; vec_idx < total_out_vecs;
        vec_idx += wg_size) {
@@ -559,46 +622,71 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
     OutVec out_vec;
 #pragma unroll
     for (int j = 0; j < kVecElems; ++j) {
-      const uint32_t h_im = row_start + row_rel + p.pad_h;
-      const uint32_t w_im = col_idx + p.pad_w;
-      const uint32_t h_lo = h_im < static_cast<uint32_t>(p.kernel_h)
-          ? 0u
-          : p.div_stride_h.div(h_im - p.kernel_h) + 1u;
-      const uint32_t h_hi =
-          std::min<uint32_t>(p.div_stride_h.div(h_im) + 1u, p.col_height);
-      const uint32_t w_lo = w_im < static_cast<uint32_t>(p.kernel_w)
-          ? 0u
-          : p.div_stride_w.div(w_im - p.kernel_w) + 1u;
-      const uint32_t w_hi =
-          std::min<uint32_t>(p.div_stride_w.div(w_im) + 1u, p.col_width);
-
       acc_t acc = static_cast<acc_t>(0);
-      for (uint32_t ch_h = h_lo; ch_h < h_hi; ++ch_h) {
-        const uint32_t kh = h_im - ch_h * p.stride_h;
-        const uint32_t lo_h = h_tiled
-            ? col2im_detail::cf_col_h_lo(
-                  row_start, p.pad_h, kh, p.stride_h, p.div_stride_h)
-            : 0u;
-        const uint32_t row_off = ch_slm_base + kh * p.slm_kh_stride +
-            (ch_h - col_h_base) * p.slm_oh_stride;
-        for (uint32_t ch_w = w_lo; ch_w < w_hi; ++ch_w) {
-          const uint32_t kw = w_im - ch_w * p.stride_w;
-          uint32_t slm_idx;
-          if (h_tiled) {
-            const uint32_t slice =
-                ch_local * p.kernel_area + kh * p.kernel_w + kw;
-            const size_t elem_off =
-                (static_cast<size_t>(batch_idx) * p.col_channels +
-                 static_cast<size_t>(ch_start) * p.kernel_area + slice) *
-                    p.num_blocks +
-                static_cast<size_t>(lo_h) * p.col_width;
-            slm_idx = slice * slot_elems +
-                static_cast<uint32_t>(elem_off & (kVecElems - 1)) +
-                (ch_h - lo_h) * p.col_width + ch_w;
-          } else {
-            slm_idx = row_off + kw * p.slm_kw_stride + ch_w * p.slm_ow_stride;
+      if constexpr (kMaxCoverH > 0 && kMaxCoverW > 0) {
+        std::array<uint32_t, kMaxCoverH> row_offs{};
+        std::array<uint32_t, kMaxCoverW> col_offs{};
+#pragma unroll
+        for (int ch = 0; ch < kMaxCoverH; ++ch) {
+          row_offs[ch] =
+              static_cast<uint32_t>(
+                  slm_table[out_w * kMaxCoverW + row_rel * kMaxCoverH + ch]) +
+              ch_slm_base;
+        }
+#pragma unroll
+        for (int cw = 0; cw < kMaxCoverW; ++cw) {
+          col_offs[cw] =
+              static_cast<uint32_t>(slm_table[col_idx * kMaxCoverW + cw]);
+        }
+#pragma unroll
+        for (int ch = kMaxCoverH - 1; ch >= 0; --ch) {
+#pragma unroll
+          for (int cw = kMaxCoverW - 1; cw >= 0; --cw) {
+            const uint32_t idx =
+                std::min(row_offs[ch] + col_offs[cw], zero_slot_elem);
+            acc += static_cast<acc_t>(slm_elems[idx]);
           }
-          acc += static_cast<acc_t>(slm_elems[slm_idx]);
+        }
+      } else {
+        const uint32_t h_im = row_start + row_rel + p.pad_h;
+        const uint32_t w_im = col_idx + p.pad_w;
+        const uint32_t h_lo = h_im < static_cast<uint32_t>(p.kernel_h)
+            ? 0u
+            : p.div_stride_h.div(h_im - p.kernel_h) + 1u;
+        const uint32_t h_hi =
+            std::min<uint32_t>(p.div_stride_h.div(h_im) + 1u, p.col_height);
+        const uint32_t w_lo = w_im < static_cast<uint32_t>(p.kernel_w)
+            ? 0u
+            : p.div_stride_w.div(w_im - p.kernel_w) + 1u;
+        const uint32_t w_hi =
+            std::min<uint32_t>(p.div_stride_w.div(w_im) + 1u, p.col_width);
+        for (uint32_t ch_h = h_lo; ch_h < h_hi; ++ch_h) {
+          const uint32_t kh = h_im - ch_h * p.stride_h;
+          const uint32_t lo_h = h_tiled
+              ? col2im_detail::cf_col_h_lo(
+                    row_start, p.pad_h, kh, p.stride_h, p.div_stride_h)
+              : 0u;
+          const uint32_t row_off = ch_slm_base + kh * p.slm_kh_stride +
+              (ch_h - col_h_base) * p.slm_oh_stride;
+          for (uint32_t ch_w = w_lo; ch_w < w_hi; ++ch_w) {
+            const uint32_t kw = w_im - ch_w * p.stride_w;
+            uint32_t slm_idx;
+            if (h_tiled) {
+              const uint32_t slice =
+                  ch_local * p.kernel_area + kh * p.kernel_w + kw;
+              const size_t elem_off =
+                  (static_cast<size_t>(batch_idx) * p.col_channels +
+                   static_cast<size_t>(ch_start) * p.kernel_area + slice) *
+                      p.num_blocks +
+                  static_cast<size_t>(lo_h) * p.col_width;
+              slm_idx = slice * slot_elems +
+                  static_cast<uint32_t>(elem_off & (kVecElems - 1)) +
+                  (ch_h - lo_h) * p.col_width + ch_w;
+            } else {
+              slm_idx = row_off + kw * p.slm_kw_stride + ch_w * p.slm_ow_stride;
+            }
+            acc += static_cast<acc_t>(slm_elems[slm_idx]);
+          }
         }
       }
       out_vec[j] = static_cast<T>(acc);
@@ -618,6 +706,42 @@ void col2im_tiled_kernel_impl(col2im_detail::Col2ImTileParams p) {
 
 namespace {
 
+template <typename T, int kH, int kW>
+bool launch_col2im_tiled(
+    const col2im_detail::Col2ImTileParams& p,
+    int64_t num_tasks,
+    size_t slm_bytes) {
+  constexpr auto kfn = col2im_tiled_kernel_impl<T, kH, kW>;
+  const auto stream = at::xpu::getCurrentXPUStream();
+  if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
+          stream.device_index())) < p.wg_size) {
+    return false;
+  }
+  sycl_kernel_submit<kfn>(
+      num_tasks * p.wg_size, p.wg_size, stream, slm_bytes, p);
+  return true;
+}
+
+template <typename T>
+bool dispatch_col2im_tiled(
+    int cover_cls,
+    const col2im_detail::Col2ImTileParams& p,
+    int64_t num_tasks,
+    size_t slm_bytes) {
+  switch (cover_cls) {
+    case 0:
+      return launch_col2im_tiled<T, 1, 1>(p, num_tasks, slm_bytes);
+    case 1:
+      return launch_col2im_tiled<T, 2, 2>(p, num_tasks, slm_bytes);
+    case 2:
+      return launch_col2im_tiled<T, 9, 1>(p, num_tasks, slm_bytes);
+    case 3:
+      return launch_col2im_tiled<T, 4, 4>(p, num_tasks, slm_bytes);
+    default:
+      return launch_col2im_tiled<T, 0, 0>(p, num_tasks, slm_bytes);
+  }
+}
+
 bool try_col2im_fast_path(
     const Tensor& input,
     const Tensor& output,
@@ -630,7 +754,8 @@ bool try_col2im_fast_path(
     int64_t ph,
     int64_t pw,
     int64_t sh,
-    int64_t sw) {
+    int64_t sw,
+    bool allow_tables = true) {
   TORCH_INTERNAL_ASSERT(!output.is_alias_of(input));
   const auto dtype = input.scalar_type();
   if (dh != 1 || dw != 1 || input.dim() != 3 || !output.is_contiguous() ||
@@ -698,18 +823,47 @@ bool try_col2im_fast_path(
     return false;
   }
   const int64_t target_slm = dev_slm / xve_threads_per_xve;
+  const int req_h = static_cast<int>((kh - 1) / sh + 1);
+  const int req_w = static_cast<int>((kw - 1) / sw + 1);
+  int cover_cls = -1, max_cov_h = 0, max_cov_w = 0;
+  if (allow_tables) {
+    if (req_h <= 1 && req_w <= 1) {
+      cover_cls = 0, max_cov_h = 1, max_cov_w = 1;
+    } else if (req_h <= 2 && req_w <= 2) {
+      cover_cls = 1, max_cov_h = 2, max_cov_w = 2;
+    } else if (req_h <= 9 && req_w <= 1) {
+      cover_cls = 2, max_cov_h = 9, max_cov_w = 1;
+    } else if (req_h <= 4 && req_w <= 4) {
+      cover_cls = 3, max_cov_h = 4, max_cov_w = 4;
+    }
+  }
+  auto retry_dynamic = [&]() {
+    return try_col2im_fast_path(
+        input, output, out_h, out_w, kh, kw, dh, dw, ph, pw, sh, sw, false);
+  };
+
+  const bool has_tables = cover_cls >= 0;
+  const int64_t zero_b = has_tables ? kVecBytes : 0;
+  const int64_t col_tbl_b =
+      has_tables ? out_w * max_cov_w * static_cast<int64_t>(sizeof(int)) : 0;
   int row_tile = static_cast<int>(out_h);
   int ch_tile = 1;
   int slot_vecs = 1;
   int slm_vecs = 0;
   if (!is_channel_last) {
+    const int64_t row_tbl_b =
+        has_tables ? out_h * max_cov_h * static_cast<int64_t>(sizeof(int)) : 0;
+    const int64_t avail = target_slm - zero_b - col_tbl_b - row_tbl_b;
     const int64_t unit_ch_bytes = kernel_area * num_blocks * elem_bytes;
-    if (unit_ch_bytes + 2 * kVecBytes <= target_slm) {
-      const int64_t budget = std::max<int64_t>(0, target_slm - 2 * kVecBytes);
+    if (unit_ch_bytes + 2 * kVecBytes <= avail) {
+      const int64_t budget = std::max<int64_t>(0, avail - 2 * kVecBytes);
       ch_tile = static_cast<int>(std::max<int64_t>(
           1, std::min<int64_t>(channels, budget / unit_ch_bytes)));
       slm_vecs = static_cast<int>(std::max<int64_t>(
           1, (ch_tile * unit_ch_bytes + 2 * kVecBytes - 2) / kVecBytes + 1));
+    } else if (has_tables) {
+      // H-tiled channel-first shapes route to the dynamic <T, 0, 0> kernel.
+      return retry_dynamic();
     } else {
       // Slice output along H so SLM per channel shrinks from K*L to
       // ~K * ceil(row_tile / stride_h) * col_w (zero halo).
@@ -740,16 +894,18 @@ bool try_col2im_fast_path(
     const int ch_q = static_cast<int>(
         kVecBytes / std::gcd<int64_t>(kVecBytes, kernel_area * elem_bytes));
     const int row_q = vec_elems / std::gcd(vec_elems, static_cast<int>(out_w));
+    const int64_t data_budget =
+        std::max<int64_t>(kVecBytes, target_slm - zero_b - col_tbl_b);
     const int64_t row_ch_bytes = col_w * kernel_area * elem_bytes;
     ch_tile = static_cast<int>(std::min<int64_t>(
         channels,
         std::max<int64_t>(
             ch_q,
-            ((target_slm / std::max<int64_t>(1, row_ch_bytes)) / ch_q) *
+            ((data_budget / std::max<int64_t>(1, row_ch_bytes)) / ch_q) *
                 ch_q)));
     const int64_t ch_row_bytes = static_cast<int64_t>(ch_tile) * row_ch_bytes;
     const int max_in_r = static_cast<int>(
-        std::max<int64_t>(1, target_slm / std::max<int64_t>(1, ch_row_bytes)));
+        std::max<int64_t>(1, data_budget / std::max<int64_t>(1, ch_row_bytes)));
     row_tile = static_cast<int>(std::min<int64_t>(
         out_h, std::max<int64_t>(row_q, ((max_in_r * sh) / row_q) * row_q)));
     const int num_rt = static_cast<int>(ceil_div(out_h, row_tile));
@@ -774,11 +930,12 @@ bool try_col2im_fast_path(
   const int num_ch_tiles = static_cast<int>(ceil_div(channels, ch_tile));
   const int num_row_tiles = static_cast<int>(ceil_div(out_h, row_tile));
   const int64_t num_tasks = batch_size * num_ch_tiles * num_row_tiles;
-  const size_t slm_bytes = static_cast<size_t>(slm_vecs) * kVecBytes;
-  if (static_cast<int64_t>(slm_bytes) > dev_slm ||
-      num_tasks >= (int64_t(1) << 31)) {
-    return false;
+  const int64_t slm_bytes_i64 =
+      compute_tile_slm_bytes(slm_vecs, out_w, row_tile, max_cov_h, max_cov_w);
+  if (slm_bytes_i64 > dev_slm || num_tasks >= (int64_t(1) << 31)) {
+    return has_tables ? retry_dynamic() : false;
   }
+  const size_t slm_bytes = static_cast<size_t>(slm_bytes_i64);
 
   const int tail_ch = static_cast<int>(channels) - (num_ch_tiles - 1) * ch_tile;
   const int tail_rows =
@@ -822,6 +979,7 @@ bool try_col2im_fast_path(
       num_ch_tiles,
       num_row_tiles,
       wg_size,
+      slm_vecs,
       slot_vecs,
       slm_row_vecs,
       global_row_vecs,
@@ -849,19 +1007,18 @@ bool try_col2im_fast_path(
       U32Divider(full_ch_vecs),
       U32Divider(tail_ch_vecs)};
 
-  const auto stream = at::xpu::getCurrentXPUStream();
-  auto launch = [&](auto tag) -> bool {
-    constexpr auto kfn = col2im_tiled_kernel_impl<decltype(tag)>;
-    if (static_cast<int64_t>(at::xpu::getKernelMaxWorkGroupSize<kfn>(
-            stream.device_index())) < wg_size) {
-      return false;
-    }
-    sycl_kernel_submit<kfn>(num_tasks * wg_size, wg_size, stream, slm_bytes, p);
-    return true;
-  };
-  return dtype == at::kHalf
-      ? launch(c10::Half{})
-      : (dtype == at::kBFloat16 ? launch(c10::BFloat16{}) : launch(float{}));
+  const bool launched = dtype == at::kHalf
+      ? dispatch_col2im_tiled<c10::Half>(cover_cls, p, num_tasks, slm_bytes)
+      : (dtype == at::kBFloat16 ? dispatch_col2im_tiled<c10::BFloat16>(
+                                      cover_cls, p, num_tasks, slm_bytes)
+                                : dispatch_col2im_tiled<float>(
+                                      cover_cls, p, num_tasks, slm_bytes));
+  if (!launched && has_tables) {
+    // Retry with a zero-table dynamic plan if the unrolled cover kernel
+    // exceeded getKernelMaxWorkGroupSize due to register pressure.
+    return retry_dynamic();
+  }
+  return launched;
 }
 
 } // namespace

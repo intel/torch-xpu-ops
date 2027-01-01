@@ -405,6 +405,34 @@ class TestCol2Im(TestCase):
         )
 
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @toleranceOverride(
+        {
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    def test_col2im_wide_output_table_slm_overflow(self, device, dtype):
+        # 5x5/s1 exceeds cover class (4, 4) and routes to dynamic tiled kernel.
+        length_5 = _num_blocks((16, 16), (5, 5), (1, 1), (2, 2), (1, 1))
+        x_5 = make_tensor((2, 8 * 25, length_5), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_5, (16, 16), (5, 5), (1, 1), (2, 2), (1, 1), device=device
+        )
+
+        # 3x3/s1 matches cover class (4, 4), but out_width=8192 makes the
+        # column offset table alone 8192 * 4 * 4 B = 128 KB, exceeding SLM and
+        # forcing fallback to the zero-table dynamic tiled kernel for both
+        # channel-first and channel-last layouts.
+        osz, k, d, p, s = (4, 8192), (3, 3), (1, 1), (1, 1), (1, 1)
+        length = _num_blocks(osz, k, d, p, s)
+        c = 8
+        ck = c * k[0] * k[1]
+        x_cf = make_tensor((1, ck, length), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(x_cf, osz, k, d, p, s, device=device)
+        x_cl = make_tensor((1, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
+        self._assert_col2im_matches_cpu(x_cl, osz, k, d, p, s, device=device)
+
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
 
