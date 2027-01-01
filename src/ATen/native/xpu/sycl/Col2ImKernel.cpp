@@ -85,6 +85,7 @@ SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void col2im_ff_kernel(
     const T* in_data,
     const IndexT total_threads,
+    const IndexT image_size,
     const IndexT output_height,
     const IndexT output_width,
     const IndexT kernel_h,
@@ -97,10 +98,13 @@ void col2im_ff_kernel(
     const IndexT kernel_extent_w,
     const at::detail::IntDivider<IndexT> div_width,
     const at::detail::IntDivider<IndexT> div_height,
+    const at::detail::IntDivider<IndexT> div_channels,
     const at::detail::IntDivider<IndexT> div_stride_h,
     const at::detail::IntDivider<IndexT> div_stride_w,
     const at::detail::IntDivider<IndexT> div_dilation_h,
     const at::detail::IntDivider<IndexT> div_dilation_w,
+    const IndexT col_batch_stride,
+    const int64_t im_batch_stride,
     T* out_data) {
   auto itemId = syclext::this_work_item::get_nd_item<1>();
   const size_t gid = itemId.get_global_id(0);
@@ -111,9 +115,11 @@ void col2im_ff_kernel(
   const IndexT id = static_cast<IndexT>(gid);
   const auto w_dm = div_width.divmod(id);
   const auto h_dm = div_height.divmod(w_dm.div);
+  const auto c_dm = div_channels.divmod(h_dm.div);
   const IndexT w_im = w_dm.mod + pad_w;
   const IndexT h_im = h_dm.mod + pad_h;
-  const IndexT c_im = h_dm.div;
+  const IndexT c_im = c_dm.mod;
+  const IndexT batch_idx = c_dm.div;
 
   const IndexT w_col_start = (w_im < kernel_extent_w)
       ? IndexT(0)
@@ -129,6 +135,8 @@ void col2im_ff_kernel(
   using acc_t = at::acc_type_device<T, at::kXPU>;
   acc_t val = static_cast<acc_t>(0);
 
+  const T* batch_in =
+      in_data + static_cast<size_t>(batch_idx) * col_batch_stride;
   const IndexT c_base = c_im * kernel_h;
   for (IndexT h_col = h_col_start; h_col < h_col_end; ++h_col) {
     const auto hk_dm = div_dilation_h.divmod(h_im - h_col * stride_h);
@@ -142,16 +150,20 @@ void col2im_ff_kernel(
         const IndexT data_col_index =
             ((h_base + wk_dm.div) * output_height + h_col) * output_width +
             w_col;
-        val += static_cast<acc_t>(in_data[data_col_index]);
+        val += static_cast<acc_t>(batch_in[data_col_index]);
       }
     }
   }
-  out_data[id] = static_cast<T>(val);
+  const size_t inner =
+      static_cast<size_t>(id) - static_cast<size_t>(batch_idx) * image_size;
+  out_data[static_cast<size_t>(batch_idx) * im_batch_stride + inner] =
+      static_cast<T>(val);
 }
 
 template <typename T, typename IndexT>
 static void col2im_kernel_impl(
     const T* data_col,
+    const int64_t batch_size,
     const int64_t channels,
     const int64_t height,
     const int64_t width,
@@ -165,8 +177,11 @@ static void col2im_kernel_impl(
     const int64_t stride_w,
     const int64_t dilation_h,
     const int64_t dilation_w,
+    const int64_t col_batch_stride,
+    const int64_t im_batch_stride,
     T* data_im) {
-  const int64_t total_threads = channels * width * height;
+  const int64_t image_size = channels * width * height;
+  const int64_t total_threads = batch_size * image_size;
   if (total_threads == 0) {
     return;
   }
@@ -186,6 +201,7 @@ static void col2im_kernel_impl(
       0,
       data_col,
       static_cast<IndexT>(total_threads),
+      static_cast<IndexT>(image_size),
       static_cast<IndexT>(output_height),
       static_cast<IndexT>(output_width),
       static_cast<IndexT>(kernel_h),
@@ -198,16 +214,20 @@ static void col2im_kernel_impl(
       static_cast<IndexT>(kernel_extent_w),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(width)),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(height)),
+      at::detail::IntDivider<IndexT>(static_cast<IndexT>(channels)),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(stride_h)),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(stride_w)),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(dilation_h)),
       at::detail::IntDivider<IndexT>(static_cast<IndexT>(dilation_w)),
+      static_cast<IndexT>(col_batch_stride),
+      im_batch_stride,
       data_im);
 }
 
 template <typename T>
 static void col2im_kernel(
     const T* data_col,
+    const int64_t batch_size,
     const int64_t channels,
     const int64_t height,
     const int64_t width,
@@ -221,10 +241,11 @@ static void col2im_kernel(
     const int64_t stride_w,
     const int64_t dilation_h,
     const int64_t dilation_w,
+    const int64_t col_batch_stride,
+    const int64_t im_batch_stride,
     T* data_im) {
-  const int64_t total_threads = channels * width * height;
-  const int64_t in_numel =
-      channels * kernel_h * kernel_w * output_height * output_width;
+  const int64_t total_threads = batch_size * channels * width * height;
+  const int64_t in_numel = batch_size * col_batch_stride;
   if (can_use_32bit_index(
           total_threads,
           in_numel,
@@ -243,6 +264,7 @@ static void col2im_kernel(
           dilation_w)) {
     col2im_kernel_impl<T, uint32_t>(
         data_col,
+        batch_size,
         channels,
         height,
         width,
@@ -256,10 +278,13 @@ static void col2im_kernel(
         stride_w,
         dilation_h,
         dilation_w,
+        col_batch_stride,
+        im_batch_stride,
         data_im);
   } else {
     col2im_kernel_impl<T, int64_t>(
         data_col,
+        batch_size,
         channels,
         height,
         width,
@@ -273,6 +298,8 @@ static void col2im_kernel(
         stride_w,
         dilation_h,
         dilation_w,
+        col_batch_stride,
+        im_batch_stride,
         data_im);
   }
 }
@@ -360,9 +387,6 @@ void col2im_kernel(
       input.scalar_type(),
       "col2im_xpu",
       [&] {
-        Tensor input_n = Tensor();
-        Tensor output_n = Tensor();
-
         auto height_col = (output_height + 2 * pad_height -
                            (dilation_height * (kernel_height - 1) + 1)) /
                 stride_height +
@@ -371,28 +395,31 @@ void col2im_kernel(
                           (dilation_width * (kernel_width - 1) + 1)) /
                 stride_width +
             1;
+        const int64_t col_batch_stride =
+            batch_size > 1 ? input.stride(0) : n_input_plane * input.size(2);
+        const int64_t im_batch_stride = batch_size > 1
+            ? output.stride(0)
+            : n_output_plane * output_height * output_width;
 
-        for (int64_t elt = 0; elt < batch_size; elt++) {
-          input_n = input.select(0, elt);
-          output_n = output.select(0, elt);
-
-          col2im_kernel<scalar_t>(
-              input_n.const_data_ptr<scalar_t>(),
-              n_output_plane,
-              output_height,
-              output_width,
-              height_col,
-              width_col,
-              kernel_height,
-              kernel_width,
-              pad_height,
-              pad_width,
-              stride_height,
-              stride_width,
-              dilation_height,
-              dilation_width,
-              output_n.data_ptr<scalar_t>());
-        }
+        col2im_kernel<scalar_t>(
+            input.const_data_ptr<scalar_t>(),
+            batch_size,
+            n_output_plane,
+            output_height,
+            output_width,
+            height_col,
+            width_col,
+            kernel_height,
+            kernel_width,
+            pad_height,
+            pad_width,
+            stride_height,
+            stride_width,
+            dilation_height,
+            dilation_width,
+            col_batch_stride,
+            im_batch_stride,
+            output.data_ptr<scalar_t>());
 
         if (!batched_input) {
           output.resize_({n_output_plane, output_height, output_width});

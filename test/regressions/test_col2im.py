@@ -202,6 +202,52 @@ class TestCol2Im(TestCase):
             device=device,
         )
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_col2im_batched_out_stride(self, device, dtype):
+        # Batch-sliced out= keeps stride(0) != C*H*W because resize_() returns
+        # early when sizes already match. Verify odd sentinel slices remain
+        # untouched and even slices match the CPU reference.
+        n, c, h, w = 4, 8, 10, 12
+        blocks = _num_blocks((h, w), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_cpu = make_tensor((n, c * 9, blocks), dtype=dtype, device="cpu")
+        ref_in = x_cpu.float() if dtype in (torch.float16, torch.bfloat16) else x_cpu
+        ref = F.fold(ref_in, output_size=(h, w), kernel_size=(3, 3), padding=(1, 1)).to(
+            dtype
+        )
+
+        sentinel = -7.0
+        out_full = torch.full((2 * n, c, h, w), sentinel, dtype=dtype, device=device)
+        out_view = out_full[::2]
+        torch.ops.aten.col2im.out(
+            x_cpu.to(device),
+            (h, w),
+            (3, 3),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            out=out_view,
+        )
+        self.assertEqual(out_full[::2].cpu(), ref)
+        self.assertEqual(
+            out_full[1::2].cpu(),
+            torch.full((n, c, h, w), sentinel, dtype=dtype),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_col2im_int64_fallback_batched(self, device):
+        # Exercise div_channels batch splitting on the int64_t index path (N > 1).
+        big_stride = 1 << 32
+        x_cpu = make_tensor((3, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
