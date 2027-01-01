@@ -10,9 +10,12 @@
 
 import torch
 import torch.nn.functional as F
+from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    tol,
+    toleranceOverride,
 )
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
@@ -101,6 +104,103 @@ class TestCol2Im(TestCase):
         ref = F.fold(x_cpu.float(), output_size=(h, w), kernel_size=(k, k)).to(dtype)
         out = F.fold(x_cpu.to(device), output_size=(h, w), kernel_size=(k, k))
         self.assertEqual(out.cpu(), ref, atol=0, rtol=0)
+
+    @toleranceOverride(
+        {
+            torch.float32: tol(atol=1e-5, rtol=1e-5),
+            torch.float16: tol(atol=2e-2, rtol=1e-2),
+            torch.bfloat16: tol(atol=5e-2, rtol=2e-2),
+        }
+    )
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize(
+        "n,c,osz,k,d,p,s",
+        [
+            (1, 3, (7, 11), (3, 3), (1, 1), (1, 1), (1, 1)),
+            (2, 16, (14, 14), (3, 3), (1, 1), (1, 1), (2, 2)),
+            (2, 8, (15, 19), (3, 5), (2, 1), (1, 2), (2, 3)),
+            (1, 32, (32, 32), (4, 4), (1, 1), (0, 0), (4, 4)),
+        ],
+    )
+    def test_col2im_32bit_dividers(self, device, dtype, n, c, osz, k, d, p, s):
+        blocks = _num_blocks(osz, k, d, p, s)
+        x_cpu = make_tensor((n, c * k[0] * k[1], blocks), dtype=dtype, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=osz,
+            kernel_size=k,
+            dilation=d,
+            padding=p,
+            stride=s,
+            device=device,
+        )
+
+    @parametrize("big_stride", ((1 << 31) + 1, 1 << 32))
+    def test_col2im_int64_fallback(self, device, big_stride):
+        # Stride > INT32_MAX (including (1 << 31) + 1 right above the IntDivider
+        # limit) must take the int64_t index fallback path.
+        x_cpu = make_tensor((1, 4 * 3 * 3, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_cpu,
+            output_size=(5, 5),
+            kernel_size=(3, 3),
+            padding=(0, 0),
+            stride=(1, big_stride),
+            device=device,
+        )
+
+        # FP16 accuracy on the int64_t fallback path with overlapping 9x9 kernel.
+        x_fp16 = torch.full((1, 9 * 9, 9), 0.1, dtype=torch.float16)
+        ref_fp16 = F.fold(
+            x_fp16.float(),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        ).to(torch.float16)
+        out_fp16 = F.fold(
+            x_fp16.to(device),
+            output_size=(17, 9),
+            kernel_size=(9, 9),
+            stride=(1, big_stride),
+        )
+        self.assertEqual(out_fp16.cpu(), ref_fp16, atol=0, rtol=0)
+
+    def test_col2im_dilation(self, device):
+        blocks = _num_blocks((9, 11), (3, 3), (2, 3), (1, 1), (1, 2))
+        x_dil = make_tensor((2, 8 * 9, blocks), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_dil,
+            output_size=(9, 11),
+            kernel_size=(3, 3),
+            dilation=(2, 3),
+            padding=(1, 1),
+            stride=(1, 2),
+            device=device,
+        )
+
+    def test_col2im_unbatched_2d(self, device):
+        blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_2d = make_tensor((4 * 9, blocks_2d), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_2d,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
+
+    def test_col2im_float64(self, device):
+        blocks_2d = _num_blocks((8, 10), (3, 3), (1, 1), (1, 1), (1, 1))
+        x_f64 = make_tensor((2, 4 * 9, blocks_2d), dtype=torch.float64, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_f64,
+            output_size=(8, 10),
+            kernel_size=(3, 3),
+            padding=(1, 1),
+            stride=(1, 1),
+            device=device,
+        )
 
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
