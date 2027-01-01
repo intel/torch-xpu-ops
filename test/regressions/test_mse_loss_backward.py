@@ -65,10 +65,11 @@ class TestMseLossBackward(TestCase):
         torch.manual_seed(0)
         # Cover:
         # - C in {16, 20, 24, 64, 136} (both C % 8 == 0 vec_read=true and C % 8 != 0)
-        # - H*W < 1 tile (35 odd, 48 even), == 1 tile (128), > 1 tile (195 odd, 192 even)
+        # - H*W < 1 tile (35 odd, 48 even), == 1 tile (128), > 1 tile (144 half-CL,
+        #   154 odd-CL, 195 odd, 192 even)
         # - GoMode: scalar (mean/sum), channels_last (NHWC), contiguous (NCHW)
         c_list = [16, 20, 24, 64, 136]
-        hw_list = [(5, 7), (6, 8), (8, 16), (13, 15), (16, 12)]
+        hw_list = [(5, 7), (6, 8), (8, 16), (12, 12), (11, 14), (13, 15), (16, 12)]
         for c in c_list:
             for h, w in hw_list:
                 n = 2
