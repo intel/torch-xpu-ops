@@ -433,6 +433,15 @@ class TestCol2Im(TestCase):
         x_cl = make_tensor((1, length, ck), dtype=dtype, device="cpu").transpose(1, 2)
         self._assert_col2im_matches_cpu(x_cl, osz, k, d, p, s, device=device)
 
+    def test_col2im_cache_line_alignment_single_tile(self, device):
+        # Single-tile shape (channels=6, ch_quantum=4 on 28x28 BF16) must stay
+        # unsplit rather than rounding down to 4 + 2.
+        x_single = make_tensor((2, 6 * 9, 196), dtype=torch.bfloat16, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_single, (28, 28), (3, 3), (1, 1), (1, 1), (2, 2), device=device
+        )
+
+
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
 
