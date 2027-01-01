@@ -15,6 +15,7 @@
 #pragma once
 
 #include <ATen/NumericUtils.h>
+#include <ATen/OpMathType.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/cpu/zmath.h>
 #include <c10/macros/Macros.h>
@@ -135,7 +136,8 @@ struct MeanOps {
 template <typename scalar_t, typename acc_t = scalar_t, typename out_t = acc_t>
 struct AbsMinOps {
   inline acc_t reduce(acc_t acc, scalar_t data, int64_t /*idx*/) const {
-    return min_impl(acc, static_cast<acc_t>(std::abs(data)));
+    return min_impl(
+        acc, static_cast<acc_t>(std::abs(at::opmath_type<scalar_t>(data))));
   }
 
   inline acc_t combine(acc_t a, acc_t b) const {
@@ -158,7 +160,8 @@ struct AbsMinOps {
 template <typename scalar_t, typename acc_t = scalar_t, typename out_t = acc_t>
 struct AbsMaxOps {
   inline acc_t reduce(acc_t acc, scalar_t data, int64_t /*idx*/) const {
-    return max_impl(acc, static_cast<acc_t>(std::abs(data)));
+    return max_impl(
+        acc, static_cast<acc_t>(std::abs(at::opmath_type<scalar_t>(data))));
   }
 
   inline acc_t combine(acc_t a, acc_t b) const {
@@ -189,7 +192,10 @@ struct NormOps {
   acc_t norm_;
 
   inline acc_t reduce(acc_t acc, scalar_t data, int64_t /*idx*/) const {
-    return acc + sycl::pow(static_cast<acc_t>(std::abs(data)), norm_);
+    return acc +
+        sycl::pow(
+               static_cast<acc_t>(std::abs(at::opmath_type<scalar_t>(data))),
+               norm_);
   }
 
   inline acc_t combine(acc_t a, acc_t b) const {
@@ -243,7 +249,7 @@ struct NormZeroOps {
 template <typename scalar_t, typename acc_t = scalar_t, typename out_t = acc_t>
 struct NormOneOps {
   inline acc_t reduce(acc_t acc, scalar_t data, int64_t /*idx*/) const {
-    return acc + static_cast<acc_t>(std::abs(data));
+    return acc + static_cast<acc_t>(std::abs(at::opmath_type<scalar_t>(data)));
   }
 
   inline acc_t combine(acc_t a, acc_t b) const {
@@ -274,7 +280,8 @@ inline acc_t abs_if_complex(std::complex<scalar_t> data, AbsSwitch<acc_t>) {
 
 template <typename scalar_t, typename acc_t>
 inline acc_t abs_if_complex(c10::complex<scalar_t> data, AbsSwitch<acc_t>) {
-  return static_cast<acc_t>(std::abs(data));
+  return static_cast<acc_t>(
+      std::abs(at::opmath_type<c10::complex<scalar_t>>(data)));
 }
 
 // This accumulator template is used to calculate the order two norm of the
