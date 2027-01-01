@@ -30,6 +30,7 @@ DISABLE_SYCL_DEPRECATED_WARNING_END
 #include <ATen/native/xpu/sycl/TensorFactoriesKernels.h>
 #include <ATen/ops/zero_native.h>
 #include <ATen/xpu/EmptyTensor.h>
+#include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUStream.h>
 
 namespace at {
@@ -45,9 +46,9 @@ REGISTER_XPU_DISPATCH(polar_stub, &xpu::polar_kernel);
 TORCH_XPU_API Tensor& zero_xpu_(Tensor& self) {
   void* const ptr = self.mutable_data_ptr();
   if (ptr != nullptr && self.is_non_overlapping_and_dense()) {
-    at::xpu::getCurrentXPUStream(self.device().index())
-        .queue()
-        .memset(ptr, 0, self.numel() * self.dtype().itemsize());
+    C10_XPU_CHECK(at::xpu::getCurrentXPUStream(self.device().index())
+                      .queue()
+                      .memset(ptr, 0, self.numel() * self.dtype().itemsize()));
     return self;
   }
   return self.fill_(0);

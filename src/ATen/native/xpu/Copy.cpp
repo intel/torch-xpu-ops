@@ -28,6 +28,7 @@ DISABLE_SYCL_DEPRECATED_WARNING_BEGIN
 DISABLE_SYCL_DEPRECATED_WARNING_END
 #include <c10/core/ScalarType.h>
 #include <c10/util/env.h>
+#include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUStream.h>
 
 #include <ATen/native/xpu/sycl/CopyKernel.h>
@@ -106,7 +107,7 @@ void memcpyAsync(
     auto dst = (char*)iter.data_ptr(0);
     auto src = (char*)iter.data_ptr(1);
     size_t size = iter.numel() * iter.element_size(0);
-    q.copy(src, dst, size);
+    C10_XPU_CHECK(q.copy(src, dst, size));
   }
 }
 
@@ -276,7 +277,7 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
   if (non_blocking) {
     if (copy_kind == _H2D_) {
       if (at::detail::getXPUHooks().isPinnedPtr(src)) {
-        q.memcpy(dst, src, nbytes);
+        C10_XPU_CHECK(q.memcpy(dst, src, nbytes));
         at::getHostAllocator(at::kXPU)->record_event(
             const_cast<void*>(src),
             iter.tensor(1).storage().data_ptr().get_context(),
@@ -295,14 +296,14 @@ void _copy_xpu(TensorIterator& iter, bool non_blocking) {
         }
 
         std::memcpy(stage_mem, src, nbytes);
-        q.memcpy(dst, stage_mem, nbytes);
+        C10_XPU_CHECK(q.memcpy(dst, stage_mem, nbytes));
         at::getHostAllocator(at::kXPU)->record_event(
             const_cast<void*>(stage_mem),
             stage_mem_dptr.get_context(),
             at::xpu::getCurrentXPUStream());
       }
     } else {
-      q.memcpy(dst, src, nbytes);
+      C10_XPU_CHECK(q.memcpy(dst, src, nbytes));
       if (at::detail::getXPUHooks().isPinnedPtr(dst)) {
         at::getHostAllocator(at::kXPU)->record_event(
             const_cast<void*>(dst),

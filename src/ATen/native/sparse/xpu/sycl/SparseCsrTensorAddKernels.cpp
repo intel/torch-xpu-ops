@@ -24,6 +24,7 @@
 #include <ATen/native/sparse/xpu/sycl/SparseCsrTensorAddKernels.h>
 #include <ATen/native/xpu/sycl/pstl/PSTLFunctions.h>
 #include <ATen/xpu/XPUContext.h>
+#include <c10/xpu/XPUException.h>
 #include <comm/SYCLContext.h>
 
 namespace at::native::xpu {
@@ -225,8 +226,8 @@ void add_out_sparse_csr_kernel(
               // Set out_crow[0] = 0 on device (no wait needed; the
               // in-order queue guarantees this completes before the
               // memcpy below).
-              getCurrentXPUStream().queue().memset(
-                  out_crow_ptr, 0, sizeof(index_t));
+              C10_XPU_CHECK(getCurrentXPUStream().queue().memset(
+                  out_crow_ptr, 0, sizeof(index_t)));
 
               // Read total nnz from device.
               index_t total_nnz = 0;

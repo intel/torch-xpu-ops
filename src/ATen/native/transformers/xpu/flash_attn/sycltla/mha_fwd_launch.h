@@ -43,6 +43,7 @@
 
 #pragma once
 
+#include <c10/xpu/XPUException.h>
 #include <sycltla/mha_common.h>
 #include <sycltla/mha_fwd.h>
 
@@ -89,9 +90,9 @@ struct FA2Runner {
         intelex::grf_size_automatic};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
-    compat::experimental::launch<
-        cutlass::device_kernel<FMHAPrefillKernel>,
-        MhaName<FMHAPrefillKernel>>(policy, queue, params);
+    C10_XPU_CHECK(compat::experimental::launch<
+                  cutlass::device_kernel<FMHAPrefillKernel>,
+                  MhaName<FMHAPrefillKernel>>(policy, queue, params));
   }
 
   void run(

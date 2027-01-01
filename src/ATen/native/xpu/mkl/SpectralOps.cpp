@@ -108,7 +108,7 @@ void _mkl_dft(
   } else {
     event = compute_backward(desc, in_data, out_data);
   }
-  queue.throw_asynchronous();
+  C10_XPU_CHECK(queue.throw_asynchronous());
 }
 
 void _fft_with_size(

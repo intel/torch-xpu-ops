@@ -100,7 +100,7 @@ Tensor _sspaddmm_mkl_out(
         dense_result_ptr,
         dim_k,
         {optimize_event});
-    gemm_event.wait();
+    C10_XPU_CHECK(gemm_event.wait());
   };
   if (values1.scalar_type() == at::kFloat) {
     run_mkl(float{});

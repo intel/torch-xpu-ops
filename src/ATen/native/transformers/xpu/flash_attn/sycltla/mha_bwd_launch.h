@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <c10/xpu/XPUException.h>
 #include <sycltla/mha_bwd.h>
 #include <sycltla/mha_common.h>
 #include <array>
@@ -1179,8 +1180,9 @@ void run_mha_bwd_specialized(
       sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
   compat::experimental::launch_policy policy0{
       dimGrid0, dimBlock0, launch_props0, kernel_props0};
-  compat::experimental::launch<mha_dot_do_o<Trait>, MhaDotDoOName<Trait>>(
-      policy0, queue, param);
+  C10_XPU_CHECK(
+      compat::experimental::launch<mha_dot_do_o<Trait>, MhaDotDoOName<Trait>>(
+          policy0, queue, param));
 
   auto dimGrid1 = compat::dim3(size(num_wgs), size(1), size(1));
   auto dimBlock1 =
@@ -1193,8 +1195,9 @@ void run_mha_bwd_specialized(
       sycl::ext::intel::experimental::grf_size_automatic};
   compat::experimental::launch_policy policy1{
       dimGrid1, dimBlock1, launch_props1, kernel_props1};
-  compat::experimental::launch<mha_backward_seq<Trait>, MhaBackwardName<Trait>>(
-      policy1, queue, param);
+  C10_XPU_CHECK(compat::experimental::
+                    launch<mha_backward_seq<Trait>, MhaBackwardName<Trait>>(
+                        policy1, queue, param));
 
   auto dimGrid2 =
       compat::dim3(size(M_BLOCK), size(param.num_head_q), size(param.batch));
@@ -1205,8 +1208,9 @@ void run_mha_bwd_specialized(
       sycl::ext::oneapi::experimental::sub_group_size<Trait::SubgroupSize>};
   compat::experimental::launch_policy policy2{
       dimGrid2, dimBlock2, launch_props2, kernel_props2};
-  compat::experimental::launch<mha_convert_dq<Trait>, MhaConvertDqName<Trait>>(
-      policy2, queue, param);
+  C10_XPU_CHECK(compat::experimental::
+                    launch<mha_convert_dq<Trait>, MhaConvertDqName<Trait>>(
+                        policy2, queue, param));
 }
 
 // Per-headdim backward dispatch functions.

@@ -11,6 +11,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/error.h>
 #include <c10/xpu/XPUCachingAllocator.h>
+#include <c10/xpu/XPUException.h>
 
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -91,9 +92,9 @@ XPUPeerAllocInfo::XPUPeerAllocInfo(
   c10::DeviceGuard guard(local_device);
 
   auto& queue = at::xpu::getCurrentXPUStream().queue();
-  queue.memcpy(buffers_dev_, buffers_.data(), arr_size);
-  queue.memcpy(signal_pads_dev_, signal_pads_.data(), arr_size);
-  queue.wait();
+  C10_XPU_CHECK(queue.memcpy(buffers_dev_, buffers_.data(), arr_size));
+  C10_XPU_CHECK(queue.memcpy(signal_pads_dev_, signal_pads_.data(), arr_size));
+  C10_XPU_CHECK(queue.wait());
 }
 
 // This is mostly a shallow copy that shares the pointer to `XPUPeerAllocInfo`
@@ -263,8 +264,8 @@ void* XPUSymmetricMemoryAllocator::alloc(
   //    exchanged IPC handles/addresses;
   // 3) preserve flexibility for future handle-based features (for example,
   //    reconstructing multicast objects from physical/shared handles).
-  void* ptr = sycl::malloc_device(block_size, current_queue);
-  current_queue.memset(ptr, 0, block_size).wait();
+  void* ptr = C10_XPU_CHECK(sycl::malloc_device(block_size, current_queue));
+  C10_XPU_CHECK(current_queue.memset(ptr, 0, block_size).wait());
   auto alloc_ref = c10::make_intrusive<AllocationRef>(
       ptr, ptr, block_size, device_idx, true);
   auto block = c10::make_intrusive<Block>(
@@ -414,7 +415,7 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
   C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wdeprecated-declarations")
   namespace syclexp = sycl::ext::oneapi::experimental;
   syclexp::ipc_memory::handle local_handle =
-      syclexp::ipc_memory::get(base_ptr, ctx);
+      C10_XPU_CHECK(syclexp::ipc_memory::get(base_ptr, ctx));
   syclexp::ipc_memory::handle_data_t local_handle_bytes = local_handle.data();
   std::vector<uint8_t> local_payload(
       reinterpret_cast<const uint8_t*>(local_handle_bytes.data()),
@@ -442,7 +443,8 @@ c10::intrusive_ptr<SymmetricMemory> XPUSymmetricMemoryAllocator::rendezvous(
     syclexp::ipc_memory::handle_data_t peer_bytes(
         reinterpret_cast<const std::byte*>(payload.data()),
         reinterpret_cast<const std::byte*>(payload.data()) + payload.size());
-    void* remote_base = syclexp::ipc_memory::open(peer_bytes, ctx, dev);
+    void* remote_base =
+        C10_XPU_CHECK(syclexp::ipc_memory::open(peer_bytes, ctx, dev));
 
     handles[r] = remote_base;
     buffers[r] = remote_base;

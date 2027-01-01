@@ -40,10 +40,10 @@
 
 namespace at::native::xpu {
 
-#define SYCL_ONEMKL_SUBMIT(q, routine, ...) \
-  {                                         \
-    auto e = (routine(__VA_ARGS__));        \
-    (q).throw_asynchronous();               \
+#define SYCL_ONEMKL_SUBMIT(q, routine, ...)  \
+  {                                          \
+    auto e = (routine(__VA_ARGS__));         \
+    C10_XPU_CHECK((q).throw_asynchronous()); \
   }
 
 // Transforms TransposeType into the BLAS / LAPACK format
@@ -555,7 +555,7 @@ Tensor& ungqr_mkl(Tensor& result, const Tensor& tau) {
       Tensor scratchpad_at = at::zeros({scratchpad_size}, result.options());
       auto* scratchpad = reinterpret_cast<T*>(scratchpad_at.data_ptr());
 
-      oneapi::mkl::lapack::ungqr_batch(
+      auto event = oneapi::mkl::lapack::ungqr_batch(
           queue,
           m,
           n,
@@ -567,8 +567,8 @@ Tensor& ungqr_mkl(Tensor& result, const Tensor& tau) {
           batch_tau_stride,
           batch_size,
           scratchpad,
-          scratchpad_size)
-          .wait();
+          scratchpad_size);
+      C10_XPU_CHECK(event.wait());
     } else {
       const int64_t scratchpad_size =
           oneapi::mkl::lapack::ungqr_scratchpad_size<T>(queue, m, n, k, lda);
@@ -592,7 +592,7 @@ Tensor& ungqr_mkl(Tensor& result, const Tensor& tau) {
             scratchpad,
             scratchpad_size);
       }
-      last_event.wait();
+      C10_XPU_CHECK(last_event.wait());
     }
   });
 
@@ -626,7 +626,7 @@ Tensor& orgqr_mkl(Tensor& result, const Tensor& tau) {
       Tensor scratchpad_at = at::zeros({scratchpad_size}, result.options());
       auto* scratchpad = reinterpret_cast<T*>(scratchpad_at.data_ptr());
 
-      oneapi::mkl::lapack::orgqr_batch(
+      auto event = oneapi::mkl::lapack::orgqr_batch(
           queue,
           m,
           n,
@@ -638,8 +638,8 @@ Tensor& orgqr_mkl(Tensor& result, const Tensor& tau) {
           batch_tau_stride,
           batch_size,
           scratchpad,
-          scratchpad_size)
-          .wait();
+          scratchpad_size);
+      C10_XPU_CHECK(event.wait());
     } else {
       const int64_t scratchpad_size =
           oneapi::mkl::lapack::orgqr_scratchpad_size<T>(queue, m, n, k, lda);
@@ -663,7 +663,7 @@ Tensor& orgqr_mkl(Tensor& result, const Tensor& tau) {
             scratchpad,
             scratchpad_size);
       }
-      last_event.wait();
+      C10_XPU_CHECK(last_event.wait());
     }
   });
 
