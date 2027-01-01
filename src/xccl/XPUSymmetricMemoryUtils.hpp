@@ -11,6 +11,27 @@ namespace symmetric_memory {
 
 std::string getSymmMemBackendXPU();
 
+// Exchanges file descriptors between processes on the same host over Unix
+// domain sockets (SCM_RIGHTS), addressed by pid.
+class IpcChannel {
+ public:
+  IpcChannel();
+  ~IpcChannel();
+
+  std::vector<int> all_gather_fds(
+      int rank,
+      const std::vector<int>& pids,
+      int fd);
+
+ private:
+  void send_fd(int dst_pid, int fd);
+  int recv_fd();
+  static std::string get_socket_name(int pid);
+
+  std::string socket_name_;
+  int socket_;
+};
+
 class StoreExchange {
  public:
   StoreExchange(const std::string& store_prefix)
