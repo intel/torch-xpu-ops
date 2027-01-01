@@ -288,6 +288,38 @@ class TestCol2Im(TestCase):
             x_xpu=raw_2d.to(device).transpose(0, 1),
         )
 
+    def test_col2im_alignment_and_storage_offset_fallbacks(self, device):
+        # Unaligned channel-first length (24 B, not 16 B multiple) must fall back.
+        x_unaligned = make_tensor((1, 2, 3), dtype=torch.float32, device="cpu")
+        self._assert_col2im_matches_cpu(
+            x_unaligned, (1, 4), (1, 2), (1, 1), (0, 0), (1, 1), device=device
+        )
+
+        # Storage-offset view (unaligned pointer) must fall back safely.
+        raw = make_tensor((2 + 2 * 18 * 16,), dtype=torch.float32, device="cpu")
+        x_view_cpu = raw[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        x_view_xpu = raw.to(device)[1 : 1 + 2 * 18 * 16].view(2, 18, 16)
+        self._assert_col2im_matches_cpu(
+            x_view_cpu,
+            (8, 8),
+            (3, 3),
+            (1, 1),
+            (1, 1),
+            (2, 2),
+            device=device,
+            x_xpu=x_view_xpu,
+        )
+
+    @parametrize("output_size", ((0, 4), (4, 0)))
+    def test_col2im_zero_output_dim(self, device, output_size):
+        # Zero output dimensions are rejected by col2im_shape_check (and guarded
+        # in try_col2im_fast_path) with a RuntimeError rather than SIGFPE.
+        x_xpu = make_tensor((1, 4, 12), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected output spatial size to be positive"
+        ):
+            F.fold(x_xpu, output_size=output_size, kernel_size=(1, 1), padding=(1, 1))
+
 
 instantiate_device_type_tests(TestCol2Im, globals(), only_for="xpu", allow_xpu=True)
 
