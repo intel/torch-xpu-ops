@@ -79,7 +79,11 @@ class TestSoftmaxForwardFastPaths(TestCase):
             (1000, 24),
             (1000, 72),
             (1000, 128),
+            (64, 3),
+            (70, 9),
             (64, 49),
+            (65, 49),
+            (33, 100),
             (64, 196),
             (64, 256),
             (32, 512),
@@ -95,6 +99,15 @@ class TestSoftmaxForwardFastPaths(TestCase):
         x[0, 0] = float("nan")
         x[1, :] = float("-inf")
         x[2, 0] = float("inf")
+        self._assert_fwd_matches_cpu(x)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_softmax_forward_slm_multirow_specials(self, device, dtype):
+        x = torch.randn((65, 49), device=device, dtype=dtype)
+        x[0, 0] = float("nan")
+        x[1, :] = float("-inf")
+        x[2, 0] = float("inf")
+        x[-1, -1] = float("nan")
         self._assert_fwd_matches_cpu(x)
 
     def test_softmax_forward_specials_and_edge_cases(self, device):
