@@ -1322,12 +1322,6 @@ def launch_test(test_case, skip_list=None, exe_list=None, xml_prefix="op_ut"):
     return result.returncode
 
 
-def ensure_pytorch_test_path(test_dir):
-    test_dir = os.path.abspath(test_dir)
-    if test_dir not in sys.path:
-        sys.path.insert(0, test_dir)
-
-
 def retarget_outermost_onlycuda_to_onlyon(test_method):
     """Replaces an outermost onlyCUDA wrapper with onlyOn(['cuda', 'xpu'])."""
 
