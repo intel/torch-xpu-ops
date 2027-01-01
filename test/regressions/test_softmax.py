@@ -112,6 +112,14 @@ class TestSoftmaxForwardFastPaths(TestCase):
         x[-1, -1] = float("nan")
         self._assert_fwd_matches_cpu(x)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("shape", [(2, 16, 4, 256), (2, 16, 4, 576)])
+    def test_softmax_forward_nhwc(self, device, dtype, shape):
+        x = torch.randn(shape, device=device, dtype=dtype).to(
+            memory_format=torch.channels_last
+        )
+        self._assert_fwd_matches_cpu(x, dim=-1)
+
     def test_softmax_forward_specials_and_edge_cases(self, device):
         x = torch.randn((32, 196), device=device, dtype=torch.float32)
         x[0, 0] = float("nan")
