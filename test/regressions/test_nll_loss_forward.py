@@ -70,18 +70,23 @@ class TestNllLossForward(TestCase):
     @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.float64)
     @parametrize("reduction", ["mean", "sum"])
     @parametrize("weighted", [False, True])
-    def test_nll_loss_single_wg_and_subgroup_reduction(
+    def test_nll_loss_large_multi_wg_and_grid_stride(
         self, device, dtype, reduction, weighted
     ):
         torch.manual_seed(0)
-        # Cover 1-subgroup and multi-subgroup single-WG reductions.
+        # Cover small single-WG batches, multi-WG partial tails, and large
+        # batches well above resident work-group capacity to exercise grid-stride
+        # loop wraps.
         shapes = [
             (1, 7),
             (19, 11),
             (256, 13),
             (513, 17),
-            (2048 + 17, 19),
+            (6161, 19),
+            (327685, 13),
         ]
+        if dtype != torch.float64:
+            shapes.append((1048581, 8))
 
         ignore_index = -100
         for nframe, nclasses in shapes:
@@ -91,6 +96,9 @@ class TestNllLossForward(TestCase):
             )
             if nframe > 1:
                 target[0] = ignore_index
+            if nframe > 256:
+                target[255] = ignore_index
+                target[256] = ignore_index
             if nframe > 17:
                 target[-1] = ignore_index
                 target[-17] = ignore_index
@@ -195,6 +203,33 @@ class TestNllLossForward(TestCase):
                 self._assert_nll_loss_matches_cpu(
                     x_dev, target, weight, reduction, ignore_index=ignore_index
                 )
+
+    def test_nll_loss_concurrent_two_streams(self, device):
+        torch.manual_seed(2)
+        s1 = torch.xpu.Stream()
+        s2 = torch.xpu.Stream()
+        x1_dev = make_tensor((8205, 29), dtype=torch.float16, device=device, low=-0.3, high=0.3)
+        t1_dev = make_tensor((8205,), dtype=torch.int64, device=device, low=0, high=29)
+        w1_dev = make_tensor((29,), dtype=torch.float16, device=device, low=0.5, high=1.5)
+        x2_dev = make_tensor((10271, 23), dtype=torch.bfloat16, device=device, low=-0.3, high=0.3)
+        t2_dev = make_tensor((10271,), dtype=torch.int64, device=device, low=0, high=23)
+        torch.xpu.synchronize()
+
+        with torch.xpu.stream(s1):
+            out1 = F.nll_loss(x1_dev, t1_dev, weight=w1_dev, reduction="mean")
+        with torch.xpu.stream(s2):
+            out2 = F.nll_loss(x2_dev, t2_dev, reduction="sum")
+        torch.xpu.synchronize()
+
+        ref1 = F.nll_loss(
+            x1_dev.cpu().float(), t1_dev.cpu(), weight=w1_dev.cpu().float(), reduction="mean"
+        ).to(torch.float16)
+        ref2 = F.nll_loss(x2_dev.cpu().float(), t2_dev.cpu(), reduction="sum").to(
+            torch.bfloat16
+        )
+        atol1, rtol1 = _nll_loss_tolerances(torch.float16)
+        self.assertEqual(out1.cpu(), ref1, atol=atol1, rtol=rtol1)
+        self.assertEqual(out2.cpu(), ref2, atol=5e-1, rtol=2e-2)
 
 
 instantiate_device_type_tests(
